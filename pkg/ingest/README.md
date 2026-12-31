@@ -49,15 +49,25 @@ A file is compared with its size, time and inode before and after every stage, s
 
 - **Shaken camera**: steps of about the same size come before and after the jump.
 
-Compared on 2026-12-31 with PySceneDetect 0.6.4 (default settings) on nine films of 15 minutes in all, H.264, that no rule was tuned on. They have 126 shots of FFmpeg's test sources at random (some with film grain, some moving), 30 flashes, and random transitions:
+Compared on 2026-12-31 with PySceneDetect 0.6.4 (default settings) on two sets of nine H.264 films, about 15 minutes each. Each set has 126 shots of FFmpeg's test sources at random (some with film grain, some moving), flashes and random transitions. Both were run with the rules as they are now:
 
-| | Hard cuts | Fades through black | Dissolves (0.4 to 2 s) | False cuts |
-|---|---|---|---|---|
-| `CutFinder` | 62 of 62 | 14 of 14 | 27 of 41 | 9 |
-| `detect-content` | 61 of 62 | 13 of 14 | 13 of 41 | 46 |
-| `detect-adaptive` | 61 of 62 | 9 of 14 | 6 of 41 | 32 |
+- **Set A** showed a mistake in the rule for a shaken camera, which was corrected on it.
+- **Set B** was made afterwards. No rule was changed because of it, so it is the one to judge by.
 
-All nine false cuts are in slowly turning colour gradients, which change from one picture to a blend and to another just as a dissolve does. An earlier set of nine films, on which one rule was corrected later, gave 67 of 67, 20 of 20, 25 of 30 and 1. These are drawn pictures. **Real footage was not tried**: hand-held cameras, changing light and compression at low rates may need other thresholds. A dissolve between two similar or fast-moving shots can be missed, a slow change of the light in one shot can look like a dissolve, and a shaken camera can still give a false cut now and then.
+| Set | | Hard cuts | Fades through black | Dissolves (0.4 to 2 s) | False cuts |
+|---|---|---|---|---|---|
+| A | `CutFinder` | 67 of 67 | 20 of 20 | 24 of 30 | 4 |
+| A | `detect-content` | 67 of 67 | 20 of 20 | 2 of 30 | 41 |
+| A | `detect-adaptive` | 67 of 67 | 17 of 20 | 7 of 30 | 41 |
+| B | `CutFinder` | 62 of 62 | 14 of 14 | 27 of 41 | 9 |
+| B | `detect-content` | 61 of 62 | 13 of 14 | 13 of 41 | 46 |
+| B | `detect-adaptive` | 61 of 62 | 9 of 14 | 6 of 41 | 32 |
+
+FFmpeg makes some of the sources differently every time, so a set that is made again gives slightly other numbers: set A once had 25 dissolves and 1 false cut. On the same files the first version of the rules gives as many dissolves and one more false cut in each set.
+
+All 13 false cuts are in smooth colour gradients that turn and fill the frame. They have no edges, so the picture on the way from one position to the next is a blend, as in a dissolve. Filmed pictures have edges and texture, and those do not blend when they move, so this should be rare there; a title card or an animated background can still do it.
+
+These are drawn pictures. **Real footage was not tried**: hand-held cameras, changing light and compression at low rates may need other thresholds. A dissolve between two similar or fast-moving shots can be missed, a slow change of the light in one shot can look like a dissolve, and a shaken camera can still give a false cut now and then.
 
 In a release build on the 4-core Linux machine of the CI sandbox, comparing costs 0.13 ms a frame, which is 14 s for an hour at 30 fps without the decoding, and the full hash reads 1.4 GiB a second from memory.
 
