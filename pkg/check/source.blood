@@ -62,9 +62,11 @@ priv fn check_stray_shots(s: Subject, p: Preset, mut report: Report) {
     // Less than half a frame cannot be seen.
     let least = 0.5 / std.num.max(s.composition.fps, 1).to_f64()
     let at_start = 0.0
+    let unsure = false
     let at_end = end
     for i in 0..s.composition.layers.len() {
         let l = s.composition.layers[i]
+        if !is_visible(l) { continue }
         let .Video { asset, source_start, area } = l.kind else { continue }
         let .Some(k) = facts_of(s, asset) else { continue }
         for us in s.sources[k].facts.cuts_us {
@@ -72,11 +74,19 @@ priv fn check_stray_shots(s: Subject, p: Preset, mut report: Report) {
             if t <= l.start + least || t >= l.start + l.duration - least { continue }
             // Seen only when both shots are.
             let whole = area_of(area)
-            if is_hidden(s.composition.layers, i, whole, t - least) || is_hidden(s.composition.layers, i, whole, t + least) { continue }
-            if t > least && t < p.edge { at_start = std.f64.max(at_start, t) }
-            if t < end - least && t > end - p.edge { at_end = std.f64.min(at_end, t) }
+            let (before, after) = (hidden(s.composition.layers, i, whole, t - least), hidden(s.composition.layers, i, whole, t + least))
+            if before is .Yes || after is .Yes { continue }
+            let starts = t > least && t < p.edge
+            let ends = t < end - least && t > end - p.edge
+            if before is .Maybe || after is .Maybe {
+                if starts || ends { unsure = true }
+                continue
+            }
+            if starts { at_start = std.f64.max(at_start, t) }
+            if ends { at_end = std.f64.min(at_end, t) }
         }
     }
+    if unsure { skip(mut report, .StrayShot, BEHIND_IMAGE) }
     if at_start > 0.0 {
         report.findings.push(time_finding(.P1, .StrayShot, 0.0, at_start, "The clip begins with ${hundredths(at_start)} s of another shot.", "Start the clip ${hundredths(at_start)} s later, at the cut."))
     }
@@ -93,7 +103,9 @@ priv fn check_bars(s: Subject, mut report: Report) {
     let first: Option<u64> = .None
     let seen: Option<Seen> = .None
     let places: u64 = 0
+    let unsure = false
     for i in 0..layers.len() {
+        if !is_visible(layers[i]) { continue }
         let .Video { asset, area, .. } = layers[i].kind else { continue }
         let .Some(k) = facts_of(s, asset) else { continue }
         let .Some(picture) = s.sources[k].facts.picture else { continue }
@@ -101,7 +113,9 @@ priv fn check_bars(s: Subject, mut report: Report) {
         // In the middle of the layer: a layer over its edge alone does not hide the bars.
         let middle = layers[i].start + layers[i].duration / 2.0
         for bar in bars_of(placed(picture, area), area) {
-            if is_hidden(layers, i, bar, middle) { continue }
+            let h = hidden(layers, i, bar, middle)
+            if h is .Maybe { unsure = true }
+            if !(h is .No) { continue }
             bars = .Some(match bars { .Some(b) => union(b, bar), .None => bar })
         }
         let .Some(place) = bars else { continue }
@@ -113,6 +127,7 @@ priv fn check_bars(s: Subject, mut report: Report) {
             .None => Seen { start: layers[i].start, end, place, worst: 0.0 },
         })
     }
+    if unsure && seen is .None { skip(mut report, .BlackBars, BEHIND_IMAGE) }
     if seen is .Some(b) {
         report.findings.push(Finding {
             place: .Some(b.place), layer: first,
@@ -140,22 +155,24 @@ priv fn bars_of(picture: ports.Area, on: render.Rect) -> Vec<ports.Area> {
     out
 }
 
-/// The texts the source shows at `t` and the clip does not hide, where the clip shows them.
-priv fn source_texts(s: Subject, t: f64) -> Vec<ports.Area> {
+/// The texts the source shows at `t`, where the clip shows them: those in sight, and those behind an
+/// image.
+priv fn source_texts(s: Subject, t: f64) -> (Vec<ports.Area>, Vec<ports.Area>) {
     let out: Vec<ports.Area> = []
+    let behind: Vec<ports.Area> = []
     for i in 0..s.composition.layers.len() {
         let l = s.composition.layers[i]
-        if !l.is_active(t) { continue }
+        if !l.is_active(t) || !is_visible(l) { continue }
         let .Video { asset, area, source_start } = l.kind else { continue }
         let .Some(k) = facts_of(s, asset) else { continue }
         for x in s.sources[k].facts.texts {
             if t >= clip_time(l, source_start, x.start_us) && t < clip_time(l, source_start, x.end_us) {
                 let place = placed(x.area, area)
-                if !is_hidden(s.composition.layers, i, place, t) { out.push(place) }
+                match hidden(s.composition.layers, i, place, t) { .No => out.push(place), .Maybe => behind.push(place), .Yes => () }
             }
         }
     }
-    out
+    (out, behind)
 }
 
 // Sentences at the edges

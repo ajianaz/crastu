@@ -42,18 +42,22 @@ pub fn Checker.frame<L: render.TextLayout>(mut c: Checker, at_us: u64, width: u3
     let comp: view render.Composition = c.subject.composition
     let t = to_seconds(at_us)
     let until = t + 1.0 / std.num.max(comp.fps, 1).to_f64()
-    let moving = false
+    // Text is judged behind an image too: nobody writes under a photo.
+    let moving: Hidden = .Yes
     for i in 0..comp.layers.len() {
-        if comp.layers[i].kind is .Video { area, .. } && comp.layers[i].is_active(t) && !is_hidden(comp.layers, i, area_of(area), t) { moving = true }
+        if comp.layers[i].kind is .Video { area, .. } && comp.layers[i].is_active(t) && is_visible(comp.layers[i]) {
+            let h = hidden(comp.layers, i, area_of(area), t)
+            if h is .No || moving is .Yes { moving = h }
+        }
     }
-    let shown = [[x for x in shown_at(l, t, layout) if !is_hidden(comp.layers, l.index, x.area, t)] for l in c.layers]
+    let shown = [[x for x in shown_at(l, t, layout) if !(hidden(comp.layers, l.index, x.area, t) is .Yes)] for l in c.layers]
     let boxes: Vec<ports.Area> = []
     for list in shown { for s in list { boxes.push(s.area) } }
     let no_faces: Vec<ports.FaceSpan> = []
     let faces: [ports.FaceSpan] = if c.subject.faces is .Some(f) { f } else { no_faces }
-    let below = source_texts(c.subject, t)
+    let (below, unseen) = source_texts(c.subject, t)
     let view = View { width, height, rgba, table: c.light }
-    for k in 0..c.layers.len() { see_text(mut c.layers[k], shown[k], boxes, c.preset, faces, below, t, until, view) }
+    for k in 0..c.layers.len() { see_text(mut c.layers[k], shown[k], boxes, c.preset, faces, below, unseen, t, until, view) }
     let grid = read_grid(width, height, rgba, c.light)
     see_stillness(mut c.still, t, until, grid.tone, boxes, moving)
     see_flashes(mut c.flashes, t, until, grid)
@@ -69,7 +73,15 @@ pub fn Checker.finish(move c: Checker) -> Report {
             skip(mut report, rule, "the picture of the clip")
         }
     } else {
-        for s in still_stretches(mut c.still) { report.findings.push(picture_finding(.P1, .Frozen, s, .None, "The picture stands still for ${short(s.end - s.start)} s while a video plays.", "Cut this part out, or check the source: it may have dropped frames.")) }
+        let unsure = false
+        for s in still_stretches(mut c.still) {
+            if s.worst > 0.0 {
+                unsure = true
+                continue
+            }
+            report.findings.push(picture_finding(.P1, .Frozen, s, .None, "The picture stands still for ${short(s.end - s.start)} s while a video plays.", "Cut this part out, or check the source: it may have dropped frames."))
+        }
+        if unsure { skip(mut report, .Frozen, BEHIND_IMAGE) }
         for s in stretches(mut c.flashes.tracker) {
             let together = s.worst >= TOGETHER
             report.findings.push(picture_finding(
@@ -84,6 +96,9 @@ pub fn Checker.finish(move c: Checker) -> Report {
         }
         for l in mut c.layers { text_findings(mut l, c.preset, mut report.findings) }
         if c.subject.faces is .None && !c.layers.is_empty() { skip(mut report, .TextOverFace, "where the faces are") }
+        let hidden_text = false
+        for l in mut c.layers { if !stretches(mut l.over_unseen).is_empty() { hidden_text = true } }
+        if hidden_text { skip(mut report, .TextOverText, BEHIND_IMAGE) }
         if !all_have(c.subject, .Texts) && !c.layers.is_empty() { skip(mut report, .TextOverText, "the texts in the source") }
     }
     if c.subject.words is .Some(words) {

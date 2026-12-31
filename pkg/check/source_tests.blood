@@ -93,9 +93,9 @@ test "black bars of the source, kept, cropped and covered" {
     let zoomed = clip.comp.clone()
     for k in 0u64..2 { clip.comp.layers[k].kind = .Video { asset: "talk", area: render.Rect.new(-0.75, -0.75, 2.5, 2.5), source_start: 100.0 + k.to_f64() * 3.0 } }
     assert rules(sourced(clip)) == ""
-    // Behind an image that fills the frame.
+    // Behind a colour that fills the frame.
     clip.comp = move zoomed
-    clip.comp.layers.push(render.Layer.new(0.0, LENGTH, .Image { asset: "a", area: render.Rect.new(0.0, 0.0, 1.0, 1.0) }))
+    clip.comp.layers.push(render.Layer.new(0.0, LENGTH, .Solid { color: render.Rgba.rgb(9, 9, 9) }))
     assert rules(sourced(clip)) == ""
     clip.comp.layers[3].opacity = 0.5
     assert rules(sourced(clip)) == "BlackBars"
@@ -156,22 +156,31 @@ test "words that are not in the source are skipped, not judged" {
     assert r.findings.is_empty() && r.skipped.len() == 3
 }
 
-test "what a picture hides is not judged" {
-    let still = under(.Image { asset: "still", area: render.Rect.new(0.0, 0.0, 1.0, 1.0) })
+test "what lies under a colour is not judged, and under an image the report says so" {
+    let still = under(.Solid { color: render.Rgba.rgb(0, 0, 0) })
     still.facts.cuts_us = [100_300_000]
     still.facts.texts = [ports.TextSpan { text: "BREAKING", start_us: 101_000_000, end_us: 105_000_000, area: ports.Area { x: 0.3, y: 0.5, width: 0.4, height: 0.1 } }]
     still.facts.picture = .Some(ports.Area { x: 0.0, y: 0.3, width: 1.0, height: 0.4 })
     std.test.assert_eq("hidden", rules(checked(still, Preset.new(), { _n => moving(W, H, 0) })), "")
+    still.comp.layers[2].kind = .Image { asset: "still", area: render.Rect.new(0.0, 0.0, 1.0, 1.0) }
+    let r = checked(still, Preset.new(), { _n => moving(W, H, 0) })
+    assert r.findings.is_empty()
+    for rule in [Rule.Frozen, .StrayShot, .TextOverText, .BlackBars] { assert r.skipped.contains(Skipped { rule, missing: BEHIND_IMAGE }) }
+    assert r.skipped.len() == 4
+    // A clean clip under a logo has nothing to be unsure about.
+    std.test.assert_eq("logo", check_moving(under(.Image { asset: "logo", area: render.Rect.new(0.0, 0.0, 1.0, 1.0) })).to_json(), "{\"findings\":[],\"skipped\":[]}")
     // Half as wide, it hides none of them whole.
     still.comp.layers[2].kind = .Image { asset: "still", area: render.Rect.new(0.0, 0.0, 0.5, 1.0) }
     let seen = rules(checked(still, Preset.new(), { _n => moving(W, H, 0) }))
     for rule in ["Frozen", "StrayShot", "TextOverText", "BlackBars"] { assert seen.contains(rule) }
 }
 
-test "text under a picture is not judged" {
+test "text under a colour is not judged, under an image it is" {
     let clip = with_captions(0.95)
     assert rules(check_moving(clip)) == "TextOffFrame"
-    clip.comp.layers.push(render.Layer.new(0.0, LENGTH, .Image { asset: "card", area: render.Rect.new(0.0, 0.5, 1.0, 0.7) }))
+    clip.comp.layers.push(render.Layer.new(0.0, LENGTH, .Image { asset: "logo", area: render.Rect.new(0.0, 0.0, 1.0, 1.0) }))
+    assert rules(check_moving(clip)) == "TextOffFrame"
+    clip.comp.layers[3].kind = .Solid { color: render.Rgba.rgb(0, 0, 0) }
     assert rules(check_moving(clip)) == ""
 }
 
@@ -181,4 +190,20 @@ test "the edge of half a second, from both sides" {
         clip.facts.cuts_us = [100_000_000 + to_us(at)]
         assert (rules(sourced(clip)) == "StrayShot") == found
     }
+}
+
+test "the issue's broken clip under a frame with a logo" {
+    let clip = clean()
+    for s in mut clip.music { s = s * 4.0 }
+    clip.comp.layers[2].kind = captions(1.0, 0.82)
+    clip.comp.layers.push(render.Layer.new(0.0, LENGTH, .Image { asset: "logo", area: render.Rect.new(0.0, 0.0, 1.0, 1.0) }))
+    assert rules(check_moving(clip)) == "MusicOverVoice TextUnderInterface TextOffWord"
+}
+
+test "a video nobody can see is not judged" {
+    let clip = clean()
+    for k in 0u64..2 { clip.comp.layers[k].opacity = 0.0 }
+    clip.facts.cuts_us = [100_300_000]
+    clip.facts.picture = .Some(ports.Area { x: 0.0, y: 0.3, width: 1.0, height: 0.4 })
+    assert rules(checked(clip, Preset.new(), { _n => moving(W, H, 0) })) == ""
 }

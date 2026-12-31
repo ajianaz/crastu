@@ -12,6 +12,8 @@ priv struct TextLayer {
     face: Tracker
     faint: Tracker
     over_text: Tracker
+    /// The same behind an image.
+    over_unseen: Tracker
     /// Whether a sentence ends with each word of a caption.
     ends: Vec<bool>
     joins: Tracker
@@ -30,7 +32,7 @@ priv fn text_layers(comp: render.Composition, words: Option<Vec<ports.Word>>, p:
         out.push(TextLayer {
             index: i, alone: render.Composition { layers: [comp.layers[i].clone()], ..comp.clone() },
             off: standing.clone(), under: [standing.clone() for _ in p.interfaces], face: passing.clone(), faint: passing.clone(),
-            over_text: move passing, ends, joins: move standing, joined_at: [],
+            over_text: passing.clone(), over_unseen: move passing, ends, joins: move standing, joined_at: [],
         })
     }
     out
@@ -87,7 +89,7 @@ priv fn is_under(a: ports.Area, i: Interface) -> bool {
 }
 
 /// `other` is the text of all layers, which is not background; `below` the text the source shows.
-priv fn see_text(mut l: TextLayer, shown: [Shown], other: [ports.Area], p: Preset, faces: [ports.FaceSpan], below: [ports.Area], t: f64, until: f64, view: View) {
+priv fn see_text(mut l: TextLayer, shown: [Shown], other: [ports.Area], p: Preset, faces: [ports.FaceSpan], below: [ports.Area], unseen: [ports.Area], t: f64, until: f64, view: View) {
     let off: Option<Hit> = .None
     let under: Vec<Option<Hit>> = [Option<Hit>.None for _ in p.interfaces]
     let faint: Option<Hit> = .None
@@ -119,6 +121,17 @@ priv fn see_text(mut l: TextLayer, shown: [Shown], other: [ports.Area], p: Prese
         if sum / size > p.face_share { face = .Some(worse(face, Hit { place: f.area, worst: sum / size })) }
     }
     track(mut l.face, t, until, face)
+    track(mut l.over_text, t, until, covered_text(shown, below, p))
+    track(mut l.over_unseen, t, until, covered_text(shown, unseen, p))
+    let joins = joining(shown, l.ends)
+    if joins.is_empty() { return }
+    for w in joins { if !l.joined_at.contains(w) { l.joined_at.push(w) } }
+    let place = shown[0].area
+    for s in shown { place = union(place, s.area) }
+    track(mut l.joins, t, until, .Some(Hit { place, worst: 0.0 }))
+}
+
+priv fn covered_text(shown: [Shown], below: [ports.Area], p: Preset) -> Option<Hit> {
     let over: Option<Hit> = .None
     for s in shown {
         for b in below {
@@ -126,13 +139,7 @@ priv fn see_text(mut l: TextLayer, shown: [Shown], other: [ports.Area], p: Prese
             if size > 0.0 && shared(s.area, b) / size > p.text_share { over = .Some(worse(over, Hit { place: b, worst: 0.0 })) }
         }
     }
-    track(mut l.over_text, t, until, over)
-    let joins = joining(shown, l.ends)
-    if joins.is_empty() { return }
-    for w in joins { if !l.joined_at.contains(w) { l.joined_at.push(w) } }
-    let place = shown[0].area
-    for s in shown { place = union(place, s.area) }
-    track(mut l.joins, t, until, .Some(Hit { place, worst: 0.0 }))
+    over
 }
 
 // Contrast

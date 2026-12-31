@@ -82,23 +82,37 @@ priv const WHOLE: ports.Area = ports.Area { x: 0.0, y: 0.0, width: 1.0, height: 
 
 priv fn area_of(r: render.Rect) -> ports.Area { ports.Area { x: r.x.to_f32(), y: r.y.to_f32(), width: r.w.to_f32(), height: r.h.to_f32() } }
 
-/// Whether an opaque layer above layer `i` hides all of `area` that is inside the picture at `t`. An
-/// image counts as opaque: whether it is cannot be known here.
-priv fn is_hidden(layers: [render.Layer], i: u64, area: ports.Area, t: f64) -> bool {
+/// Whether something is hidden by a layer above it. `Maybe` is an image: a photo hides everything, a
+/// frame with a logo nothing, and which it is cannot be known here.
+@derive(Copy, Eq)
+priv enum Hidden { No, Maybe, Yes }
+
+/// What the layers above layer `i` do to the part of `area` that is inside the picture at `t`.
+priv fn hidden(layers: [render.Layer], i: u64, area: ports.Area, t: f64) -> Hidden {
     let visible = shared(area, WHOLE)
-    if visible <= 0.0 { return false }
+    if visible <= 0.0 { return .No }
+    let out: Hidden = .No
+    // What is left of the box inside the frame.
+    let x = std.f32.max(area.x, 0.0)
+    let y = std.f32.max(area.y, 0.0)
+    let inside = ports.Area { x, y, width: std.f32.min(area.x + area.width, 1.0) - x, height: std.f32.min(area.y + area.height, 1.0) - y }
     for k in i + 1..layers.len() {
         if !layers[k].is_active(t) || layers[k].opacity < 1.0 { continue }
-        let over = match layers[k].kind {
-            .Solid { color } => if color.a == 255 { WHOLE } else { continue },
-            .Video { area: a, .. } | .Image { area: a, .. } => area_of(a),
+        let (over, sure) = match layers[k].kind {
+            .Solid { color } => if color.a == 255 { (WHOLE, true) } else { continue },
+            .Video { area: a, .. } => (area_of(a), true),
+            .Image { area: a, .. } => (area_of(a), false),
             .Title { .. } | .Caption { .. } => continue,
         }
-        // What is left of a box after the frame and the layer cut it.
-        let x = std.f32.max(area.x, 0.0)
-        let y = std.f32.max(area.y, 0.0)
-        let inside = ports.Area { x, y, width: std.f32.min(area.x + area.width, 1.0) - x, height: std.f32.min(area.y + area.height, 1.0) - y }
-        if shared(over, inside) >= visible * 0.99 { return true }
+        if shared(over, inside) < visible * 0.99 { continue }
+        if sure { return .Yes }
+        out = .Maybe
     }
-    false
+    out
 }
+
+/// Whether anybody can see the layer at all.
+priv fn is_visible(l: render.Layer) -> bool { l.opacity > 0.05 }
+
+/// What a rule lacks when it would fire on something behind an image.
+priv const BEHIND_IMAGE: str = "whether the image in front lets it be seen"

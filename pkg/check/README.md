@@ -53,7 +53,7 @@ Other third-party figures differ by up to 250 pixels at the bottom. No zone is `
 
 ## Other sources
 
-- Flashing: [WCAG 2.2, 2.3.1](https://www.w3.org/WAI/WCAG22/Understanding/three-flashes-or-below-threshold.html), with its working definition of a saturated red. WCAG estimates the 10 degree field as 341 × 256 pixels of a 1024 × 768 screen; the same third by third of the picture is used here. A phone held close shows a smaller part of the picture in that field, so this is an estimate too. Stripes that move past turn every point light and dark without the picture flashing as a whole; read by the letter they count, but it is debatable, so they are P1 and do not block.
+- Flashing: [WCAG 2.2, 2.3.1](https://www.w3.org/WAI/WCAG22/Understanding/three-flashes-or-below-threshold.html), with its working definition of a saturated red. WCAG estimates the 10 degree field as 341 × 256 pixels of a 1024 × 768 screen; the same third by third of the picture is used here. A phone held close shows a smaller part of the picture in that field, so this is an estimate too. Stripes that move past turn every point light and dark without the picture flashing as a whole; read by the letter they count, but it is debatable, so they are P1 and do not block. Areas that flash in turn, such as the left and right half, do block: each is large enough by itself.
 - Contrast: WCAG 2.2, 1.4.3, the 3 to 1 for large text.
 - Loudness: ITU-R BS.1770-4. The tests compare it and the true peak with `mix`.
 - The -14 LUFS, -1 dBTP, 12 dB, 15% and 0.3 s are the issue's or this package's own values, not platform rules.
@@ -66,7 +66,8 @@ Other third-party figures differ by up to 250 pixels at the bottom. No zone is `
 - Contrast compares with the pixels around the text, not those under the letters.
 - A sentence ends at a mark (`.`, `!`, `?` and those of Arabic, Urdu, Hindi, Chinese and Japanese) or a pause: 0.7 s in a transcript without marks, 1.4 s in one with marks. After a dot that may belong to a short form ("5 a.m.", "plan B.") and after dots that trail off no rule fires. A transcript with wrong marks gives wrong findings.
 - Whose sentence it is comes from the words: the first and last spoken word of the clip are looked up in the source. A muted shot over the talk changes nothing. A word that is not found there is in `skipped`.
-- A layer counts as opaque unless its opacity is under 1. An image with transparent parts that fills the frame hides what is under it from the rules, because its pixels are not known here.
+- A video or colour over the whole frame hides what is under it unless its opacity is under 1. An image may have transparent parts that are not known here: text under it is still judged, and a stray shot, black bars, text of the source or a still picture under it goes to `skipped` instead of the findings.
+- Captions are compared with the speech when at least two in five of their words are found in it, in order. With fewer, as in a translation, `text_off_word` is in `skipped`.
 - The rules about words around the clip, stray shots, black bars and texts of the source need the `Facts` of every video asset. A rule that lacks them is in `skipped`.
 - The seam of a split screen and a title across it are not checked.
 - Flashing needs every frame. Faces and words are only as good as the ingest facts.

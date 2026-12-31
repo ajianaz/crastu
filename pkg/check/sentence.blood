@@ -14,7 +14,8 @@ priv const TITLES: [str; 14] = ["dr", "mr", "mrs", "prof", "st", "drs", "ir", "b
 priv const SHORT_FORMS: [str; 14] = ["no", "vs", "etc", "eg", "ie", "inc", "ltd", "jr", "sr", "ms", "dll", "dsb", "pt", "dst"]
 
 /// What the marks say about a sentence that would end with `text`, before the word `next`.
-priv fn stop_after(text: str, next: Option<str>) -> Stop {
+priv fn stop_after(raw: str, next: Option<str>) -> Stop {
+    let text = raw.trim()
     let last: u32 = 0
     let before: u32 = 0
     for c in text.chars() {
@@ -30,14 +31,32 @@ priv fn stop_after(text: str, next: Option<str>) -> Stop {
     let .Some(following) = next else { return .Yes }
     let word = bare(text)
     let opens = opening(following)
-    for t in TITLES { if word == t { return .No } }
+    // "Dr. Smith", but "in NY. Then" and "Main St. Then": capitals only, or a street.
+    let title = false
+    for t in TITLES { if word == t { title = true } }
+    if title && word != "st" && !is_capitals(text) { return .No }
     let letter = word.len() == 1 && !std.text.is_ascii_digit(word.byte(0))
     // "a.m." and "U.S." have a dot inside, "J." is an initial or a name.
-    let dotted = text.trim().find(".") catch { NotFound => 0 }
+    let dotted = text.find(".") catch { NotFound => 0 }
     let inner = dotted + 1 < text.len() && dotted > 0 && std.text.is_ascii_alpha(text.byte(dotted + 1))
-    let short = letter || inner || is_short_form(word)
+    let short = title || letter || inner || is_short_form(word)
     if !short { return .Yes }
-    if opens is .Capital { .Maybe } else { .No }
+    match opens {
+        .Capital => .Maybe,
+        // "no. 5", but "5 p.m. 20 people came".
+        .Digit => if is_short_form(word) { .No } else { .Maybe },
+        .Other => .No,
+    }
+}
+
+/// Whether every letter is a capital, and there are two or more.
+priv fn is_capitals(text: str) -> bool {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if std.text.is_ascii_lower(text.byte(i)) { return false }
+        if std.text.is_ascii_upper(text.byte(i)) { n += 1 }
+    }
+    n > 1
 }
 
 priv fn is_short_form(word: str) -> bool {
@@ -46,21 +65,21 @@ priv fn is_short_form(word: str) -> bool {
 }
 
 @derive(Copy, Eq)
-priv enum Opening { Capital, Other }
+priv enum Opening { Capital, Digit, Other }
 
 /// Whether the next word starts like a sentence.
 priv fn opening(word: str) -> Opening {
     for c in word.chars() {
         let u: u32 = c
         if u == 0x22 || u == 0x27 || u == 0x28 || u == 0x201C || u == 0x2018 { continue }
-        return if u >= 0x41 && u <= 0x5A { .Capital } else { .Other }
+        return if u >= 0x41 && u <= 0x5A { .Capital } else if u >= 0x30 && u <= 0x39 { .Digit } else { .Other }
     }
     .Other
 }
 
-/// Quotes and brackets that close: the straight and curly ones, », ) ] } and the East Asian ones.
+/// Quotes and brackets that close: the straight and curly ones, the German “ and «, », ) ] } and the East Asian ones.
 priv fn closes_quote(u: u32) -> bool {
-    u == 0x22 || u == 0x27 || u == 0x29 || u == 0x5D || u == 0x7D || u == 0xBB || u == 0x2019 || u == 0x201D || u == 0x300D
+    u == 0x22 || u == 0x27 || u == 0x29 || u == 0x5D || u == 0x7D || u == 0xBB || u == 0xAB || u == 0x2018 || u == 0x201C || u == 0x2019 || u == 0x201D || u == 0x300D
         || u == 0x300F || u == 0xFF09
 }
 
