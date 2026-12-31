@@ -1,0 +1,271 @@
+/// The host's side of the socket.
+///
+/// Every connection has a task that reads it, and a second one while a tool call runs. The reader
+/// notices when the client leaves, and then the scope of the call is cancelled: a dialog that waits
+/// is withdrawn and a late yes runs nothing (see `Approver`).
+///
+/// Cancelling a task cancels its whole scope, so everything that ends on its own (a connection, a
+/// call) has a scope of its own.
+namespace agents
+
+/// Each connection can hold three threads of the pool, which has about 250.
+priv const MAX_CLIENTS: u64 = 64
+
+/// Requests a client may send ahead while a call of its own runs.
+priv const MAX_AHEAD: u64 = 4
+
+priv const ACCEPT_RETRY_MS: i64 = 50
+
+/// What a connection does, in one word, so that the accept loop can close an idle one without
+/// cutting off a request that arrives at the same moment.
+priv const FREE: u64 = 0
+priv const BUSY: u64 = 1
+priv const CLOSING: u64 = 2
+/// Anything above is idle; a larger number went idle later.
+priv const FIRST_IDLE: u64 = 3
+
+/// The connections of one host. `clock` counts the moments at which one went idle.
+priv struct Slots {
+    states: Vec<std.sync.Atomic<u64>>
+    clock: std.sync.Atomic<u64>
+    /// A message here ends the connection in that slot.
+    kicks: Vec<std.sync.Channel<bool>>
+}
+
+priv fn new_slots() -> Slots {
+    let states: Vec<std.sync.Atomic<u64>> = []
+    let kicks = Vec.new_linear<std.sync.Channel<bool>>()
+    for _ in 0..MAX_CLIENTS {
+        states.push(std.sync.Atomic.new<u64>(FREE))
+        kicks.push_linear(std.sync.Channel.new<bool>(1))
+    }
+    Slots { states, clock: std.sync.Atomic.new<u64>(FIRST_IDLE), kicks: move kicks }
+}
+
+priv fn drop_slots(move s: Slots) {
+    let Slots { states: _, clock: _, kicks } = move s
+    kicks.drain_with { move k => std.sync.Channel.release(move k) }
+}
+
+/// Ends when a message comes or the scope is cancelled; true for a message.
+priv fn kicked(kick: std.sync.Channel<bool>) -> bool { (try kick.recv()).is_ok() }
+
+/// The state for "idle since now".
+priv fn idle_now(s: Slots) -> u64 { s.clock.fetch_add(1, .AcqRel) }
+
+/// Moves slot `i` from `from` to `to`; false when it was not in `from`.
+priv fn turn(s: Slots, i: u64, from: u64, to: u64) -> bool {
+    s.states[i].compare_exchange(from, to, .AcqRel, .Acquire).1
+}
+
+priv fn take_free(s: Slots) -> Option<u64> {
+    let since = idle_now(s)
+    for i in 0..s.states.len() { if turn(s, i, FREE, since) { return .Some(i) } }
+    .None
+}
+
+/// Marks the connection that has been idle longest as closing. `.None` when all are busy.
+priv fn close_idlest(s: Slots) -> Option<u64> {
+    loop {
+        let oldest: Option<(u64, u64)> = .None
+        for i in 0..s.states.len() {
+            let state = s.states[i].load(.Acquire)
+            let older = match oldest { .Some(o) => state < o.1, .None => true }
+            if state >= FIRST_IDLE && older { oldest = .Some((i, state)) }
+        }
+        let .Some(found) = oldest else { return .None }
+        if turn(s, found.0, found.1, CLOSING) { return .Some(found.0) }
+    }
+}
+
+priv linear struct Connection { slot: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+/// Answers clients until one of them sends `SHUTDOWN` or the task scope around it is cancelled.
+/// A call that waits for approval holds up nobody else. At most `MAX_CLIENTS` connections are open:
+/// a new one replaces the one that has been idle longest, and is refused when none is idle. Once
+/// it stops, nobody can connect any more, while calls that already run come to their end.
+pub fn serve(host: Host, version: str, listener: Listener)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Unix, std.sys.Net, Toolbox, AgentStore, Approver, Refusals } {
+    let slots = new_slots()
+    defer drop_slots(move slots)
+    scope { accept_clients(host, version, listener, slots, std.tasks.scope_token()) }
+}
+
+/// `stop` belongs to a scope outside the one of the client tasks, so any of them can end the host.
+priv fn accept_clients(host: Host, version: str, listener: Listener, slots: Slots, stop: std.tasks.CancelToken)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Unix, std.sys.Net, Toolbox, AgentStore, Approver, Refusals } {
+    scope {
+        let clients = Vec.new_linear<Connection>()
+        let live = Vec.new_linear<Connection>()
+        while !stop.is_cancelled() {
+            let fd = match try std.sys.Unix.accept(listener.socket) {
+                .Ok(fd) => move fd,
+                // Out of descriptors, or a client that left again: try later.
+                .Err(_) => {
+                    let _ = (try std.tasks.sleep(std.time.millis(ACCEPT_RETRY_MS))).is_ok()
+                    continue
+                }
+            }
+            let slot = take_free(slots)
+            let closing: Option<u64> = if slot is .None { close_idlest(slots) } else { .None }
+            if closing is .Some(old) { let _ = slots.kicks.view_linear()[old].try_send(true) }
+            // Forget the clients that left, so the list stays as long as the open connections.
+            while !clients.is_empty_linear() {
+                let Connection { slot: at, task } = clients.pop_linear() catch { std.NotFound { .. } => break }
+                if task.is_finished() {
+                    task.join_ok()
+                } else {
+                    live.push_linear(Connection { slot: at, task: move task })
+                }
+            }
+            while !live.is_empty_linear() {
+                clients.push_linear(live.pop_linear() catch { std.NotFound { .. } => break })
+            }
+            // The one that closes gives its slot back in a moment.
+            while closing is .Some(_) && slot is .None && !stop.is_cancelled() {
+                slot = take_free(slots)
+                if slot is .None { let _ = (try std.tasks.sleep(std.time.millis(1))).is_ok() }
+            }
+            let .Some(at) = slot else {
+                let _ = (try send_line(fd, std.json.encode(failed_answer(0, "the Crastu host is busy; try again later")))).is_ok()
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+            // A kick that came too late for the one before.
+            let _ = slots.kicks.view_linear()[at].try_recv()
+            // A task cannot capture a descriptor, so it gets the number and owns it from there.
+            let raw = std.os.into_raw(move fd)
+            let task = fork {
+                if serve_until_kicked(host, version, raw, slots, at) { stop.cancel() }
+                slots.states[at].store(FREE, .Release)
+            }
+            clients.push_linear(Connection { slot: at, task: move task })
+        }
+        // In a `defer`, because the calls below fail at once in a scope that is cancelled.
+        { defer refuse_connections(listener) }
+        live.drain_with { move c => join_connection(move c) }
+        clients.drain_with { move c => join_connection(move c) }
+    }
+}
+
+priv fn join_connection(move c: Connection) needs { std.tasks.Tasks } {
+    let Connection { slot: _, task } = move c
+    task.join_ok()
+}
+
+/// Takes the socket off the disk and hangs up on the clients that nobody accepted yet.
+priv fn refuse_connections(l: Listener) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let _ = (try std.sys.Fs.remove(l.path)).is_ok()
+    if (try std.sys.Net.set_nonblocking(l.socket, true)).is_err() { return }
+    while (try std.sys.Unix.accept(l.socket)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn serve_until_kicked(host: Host, version: str, raw: i32, slots: Slots, slot: u64) -> bool
+    needs { std.tasks.Tasks, std.sys.Net, Toolbox, AgentStore, Approver, Refusals } {
+    scope {
+        let whole = std.tasks.scope_token()
+        let kick = fork { if kicked(slots.kicks.view_linear()[slot]) { whole.cancel() } }
+        let last = serve_client(host, version, raw, slots, slot)
+        // Lets the task above go.
+        whole.cancel()
+        kick.join_ok()
+        last
+    }
+}
+
+/// Answers one client until it leaves. True when it asked the host to end.
+priv fn serve_client(host: Host, version: str, raw: i32, slots: Slots, slot: u64) -> bool
+    needs { std.tasks.Tasks, std.sys.Net, Toolbox, AgentStore, Approver, Refusals } {
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move fd)
+    let .Ok(reader) = try new_line_reader() else { return false }
+    let ahead = std.VecDeque.new<Incoming>()
+    // A connection that breaks ends its own task and nothing else.
+    loop {
+        let incoming = match ahead.pop_front() {
+            .Some(i) => i,
+            .None => {
+                let idle = slots.states[slot].load(.Acquire)
+                let i = read_incoming(mut reader, fd)
+                // The accept loop chose this connection to make room.
+                if i is .Gone || !turn(slots, slot, idle, BUSY) { return false }
+                i
+            }
+        }
+        let answer = match incoming {
+            .Gone => return false,
+            .Bad { message } => failed_answer(0, message),
+            .Asked { request } => {
+                if request.method == SHUTDOWN {
+                    let stopping = Response { id: request.id, result: .Some(json_of("{\"stopping\":true}")) }
+                    let _ = (try send_line(fd, std.json.encode(stopping))).is_ok()
+                    return true
+                }
+                if request.method == TOOLS_CALL {
+                    answer_watched(host, version, request, mut reader, fd, mut ahead)
+                } else {
+                    answer_request(host, version, request)
+                }
+            }
+        }
+        if (try send_line(fd, std.json.encode(answer))).is_err() { return false }
+        if ahead.is_empty() { slots.states[slot].store(idle_now(slots), .Release) }
+    }
+}
+
+priv enum Incoming {
+    Asked { request: Request }
+    /// Not a request; the message says why.
+    Bad { message: str }
+    /// The client left, or the scope of this task was cancelled.
+    Gone
+}
+
+priv fn read_incoming(mut reader: LineReader, fd: std.os.Fd) -> Incoming needs { std.sys.Net } {
+    match try next_line(mut reader, fd) {
+        .Err(_) | .Ok(.End) => .Gone,
+        .Ok(.TooLong) => .Bad { message: "bad request: the message is longer than $MAX_MESSAGE_BYTES bytes" },
+        .Ok(.Line) => match try std.json.decode_bytes<Request>(reader.line.view_of()) {
+            .Ok(request) => .Asked { request },
+            .Err(bad) => .Bad { message: "bad request: ${bad.format()}" },
+        },
+    }
+}
+
+/// Runs a tool call while it goes on reading, and cancels the scope of the call when the client
+/// leaves. What the client sends meanwhile goes to `ahead`.
+priv fn answer_watched(
+    host: Host, version: str, request: Request, mut reader: LineReader, fd: std.os.Fd,
+    mut ahead: std.VecDeque<Incoming>,
+) -> Response needs { std.tasks.Tasks, std.sys.Net, Toolbox, AgentStore, Approver, Refusals } {
+    scope {
+        let done = std.tasks.scope_token()
+        let call = fork {
+            let answer = answer_request(host, version, request)
+            // Wakes the reader below.
+            done.cancel()
+            answer
+        }
+        loop {
+            let next = read_incoming(mut reader, fd)
+            if next is .Gone || ahead.len() >= MAX_AHEAD {
+                done.cancel()
+                break
+            }
+            ahead.push_back(move next)
+        }
+        call.join_ok()
+    }
+}
+
+priv fn failed_answer(id: u64, message: str) -> Response {
+    Response { id, error: .Some(message.clone()) }
+}
+
+priv fn answer_request(host: Host, version: str, request: Request) -> Response
+    needs { Toolbox, AgentStore, Approver, Refusals } {
+    match try host.answer(version, request.method, request.params ?? .Null) {
+        .Ok(value) => Response { id: request.id, result: .Some(value) },
+        .Err(e) => failed_answer(request.id, e.message),
+    }
+}

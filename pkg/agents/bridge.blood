@@ -8,35 +8,31 @@ pub service Backend {
     fn call(params: CallParams) -> std.json.Value fails { Refused }
 }
 
-priv fn open_socket_client(path: str) -> std.sync.Mutex<Client>
-    needs { std.sys.Unix } fails { IpcError } {
-    std.sync.Mutex.new(Client.connect(path)?)
+priv fn check_host(path: str) needs { std.sys.Unix, std.sys.Net } fails { IpcError } {
+    Client.connect(path)?.close()
 }
 
-priv fn close_socket_client(move client: std.sync.Mutex<Client>) needs { std.sys.Net } {
-    std.sync.Mutex.into_inner(move client).close()
+/// One request on a connection of its own. The connection closes when the task around it is
+/// cancelled, which tells the host to withdraw the call.
+priv fn ask_at(path: str, method: str, params: std.json.Value) -> std.json.Value
+    needs { std.sys.Unix, std.sys.Net } fails { IpcError } {
+    let client = Client.connect(path)?
+    defer client.close()
+    client.call(method, params)?
 }
 
-/// The host behind the socket at `path`, over one connection.
+/// The host behind the socket at `path`. Fails when none of this user's answers there.
 pub layer SocketBackend(path: str): Backend needs { std.sys.Unix, std.sys.Net } fails { IpcError } {
-    let client: std.sync.Mutex<Client> = open_socket_client(path)?
-    defer close_socket_client(move client)
+    let _ready: () = check_host(path)?
 
     fn list() -> Vec<ToolInfo> fails { Refused } {
-        let tools = client.with { mut c => try c.call(TOOLS_LIST, .Null) }
-        match move tools {
-            .Ok(v) => std.json.decode<Vec<ToolInfo>>(std.json.encode(v)) catch {
-                bad => fail Refused { message: bad.format() },
-            },
-            .Err(e) => fail Refused { message: e.text() },
+        let tools = ask_at(path, TOOLS_LIST, .Null) catch { e => fail Refused { message: e.text() } }
+        std.json.decode<Vec<ToolInfo>>(std.json.encode(tools)) catch {
+            bad => fail Refused { message: bad.format() },
         }
     }
     fn call(params: CallParams) -> std.json.Value fails { Refused } {
-        let result = client.with { mut c => try c.call(TOOLS_CALL, call_to_wire(params)) }
-        match move result {
-            .Ok(v) => v,
-            .Err(e) => fail Refused { message: e.text() },
-        }
+        ask_at(path, TOOLS_CALL, call_to_wire(params)) catch { e => fail Refused { message: e.text() } }
     }
 }
 
@@ -51,31 +47,193 @@ priv fn catalog_of(tools: [ToolInfo]) -> mcp.Catalog fails { Refused } {
     mcp.Catalog.new(tools: move listed) catch { e => fail mcp_failed(e) }
 }
 
-/// Serves MCP on stdin and stdout until the client disconnects. `agent` is the declared label and
-/// `token` goes with every call. A refusal is a tool error that the agent can read, not a protocol
-/// error.
-pub fn serve_mcp(agent: str, token: Option<std.Redacted<str>>, version: str)
-    needs { Backend, std.sys.Stdio } fails { Refused } {
-    let catalog = catalog_of(Backend.list()?)?
-    let session = mcp.Session.new(mcp.Session.Config.new("crastu", version.clone()), move catalog) catch {
-        e => fail mcp_failed(e),
+/// Calls one client may have open. More are refused by the session.
+priv const MAX_CALLS: u64 = 16
+
+/// How long calls may still run after the client closed stdin, so that a script that pipes its
+/// requests in gets its answers. After that they are withdrawn.
+priv const LAST_CALLS_MS: i64 = 2000
+
+priv struct Answer { id: mcp.CallId, result: mcp.Tool.Result }
+
+/// What the protocol loop hands a call task. A task can capture only a number, so it finds its
+/// request by the number of its seat.
+priv struct Seat { asked: std.sync.Channel<Asked>, kick: std.sync.Channel<bool> }
+
+priv struct Asked { id: mcp.CallId, params: CallParams }
+
+priv struct Desk { seats: Vec<Seat>, answers: std.sync.Channel<Answer> }
+
+priv fn new_desk() -> Desk {
+    let seats = Vec.new_linear<Seat>()
+    for _ in 0..MAX_CALLS {
+        seats.push_linear(Seat { asked: std.sync.Channel.new<Asked>(1), kick: std.sync.Channel.new<bool>(1) })
     }
+    Desk { seats: move seats, answers: std.sync.Channel.unbounded<Answer>() }
+}
+
+priv fn close_desk(move d: Desk) {
+    let Desk { seats, answers } = move d
+    seats.drain_with { move s =>
+        let Seat { asked, kick } = move s
+        std.sync.Channel.release(move asked)
+        std.sync.Channel.release(move kick)
+    }
+    std.sync.Channel.release(move answers)
+}
+
+/// A call holds its seat until its task has ended, also after the client cancelled it.
+priv linear struct OpenCall { id: mcp.CallId, seat: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+priv fn free_seat(calls: Vec<OpenCall>) -> Option<u64> {
+    for seat in 0..MAX_CALLS {
+        let taken = false
+        for c in calls.view_linear() { if c.seat == seat { taken = true } }
+        if !taken { return .Some(seat) }
+    }
+    .None
+}
+
+/// Serves MCP on stdin and stdout until the client disconnects. `agent` is the declared label and
+/// `token` goes with every call. Calls run beside the protocol, so pings and cancellations are
+/// answered while one waits for approval, and answers can come in another order. A refusal is a
+/// tool error that the agent can read, not a protocol error.
+pub fn serve_mcp(agent: str, token: Option<std.Redacted<str>>, version: str)
+    needs { std.tasks.Tasks, Backend, std.sys.Stdio } fails { Refused } {
+    let catalog = catalog_of(Backend.list()?)?
+    let config = mcp.Session.Config {
+        max_in_flight: MAX_CALLS,
+        ..mcp.Session.Config.new("crastu", version.clone())
+    }
+    let session = mcp.Session.new(move config, move catalog) catch { e => fail mcp_failed(e) }
+    let inbox = mcp.stdio.Inbox.new() catch { e => fail Refused { message: "mcp: ${e.message}" } }
+    defer inbox.release()
+    let desk = new_desk()
+    defer close_desk(move desk)
+    let sink = inbox.sink()
+    defer std.sync.Sink.release(move sink)
+    let waker = inbox.waker()
+    defer waker.release()
+    scope {
+        let reader = fork { mcp.stdio.pump_stdin(sink) }
+        let served = try serve_calls(agent, token, mut session, inbox, waker, desk)
+        // Lets the reader go when it waits for room in the inbox.
+        inbox.close()
+        reader.join_ok()
+        served?
+    }
+}
+
+priv fn serve_calls(
+    agent: str, token: Option<std.Redacted<str>>, mut session: mcp.Session,
+    inbox: mcp.stdio.Inbox, waker: mcp.stdio.Waker, desk: Desk,
+) needs { std.tasks.Tasks, Backend, std.sys.Stdio } fails { Refused } {
     let runner = mcp.stdio.Runner.new()
-    while (runner.next(mut session) catch { e => fail Refused { message: "mcp: ${e.message}" } }) is .Some(event) {
-        let .CallTool { call } = event else { continue }
-        let params = CallParams {
-            agent: agent.clone(),
-            token: token.clone(),
-            name: call.name.clone(),
-            args: json_of(call.arguments_raw),
-        }
-        let result = match try Backend.call(params) {
-            .Ok(value) => {
-                let text = std.json.encode(value)
-                mcp.Tool.Result.text(std.json.format_pretty(text) ?? text)
+    scope {
+        let calls = Vec.new_linear<OpenCall>()
+        loop {
+            let step = match try runner.next_from(mut session, inbox) {
+                .Ok(step) => step,
+                .Err(e) => {
+                    withdraw(move calls)
+                    fail Refused { message: "mcp: ${e.message}" }
+                }
             }
-            .Err(e) => mcp.Tool.Result.error(e.message),
+            match move step {
+                .Event { event } => match move event {
+                    .CallTool { call } => {
+                        let id = call.id
+                        let params = CallParams {
+                            agent: agent.clone(),
+                            token: token.clone(),
+                            name: call.name.clone(),
+                            args: json_of(call.arguments_raw),
+                        }
+                        let .Some(seat) = free_seat(calls) else {
+                            let _ = session.reply_tool(id, mcp.Tool.Result.error("too many calls at once; try again"))
+                            continue
+                        }
+                        // A cancellation that came too late for the call before.
+                        let _ = desk.seats.view_linear()[seat].kick.try_recv()
+                        let _ = desk.seats.view_linear()[seat].asked.try_send(Asked { id, params })
+                        let task = fork { run_call(seat, desk, waker) }
+                        calls.push_linear(OpenCall { id, seat, task: move task })
+                    }
+                    .Cancelled { call, .. } => {
+                        for c in calls.view_linear() {
+                            if call == .Some(c.id) { let _ = desk.seats.view_linear()[c.seat].kick.try_send(true) }
+                        }
+                    }
+                    _ => ()
+                }
+                .Woken => send_answers(mut session, desk, mut calls),
+                .Cancelled | .Stopped { .. } => break,
+            }
         }
-        let _ = session.reply_tool(call.id, move result)
+        let left = LAST_CALLS_MS
+        while runner.stop_reason() is .Eof && !calls.is_empty_linear() && left > 0 {
+            if (try std.tasks.sleep(std.time.millis(10))).is_err() { break }
+            left -= 10
+            send_answers(mut session, desk, mut calls)
+        }
+        withdraw(move calls)
+        if runner.stop_reason() is .Eof {
+            let _ = runner.flush(mut session) catch { e => fail Refused { message: "mcp: ${e.message}" } }
+        }
+    }
+}
+
+/// Runs the call of `seat` in a scope of its own, which a kick cancels.
+priv fn run_call(seat: u64, desk: Desk, waker: mcp.stdio.Waker) needs { std.tasks.Tasks, Backend } {
+    let mine = desk.seats.view_linear()[seat]
+    let .Ok(asked) = mine.asked.try_recv() else { return }
+    scope {
+        let whole = std.tasks.scope_token()
+        let kick = fork { if kicked(mine.kick) { whole.cancel() } }
+        let _ = desk.answers.try_send(Answer { id: asked.id, result: call_backend(asked.params) })
+        whole.cancel()
+        kick.join_ok()
+    }
+    waker.wake()
+}
+
+priv fn call_backend(params: CallParams) -> mcp.Tool.Result needs { Backend } {
+    match try Backend.call(params) {
+        .Ok(value) => {
+            let text = std.json.encode(value)
+            mcp.Tool.Result.text(std.json.format_pretty(text) ?? text)
+        }
+        .Err(e) => mcp.Tool.Result.error(e.message),
+    }
+}
+
+/// Queues the answers that are ready. The session drops the answer to a call the client cancelled.
+priv fn send_answers(mut session: mcp.Session, desk: Desk, mut calls: Vec<OpenCall>)
+    needs { std.tasks.Tasks } {
+    while desk.answers.try_recv() is .Ok(answer) {
+        let Answer { id, result } = move answer
+        end_call(mut calls, id)
+        let _ = session.reply_tool(id, move result)
+    }
+}
+
+/// Takes the call out of the list and waits for its task, which has sent its answer.
+priv fn end_call(mut calls: Vec<OpenCall>, id: mcp.CallId) needs { std.tasks.Tasks } {
+    let kept = Vec.new_linear<OpenCall>()
+    while !calls.is_empty_linear() {
+        let OpenCall { id: at, seat, task } = calls.pop_linear() catch { std.NotFound { .. } => break }
+        if at == id { task.join_ok() } else { kept.push_linear(OpenCall { id: at, seat, task: move task }) }
+    }
+    while !kept.is_empty_linear() {
+        calls.push_linear(kept.pop_linear() catch { std.NotFound { .. } => break })
+    }
+    withdraw(move kept)
+}
+
+/// Cancels every call that is left; the scope around them waits for their tasks.
+priv fn withdraw(move calls: Vec<OpenCall>) needs { std.tasks.Tasks } {
+    calls.drain_with { move c =>
+        let OpenCall { task, .. } = move c
+        task.cancel()
     }
 }
