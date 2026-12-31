@@ -20,7 +20,7 @@ One database file for everything, opened again by each thread that needs it.
 | `FileShow.show` | `ui.desktop.reveal_file` |
 | `Choices` | The model from the settings, its key and address, the format and captions of the page, and `storage.proxy_limit_gb`. `reply` is `provider.TextModel.reply` with `PURPOSE` and `TIMEOUT_MS` |
 | `RealFilms(fonts)` | `Films` over `apps/film`: it needs `film.Player.Live`, once for the whole app, and the fonts of the captions. Fork `film.run_player(fonts)` and call `film.Player.fit` with the size of the player on screen |
-| `Screen` | The images of the main window: `sh.upload_image`, `sh.replace_image`. Called from `playback`, so on the interface's thread |
+| `Screen` | The images of the main window: `sh.replace_image` for `show`, `sh.release_image` for `free`, and a number that is another one for each window that was opened. Called on the interface's thread |
 | `proxy.Proxies`, `core.NetSwitch`, `jobs.Queue`, `ingest.Desk` | As everywhere |
 
 Threads: get the file from `database.ready` first and give it to `Place.database`. Then fork `work(place)` once, `ask_files()` once, `ingest.serve()` and `jobs.run_jobs` as those packages say. `clips_folder(home, os)` is where exports go. To quit: `Board.close()`, wait for `work` (it stores what the user did last), then close the queue and the `ingest.Desk`. `ask_files` can be left behind when a dialog is open.
@@ -31,6 +31,8 @@ Threads: get the file from `database.ready` first and give it to `Place.database
 - **An order is stored as a whole or not at all**, in one transaction over the tables of `clipper` and of this package. After a failure everything it touched is read again, and the page is told nothing before that has worked. `fault_tests.blood` lets each statement of each order fail once.
 - **What only waits, waits alone.** The result of a search and how an export ended stay in memory until the database takes them. With a full disk the page still plays and cancels.
 - **An export is made in a folder of its own**, whose name is stored first, and is then moved to the first free name. After a crash the next start removes exactly that folder.
+- **The pictures of the clips** (`stills.blood`) are made one at a time, only while no job waits and nothing plays: those of the source on screen first, then of the newest films. 90 of them stay in memory, about 30 MB. A cut, another layout or another format needs a new one, and until then the page shows its placeholder.
+- **A check for an agent** draws the whole clip. There is one at a time, and it ends when Crastu does.
 - **Searches and exports are jobs**, whose input is a number. What was said and what the user wrote stays in memory: the queue is stored.
 - **A source is a content**, not a file: two copies of a film are one source, or their clips would be there twice. While a file is being found it has a name of its own, which it keeps until Crastu ends.
 - **A clip keeps its name** when another search finds it again. The clipper deletes clips nobody touched and gives new numbers, so `clip_names` maps them.
@@ -42,7 +44,6 @@ Threads: get the file from `database.ready` first and give it to `Place.database
 ## Not here yet
 
 - `Source.levels` stays empty: no stage measures how loud a source is over its length.
-- `Clip.picture` stays 0, so the cards of the list have no picture yet. `film.still` can make them.
 
 ## Tests
 

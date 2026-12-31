@@ -1,0 +1,96 @@
+/// The Clip page's side of the board, with the images of the main window. All of it runs on the
+/// interface's thread.
+namespace clips
+
+/// The picture of the player that is on screen now.
+@derive(Copy)
+priv struct OnScreen { number: u64 = 0, raw: u32 = 0 }
+
+/// An image of the window that holds the picture `number` of a clip in the list.
+@derive(Copy)
+priv struct Slot { number: u64, raw: u32 }
+
+priv struct Images {
+    /// The window that has them.
+    window: u64 = 0
+    player: OnScreen = OnScreen {}
+    slots: Map<str, Slot> = Map.new()
+    /// The page has to hear of every source again.
+    all: bool = false
+    /// Added to the board's revision, for news that the board does not know.
+    more: u64 = 0
+}
+
+priv fn no_images() -> std.sync.Mutex<Images> { std.sync.Mutex.new(Images {}) }
+
+/// The images of a window that was closed are gone.
+priv fn meet_window(images: std.sync.Mutex<Images>) -> u64 needs { Screen } {
+    let window = Screen.window()
+    images.with { mut m => if m.window != window { m = Images { window, all: true, more: m.more + 1 } } }
+    window
+}
+
+/// Brings the newest picture of the player on screen. 0 while there is none of this clip.
+priv fn on_screen(images: std.sync.Mutex<Images>, p: Playing) -> u32 needs { Films, Screen } {
+    if meet_window(images) == 0 || p.picture == 0 { return 0 }
+    let old = images.with { mut m => m.player }
+    if p.picture <= old.number { return old.raw }
+    let .Some(next) = Films.picture(old.number) else { return old.raw }
+    let number = next.number
+    let raw = Screen.show(next, old.raw)
+    if raw != 0 { images.with { mut m => m.player = OnScreen { number, raw } } }
+    raw
+}
+
+/// Gives the clips of `sources` their images. Only a picture that is new is copied into the window.
+priv fn give_pictures(images: std.sync.Mutex<Images>, mut sources: Vec<shell.Source>) needs { Board, Screen } {
+    if meet_window(images) == 0 { return }
+    let there = Board.still_numbers()
+    let slots = images.with { mut m => std.mem.take(mut m.slots) }
+    let gone = [clip.clone() for clip in slots.keys_view() if !there.contains(clip)]
+    for clip in gone { if slots.remove(clip) is .Some(s) { Screen.free(s.raw) } }
+    for x in mut sources {
+        for c in mut x.clips {
+            let .Some(number) = there.lookup(c.id) else { continue }
+            let old = slots.lookup(c.id) ?? Slot { number: 0, raw: 0 }
+            if old.raw == 0 || old.number != number {
+                let .Some(picture) = Board.still(c.id) else { continue }
+                let raw = Screen.show(picture, old.raw)
+                if raw == 0 { continue }
+                old = Slot { number: picture.number, raw }
+                slots.insert(c.id.clone(), old)
+            }
+            c.picture = old.raw
+        }
+    }
+    images.with { mut m => m.slots = std.mem.take(mut slots) }
+}
+
+pub layer PageClips: shell.Clips needs { Board, Films, Screen } {
+    let images: std.sync.Mutex<Images> = no_images()
+
+    fn revision() -> u64 {
+        let _ = meet_window(images)
+        Board.revision() + images.with { mut m => m.more }
+    }
+    fn snapshot(all: bool) -> shell.ClipsSnapshot {
+        let _ = meet_window(images)
+        let again = images.with { mut m => std.mem.replace(mut m.all, false) }
+        let out = Board.snapshot(all || again)
+        give_pictures(images, mut out.sources)
+        out
+    }
+    fn playback() -> shell.Playback {
+        let p = Films.now()
+        let out = shell.Playback { clip: p.clip.clone(), playing: p.playing, at_ms: p.at_ms, picture: on_screen(images, p) }
+        if Board.wanted() is .Some((clip, playing)) {
+            // The player has not heard of it yet.
+            if clip is .Some(id) && p.clip != .Some(id.clone()) { out = shell.Playback { clip: .Some(id.clone()) } }
+            out.playing = playing
+        }
+        out
+    }
+    fn looks_at(source: Option<str>) { Board.looks_at(source) }
+    fn order(number: u64, o: shell.ClipOrder) { Board.order(number, o) }
+    fn take_problem() -> Option<str> { Board.take_problem() }
+}

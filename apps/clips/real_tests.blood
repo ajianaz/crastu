@@ -88,6 +88,39 @@ test "a clip plays in the real player, pauses, and goes on in another look" {
     }
 }
 
+test "checks for agents come one after the other and end with Crastu" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, StageLive, mix.fakes.World.Live([]) } {
+        let fonts = caption_fonts()?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-clips")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let film = tmp.join("talk.mp4")?
+        std.sys.write_text(film, "film 170")?
+        provide { FakeMedia } { check_with_films(fonts, film) }
+    }
+}
+
+priv fn check_with_films(fonts: render.Fonts, path: str) needs { ports.Media, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    provide { jobs.Queue.Live, Board.Live, film.Player.Live, RealFilms(fonts.clone()) } { check_twice(path) }
+}
+
+priv fn check_twice(path: str) needs { Films, Board, ports.Media, std.tasks.Tasks } {
+    let facts = read_facts()
+    let assert .Ok(info) = try ports.Media.probe(path)
+    facts.info = info
+    let piece = Piece { path: path.clone(), facts, start_us: 1_000_000, end_us: 3_000_000, corrections: Map.new(), layout: .Whole, format: .Square, captions: .Off }
+    scope {
+        let a = fork { try Films.judge(piece) }
+        let b = fork { try Films.judge(piece) }
+        let (x, y) = (std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b))
+        assert x is .Ok(_) && x == y
+    }
+    // A picture of the same piece, small and whole.
+    let assert .Ok(.Some(p)) = try Films.still(piece, 216, 384)
+    assert p.width == 216 && p.height == 216 && p.pixels.len() == 216 * 216 * 4
+    Board.close()
+    assert (try Films.judge(piece)) is .Err(_)
+}
+
 priv const PLACES: [str; 4] = ["/usr/local/bin", "/usr/bin", "/opt/homebrew/bin", "/opt/local/bin"]
 
 /// In the places where `scripts/ci/local-gates.sh` looks.
@@ -103,6 +136,7 @@ priv fn real_film(film: str) needs { Stage, shell.Clips, std.sys.Clock } {
     assert s.sources[0].duration_ms >= 39_900 && s.sources[0].duration_ms <= 40_200
     ask(mut p, .FindClips { source: s.sources[0].id.clone(), brief: shell.Private { text: "" }, length: .Upto { seconds: 20 } })
     let clip = until(p, has_clips).sources[0].clips[0].clone()
+    let _ = until(p, all_have_pictures)
     plays_and_pauses(mut p, clip.id)
     // The sound is a plain tone, so the check may have something to say about it.
     ask(mut p, .Export { clips: [clip.id.clone()], format: .Tall, captions: .Bold, anyway: true })

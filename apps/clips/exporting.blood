@@ -39,7 +39,7 @@ priv const WORK_PREFIX: str = ".crastu-export-"
 priv fn next_export(mut b: Book, folder: str) needs { Board, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     while b.running is .None && !b.line.is_empty() {
         let e = b.line[0].clone()
-        let begun: Result<Running, ports.Failure> = try { .Ok(begin_export(b, e, folder)?) } catch {
+        let begun: Result<Running, ports.Failure> = try { .Ok(begin_export(mut b, e, folder)?) } catch {
             ports.Failure { kind, message } => .Err(ports.Failure { kind, message }), e => fail e
         }
         match begun {
@@ -50,7 +50,7 @@ priv fn next_export(mut b: Book, folder: str) needs { Board, jobs.Queue, sql.Db,
     }
 }
 
-priv fn begin_export(b: Book, e: Errand, folder: str) -> Running
+priv fn begin_export(mut b: Book, e: Errand, folder: str) -> Running
     needs { Board, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, ports.Failure } {
     let (at, link) = clip_at(b, e.clip)?
     let piece = piece_of(b, at, link, e.format, e.captions)?
@@ -58,15 +58,18 @@ priv fn begin_export(b: Book, e: Errand, folder: str) -> Running
     // What is made is in a folder of its own until it is finished. The database has its name first, so
     // that a crash leaves nothing behind that nobody knows.
     let work = std.path.join(folder, "$WORK_PREFIX${std.sys.Clock.wall().ns}")
-    keep_errand(b, at, e, "waiting", work, [])?
-    std.sys.Fs.make_dir_all(work) catch { x => fail trouble("The folder for the clips cannot be used: ${x.kind.message()}") }
+    let _ = sql"INSERT INTO clip_work (folder) VALUES ($work)".exec()?
+    std.sys.Fs.make_dir_all(work) catch { x => {
+        b.old_work.push(work)
+        fail trouble("The folder for the clips cannot be used: ${x.kind.message()}")
+    } }
     let ticket = Board.deposit(.Export { piece, folder: folder.clone(), work: work.clone(), name, anyway: e.anyway })
     let job = jobs.Queue.submit(EXPORT, .Gpu, std.json.encode(Ticket { ticket })) catch { f => {
         let _ = Board.take_load(ticket)
-        remove_work(work)
+        b.old_work.push(work)
         fail f
     } }
-    Running { job, ticket, errand: e.clone(), state: .Waiting }
+    Running { job, ticket, errand: e.clone(), work, state: .Waiting }
 }
 
 /// Only a folder that an export was given.
@@ -101,11 +104,26 @@ priv fn move_out(made: str, folder: str) -> str needs { std.sys.Fs } fails { por
     fail trouble("There are too many clips of that name")
 }
 
+@derive(sql.Row)
+priv struct WorkRow { folder: str }
+
 /// For the start: nothing that waited or ran goes on by itself, and what was half made goes.
 priv fn end_old_exports() needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    for r in waiting_exports()? {
-        if r.detail != "" { remove_work(r.detail) }
-        let _ = sql"UPDATE clip_exports SET state = 'cancelled', detail = '' WHERE name = ${r.name}".exec()?
+    for r in sql"SELECT folder FROM clip_work".query_as<WorkRow>()? { forget_work(r.folder)? }
+    let _ = sql"UPDATE clip_exports SET state = 'cancelled', detail = '' WHERE state = 'waiting'".exec()?
+}
+
+/// Its name goes only after the folder has gone.
+priv fn forget_work(folder: str) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    remove_work(folder)
+    if name_of(folder).starts_with(WORK_PREFIX) && (std.sys.Fs.exists(folder) ?? true) { return }
+    let _ = sql"DELETE FROM clip_work WHERE folder = $folder".exec()?
+}
+
+priv fn clean_up(mut b: Book) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    while !b.old_work.is_empty() {
+        forget_work(b.old_work[0])?
+        let _ = b.old_work.try_remove(0)
     }
 }
 
@@ -158,6 +176,7 @@ priv fn hear_export(mut b: Book, j: jobs.Job) {
 
 priv fn export_ended(mut b: Book, r: Running, state: str, detail: str, findings: Vec<shell.Problem>) {
     b.running = .None
+    b.old_work.push(r.work.clone())
     // Otherwise the clip was changed or is exported again.
     if r.dropped { return }
     b.ended.retain { e => e.errand.clip != r.errand.clip }

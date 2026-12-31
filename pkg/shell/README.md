@@ -68,6 +68,7 @@ Call it once per turn of the loop, after `exchange`. Until the first call the wi
 |---|---|---|
 | `Clips.revision()` | every turn | Another number whenever the snapshot would say something new: cheap, a counter |
 | `Clips.snapshot(all)` | when it changed | Hands over what the worker last published. Sources newest first; each one with all of its stages. After the first call only the sources that changed, with the ids of all in `order` |
+| `Clips.looks_at(source)` | another source comes on screen | What is made for the page's sake, such as pictures, comes for it first |
 | `Clips.playback()` | every turn | The player: which clip, whether it plays, the time in the clip and the picture |
 | `Clips.order(o)` | after a click | Starts the work on another thread and returns. `ClipOrder` says what each one means |
 | `Clips.take_problem()` | every turn | Why an order did not start, once, as a sentence without a path |
