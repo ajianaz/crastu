@@ -96,7 +96,8 @@ priv fn work(mut s: State, owner: Option<jobs.Owner>, dir: str) -> bool
         let _ = jobs.prune_saved() catch { sql.Error.Busy => 0, e => fail e }
         s.recovered = true
     }
-    if s.book.store_all(dir)? > 0 || crastu.desk.Desk.want() is .Some(_) { read_history()? }
+    let _ = s.book.store_all(dir)?
+    read_history()?
     while true {
         let now = std.sys.Clock.now() / 1_000_000
         if now >= s.chores_at {
@@ -126,25 +127,59 @@ priv fn work(mut s: State, owner: Option<jobs.Owner>, dir: str) -> bool
             }
             .History => read_history()?
             .Agents => crastu.desk.Desk.put_agents(read_agents())
+            .Wipe { entries } => {
+                let failed: Option<str> = if entries { clear(mut s.book, dir) } else { .None }
+                // The status needs all three answers.
+                let read = try { scrub()?; read_history()? }
+                crastu.desk.Desk.end_wipe(failed)
+                read?
+            }
             .Deed { ticket, deed } => if crastu.desk.Desk.begin(ticket) {
-                let result = carry_out(deed, mut s.book, dir)
+                let result = carry_out(deed)
                 // The page reads the answers right after the click, so they come first.
-                let read = try { if deed is .Delete { .. } | .Clear { read_history()? } else { crastu.desk.Desk.put_agents(read_agents()) } }
+                let read = try { if deed is .Delete { .. } { read_history()? } else { crastu.desk.Desk.put_agents(read_agents()) } }
                 crastu.desk.Desk.finish(ticket, result)
                 read?
+                if deed is .Delete { .. } { scrub()? }
             }
         }
     }
     true
 }
 
-/// What nobody waits for: the words of deleted entries, and the list of downloads.
-priv fn chores(mut s: State, owner: Option<jobs.Owner>) needs { jobs.Queue, sql.Db, std.Log } fails { sql.Error } {
+/// Gets deleted words out of the files. When another program is in the way they are still owed, and
+/// the next `chores` try again.
+priv fn scrub() needs { crastu.desk.Desk, sql.Db, std.Log } fails { sql.Error } {
     crastu.history.scrub_owed() catch {
-        // Still owed, so the next round tries again.
-        sql.Error.Busy => std.Log.log(.Debug, "desk", "deleted words wait for another reader of the database", [])
+        sql.Error.Busy => {
+            std.Log.log(.Debug, "desk", "deleted words wait for another reader of the database", [])
+            crastu.desk.Desk.put_words_left(true)
+            return
+        }
         e => fail e
     }
+    crastu.desk.Desk.put_words_left(false)
+}
+
+/// Deletes everything that was dictated. Returns why not.
+priv fn clear(mut book: crastu.history.Book, dir: str) -> Option<str> needs { sql.Db, std.sys.Fs, std.Log } {
+    try {
+        let count = book.clear(dir)?
+        std.Log.log(.Info, "history", "every dictation was deleted", [.Uint("count", count)])
+        .None
+    } catch {
+        std.sys.IoError { .. } => .Some("the entries are gone, but a file with texts that waited could not be removed")
+        sql.Error.Busy => .Some("the database is busy")
+        _ => {
+            std.Log.log(.Warn, "history", "nothing was deleted: a statement failed", [])
+            .Some(no_database().message)
+        }
+    }
+}
+
+/// What nobody waits for: the words of deleted entries, and the list of downloads.
+priv fn chores(mut s: State, owner: Option<jobs.Owner>) needs { crastu.desk.Desk, jobs.Queue, sql.Db, std.Log } fails { sql.Error } {
+    scrub()?
     if owner is .Some(o) {
         let news = jobs.Queue.changes(s.saved)
         jobs.save(o, news.jobs)?
@@ -153,6 +188,7 @@ priv fn chores(mut s: State, owner: Option<jobs.Owner>) needs { jobs.Queue, sql.
 }
 
 priv fn read_history() needs { crastu.desk.Desk, sql.Db, std.sys.Clock } fails { sql.Error } {
+    crastu.desk.Desk.put_kept(.Some(crastu.history.count()?))
     let .Some(want) = crastu.desk.Desk.want() else { return }
     crastu.desk.Desk.put_entries(.Ok(crastu.history.read(want)?))
 }
@@ -164,14 +200,12 @@ priv fn read_agents() -> Result<shell.AgentsSnapshot, ports.Failure> needs { sql
     }
 }
 
-priv fn carry_out(deed: crastu.desk.Deed, mut book: crastu.history.Book, dir: str) -> Result<crastu.desk.Outcome, ports.Failure>
-    needs { sql.Db, std.sys.Fs, std.sys.Random } {
+priv fn carry_out(deed: crastu.desk.Deed) -> Result<crastu.desk.Outcome, ports.Failure>
+    needs { sql.Db, std.sys.Random } {
     try {
         if deed is .Delete { id } {
             if !crastu.history.delete(id)? { fail ports.Failure { kind: .Internal, message: "it was deleted already" } }
             .Ok(.Done)
-        } else if deed is .Clear {
-            .Ok(.Answer { yes: book.clear(dir)? > 0 })
         } else {
             .Ok(provide { agents.SqlStore } { crastu.agents_desk.carry_out(deed)? })
         }
@@ -190,6 +224,7 @@ priv fn wait_without(mut book: crastu.history.Book, dir: Option<str>) -> bool
     let until = std.sys.Clock.now() + RETRY_MS * 1_000_000
     crastu.desk.Desk.put_entries(.Err(no_database()))
     crastu.desk.Desk.put_agents(.Err(no_database()))
+    crastu.desk.Desk.put_kept(.None)
     if dir is .Some(d) && crastu.single.is_asked(d) { crastu.desk.Desk.put_open() }
     while std.sys.Clock.now() < until {
         let .Some(ask) = crastu.desk.Desk.next(50) else {
@@ -204,6 +239,7 @@ priv fn wait_without(mut book: crastu.history.Book, dir: Option<str>) -> bool
             }
             .History => crastu.desk.Desk.put_entries(.Err(no_database()))
             .Agents => crastu.desk.Desk.put_agents(.Err(no_database()))
+            .Wipe { entries } => crastu.desk.Desk.end_wipe(if entries { .Some(no_database().message) } else { .None })
             .Deed { ticket, .. } => if crastu.desk.Desk.begin(ticket) { crastu.desk.Desk.finish(ticket, .Err(no_database())) }
         }
     }

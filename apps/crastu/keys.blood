@@ -1,0 +1,146 @@
+/// The key of the user's cleanup model. The entry in the system's store holds the server it was saved
+/// for next to the key, so a key never goes to another one, whatever the settings say. `shell.server_origin`
+/// names a server.
+///
+/// Every look into the Keychain may open a dialog of macOS. So one thread does it (`run`), it reads
+/// once per run, and everybody else gets what is known.
+namespace crastu.keys
+
+/// The entry's name in `ports.Secrets`.
+pub const KEY_NAME: str = "cleanup.key"
+
+/// What a request to one server may carry. Can hold the key: no `Show`.
+@derive(Eq)
+pub enum Answer {
+    Key { key: str }
+    /// There is none.
+    None
+    /// There is one, for another server. Then no model may be asked.
+    OtherServer
+    /// The store did not give it, or it is being read or changed.
+    Unknown
+}
+
+/// Can hold the key: no `Show`.
+pub enum Deed {
+    Read
+    Save { origin: str, key: shell.Secret }
+    Remove
+}
+
+/// Can hold the key: no `Show`.
+pub enum Held { Absent, Key { origin: str, key: str }, Unreadable }
+
+pub shareable service Keys {
+    // None of these waits.
+    fn key_for(origin: str) -> Answer;
+    fn status() -> shell.KeyStatus;
+    fn save(origin: str, key: shell.Secret);
+    fn remove();
+    fn close();
+
+    // For the thread of the keys.
+    /// Waits for something to do; `.None` when closed.
+    fn next() -> Option<Deed>;
+    /// How the last deed went. Without `held` the store has what it had.
+    fn settle(held: Option<Held>, problem: Option<str>);
+}
+
+/// `pending` counts the deeds that are not settled; reading is the first.
+struct Notes { held: Held = .Absent, problem: Option<str> = .None, pending: u64 = 1 }
+
+pub layer Live: Keys {
+    let deeds: std.sync.Channel<Deed> = open_line()
+    defer release_line(move deeds)
+    let notes: std.sync.Mutex<Notes> = blank()
+
+    fn key_for(origin: str) -> Answer {
+        notes.with { mut n =>
+            if n.pending > 0 { Answer.Unknown } else {
+                match n.held {
+                    .Absent => .None
+                    .Unreadable => .Unknown
+                    .Key { origin: of, key } => if of == origin { .Key { key: key.clone() } } else { .OtherServer }
+                }
+            }
+        }
+    }
+    fn status() -> shell.KeyStatus {
+        notes.with { mut n =>
+            let state: shell.KeyState = if n.pending > 0 { .Busy } else if n.held is .Absent { .Absent } else { .Saved }
+            if n.pending > 0 { return shell.KeyStatus { state } }
+            shell.KeyStatus { state, problem: n.problem.clone(), origin: if n.held is .Key { origin, .. } { origin.clone() } else { "" } }
+        }
+    }
+    fn save(origin: str, key: shell.Secret) {
+        notes.with { mut n => n.pending += 1 }
+        let _ = deeds.try_send(.Save { origin: origin.clone(), key: key.clone() })
+    }
+    fn remove() {
+        notes.with { mut n => n.pending += 1 }
+        let _ = deeds.try_send(.Remove)
+    }
+    fn close() { deeds.close() }
+    fn next() -> Option<Deed> { (try deeds.recv()).ok() }
+    fn settle(held: Option<Held>, problem: Option<str>) {
+        notes.with { mut n =>
+            if held is .Some(h) { n.held = h.clone() }
+            n.problem = problem.clone()
+            if n.pending > 0 { n.pending -= 1 }
+        }
+    }
+}
+
+fn release_line(move line: std.sync.Channel<Deed>) { std.sync.Channel.release(move line) }
+fn open_line() -> std.sync.Channel<Deed> {
+    let line = std.sync.Channel.unbounded<Deed>()
+    let _ = line.try_send(.Read)
+    line
+}
+
+fn blank() -> std.sync.Mutex<Notes> { std.sync.Mutex.new(Notes {}) }
+
+/// Does the deeds in their order until `Keys` is closed. A refused dialog is not asked again.
+pub fn run() needs { Keys, ports.Secrets, std.Log } {
+    while Keys.next() is .Some(deed) {
+        match move deed {
+            .Read => match try ports.Secrets.get(KEY_NAME) {
+                .Ok(entry) => Keys.settle(.Some(read_entry(entry)), .None)
+                .Err(f) => {
+                    log_failure("the key of the model could not be read", f)
+                    // Where there is no store, there is no key.
+                    Keys.settle(.Some(if f.kind is .Unsupported { .Absent } else { .Unreadable }), .Some(f.message.clone()))
+                }
+            }
+            .Save { origin, key } => {
+                let text = key.reveal()
+                match try ports.Secrets.set(KEY_NAME, "$origin\n$text") {
+                    .Ok(_) => Keys.settle(.Some(.Key { origin, key: text }), .None)
+                    .Err(f) => {
+                        log_failure("the key of the model could not be saved", f)
+                        Keys.settle(.None, .Some(f.message.clone()))
+                    }
+                }
+            }
+            .Remove => match try ports.Secrets.delete(KEY_NAME) {
+                .Ok(_) => Keys.settle(.Some(.Absent), .None)
+                .Err(f) => {
+                    log_failure("the key of the model could not be removed", f)
+                    Keys.settle(.None, .Some(f.message.clone()))
+                }
+            }
+        }
+    }
+}
+
+fn log_failure(what: str, f: ports.Failure) needs { std.Log } {
+    let why = "${f.kind}"
+    std.Log.log(.Warn, "cleanup", what, [.Str("why", why)])
+}
+
+/// An entry without a server is for none.
+fn read_entry(entry: Option<str>) -> Held {
+    let .Some(text) = entry else { return .Absent }
+    let at = text.find("\n") ?? return .Key { origin: "", key: "" }
+    .Key { origin: text[0..at].clone(), key: text[at + 1..text.len()].clone() }
+}

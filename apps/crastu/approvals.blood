@@ -1,0 +1,93 @@
+/// The board between the calls of agents that need a yes and the window that asks for it.
+namespace crastu.approvals
+
+/// Holds the arguments of the call: no `Show`.
+struct Open { id: u64, request: shell.ApprovalRequest, allow: Option<bool> = .None }
+
+struct Notes { last: u64 = 0, open: Vec<Open> = [], closed: bool = false }
+
+pub shareable service Board {
+    // For the interface.
+    /// The requests without an answer, oldest first.
+    fn waiting() -> Vec<u64>;
+    fn details(id: u64) -> Option<shell.ApprovalRequest>;
+    /// The first answer counts.
+    fn answer(id: u64, allow: bool);
+    /// The app ends: every request is denied, now and later.
+    fn close();
+
+    // For the calls.
+    fn ask(request: shell.ApprovalRequest) -> u64;
+    fn outcome(id: u64) -> Option<bool>;
+    /// The call is over, one way or the other.
+    fn withdraw(id: u64);
+}
+
+pub layer Live: Board {
+    let notes: std.sync.Mutex<Notes> = blank()
+
+    fn waiting() -> Vec<u64> { notes.with { mut n => [o.id for o in n.open if o.allow is .None] } }
+    fn details(id: u64) -> Option<shell.ApprovalRequest> {
+        notes.with { mut n =>
+            match n.open.find_index({ o => o.id == id && o.allow is .None }) { .Some(i) => .Some(n.open[i].request.clone()), .None => .None }
+        }
+    }
+    fn answer(id: u64, allow: bool) {
+        notes.with { mut n => for o in mut n.open { if o.id == id && o.allow is .None { o.allow = .Some(allow) } } }
+    }
+    fn close() {
+        notes.with { mut n =>
+            n.closed = true
+            for o in mut n.open { o.allow = .Some(false) }
+        }
+    }
+    fn ask(request: shell.ApprovalRequest) -> u64 {
+        notes.with { mut n =>
+            n.last += 1
+            n.open.push(Open { id: n.last, request: request.clone(), allow: if n.closed { .Some(false) } else { .None } })
+            n.last
+        }
+    }
+    fn outcome(id: u64) -> Option<bool> {
+        notes.with { mut n => match n.open.find_index({ o => o.id == id }) { .Some(i) => n.open[i].allow, .None => .Some(false) } }
+    }
+    fn withdraw(id: u64) { notes.with { mut n => n.open.retain { o => o.id != id } } }
+}
+
+fn blank() -> std.sync.Mutex<Notes> { std.sync.Mutex.new(Notes {}) }
+
+/// How often a waiting call looks for its answer.
+const LOOK_MS: i64 = 25
+
+/// Asks the user and waits. When the caller leaves or the host stops, the sleep ends at once and the
+/// request goes from the screen; a late yes finds nothing.
+pub layer Asked: agents.Approver needs { Board, agents.Toolbox, std.tasks.Tasks } {
+    fn approve(request: agents.ApprovalRequest) -> bool {
+        let about = ""
+        for t in agents.Toolbox.specs() { if t.name == request.tool { about = t.description.clone() } }
+        let id = Board.ask(shell.ApprovalRequest {
+            agent: request.agent.clone()
+            paired: request.paired
+            tool: request.tool.clone()
+            about
+            kind: if request.risk is .Delete { .Delete } else { .Change }
+            args: request.args.clone()
+        })
+        let yes = false
+        while true {
+            if (try std.tasks.sleep(std.time.millis(LOOK_MS))).is_err() { break }
+            if Board.outcome(id) is .Some(allow) {
+                yes = allow
+                break
+            }
+        }
+        Board.withdraw(id)
+        yes
+    }
+}
+
+pub layer ShellApprovals: shell.Approvals needs { Board } {
+    fn waiting() -> Vec<u64> { Board.waiting() }
+    fn details(id: u64) -> Option<shell.ApprovalRequest> { Board.details(id) }
+    fn answer(id: u64, allow: bool) { Board.answer(id, allow) }
+}

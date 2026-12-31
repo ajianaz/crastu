@@ -8,8 +8,6 @@ namespace crastu.desk
 /// What a click asks for.
 pub enum Deed {
     Delete { id: i64 }
-    /// Everything that was dictated.
-    Clear
     Pair { name: str }
     Rotate { name: str }
     Revoke { name: str }
@@ -30,6 +28,8 @@ pub enum Ask {
     /// Read the entries that `Notes.want` names.
     History
     Agents
+    /// Delete everything that was dictated, or only get deleted words out of the files.
+    Wipe { entries: bool }
     Deed { ticket: u64, deed: Deed }
 }
 
@@ -52,6 +52,13 @@ priv struct Notes {
     agents: Result<shell.AgentsSnapshot, ports.Failure> = .Err(ports.Failure { kind: .Internal, message: "They are being read" })
     agents_changed: bool = false
     open: bool = false
+    /// How many entries there are, once it was read.
+    kept: Option<u64> = .None
+    /// The wipes that are not done.
+    wiping: u64 = 0
+    wipe_failed: Option<str> = .None
+    /// Deleted words may still be in the files.
+    words_left: bool = false
     ticket: u64 = 0
     slip: Option<Slip> = .None
 }
@@ -75,6 +82,10 @@ pub shareable service Desk {
     /// nothing was done and nothing will be.
     fn carry_out(deed: Deed) -> Outcome fails { ports.Failure };
     fn changed() -> Changed;
+    /// Is under way at once; `wipe_status` tells how it went.
+    fn wipe(entries: bool);
+    fn wipe_status() -> shell.WipeStatus;
+    fn kept() -> Option<u64>;
     /// The desk finishes what it was told and ends.
     fn close();
 
@@ -86,6 +97,9 @@ pub shareable service Desk {
     fn put_entries(entries: Result<Vec<shell.HistoryEntry>, ports.Failure>);
     fn put_agents(agents: Result<shell.AgentsSnapshot, ports.Failure>);
     fn put_open();
+    fn put_kept(count: Option<u64>);
+    fn put_words_left(left: bool);
+    fn end_wipe(failed: Option<str>);
     /// False when the interface stopped waiting: then the deed must not be done.
     fn begin(ticket: u64) -> bool;
     fn finish(ticket: u64, result: Result<Outcome, ports.Failure>);
@@ -133,6 +147,19 @@ pub layer Live: Desk needs { std.sys.Clock } {
             c
         }
     }
+    fn wipe(entries: bool) {
+        notes.with { mut n => n.wiping += 1 }
+        let _ = asks.try_send(.Wipe { entries })
+    }
+    fn wipe_status() -> shell.WipeStatus {
+        notes.with { mut n =>
+            if n.wiping > 0 { shell.WipeStatus.Running }
+            else if n.wipe_failed is .Some(reason) { .Failed { reason: reason.clone() } }
+            else if n.words_left { .WordsLeft }
+            else { .Idle }
+        }
+    }
+    fn kept() -> Option<u64> { notes.with { mut n => n.kept } }
     fn close() { asks.close() }
 
     fn next(wait_ms: u64) -> Option<Ask> { (asks.recv_timeout(wait_ms * 1_000_000)).ok() }
@@ -152,6 +179,14 @@ pub layer Live: Desk needs { std.sys.Clock } {
         }
     }
     fn put_open() { notes.with { mut n => n.open = true } }
+    fn put_kept(count: Option<u64>) { notes.with { mut n => n.kept = count } }
+    fn put_words_left(left: bool) { notes.with { mut n => n.words_left = left } }
+    fn end_wipe(failed: Option<str>) {
+        notes.with { mut n =>
+            if n.wiping > 0 { n.wiping -= 1 }
+            n.wipe_failed = failed.clone()
+        }
+    }
     fn begin(ticket: u64) -> bool {
         notes.with { mut n =>
             let open = n.ticket == ticket && n.slip is .Some(.Open)

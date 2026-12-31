@@ -1,0 +1,73 @@
+/// The settings page's side of the language model: the key, and the test of what is set.
+namespace crastu.trials
+
+/// Every test has an outcome by then, also when the system's name lookup hangs.
+const LIMIT_MS: u64 = 10_000
+
+/// One request to try the model with. Holds only the text of the test.
+pub struct Trial { pub run: u64, pub text: str }
+
+struct Notes { waiting: Option<(u64, u64)> = .None, done: Option<shell.TestResult> = .None }
+
+pub shareable service Trials {
+    fn start(run: u64, text: str);
+    /// The outcome of the last test, once.
+    fn take() -> Option<shell.TestResult>;
+    fn close();
+
+    // For the thread of the tests.
+    fn next() -> Option<Trial>;
+    fn finish(run: u64, outcome: shell.TestOutcome);
+}
+
+pub layer Live: Trials needs { std.sys.Clock } {
+    let line: std.sync.Channel<Trial> = open_line()
+    defer release_line(move line)
+    let notes: std.sync.Mutex<Notes> = blank()
+
+    fn start(run: u64, text: str) {
+        let now = std.sys.Clock.now()
+        notes.with { mut n =>
+            n.waiting = .Some((run, now))
+            n.done = .None
+        }
+        let _ = line.try_send(Trial { run, text: text.clone() })
+    }
+    fn take() -> Option<shell.TestResult> {
+        let now = std.sys.Clock.now()
+        notes.with { mut n =>
+            if n.waiting is .Some(w) && (now - w.1) / 1_000_000 >= LIMIT_MS {
+                n.done = .Some(shell.TestResult { run: w.0, outcome: .Failed { reason: "The server did not answer in time" } })
+                n.waiting = .None
+            }
+            std.mem.replace(mut n.done, .None)
+        }
+    }
+    fn close() { line.close() }
+    fn next() -> Option<Trial> { (try line.recv()).ok() }
+    fn finish(run: u64, outcome: shell.TestOutcome) {
+        notes.with { mut n =>
+            if n.waiting is .Some(w) && w.0 == run {
+                n.waiting = .None
+                n.done = .Some(shell.TestResult { run, outcome: outcome.clone() })
+            }
+        }
+    }
+}
+
+fn release_line(move line: std.sync.Channel<Trial>) { std.sync.Channel.release(move line) }
+fn open_line() -> std.sync.Channel<Trial> { std.sync.Channel.unbounded() }
+fn blank() -> std.sync.Mutex<Notes> { std.sync.Mutex.new(Notes {}) }
+
+/// Answers the tests until `Trials` is closed.
+pub fn run() needs { Trials, crastu.prefs.Prefs, crastu.keys.Keys, crastu.text_model.Addresses, http.Client, ports.NetGate } {
+    while Trials.next() is .Some(t) { Trials.finish(t.run, crastu.text_model.try_out(t.text)) }
+}
+
+pub layer ShellCleanup: shell.Cleanup needs { Trials, crastu.keys.Keys } {
+    fn key_status() -> shell.KeyStatus { crastu.keys.Keys.status() }
+    fn save_key(key: shell.Secret, origin: str) { crastu.keys.Keys.save(origin, key) }
+    fn remove_key() { crastu.keys.Keys.remove() }
+    fn test_cleanup(run: u64, text: str) { Trials.start(run, text) }
+    fn take_test() -> Option<shell.TestResult> { Trials.take() }
+}

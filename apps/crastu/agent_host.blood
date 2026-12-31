@@ -1,5 +1,5 @@
-/// The host that `crastu mcp` talks to: inside the app when the setting is on, else as a process of
-/// its own from the same program. And the agent commands of that program.
+/// The host that `crastu mcp` talks to: inside the app while it runs, else as a process of its
+/// own from the same program, and only while the setting is on. And the agent commands of that program.
 namespace crastu.agent_host
 
 const PROGRAM: str = "crastu"
@@ -27,31 +27,71 @@ layer GateRefusals: agents.Refusals needs { core.NetSwitch } {
     fn drain() -> Vec<agents.Refusal> { [agents.Refusal { what: r.what.clone(), host: r.host.clone() } for r in core.NetSwitch.take_refusals()] }
 }
 
-/// Answers agents until `stop`. Runs on a thread of its own with its own connection to the
-/// database. Changes that need a yes are refused: there is no dialog for them yet.
-pub fn run(dir: str, socket: str, version: str) needs {
-    jobs.Queue, core.NetSwitch, std.Log, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock,
-    std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks
+/// Answers agents until the switch goes off. Runs on a thread of its own with its own connection to
+/// the database. Returns why it could not, or `.None` when it was told to end.
+pub fn run(dir: str, socket: str, version: str) -> Option<str> needs {
+    crastu.host_switch.Switch, crastu.approvals.Board, jobs.Queue, core.NetSwitch, std.Log, std.sys.Fs, std.sys.Unix, std.sys.Net,
+    std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks
 } {
-    let done: Result<(), str> = try {
+    try {
         let path = store.database_file(dir)?
-        provide { sql.sqlite.Open(path, .{}), agents.SqlStore, QueueJobs, agents.CoreTools, agents.DenyAsk, GateRefusals } {
-            agents.run_host(socket, version)?
+        provide {
+            sql.sqlite.Open(path, .{}), agents.SqlStore, QueueJobs, agents.CoreTools, crastu.approvals.Asked, GateRefusals,
+        } {
+            let host = agents.Host.new()?
+            end_other(dir, socket)
+            let listener = agents.listen(socket)?
+            defer listener.close()
+            scope {
+                let all = std.tasks.scope_token()
+                let watch = fork {
+                    while crastu.host_switch.Switch.moved() && crastu.host_switch.Switch.wanted() { crastu.host_switch.Switch.put(.Running) }
+                    all.cancel()
+                }
+                crastu.host_switch.Switch.put(.Running)
+                agents.serve(host, version, listener)
+                all.cancel()
+                std.tasks.Task.join_ok(move watch)
+            }
         }
-        .Ok(())
+        if crastu.host_switch.Switch.wanted() { .Some("Another program stopped it") } else { .None }
     } catch {
-        agents.CommandError { message } => .Err(message)
-        _ => .Err("the socket or the database cannot be used")
+        agents.IpcError.InUse { .. } => .Some("Another program answers agents already. `crastu stop` ends it")
+        agents.IpcError.Io { message } => .Some(message)
+        agents.RegistryError { problems } => .Some("The tools cannot be registered: ${std.text.join(problems, "; ")}")
+        std.sys.IoError { kind, .. } => .Some("The database cannot be opened: ${kind.message()}")
+        _ => {
+            std.Log.log(.Warn, "agents", "the socket or the database failed", [])
+            .Some("The socket or the database cannot be used")
+        }
     }
-    if done is .Err(why) { std.Log.log(.Warn, "agents", "agents cannot reach this app", [.Str("why", why)]) }
+}
+
+/// How long the host of another process may take to end.
+const OTHER_MS: i64 = 3_000
+
+/// Ends the host that `crastu mcp` started for the data in `dir`, if there is one: it has no window to
+/// ask in, and it must not answer while the switch is off. May wait long for one that hangs.
+pub fn end_other(dir: str, socket: str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let asked = false
+    for _ in 0..OTHER_MS / 50 {
+        let lock = crastu.single.claim_as(dir, crastu.single.HOST_LOCK)
+        let there = lock.taken
+        lock.release()
+        if !there { return }
+        if !asked { asked = (try agents.stop_host(socket)).is_ok() }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
 }
 
 /// Where agents find the app. The environment can only be read outside of the threads.
 pub fn socket_path() -> Option<str> needs { std.sys.Env } { (try agents.default_socket_path()).ok() }
 
-/// Asks `run` to end. May wait long for a host that hangs, so it needs a thread of its own.
-pub fn stop(socket: str) needs { std.sys.Unix, std.sys.Net, std.Log } {
-    if (try agents.stop_host(socket)).is_err() { std.Log.log(.Info, "agents", "the agent host did not answer the request to end", []) }
+/// Why agents may not be answered with the settings in the data folder. What cannot be read counts as off.
+fn refusal() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let (settings, readable) = crastu.prefs.load((try store.data_dir()).ok())
+    if !readable { return .Some("the settings cannot be read, so agents are not answered") }
+    if crastu.prefs.lets_agents_in(settings, readable) { .None } else { .Some("agents are switched off. In Crastu, open Settings, Agents and turn on \"Let agents connect to this app\"") }
 }
 
 fn agent_label(args: [str]) -> str {
@@ -59,11 +99,18 @@ fn agent_label(args: [str]) -> str {
     "mcp-client"
 }
 
+/// `mcp` and `host` when the setting does not let agents in.
+pub const EXIT_AGENTS_OFF: u8 = 4
+
 /// Runs one command of `COMMANDS`; returns the exit status.
 pub fn command(args: [str], version: str) -> u8 needs {
     std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random,
     std.sys.Stdio, std.os.Libc, std.tasks.Tasks
 } {
+    if (args[0] == "mcp" || args[0] == "host") && refusal() is .Some(why) {
+        std.sys.Stdio.eprintln("$PROGRAM: $why")
+        return EXIT_AGENTS_OFF
+    }
     let done: Result<(), str> = try {
         carry_out(args, version)?
         .Ok(())
@@ -90,7 +137,10 @@ fn carry_out(args: [str], version: str) needs {
 } fails { agents.CommandError, agents.StoreError, agents.IpcError, store.NoDataDir, sql.Error, std.sys.IoError } {
     match args[0] {
         "host" => {
-            let path = store.database_file(store.data_dir()?)?
+            let dir = store.data_dir()?
+            let path = store.database_file(dir)?
+            let lock = crastu.single.claim_as(dir, crastu.single.HOST_LOCK)
+            defer lock.release()
             provide {
                 sql.sqlite.Open(path, .{}), agents.SqlStore, agents.NoJobs, agents.CoreTools,
                 agents.DenyAsk, agents.NoRefusals,

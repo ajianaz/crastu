@@ -73,13 +73,18 @@ for lib in libonnxruntime.dylib libsherpa-onnx-c-api.dylib; do
 done
 
 resources=$app/Contents/Resources
-fonts=crates/ui/crastu-ui/assets/fonts
+fonts=apps/crastu/fonts
 mkdir -p "$resources/Fonts" "$resources/Licences"
-cp "$fonts"/inter/*.ttf "$fonts"/jetbrains-mono/*.ttf "$resources/Fonts/"
 cp apps/crastu/licences/*.txt "$resources/Licences/"
 cp LICENSE "$resources/Licences/crastu.txt"
-cp "$fonts/inter/OFL.txt" "$resources/Licences/inter.txt"
-cp "$fonts/jetbrains-mono/OFL.txt" "$resources/Licences/jetbrains-mono.txt"
+# The program looks for Fonts/<family>/<file>; each family has its licence next to it.
+for family in "$fonts"/*/; do
+    family=$(basename "$family")
+    [ -f "$fonts/$family/OFL.txt" ] || die "$fonts/$family has no licence"
+    mkdir -p "$resources/Fonts/$family"
+    cp "$fonts/$family"/*.ttf "$fonts/$family/OFL.txt" "$resources/Fonts/$family/"
+    cp "$fonts/$family/OFL.txt" "$resources/Licences/$family.txt"
+done
 
 # Inner code first: the app's signature covers it. No hardened runtime: only notarising needs it,
 # and it would need a microphone entitlement.

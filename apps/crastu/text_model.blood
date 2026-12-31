@@ -1,5 +1,5 @@
-/// The language model that the user may bring for the cleanup: only with an address, a model and a
-/// key, and never waiting for a slow name lookup.
+/// The language model that the user may bring for the cleanup: only with an address and a model, and
+/// never waiting for a slow name lookup or for the key.
 namespace crastu.text_model
 
 /// How long a looked up address is used. Longer than the longest recording, because it is looked up
@@ -9,41 +9,89 @@ const FRESH_NS: u64 = 600_000_000_000
 @derive(Copy)
 enum Kind { Anthropic, OpenAi }
 
-struct Chosen { kind: Kind, host: str, endpoint: cleanup.Endpoint }
+/// Where the model is, as the settings say.
+struct Server { kind: Kind, base_url: str, host: str, origin: str, model: str }
 
-/// `.None` unless everything is set. The key is asked for last, so without a provider no dialog comes.
-fn chosen(wait: bool) -> Option<Chosen> needs { crastu.prefs.Prefs, crastu.secrets.CleanupKey } {
-    let kind: Kind = match crastu.prefs.text(crastu.prefs.CLEANUP_PROVIDER_KEY) {
-        .Some("anthropic") => .Anthropic
-        .Some("openai") => .OpenAi
-        _ => return .None
-    }
+/// `.None` unless an address that may be used and a model are set.
+fn server(kind: Kind) -> Option<Server> needs { crastu.prefs.Prefs } {
     let .Some(base_url) = crastu.prefs.text(crastu.prefs.CLEANUP_URL_KEY) else { return .None }
     let .Some(model) = crastu.prefs.text(crastu.prefs.CLEANUP_MODEL_KEY) else { return .None }
+    let .Some(origin) = shell.server_origin(base_url) else { return .None }
     let .Ok(url) = try std.url.parse(base_url) else { return .None }
-    let .Some(key) = (if wait { crastu.secrets.CleanupKey.read() } else { crastu.secrets.CleanupKey.peek() }) else { return .None }
-    if key.is_empty() { return .None }
-    .Some(Chosen { kind, host: std.text.ascii_lower_str(url.host), endpoint: cleanup.Endpoint { base_url, model, key: cleanup.Key.new(move key) } })
+    .Some(Server { kind, base_url, host: std.text.ascii_lower_str(url.host), origin, model })
+}
+
+fn kind_of(word: Option<str>) -> Option<Kind> {
+    match word { .Some("anthropic") => .Some(.Anthropic), .Some("openai") => .Some(.OpenAi), _ => .None }
+}
+
+/// The server that dictations go to: `.None` while the model is off, and while the rules are.
+fn active() -> Option<Server> needs { crastu.prefs.Prefs } {
+    if !crastu.prefs.uses_rules() { return .None }
+    let .Some(kind) = kind_of(crastu.prefs.text(crastu.prefs.CLEANUP_PROVIDER_KEY)) else { return .None }
+    server(kind)
+}
+
+fn ask(s: Server, key: str, raw: str, options: cleanup.Options) -> cleanup.Cleaned needs { http.Client, ports.NetGate } {
+    let to = cleanup.Endpoint { base_url: s.base_url.clone(), model: s.model.clone(), key: cleanup.Key.new(key.clone()) }
+    match s.kind {
+        .Anthropic => provide { cleanup.TextModel.Anthropic(move to) } { cleanup.clean_with_model(raw, options) }
+        .OpenAi => provide { cleanup.TextModel.OpenAiCompatible(move to) } { cleanup.clean_with_model(raw, options) }
+    }
 }
 
 /// Cleans `raw`. There is always an answer: the rules' when there is no model or it fails.
 pub fn clean(raw: str, options: cleanup.Options) -> str
-    needs { crastu.prefs.Prefs, crastu.secrets.CleanupKey, Addresses, http.Client, ports.NetGate, std.Log } {
-    let .Some(c) = chosen(false) else { return cleanup.clean(raw, options) }
-    if !Addresses.is_known(c.host) {
+    needs { crastu.prefs.Prefs, crastu.keys.Keys, Addresses, http.Client, ports.NetGate, std.Log } {
+    let .Some(s) = active() else { return cleanup.clean(raw, options) }
+    let key = match crastu.keys.Keys.key_for(s.origin) {
+        .Key { key } => key
+        // A server on this computer often needs none.
+        .None => ""
+        .OtherServer => {
+            std.Log.log(.Warn, "cleanup", "the model was not used: the saved key is for another server", [])
+            return cleanup.clean(raw, options)
+        }
+        .Unknown => {
+            std.Log.info("cleanup used the rules: the key of the model is not known", [])
+            return cleanup.clean(raw, options)
+        }
+    }
+    if !Addresses.is_known(s.host) {
         std.Log.info("cleanup used the rules: the address of the model is not known yet", [])
         return cleanup.clean(raw, options)
     }
-    let kind = c.kind
-    let done = match kind {
-        .Anthropic => provide { cleanup.TextModel.Anthropic(move c.endpoint) } { cleanup.clean_with_model(raw, options) }
-        .OpenAi => provide { cleanup.TextModel.OpenAiCompatible(move c.endpoint) } { cleanup.clean_with_model(raw, options) }
-    }
+    let done = ask(s, key, raw, options)
     if done.by is .Fallback { reason } {
         let why = "${reason.kind}"
         std.Log.log(.Warn, "cleanup", "the model was not used", [.Str("why", why)])
     }
     done.text
+}
+
+/// Sends `text` to the server that is set, also while the model is off.
+pub fn try_out(text: str) -> shell.TestOutcome
+    needs { crastu.prefs.Prefs, crastu.keys.Keys, Addresses, http.Client, ports.NetGate } {
+    let kind = kind_of(crastu.prefs.text(crastu.prefs.CLEANUP_PROVIDER_KEY)) ?? kind_of(crastu.prefs.text(crastu.prefs.CLEANUP_FORMAT_KEY)) ?? Kind.OpenAi
+    let .Some(s) = server(kind) else { return .Failed { reason: "Save an address and a model first" } }
+    let key = match crastu.keys.Keys.key_for(s.origin) {
+        .Key { key } => key
+        .None => ""
+        .OtherServer => return .Failed { reason: "The saved key is for another server. Save the key of this one" }
+        .Unknown => return .Failed { reason: "The saved key could not be read" }
+    }
+    // A lookup is a request too.
+    match try ports.NetGate.check("text cleanup", s.base_url) {
+        .Ok(_) => {}
+        .Err(f) => return .Failed { reason: f.message }
+    }
+    if !Addresses.look_up(s.host) { return .Failed { reason: "${s.host} was not found" } }
+    let done = ask(s, key, text, cleanup.Options {})
+    match done.by {
+        .Model => .Edited { text: done.text }
+        .Fallback { reason } => .Failed { reason: reason.message }
+        .Rules => .Failed { reason: "The model was not asked" }
+    }
 }
 
 /// Known addresses. As `http.HostLookup` it answers from what is known and never waits: the system's
@@ -82,15 +130,12 @@ fn known(last: std.sync.Mutex<Option<Address>>, host: str) -> Option<Vec<str>> n
     }
 }
 
-/// Reads the key, and looks the address up each time something arrives in `starts`, which is when the key goes down.
+/// Looks the address up each time something arrives in `starts`, which is when the key goes down.
 /// Runs on a thread of its own until `starts` is closed. A lookup is a request too, so it asks the
 /// gate.
-pub fn keep_warm(starts: std.sync.Channel<u64>)
-    needs { crastu.prefs.Prefs, crastu.secrets.CleanupKey, Addresses, ports.NetGate } {
-    // The key first, so that a dialog of the system comes at the start and not while the user speaks.
-    let _ = chosen(true)
+pub fn keep_warm(starts: std.sync.Channel<u64>) needs { crastu.prefs.Prefs, Addresses, ports.NetGate } {
     while (try starts.recv()) is .Ok(_) {
-        let .Some(c) = chosen(true) else { continue }
-        if (try ports.NetGate.check("text cleanup", c.endpoint.base_url)).is_ok() { let _ = Addresses.look_up(c.host) }
+        let .Some(s) = active() else { continue }
+        if (try ports.NetGate.check("text cleanup", s.base_url)).is_ok() { let _ = Addresses.look_up(s.host) }
     }
 }

@@ -181,7 +181,15 @@ pub fn Book.save_waiting(mut b: Book, dir: str) needs { std.sys.Fs } fails { std
 
 /// Deletes everything that was dictated: the entries, what waits, and both side files. Returns how
 /// many entries there were. The words may stay in the database's files until `scrub_owed` succeeds.
-pub fn Book.clear(mut b: Book, dir: str) -> i64 needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+pub fn Book.clear(mut b: Book, dir: str) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let _ = sql"INSERT OR IGNORE INTO scrub_owed (id) VALUES (1)".exec()?
+    // First, because it may fail, and then nothing is deleted.
+    let entries = count()?
+    match try store.history_clear() {
+        .Ok(_) => {}
+        // As in `delete`: the entries may be gone all the same.
+        .Err(e) => if count()? > 0 { fail e }
+    }
     b.waiting.clear()
     b.rows.clear()
     for name in [WAITING_FILE, DAMAGED_FILE] {
@@ -189,14 +197,11 @@ pub fn Book.clear(mut b: Book, dir: str) -> i64 needs { sql.Db, std.sys.Fs } fai
         if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
     }
     b.on_disk = false
-    let _ = sql"INSERT OR IGNORE INTO scrub_owed (id) VALUES (1)".exec()?
-    let count = sql"SELECT count(*) FROM dictations".scalar<i64>()?
-    match try store.history_clear() {
-        .Ok(gone) => gone
-        // As in `delete`: the entries may be gone all the same.
-        .Err(e) => if sql"SELECT count(*) FROM dictations".scalar<i64>()? > 0 { fail e } else { count }
-    }
+    entries
 }
+
+/// How many entries there are.
+pub fn count() -> u64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM dictations".scalar<i64>()?.to_u64() }
 
 /// Deletes an entry. False when there is none. The entry is gone when this returns; its words may
 /// stay in the files until `scrub_owed` succeeds.
@@ -272,4 +277,11 @@ pub layer ShellHistory: shell.History needs { crastu.desk.Desk, std.sys.Clock } 
         let _ = crastu.desk.Desk.carry_out(.Delete { id: row })?
     }
     fn today() -> std.time.Date { local(std.sys.Clock.wall().ns / 1_000_000).date }
+}
+
+pub layer ShellWipe: shell.Wipe needs { crastu.desk.Desk } {
+    fn kept_count() -> Option<u64> { crastu.desk.Desk.kept() }
+    fn delete_all() { crastu.desk.Desk.wipe(true) }
+    fn scrub_words() { crastu.desk.Desk.wipe(false) }
+    fn wipe_status() -> shell.WipeStatus { crastu.desk.Desk.wipe_status() }
 }

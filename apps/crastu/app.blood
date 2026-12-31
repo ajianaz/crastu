@@ -29,11 +29,12 @@ pub const EXIT_NO_WINDOW: u8 = 2
 /// How long the loop sleeps when nothing moves. Key events and audio wait at most this long.
 priv const ROUND_MS: u64 = 30
 
-/// The key of the main window's view.
+/// The keys of the views of the windows that send `shell.Msg`.
 priv const MAIN: str = "main"
+priv const APPROVAL: str = "approval"
 
 @derive(Copy, Eq)
-priv enum Win { Pill, Main }
+priv enum Win { Pill, Main, Approval }
 
 priv struct Shown {
     app: crastu.state.App
@@ -63,6 +64,11 @@ priv fn declare(s: Shown, mut sh: ui.app.Shell<Win, crastu.state.Msg>) {
     if s.app.main_open {
         sh.window_with(.Main, "Crastu", views.window_spec(s.app.shell))
         sh.on_close(.CloseMain)
+    }
+    // Also while the main window is closed.
+    if views.approval_spec(s.app.shell) is .Some(spec) {
+        sh.window_with(.Approval, "Crastu: an agent asks", spec)
+        sh.on_close(.Shell { msg: .Approvals { msg: .DenyShown } })
     }
     sh.on_quit(crastu.shortcuts.perform(.Quit))
 }
@@ -101,22 +107,24 @@ pub fn finish(mut app: crastu.state.App, jobs: std.sync.Channel<dictation.Job>, 
 
 /// Runs until `settings.until`, and then until the texts of the last recordings are with the desk.
 /// The recogniser listens on the other end of `jobs` and `replies`;
-/// `starts` hears each beginning of a recording.
+/// `starts` hears each beginning of a recording. `fonts` is the folder of the bundle's fonts.
 pub fn run(
     settings: Settings,
     jobs: std.sync.Channel<dictation.Job>,
     replies: std.sync.Channel<dictation.Reply>,
     starts: std.sync.Channel<u64>,
+    fonts: Option<str>,
 ) -> u8 needs {
     ui.WindowHost, std.sys.Clock, std.Log, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar,
     shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
+    shell.Cleanup, shell.AgentHost, shell.Approvals, shell.Wipe,
     crastu.desk.Desk, crastu.front.Front
 } {
     let app = crastu.state.App.start()
     // The setup asks for one permission at a time.
     if app.shell.onboarding is .None { ask_for_permissions() }
     let shown = Shown { pill: look(settings, app.pill(0)), app: move app }
-    let status = show(settings, mut shown, jobs, replies, starts)
+    let status = show(settings, mut shown, jobs, replies, starts, fonts)
     finish(mut shown.app, jobs, replies, TEXTS_GRACE_MS)
     status
 }
@@ -128,9 +136,11 @@ priv fn show(
     jobs: std.sync.Channel<dictation.Job>,
     replies: std.sync.Channel<dictation.Reply>,
     starts: std.sync.Channel<u64>,
+    fonts: Option<str>,
 ) -> u8 needs {
     ui.WindowHost, std.sys.Clock, std.Log, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar,
     shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
+    shell.Cleanup, shell.AgentHost, shell.Approvals, shell.Wipe,
     crastu.desk.Desk, crastu.front.Front
 } {
     let r = if settings.headless { ui.app.Runner.open_headless<Win, crastu.state.Msg>() } else { ui.app.Runner.open<Win, crastu.state.Msg>() }
@@ -163,6 +173,11 @@ priv fn show(
                         { move m => crastu.state.Msg.Shell { msg: move m } },
                         { mut child => views.draw(s.app.shell, mut child) },
                     )
+                    .Approval => v.scope(
+                        APPROVAL,
+                        { move m => crastu.state.Msg.Shell { msg: move m } },
+                        { mut child => views.draw_approval(s.app.shell, mut child) },
+                    )
                 } },
                 { mut s, move msg, mut cmds =>
                     if s.app.update(move msg) is .Some(to) { cmds.focus(views.focus_id(to, ui.key(MAIN))) }
@@ -174,10 +189,18 @@ priv fn show(
                     host = sh.host_handle()
                     crastu.shortcuts.register(mut sh)
                 })
+                if fonts is .Some(folder) {
+                    if load_fonts(mut r, folder) {
+                        crastu.front.Front.put_fonts(true)
+                        shown.app.shell.about = shell.Desktop.about()
+                    } else { std.Log.log(.Warn, "app", "a font of the bundle could not be loaded", []) }
+                }
             }
         }
         let now = (std.sys.Clock.now() - start) / 1_000_000
-        if shown.app.round(now, jobs, replies, starts, host) && shown.app.main_open { r.invalidate(.Main) }
+        if shown.app.round(now, jobs, replies, starts, host) {
+            for w in [Win.Main, Win.Approval] { if r.is_open(w) { r.invalidate(w) } }
+        }
         if shown.app.raise_main {
             shown.app.raise_main = false
             // One that opens now comes to the front by itself.
@@ -206,6 +229,17 @@ priv fn show(
         }
     }
     if settings.until is .FirstText { .. } { EXIT_NO_TEXT } else { EXIT_OK }
+}
+
+/// Registers the fonts for every window. False when the first window did not take them all.
+priv fn load_fonts(mut r: ui.app.Runner<Win, crastu.state.Msg>, folder: str) -> bool needs { ui.WindowHost } {
+    let all = true
+    for f in design.font_files() {
+        let path = std.path.join(folder, f.path)
+        let _ = r.with_window(.Pill, { mut sh => all = sh.font(f.face, path, 0) && all })
+        r.font(f.face, path, 0)
+    }
+    all
 }
 
 /// The command line wins over the Appearance page.
