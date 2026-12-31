@@ -1,0 +1,138 @@
+/// A clip as somebody ordered it, and as the renderer draws it.
+///
+///     let order = film.FilmOrder { source, facts, start_us, end_us, .. }
+///     film.make(order, fonts, folder, name, false, { (stage, share) -> bool => true })?   // a file
+///     film.Player.load(.Some(order))                                                      // on screen
+///
+/// `composition_of` is the pure part between the two: the same order gives the same picture in the
+/// preview and in the file.
+namespace film
+
+@derive(Copy, Eq, Show)
+pub enum Format { Tall, Square, Wide }
+
+/// Width and height of the finished file.
+pub fn Format.size(f: Format) -> (u32, u32) {
+    match f { .Tall => (1080, 1920), .Square => (1080, 1080), .Wide => (1920, 1080) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Captions { Bold, Highlight, Karaoke, Off }
+
+@derive(Copy, Eq, Show)
+pub enum Layout {
+    /// Fills the frame with the person who matters most in each shot.
+    OneFace
+    /// A half for each of two people. A shot with fewer looks as in `OneFace`.
+    TwoFaces
+    /// All of the picture, with a plain ground around it.
+    Whole
+}
+
+/// The user's text for a word of the source. Empty: the word does not show.
+@derive(Eq)
+pub struct Correction {
+    /// Index in `Facts.words`.
+    pub word: u64
+    pub text: str
+}
+
+/// No `Show`: it holds paths and what was said.
+@derive(Eq)
+pub struct FilmOrder {
+    /// The original file.
+    pub source: str
+    /// A smaller copy with the same times. Only the player reads it, never `make`.
+    pub proxy: Option<str> = .None
+    pub facts: ports.Facts
+    /// In the source. The film has every frame that starts from the one shown at `start_us` up to
+    /// `end_us`.
+    pub start_us: u64
+    pub end_us: u64
+    pub corrections: Vec<Correction> = []
+    pub format: Format = .Tall
+    pub captions: Captions = .Bold
+    pub layout: Layout = .OneFace
+}
+
+/// How the frames of the source count: frame `n` starts `n * den / num` seconds into it.
+@derive(Copy, Eq, Show)
+struct Beat { num: u64, den: u64 }
+
+/// A film without a sound rate gets 30 frames a second.
+priv fn beat_of(facts: ports.Facts) -> Beat {
+    if facts.info.video is .Some(v) && v.fps_num > 0 && v.fps_den > 0 {
+        let c = render.Composition { version: render.COMPOSITION_VERSION, width: 2, height: 2, fps: v.fps_num, fps_den: v.fps_den, duration: 1.0, layers: [] }
+        let (num, den) = c.rate()
+        if (try c.validate()) is .Ok(_) { return Beat { num: num.to_u64(), den: den.to_u64() } }
+    }
+    Beat { num: 30, den: 1 }
+}
+
+/// Files round the times of frames by up to 1/600 of a second.
+priv const ROUNDED_US: u64 = 1700
+
+/// The frames an order covers, on the beat of the source.
+@derive(Copy, Eq, Show)
+struct Stretch {
+    beat: Beat
+    /// The first frame.
+    first: u64
+    count: u64
+}
+
+priv fn stretch_of(o: FilmOrder) -> Stretch {
+    let beat = beat_of(o.facts)
+    let end = std.num.min(o.end_us, o.facts.info.duration_us)
+    let first = frame_at(beat, o.start_us + ROUNDED_US)
+    // The last frame starts before the end; one that starts right at it belongs to what follows.
+    let after = if end > ROUNDED_US { frame_at(beat, end - ROUNDED_US - 1) + 1 } else { 0 }
+    Stretch { beat, first, count: after.saturating_sub(first) }
+}
+
+/// The frame shown at `us`.
+priv fn frame_at(b: Beat, us: u64) -> u64 {
+    (us.to_f64() * b.num.to_f64() / b.den.to_f64() / 1.0e6 + 1.0e-6).to_u64()
+}
+
+/// Seconds from the start of the source to the start of the film.
+fn Stretch.start(s: Stretch) -> f64 { s.first.to_f64() * s.beat.den.to_f64() / s.beat.num.to_f64() }
+
+/// The length of the film in seconds.
+fn Stretch.length(s: Stretch) -> f64 { s.count.to_f64() * s.beat.den.to_f64() / s.beat.num.to_f64() }
+
+/// How much later than its start the picture of a frame is asked for: half a frame. In the middle of
+/// a frame no rounding in the file can turn it into its neighbour. Seconds.
+fn Stretch.aim(s: Stretch) -> f64 { 0.5 * s.beat.den.to_f64() / s.beat.num.to_f64() }
+
+/// The film of `order`, drawn from the asset `order.facts.fingerprint`. An order for nothing gives an
+/// empty composition of length 0.
+pub fn composition_of(order: FilmOrder) -> render.Composition {
+    let s = stretch_of(order)
+    let (width, height) = order.format.size()
+    let duration = s.length()
+    let comp = render.Composition {
+        version: render.COMPOSITION_VERSION, width, height, fps: s.beat.num.to_u32(), fps_den: s.beat.den.to_u32(), duration, layers: [],
+    }
+    if s.count == 0 { return comp }
+    if order.facts.info.video is .Some(v) {
+        let panes = panes_of(order, s, v.width.to_f64(), v.height.to_f64())
+        if order.layout is .Whole { comp.layers.push(render.Layer.new(0.0, duration, .Solid { color: GROUND })) }
+        for p in panes {
+            comp.layers.push(render.Layer.new(p.start, p.end - p.start, .Video {
+                asset: order.facts.fingerprint.clone(), area: p.area, source_start: s.start() + s.aim() + p.start,
+                crop: [render.CropKey { at: 0.0, rect: p.crop, ease: .Linear }],
+            }))
+        }
+    } else {
+        comp.layers.push(render.Layer.new(0.0, duration, .Solid { color: GROUND }))
+    }
+    let words = caption_words(order, s)
+    if !(order.captions is .Off) && !words.is_empty() {
+        comp.layers.push(render.Layer.new(0.0, duration, .Caption { words, style: caption_style(order.captions, width, height) }))
+    }
+    comp
+}
+
+/// Behind a picture that does not fill the frame.
+priv const GROUND: render.Rgba = render.Rgba { r: 14, g: 15, b: 18, a: 255 }

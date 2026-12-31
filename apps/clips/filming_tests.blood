@@ -1,0 +1,50 @@
+/// What goes to `apps/film` and comes back, and the picture on screen.
+namespace clips
+
+priv fn some_piece() -> Piece {
+    let corrections: Map<u64, str> = Map.new()
+    corrections.insert(7, "Zanzibar")
+    corrections.insert(9, "")
+    Piece {
+        path: "/a.mp4", proxy: .Some("/p.mov"), start_us: 2_000_000, end_us: 12_000_000, corrections, layout: .TwoFaces, format: .Square, captions: .Karaoke
+        facts: ports.Facts {
+            version: ports.FACTS_VERSION, fingerprint: "f", done: [.Probe], info: ports.MediaInfo { duration_us: 60_000_000, video: .None, audio: .None }
+            picture: .None, cuts_us: [], words: [], sounds: [], faces: [], texts: []
+        }
+    }
+}
+
+test "a piece becomes an order for the same film" {
+    let o = order_for(some_piece())
+    assert o.source == "/a.mp4" && o.proxy == .Some("/p.mov") && o.start_us == 2_000_000 && o.end_us == 12_000_000
+    assert o.layout is .TwoFaces && o.format is .Square && o.captions is .Karaoke
+    assert o.corrections.len() == 2 && o.corrections.contains(film.Correction { word: 7, text: "Zanzibar" }) && o.corrections.contains(film.Correction { word: 9, text: "" })
+}
+
+priv fn finding(severity: check.Severity, start_us: u64, end_us: u64, message: str) -> check.Finding {
+    check.Finding { severity, rule: .Loudness, start_us, end_us, place: .None, layer: .None, message: message.clone(), fix: "Do this" }
+}
+
+test "findings come worst first, as sentences, with a place only when they have one" {
+    let all = problems_of([finding(.P2, 0, 10_000_000, "Too quiet"), finding(.P1, 4_000_000, 5_000_000, "Late."), finding(.P0, 9_900_000, 10_000_000, "Cut")], 10_000_000)
+    assert [p.text.clone() for p in all] == ["Cut.", "Late.", "Too quiet."]
+    assert [p.at_ms for p in all] == [.Some(9_900), .Some(4_000), .None] && all[0].severity is .P0 && all[2].fix == "Do this."
+}
+
+test "a picture is drawn once, and again in a new window" {
+    provide { Machine, StageLive, jobs.Queue.Live, FakeFilms, FakeScreen, Board.Live, PageClips } {
+        assert shell.Clips.playback().picture == 0
+        Stage.set(.Now { playing: Playing { clip: .Some("a"), playing: true, picture: 5 }, piece: .None })
+        assert shell.Clips.playback().picture == 105 && shell.Clips.playback().picture == 105
+        Stage.set(.Now { playing: Playing { clip: .Some("a"), playing: true, picture: 6 }, piece: .None })
+        assert shell.Clips.playback().picture == 106
+        Stage.set(.Window { number: 0 })
+        assert shell.Clips.playback().picture == 0
+        Stage.set(.Window { number: 2 })
+        assert shell.Clips.playback().picture == 206 && shell.Clips.playback().picture == 206 && Stage.props().drawn == [5, 6, 6]
+        // Another clip has none yet, and must not show this one.
+        shell.Clips.order(1, .Play { clip: "b", format: .Tall, captions: .Off })
+        assert shell.Clips.playback() == shell.Playback { clip: .Some("b"), playing: true }
+        Board.close()
+    }
+}

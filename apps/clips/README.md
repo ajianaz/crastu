@@ -1,6 +1,6 @@
 # clips
 
-What is behind the Clip page and Settings, Storage: the real `shell.Clips` and `shell.Storage`. The features know nothing of each other, so this package joins `ingest`, `clipper`, `proxy` and `jobs`. It has no windows, opens no connection and does not depend on `ui`.
+What is behind the Clip page and Settings, Storage: the real `shell.Clips` and `shell.Storage`. The features know nothing of each other, so this package joins `ingest`, `clipper`, `proxy`, `jobs` and `apps/film`. It has no windows, opens no connection and does not depend on `ui`.
 
 ## For the app
 
@@ -18,7 +18,8 @@ One database file for everything, opened again by each thread that needs it.
 | `FileDialog.choose` | `ui.desktop.open_files` with `allows_multiple`. It may be called off the main thread |
 | `FileShow.show` | `ui.desktop.reveal_file` |
 | `Choices` | The model from the settings, its key and address, and `storage.proxy_limit_gb`. `reply` is `provider.TextModel.reply` with `PURPOSE` and `TIMEOUT_MS` |
-| `Films` | Makes and plays films |
+| `RealFilms(fonts)` | `Films` over `apps/film`: it needs `film.Player` and the fonts of the captions |
+| `Screen` | The images of the main window: `sh.upload_image`, `sh.replace_image`. Called from `playback`, so on the interface's thread |
 | `proxy.Proxies`, `core.NetSwitch`, `jobs.Queue`, `ingest.Desk` | As everywhere |
 
 Threads: fork `work(place)` once, `ask_files()` once, `ingest.serve()` and `jobs.run_jobs` as those packages say. `clips_folder(home, os)` is where exports go. To quit: `Board.close()`, wait for `work` (it stores what the user did last), then close the queue and the `ingest.Desk`. `ask_files` can be left behind when a dialog is open.

@@ -1,0 +1,80 @@
+namespace film
+
+test "a film has the size of its format, the rate of its source and is sound" {
+    for (format, w, h) in [(Format.Tall, 1080u32, 1920u32), (Format.Square, 1080, 1080), (Format.Wide, 1920, 1080)] {
+        for captions in [Captions.Bold, Captions.Highlight, Captions.Karaoke, Captions.Off] {
+            for layout in [Layout.OneFace, Layout.TwoFaces, Layout.Whole] {
+                let c = composition_of(FilmOrder { format, captions, layout, ..order(facts()) })
+                c.validate()?
+                assert c.width == w && c.height == h
+                assert c.rate() == (30, 1) && c.frames() == 300
+                assert spoken(c).is_empty() == (captions is .Off)
+            }
+        }
+    }
+    let f = facts()
+    f.info = info(1920, 1080, 30000, 1001)
+    assert composition_of(order(f)).rate() == (30000, 1001)
+    f.info = info(1920, 1080, 0, 0)
+    assert composition_of(order(f)).rate() == (30, 1)
+}
+
+test "the film begins with the frame shown at its start and stops before the one at its end" {
+    // Frames start at 0, 33333, 66667, 100000 and so on.
+    for (start, end, first, count) in [
+        (10_000_000u64, 20_000_000u64, 300u64, 300u64), (10_033_333, 10_100_000, 301, 2), (10_033_000, 10_100_600, 301, 2),
+        (10_050_000, 10_051_000, 301, 1), (10_010_000, 10_070_000, 300, 3), (59_990_000, 90_000_000, 1799, 1),
+        (70_000_000, 80_000_000, 2100, 0), (5_000_000, 4_000_000, 150, 0),
+    ] {
+        let s = stretch_of(FilmOrder { start_us: start, end_us: end, ..order(facts()) })
+        assert s.count == count
+        if count > 0 { assert s.first == first }
+    }
+}
+
+test "an order for nothing is an empty film" {
+    let c = composition_of(FilmOrder { start_us: 5_000_000, end_us: 4_000_000, ..order(facts()) })
+    assert c.layers.is_empty() && c.frames() == 0
+}
+
+test "every frame is asked for in its middle, so rounded times cannot shift it" {
+    let c = composition_of(FilmOrder { start_us: 10_040_000, ..order(facts()) })
+    assert c.layers[0].kind is .Video { source_start, asset, .. } && near(source_start, 301.5 / 30.0) && asset == "abc"
+}
+
+test "captions have the words of the stretch, with the corrections" {
+    let o = order(facts())
+    // The first word began before the film and is mostly heard, the last one is mostly cut off.
+    o.start_us = 10_100_000
+    o.end_us = 12_100_000
+    o.corrections = [
+        Correction { word: 21, text: "di mana" }, Correction { word: 22, text: "" }, Correction { word: 23, text: " rapi " },
+        Correction { word: 90, text: "elsewhere" },
+    ]
+    let w = spoken(composition_of(o))
+    assert w.map { x => x.text.clone() } == ["w20", "di", "mana", "rapi"]
+    assert near(w[0].start, 0.0) && near(w[0].end, 0.3)
+    assert near(w[1].start, 0.4) && near(w[1].end, 0.6)
+    assert near(w[2].start, 0.6) && near(w[2].end, 0.8)
+}
+
+test "captions of a tall film stay clear of what apps draw over it" {
+    let a = caption_style(.Bold, 1080, 1920).area
+    for p in [check.Interface.reels(), check.Interface.tiktok(), check.Interface.shorts()] {
+        assert a.x >= p.left && a.x + a.w <= 1.0 - p.right
+        assert a.y >= p.top && a.y + a.h <= 1.0 - p.bottom
+    }
+}
+
+test "a very long word and strange times still give a film that draws" {
+    let f = facts()
+    let long = ""
+    for _ in 0u64..900 { long.push("a") }
+    f.words = [
+        ports.Word { text: long, start_us: 10_000_000, end_us: 11_000_000 }, ports.Word { text: "b", start_us: 10_200_000, end_us: 10_100_000 },
+        ports.Word { text: "  ", start_us: 12_000_000, end_us: 12_100_000 },
+    ]
+    let c = composition_of(order(f))
+    c.validate()?
+    assert spoken(c).len() == 6
+}

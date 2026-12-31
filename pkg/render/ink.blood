@@ -8,61 +8,73 @@ priv struct Ink {
     alpha: u32
     coverage: svg.Canvas
     edges: svg.RasterScratch
-    outline: Outline
+    glyphs: Glyphs
+    ring: svg.PathBuf
+    pen: svg.StrokeScratch
     points: text.font.Scratch
     placed: Vec<Placed>
 }
 
 priv const NOWHERE: PixelBox = PixelBox { x0: 0, y0: 0, x1: 0, y1: 0 }
 
+/// How far the line around letters may be off, in em: a fifth of a pixel at a font size of 100.
+priv const RING_ERROR: f64 = 0.002
+
 priv fn new_ink() -> Ink {
     Ink {
         area: NOWHERE, color: Rgba.rgb(0, 0, 0), alpha: 0,
         coverage: svg.Canvas { width: 0, height: 0, pixels: [] },
         edges: svg.raster_scratch_new(0, 0),
-        outline: Outline { path: svg.path_buf_new(0), x: 0.0, em: 1.0 },
+        glyphs: Glyphs { path: svg.path_buf_new(0), x: 0.0, em: 1.0 },
+        ring: svg.path_buf_new(0), pen: svg.stroke_scratch_new(),
         points: text.font.Scratch.new(),
         placed: [],
     }
 }
 
 /// Collects the glyphs of a run as one path in em, y up. `em` is the size of a font unit.
-priv struct Outline { path: svg.PathBuf, x: f64, em: f64 }
+priv struct Glyphs { path: svg.PathBuf, x: f64, em: f64 }
 
-impl text.font.OutlineSink for Outline {
-    fn move_to(mut o: Outline, x: f32, y: f32) { o.path.move_to(across(o, x), up(o, y)) }
-    fn line_to(mut o: Outline, x: f32, y: f32) { o.path.line_to(across(o, x), up(o, y)) }
-    fn quad_to(mut o: Outline, cx: f32, cy: f32, x: f32, y: f32) {
+impl text.font.OutlineSink for Glyphs {
+    fn move_to(mut o: Glyphs, x: f32, y: f32) { o.path.move_to(across(o, x), up(o, y)) }
+    fn line_to(mut o: Glyphs, x: f32, y: f32) { o.path.line_to(across(o, x), up(o, y)) }
+    fn quad_to(mut o: Glyphs, cx: f32, cy: f32, x: f32, y: f32) {
         o.path.quad_to(across(o, cx), up(o, cy), across(o, x), up(o, y))
     }
-    fn cubic_to(mut o: Outline, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+    fn cubic_to(mut o: Glyphs, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
         o.path.cubic_to(across(o, c1x), up(o, c1y), across(o, c2x), up(o, c2y), across(o, x), up(o, y))
     }
-    fn close(mut o: Outline) { o.path.close() }
+    fn close(mut o: Glyphs) { o.path.close() }
 }
 
-priv fn across(o: Outline, x: f32) -> f64 { o.x + x.to_f64() * o.em }
+priv fn across(o: Glyphs, x: f32) -> f64 { o.x + x.to_f64() * o.em }
 
-priv fn up(o: Outline, y: f32) -> f64 { y.to_f64() * o.em }
+priv fn up(o: Glyphs, y: f32) -> f64 { y.to_f64() * o.em }
 
-/// Works out the coverage of `run`. An empty `area` afterwards means there is nothing to see.
-priv fn make_ink(mut ink: Ink, run: TextRun, fonts: Fonts, frame: PixelBox) {
+/// Works out the coverage of `run`, or of the line around its letters with `outline`. An empty `area` afterwards means there is nothing to see.
+priv fn make_ink(mut ink: Ink, run: TextRun, outline: Option<Outline>, fonts: Fonts, frame: PixelBox) {
     ink.area = NOWHERE
-    ink.color = run.color
-    ink.alpha = alpha_of(run.color, run.opacity)
+    ink.color = if outline is .Some(o) { o.color } else { run.color }
+    ink.alpha = alpha_of(ink.color, run.opacity)
     if ink.alpha == 0 { return }
     let wanted = find_font(fonts, run.font)
-    ink.outline.path.clear()
+    ink.glyphs.path.clear()
     let _ = place_glyphs(fonts, wanted, run.text, mut ink.placed)
     for p in ink.placed {
         let font = fonts.list[p.font]
         let .Some(face) = font.store.face(font.face) else { continue }
-        ink.outline.x = p.x
-        ink.outline.em = 1.0 / font.units
+        ink.glyphs.x = p.x
+        ink.glyphs.em = 1.0 / font.units
         // A glyph whose outline is broken is left out; the rest of the word still shows.
-        let _ = try face.outline_into(p.glyph, mut ink.points, mut ink.outline)
+        let _ = try face.outline_into(p.glyph, mut ink.points, mut ink.glyphs)
     }
-    let shape = svg.path_bbox(ink.outline.path)
+    if outline is .Some(o) {
+        // Half of the pen's width falls inside the letter, where the letter covers it.
+        let pen = svg.StrokeStyle { width: 2.0 * std.f64.clamp(finite(o.width), 0.0, MAX_OUTLINE), cap: .Round, join: .Round, miter_limit: 4.0 }
+        svg.expand_stroke(ink.glyphs.path, pen, RING_ERROR, mut ink.pen, mut ink.ring)
+    }
+    let path = if outline is .Some(_) { ink.ring } else { ink.glyphs.path }
+    let shape = svg.path_bbox(path)
     if !shape.valid { return }
 
     let box = run.rect.scaled(finite(run.scale))
@@ -85,7 +97,7 @@ priv fn make_ink(mut ink: Ink, run: TextRun, fonts: Fonts, frame: PixelBox) {
     ink.coverage.pixels.clear()
     ink.coverage.pixels.resize_u8(ink.coverage.width * ink.coverage.height * 4, 0)
     let at = svg.Transform { a: scale, b: 0.0, c: 0.0, d: -scale, e: box.x - area.x0.to_f64(), f: baseline - area.y0.to_f64() }
-    svg.raster_fill_solid(mut ink.coverage, ink.outline.path, at, .NonZero, 0xFFFF_FFFF, mut ink.edges)
+    svg.raster_fill_solid(mut ink.coverage, path, at, .NonZero, 0xFFFF_FFFF, mut ink.edges)
 }
 
 /// Lays the colour of `ink` over the rows of `band`.

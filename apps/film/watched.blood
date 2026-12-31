@@ -1,0 +1,49 @@
+/// The export check looks on while a film is written.
+namespace film
+
+/// The checker of the film that is being written.
+priv shareable service Judge {
+    fn see(rgba: [u8]);
+    fn hear(samples: [f32]);
+    /// About everything so far. Once.
+    fn report() -> check.Report;
+}
+
+/// One checker until the report is made, then none.
+priv struct Watch { checkers: Vec<check.Checker>, frames: u64 }
+
+priv layer Judging(move checker: check.Checker, move comp: render.Composition, move fonts: render.Fonts): Judge {
+    let watch: std.sync.Mutex<Watch> = new_watch(move checker)
+    defer end_watch(move watch)
+
+    fn see(rgba: [u8]) {
+        watch.with { mut w =>
+            let at_us = std.f64.round(comp.frame_time(w.frames) * 1.0e6).to_u64()
+            for c in mut w.checkers { c.frame(at_us, comp.width, comp.height, rgba, fonts) }
+            w.frames += 1
+        }
+    }
+    fn hear(samples: [f32]) { watch.with { mut w => for c in mut w.checkers { c.mix(samples) } } }
+    fn report() -> check.Report {
+        watch.with { mut w =>
+            match (try w.checkers.pop()) { .Ok(c) => c.finish(), .Err(_) => check.Report { findings: [], skipped: [] } }
+        }
+    }
+}
+
+/// Shows the judge what goes into the file, the very same bytes.
+priv layer Watched: ports.Media needs { ports.Media, Judge } {
+    fn write_frame(writer: u64, rgba: [u8]) fails { ports.Failure } {
+        Judge.see(rgba)
+        ports.Media.write_frame(writer, rgba)?
+    }
+    fn write_audio(writer: u64, samples: [f32]) fails { ports.Failure } {
+        Judge.hear(samples)
+        ports.Media.write_audio(writer, samples)?
+    }
+    ..
+}
+
+priv fn new_watch(move checker: check.Checker) -> std.sync.Mutex<Watch> { std.sync.Mutex.new(Watch { checkers: [checker], frames: 0 }) }
+
+priv fn end_watch(move watch: std.sync.Mutex<Watch>) { let _ = std.sync.Mutex.into_inner(move watch) }

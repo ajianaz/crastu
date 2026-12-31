@@ -1,0 +1,101 @@
+namespace film
+
+/// A tall crop of a 16:9 source is this wide.
+priv const SLIM: f64 = 0.31640625
+
+priv fn panes(f: ports.Facts, layout: Layout = .OneFace, format: Format = .Tall) -> Vec<Pane> {
+    videos(composition_of(FilmOrder { layout, format, ..order(f) }))
+}
+
+test "without faces the middle shows, all of the height" {
+    let p = panes(facts())
+    assert p.len() == 1
+    assert near(p[0].start, 0.0) && near(p[0].end, 10.0)
+    assert near(p[0].crop.x, (1.0 - SLIM) / 2.0) && near(p[0].crop.w, SLIM)
+    assert near(p[0].crop.y, 0.0) && near(p[0].crop.h, 1.0)
+}
+
+test "each shot has one still crop on its face, changed exactly at the cut" {
+    let f = facts()
+    f.cuts_us = [5_000_000, 12_000_000, 16_000_000, 30_000_000]
+    // It moves about a little within the first shot.
+    f.faces = [face(9.0, 11.0, 0.70), face(11.0, 12.0, 0.74), face(12.0, 16.0, 0.3), face(16.0, 18.0, 0.02)]
+    let p = panes(f)
+    assert p.len() == 3
+    // The first frame of the new shot is number 60 of the film; its pane starts half a frame before.
+    assert near(p[0].end, 59.5 / 30.0) && near(p[1].start, 59.5 / 30.0)
+    let middle = p[0].crop.x + SLIM / 2.0
+    assert middle > 0.70 && middle < 0.74
+    assert near(p[1].crop.x + SLIM / 2.0, 0.3)
+    // At the edge the crop stays in the picture.
+    assert near(p[2].crop.x, 0.0)
+}
+
+test "the one who is seen longest and closest wins, and two who fit both show" {
+    let f = facts()
+    f.faces = [face(10.0, 12.0, 0.2), face(10.0, 20.0, 0.8)]
+    assert near(panes(f)[0].crop.x + SLIM / 2.0, 0.8)
+    f.faces = [face(10.0, 20.0, 0.45), face(10.0, 20.0, 0.60)]
+    assert near(panes(f)[0].crop.x + SLIM / 2.0, 0.525)
+}
+
+test "black bars are cut off in every layout" {
+    let f = facts()
+    // A 4:3 picture in the middle of 16:9.
+    f.picture = .Some(ports.Area { x: 0.125, y: 0.0, width: 0.75, height: 1.0 })
+    f.faces = [face(10.0, 20.0, 0.14), face(10.0, 20.0, 0.8)]
+    for layout in [Layout.OneFace, Layout.TwoFaces, Layout.Whole] {
+        for format in [Format.Tall, Format.Square, Format.Wide] {
+            for p in panes(f, layout, format) { assert p.crop.x >= 0.1249 && p.crop.x + p.crop.w <= 0.8751 }
+        }
+    }
+    // Bars that make no sense count as none.
+    f.picture = .Some(ports.Area { x: 0.9, y: 0.0, width: 0.75, height: 1.0 })
+    assert near(panes(f, .Whole)[0].crop.w, 1.0)
+}
+
+test "two people get a half each, the left one on top, and nobody shows twice" {
+    let f = facts()
+    f.faces = [face(10.0, 20.0, 0.75), face(10.0, 14.0, 0.25), face(14.0, 20.0, 0.27)]
+    let p = panes(f, .TwoFaces)
+    assert p.len() == 2
+    assert p[0].area == render.Rect.new(0.0, 0.0, 1.0, 0.5) && p[1].area == render.Rect.new(0.0, 0.5, 1.0, 0.5)
+    assert p[0].crop.x + p[0].crop.w < 0.70
+    assert p[1].crop.x > 0.32
+    let side = panes(f, .TwoFaces, .Wide)
+    assert side[0].area.w == 0.5 && side[1].area.x == 0.5
+}
+
+test "a shot with one person fills the frame between split shots" {
+    let f = facts()
+    f.cuts_us = [14_000_000, 17_000_000]
+    f.faces = [face(10.0, 14.0, 0.25), face(10.0, 14.0, 0.75), face(14.0, 17.0, 0.5), face(17.0, 20.0, 0.25), face(17.0, 20.0, 0.75)]
+    let p = panes(f, .TwoFaces)
+    assert p.len() == 5
+    assert p[2].area == FULL && near(p[2].crop.x + SLIM / 2.0, 0.5)
+}
+
+test "nothing is stretched: every crop has the shape of its place" {
+    for (w, h) in [(1920u32, 1080u32), (1080, 1920), (1440, 1080), (1000, 1000)] {
+        let f = facts()
+        f.info = info(w, h, 30, 1)
+        f.faces = [face(10.0, 20.0, 0.25), face(10.0, 20.0, 0.75)]
+        for layout in [Layout.OneFace, Layout.TwoFaces, Layout.Whole] {
+            for format in [Format.Tall, Format.Square, Format.Wide] {
+                let (fw, fh) = format.size()
+                for p in panes(f, layout, format) {
+                    let from = p.crop.w * w.to_f64() / (p.crop.h * h.to_f64())
+                    let to = p.area.w * fw.to_f64() / (p.area.h * fh.to_f64())
+                    assert (from / to - 1.0).abs() < 1.0e-6
+                }
+            }
+        }
+    }
+}
+
+test "the whole picture sits above the captions of a tall film" {
+    let p = panes(facts(), .Whole)[0]
+    assert p.crop == FULL
+    assert near(p.area.y + p.area.h, 0.5)
+    assert near(panes(facts(), .Whole, .Wide)[0].area.h, 1.0)
+}

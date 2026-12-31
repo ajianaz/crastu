@@ -157,13 +157,38 @@ priv fn blank_notes() -> std.sync.Mutex<Notes> {
     std.sync.Mutex.new(Notes { snapshot: shell.ClipsSnapshot { text_model: .NotKnown, orders_seen: 0 } })
 }
 
+/// The picture that is on screen now.
+@derive(Copy)
+priv struct OnScreen { window: u64 = 0, number: u64 = 0, raw: u32 = 0 }
+
+priv fn nothing_shown() -> std.sync.Mutex<OnScreen> { std.sync.Mutex.new(OnScreen {}) }
+
+/// Brings the newest picture on screen. 0 while there is none of this clip.
+priv fn on_screen(shown: std.sync.Mutex<OnScreen>, p: Playing) -> u32 needs { Films, Screen } {
+    let window = Screen.window()
+    if window == 0 || p.picture == 0 { return 0 }
+    let old = shown.with { mut s =>
+        // The images of a window that was closed are gone.
+        if s.window != window { s = OnScreen { window } }
+        s
+    }
+    if p.picture <= old.number { return old.raw }
+    let .Some(next) = Films.picture(old.number) else { return old.raw }
+    let number = next.number
+    let raw = Screen.show(next)
+    if raw != 0 { shown.with { mut s => s = OnScreen { window, number, raw } } }
+    raw
+}
+
 /// The Clip page.
-pub layer PageClips: shell.Clips needs { Board, Films } {
+pub layer PageClips: shell.Clips needs { Board, Films, Screen } {
+    let shown: std.sync.Mutex<OnScreen> = nothing_shown()
+
     fn revision() -> u64 { Board.revision() }
     fn snapshot() -> shell.ClipsSnapshot { Board.snapshot() }
     fn playback() -> shell.Playback {
         let p = Films.now()
-        let out = shell.Playback { clip: p.clip.clone(), playing: p.playing, at_ms: p.at_ms, picture: p.picture }
+        let out = shell.Playback { clip: p.clip.clone(), playing: p.playing, at_ms: p.at_ms, picture: on_screen(shown, p) }
         if Board.wanted() is .Some((clip, playing)) {
             // The player has not heard of it yet.
             if clip is .Some(id) && p.clip != .Some(id.clone()) { out = shell.Playback { clip: .Some(id.clone()) } }
