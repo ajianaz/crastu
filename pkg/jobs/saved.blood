@@ -33,8 +33,31 @@ priv struct JobRow {
     finished_ms: Option<i64>
 }
 
+/// The right to run and save the jobs of one data folder. One process has it at a time, and the
+/// system takes it back however that process ends.
+pub linear struct Owner { priv lock: std.os.Fd }
+
+/// Takes that right for the folder of the database, or `.None` when another process has it.
+pub fn own_jobs(dir: str) -> Option<Owner> needs { std.sys.Fs } fails { std.sys.IoError } {
+    store.make_data_dir(dir)?
+    let lock = store.open_private(std.path.join(dir, "jobs.lock"))?
+    try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.close_quiet(move lock)
+            if kind is .WouldBlock { return .None }
+            fail std.sys.IoError { path, kind }
+        }
+    }
+    .Some(Owner { lock })
+}
+
+pub fn Owner.release(move o: Owner) needs { std.sys.Fs } {
+    let Owner { lock } = move o
+    std.sys.close_quiet(move lock)
+}
+
 /// Writes what `Queue.changes` returned, all or nothing.
-pub fn save(jobs: [Job]) needs { sql.Db } fails { sql.Error } {
+pub fn save(_owner: Owner, jobs: [Job]) needs { sql.Db } fails { sql.Error } {
     if jobs.is_empty() { return }
     sql.tx_write(|mut tx: sql.Tx| -> () {
         for job in jobs { save_one(tx, job)? }
@@ -58,10 +81,11 @@ priv fn save_one(tx: sql.Tx, job: Job) needs { sql.Db } fails { sql.Error } {
             started_ms = excluded.started_ms, finished_ms = excluded.finished_ms")?
 }
 
-/// Call once at the start, before the first `save`, and only from the process that runs the queue:
-/// every job that a previous run left queued or running becomes `Interrupted`. Returns those jobs,
-/// oldest first. None starts again on its own; `Queue.submit` with the same input does that.
-pub fn recover() -> Vec<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+/// Call once at the start, before the first `save`: every job that a previous run left queued or
+/// running becomes `Interrupted`. No live process can have one, because only the owner saves jobs.
+/// Returns them, oldest first. None starts again on its own; `Queue.submit` with the same input does
+/// that.
+pub fn recover(_owner: Owner) -> Vec<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = std.sys.Clock.wall().ns / 1000000
     let rows = sql.tx_write(|mut tx: sql.Tx| -> Vec<JobRow> {
         let rows = tx.query_as<JobRow>(sql"SELECT id, kind, gate, input, 'interrupted' AS status, 0.0 AS progress, '' AS detail,
@@ -77,6 +101,30 @@ pub fn recover() -> Vec<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error }
 pub fn recent(limit: u32) -> Vec<Job> needs { sql.Db } fails { sql.Error } {
     from_rows(sql"SELECT id, kind, gate, input, status, progress, detail, queued_ms, started_ms, finished_ms
         FROM jobs ORDER BY id DESC LIMIT $limit".query_as<JobRow>()?)?
+}
+
+/// How long `prune_saved` keeps a finished job: 30 days.
+pub const SAVED_FOR_MS: i64 = 2592000000
+
+/// Deletes a finished job, input and result included, also from the files. False when it is unknown
+/// or has not finished. For `Busy` and the time it takes see `store.scrub`.
+pub fn delete_saved(id: core.Id<core.Job>) -> bool needs { sql.Db } fails { sql.Error } {
+    delete_finished(sql"id = ${id.uuid.text()}")? > 0
+}
+
+/// Deletes every finished job, as `delete_saved` does, and returns how many there were.
+pub fn clear_saved() -> i64 needs { sql.Db } fails { sql.Error } { delete_finished(sql"1 = 1")? }
+
+/// Deletes the jobs that finished more than `SAVED_FOR_MS` ago. Run it after `recover`.
+pub fn prune_saved() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let limit = std.sys.Clock.wall().ns / 1000000 - SAVED_FOR_MS
+    delete_finished(sql"finished_ms < $limit")?
+}
+
+priv fn delete_finished(which: sql.Query) -> i64 needs { sql.Db } fails { sql.Error } {
+    let gone = sql"DELETE FROM jobs WHERE finished_ms IS NOT NULL AND $which".exec()?
+    if gone > 0 { store.scrub()? }
+    gone
 }
 
 priv fn from_rows(rows: [JobRow]) -> Vec<Job> fails { sql.Error } {

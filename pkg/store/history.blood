@@ -81,23 +81,31 @@ pub fn history_list(filter: HistoryFilter) -> Vec<Dictation> needs { sql.Db } fa
         $where ORDER BY id DESC LIMIT ${filter.limit}".query_as<Dictation>()?
 }
 
-/// Whether there was one to delete. SQLite may keep the text in free space of the file until it is
-/// written over; `history_clear` does not.
+/// Deletes one dictation, also from the search index and the files. False when there is none.
+/// `Busy` means that it is gone from the history but its text may still be in the files: call
+/// `scrub` again later. Takes about 50 ms with 10,000 entries: keep it off the interface thread.
 pub fn history_delete(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"DELETE FROM dictations WHERE id = $id".exec()? > 0
+    delete_rows(sql"DELETE FROM dictations WHERE id = $id")? > 0
 }
 
-/// Deletes everything and rewrites the file, so the old text is not left in its free pages.
-/// Returns how many there were.
+/// Deletes everything, as `history_delete` does, and returns how many there were.
 pub fn history_clear() -> i64 needs { sql.Db } fails { sql.Error } {
+    delete_rows(sql"DELETE FROM dictations")?
+}
+
+priv fn delete_rows(delete: sql.Query) -> i64 needs { sql.Db } fails { sql.Error } {
     let gone = sql.tx_write(|mut tx: sql.Tx| -> i64 {
-        let gone = tx.exec(sql"DELETE FROM dictations")?
-        // The index only marks words as deleted, so it starts over too.
-        let _ = tx.exec(sql"DROP TABLE dictations_fts")?
-        let _ = tx.exec(sql"${sql.frag(CREATE_INDEX)}")?
+        let gone = tx.exec(delete)?
+        if gone > 0 {
+            // The index only marks words as deleted and this SQLite has no command to purge them,
+            // so it is built again.
+            let _ = tx.exec(sql"DROP TABLE dictations_fts")?
+            let _ = tx.exec(sql"${sql.frag(CREATE_INDEX)}")?
+            let _ = tx.exec(sql"INSERT INTO dictations_fts(rowid, text) SELECT id, text FROM dictations")?
+        }
         gone
     })?
-    sql.exec_script("VACUUM")?
+    if gone > 0 { scrub()? }
     gone
 }
 

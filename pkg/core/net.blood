@@ -62,17 +62,31 @@ priv fn take_all(state: std.sync.Mutex<GateState>) -> Vec<Refusal> {
 priv const UNKNOWN_HOST: str = "an unknown host"
 
 /// The host of `url` for messages: no scheme, credentials, port, path or query. A missing scheme
-/// is fine; what does not look like a host gives `an unknown host`.
+/// is fine for a name with a dot and for `localhost`. Anything malformed gives `an unknown host`,
+/// because a key pasted in the wrong place must not end up in a message. So does an `@` after the
+/// host: a password with a `/`, `?` or `#` in it looks just like that.
 pub fn host_of(url: str) -> str {
     let rest: view str = std.text.trim_view(url)
+    let has_scheme = false
     if std.text.find_sub_in(rest, 0, rest.len(), "://") is .Some(at) {
-        if before(rest[0..at], "/?#@").len() == at { rest = rest[at + 3..rest.len()] }
+        if before(rest[0..at], "/?#@").len() == at {
+            if !is_scheme(rest[0..at]) { return UNKNOWN_HOST }
+            has_scheme = true
+            rest = rest[at + 3..rest.len()]
+        }
     }
-    rest = before(rest, "/?#")
+    let end = before(rest, "/?#").len()
+    if rest[end..rest.len()].contains("@") { return UNKNOWN_HOST }
+    rest = rest[0..end]
     let start = try { std.text.rfind(rest, "@")? + 1 } catch { NotFound {} => 0 }
     rest = rest[start..rest.len()]
     let host = host_only(rest).to_owned()
-    plausible(host)
+    let named = has_scheme || host.contains(".") || host.starts_with("[") || std.text.eq_ignore_ascii_case(host, "localhost")
+    if host.is_empty() || !named { UNKNOWN_HOST } else { std.text.ascii_lower_str(host) }
+}
+
+priv fn is_scheme(text: str) -> bool {
+    !text.is_empty() && all_bytes(text) { b => std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.' }
 }
 
 /// `text` up to the first byte that is one of `stops`.
@@ -81,16 +95,22 @@ priv fn before(text: str, stops: str) -> view str from { text } {
     text[0..end]
 }
 
-/// The host of `host:port`; the brackets of an IPv6 address stay. Empty when one is not closed.
+/// The host of `host` or `host:port`, with the brackets of an IPv6 address. Empty when any of it is
+/// malformed.
 priv fn host_only(text: str) -> view str from { text } {
-    if !text.starts_with("[") { return before(text, ":") }
-    let end = before(text, "]").len()
-    if end == text.len() { "" } else { text[0..end + 1] }
+    let six = text.starts_with("[")
+    let end = if six { std.num.min(before(text, "]").len() + 1, text.len()) } else { before(text, ":").len() }
+    let good = if six {
+        end > 2 && text.byte(end - 1) == ']' && all_bytes(text[1..end - 1]) { b => std.text.is_ascii_hexdigit(b) || b == ':' || b == '.' }
+    } else {
+        all_bytes(text[0..end]) { b => std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_' }
+    }
+    if good && is_port(text[end..text.len()]) { text[0..end] } else { text[0..0] }
 }
 
-priv fn plausible(host: str) -> str {
-    let odd = std.text.find_byte_from(host, 0) { b =>
-        !(std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_' || b == ':' || b == '[' || b == ']')
-    }
-    if host.is_empty() || odd is .Some(_) { UNKNOWN_HOST } else { std.text.ascii_lower_str(host) }
+/// Nothing, or `:` and digits.
+priv fn is_port(text: str) -> bool {
+    text.is_empty() || text.starts_with(":") && all_bytes(text[1..text.len()]) { b => b >= '0' && b <= '9' }
 }
+
+priv fn all_bytes(text: str, ok: u8 -> bool) -> bool { std.text.find_byte_from(text, 0) { b => !ok(b) } is .None }
