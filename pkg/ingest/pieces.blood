@@ -90,9 +90,11 @@ priv fn add_words(mut all: Vec<ports.Word>, move next: Vec<ports.Word>, from_us:
 /// What a word without a length gets, when there is room.
 priv const SHORT_WORD_US: u64 = 200_000
 
-/// Gives every word a length. Recognisers place some at a single moment, or several at the same one,
-/// and a caption for such a word never shows. Words that begin together share the time up to the next.
-priv fn give_length(mut words: Vec<ports.Word>) {
+/// Gives every word a length, up to `end_us`, where the sound ends. Recognisers place some at a single
+/// moment, or several at the same one, and a caption for such a word never shows. Words that begin
+/// together share the time up to the next, and a word that goes on over one without a length ends
+/// where that begins.
+priv fn give_length(mut words: Vec<ports.Word>, end_us: u64) {
     // Where the word before ends, when it was moved here.
     let free_us: u64 = 0
     let i: u64 = 0
@@ -106,14 +108,21 @@ priv fn give_length(mut words: Vec<ports.Word>) {
         }
         let n = last - i
         if n > 1 || end <= start || start != words[i].start_us {
-            let room = if last < words.len() { words[last].start_us - start } else { n * SHORT_WORD_US }
-            let wanted = if end > start { end - start } else { n * SHORT_WORD_US }
+            let short = n * SHORT_WORD_US
+            let wanted = if end > start { end - start } else { short }
+            let limit = if last < words.len() { words[last].start_us } else { std.num.max(end_us, end) }
+            if last == words.len() && limit < start + n {
+                // The last words are at the very end, so they begin a little earlier.
+                let earliest = if i > 0 { words[i - 1].start_us + 1 } else { 0 }
+                start = std.num.max(earliest, limit - std.num.min(short, limit))
+            }
             // A microsecond each at the very least; the next word then makes way.
-            let long = std.num.max(std.num.min(wanted, room), n)
+            let long = std.num.max(std.num.min(wanted, limit - std.num.min(start, limit)), n)
             for k in 0..n {
                 words[i + k].start_us = start + long * k / n
                 words[i + k].end_us = start + long * (k + 1) / n
             }
+            if i > 0 { words[i - 1].end_us = std.num.min(words[i - 1].end_us, start) }
             free_us = start + long
         }
         i = last
