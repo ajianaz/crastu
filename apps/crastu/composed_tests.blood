@@ -309,12 +309,30 @@ test "settings that cannot be saved are said, and the new key works in this run"
     }
 }
 
+/// Whether an agent reaches the app within some seconds.
+fn host_answers(socket: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    for _ in 0..200 {
+        match try agents.Client.connect(socket) {
+            .Ok(client) => {
+                client.close()
+                return true
+            }
+            .Err(_) => {}
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
 test "every part starts and ends together, without a model and without a display" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
         defer std.r#test.TempDir.close(move tmp)?
+        let settings = store.Settings.in_memory()
+        settings.set(crastu.prefs.HOST_KEY, std.json.Value.Bool { value: true })
+        let socket = std.path.join(tmp.path(), "agents/crastu.sock")
         let place = crastu.compose.Place {
-            dir: .Some(tmp.path().clone()), settings: store.Settings.in_memory(), readable: true, offline: true, locked: false,
+            dir: .Some(tmp.path().clone()), settings, socket: .Some(socket.clone()), readable: true, offline: true, locked: false,
             about: shell.AboutInfo {},
         }
         let presses: Vec<crastu.demo.Press> = [crastu.demo.Press { down_ms: 1, up_ms: 301 }]
@@ -322,9 +340,42 @@ test "every part starts and ends together, without a model and without a display
             ui.WindowHost, sherpa.Stt, tls.awslc.Sys, tls.awslc.Live, std.Log.Null, crastu.journal.Live, jobs.Queue.Live,
             crastu.demo.DemoHotkey(move presses), crastu.demo.DemoMic, crastu.demo.DemoInserter, Granted,
         } {
-            let settings = crastu.app.Settings { headless: true, until: .Elapsed { ms: 500 } }
-            assert crastu.compose.run(settings, place) == crastu.app.EXIT_OK
+            let settings = crastu.app.Settings { headless: true, until: .Elapsed { ms: 1_500 } }
+            let status: u8 = 9
+            let answered = false
+            scope {
+                let agent = fork { host_answers(socket) }
+                status = crastu.compose.run(settings, place)
+                answered = std.tasks.Task.join_ok(move agent)
+            }
+            assert status == crastu.app.EXIT_OK && answered
         }
         assert std.sys.Fs.exists(std.path.join(tmp.path(), store.DATABASE_FILE))?
+    }
+}
+
+test "the default model can be used once its files are there, and the microphone waits for it" {
+    provide { std.sys.Host, dictation.fakes.Fakes, crastu.speech.Ready, crastu.speech.GuardedMic } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let catalogue = models.Catalogue.builtin()?
+        let folder: Option<str> = .Some(tmp.path().clone())
+        provide { crastu.prefs.Stored(store.Settings.in_memory(), true) } {
+            assert crastu.speech.installed_model(catalogue, folder) is .None
+            let assert .Some(m) = catalogue.get(crastu.prefs.DEFAULT_MODEL)
+            std.sys.Fs.make_dir_all(m.folder(tmp.path()))?
+            for f in m.files {
+                let file = store.open_private(std.path.join(m.folder(tmp.path()), f.name))?
+                let sized = try std.sys.Fs.truncate(file, f.size_bytes)
+                std.sys.close_quiet(move file)
+                assert sized.is_ok()
+            }
+            assert crastu.speech.installed_model(catalogue, folder)
+                == .Some(sherpa.WhisperConfig.for_release(m.folder(tmp.path()), "small"))
+        }
+        crastu.speech.Readiness.set_model(false)
+        assert (try ports.Mic.start()) == .Err(crastu.speech.no_model())
+        crastu.speech.Readiness.set_model(true)
+        assert (try ports.Mic.start()).is_ok()
     }
 }
