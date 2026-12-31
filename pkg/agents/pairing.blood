@@ -1,0 +1,121 @@
+/// Agent pairing: a random token per agent, stored only as a SHA-256 hash.
+///
+/// A name that a client declares is a label, not an identity. A paired agent is one whose token
+/// this module issued. The token is returned once, by `pair_agent` or `rotate_token`, as a
+/// `std.Redacted<str>` that prints as `<REDACTED>`; `expose` it only to show it to the person or
+/// to put it on the socket. The host
+/// looks it up on every call, so revoke and rotate act at once, from another process too.
+namespace agents
+
+/// Every token starts with this, so a leaked one is easy to recognise and to scan for.
+pub const TOKEN_PREFIX: str = "crastu_"
+
+priv const TOKEN_BYTES: u64 = 32
+priv const NAME_MAX: u64 = 64
+
+@derive(Eq, Show)
+pub enum PairingError {
+    InvalidName
+    Exists { name: str }
+    NotFound { name: str }
+    RevokedAgent { name: str }
+    /// Unknown or rotated.
+    InvalidToken
+    RevokedToken
+    Random
+    Store { message: str }
+}
+
+pub fn PairingError.text(e: PairingError) -> str {
+    match e {
+        .InvalidName => "agent names use 1 to $NAME_MAX characters of a-z, 0-9, '-', '_' and '.'",
+        .Exists { name } => "an agent named \"$name\" already exists (use rotate for a new token)",
+        .NotFound { name } => "no agent named \"$name\"",
+        .RevokedAgent { name } => "agent \"$name\" is revoked; pair a new agent under another name",
+        .InvalidToken => "the agent token is not valid (unknown or rotated); pair the agent again",
+        .RevokedToken => "the agent token was revoked; pair the agent again",
+        .Random => "the system random number generator failed",
+        .Store { message } => message.clone(),
+    }
+}
+
+/// An agent as listed, without anything about its token.
+@derive(Eq, Show)
+pub struct AgentRecord { pub name: str, pub created_at: str, pub revoked: bool }
+
+priv fn new_token() -> std.Redacted<str> needs { std.sys.Random } fails { PairingError } {
+    let bytes = std.sys.Random.bytes(TOKEN_BYTES) catch { std.os.Errno { .. } => fail .Random }
+    // A source that answers short must not make a weak token.
+    if bytes.len() != TOKEN_BYTES { fail .Random }
+    std.Redacted.new("$TOKEN_PREFIX${std.enc.hex_str(bytes)}")
+}
+
+priv fn hash_token(token: std.Redacted<str>) -> str {
+    let text: view str = token.expose()
+    std.enc.hex_str(std.crypto.sha256(text))
+}
+
+/// 1 to 64 characters of a-z, 0-9, '-', '_' and '.'.
+pub fn valid_agent_name(name: str) -> bool {
+    if name.is_empty() || name.len() > NAME_MAX { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn pairing_store_failed(e: StoreError) -> PairingError { .Store { message: e.message.clone() } }
+
+/// Pairs a new agent and returns its token, to be shown once.
+pub fn pair_agent(name: str) -> std.Redacted<str> needs { AgentStore, std.sys.Random } fails { PairingError } {
+    if !valid_agent_name(name) { fail .InvalidName }
+    let token = new_token()?
+    let added = AgentStore.add_agent(name, hash_token(token)) catch { e => fail pairing_store_failed(e) }
+    if !added { fail .Exists { name: name.clone() } }
+    token
+}
+
+/// Oldest first.
+pub fn list_agents() -> Vec<AgentRecord> needs { AgentStore } fails { PairingError } {
+    let stored = AgentStore.agents() catch { e => fail pairing_store_failed(e) }
+    let out: Vec<AgentRecord> = []
+    for a in stored {
+        out.push(AgentRecord { name: a.name.clone(), created_at: a.created_at.clone(), revoked: a.revoked })
+    }
+    out
+}
+
+/// Stops the agent's token from working. The record stays, so the name is not reused.
+pub fn revoke_agent(name: str) needs { AgentStore } fails { PairingError } {
+    let found = AgentStore.revoke_agent(name) catch { e => fail pairing_store_failed(e) }
+    if !found { fail .NotFound { name: name.clone() } }
+}
+
+/// Replaces the agent's token and returns the new one, to be shown once.
+pub fn rotate_token(name: str) -> std.Redacted<str> needs { AgentStore, std.sys.Random } fails { PairingError } {
+    let known = list_agents()?
+    let .Some(i) = known.find_index({ a => a.name == name }) else { fail .NotFound { name: name.clone() } }
+    if known[i].revoked { fail .RevokedAgent { name: name.clone() } }
+    let token = new_token()?
+    let changed = AgentStore.set_token_hash(name, hash_token(token)) catch { e => fail pairing_store_failed(e) }
+    // Revoked by another process since the check: hand out no token.
+    if !changed { fail .RevokedAgent { name: name.clone() } }
+    token
+}
+
+/// The name of the agent that holds `token`. An unknown or revoked token fails; a caller never
+/// turns that into an unpaired call.
+pub fn resolve_token(token: std.Redacted<str>) -> str needs { AgentStore } fails { PairingError } {
+    let presented = hash_token(token)
+    let stored = AgentStore.agents() catch { e => fail pairing_store_failed(e) }
+    // Every row is compared, so the time does not say which agent matched.
+    let found: Option<u64> = .None
+    for i in 0..stored.len() {
+        if std.crypto.ct_eq(presented, stored[i].token_hash) { found = .Some(i) }
+    }
+    let .Some(i) = found else { fail .InvalidToken }
+    if stored[i].revoked { fail .RevokedToken }
+    stored[i].name.clone()
+}

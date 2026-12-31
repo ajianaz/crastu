@@ -1,0 +1,60 @@
+/// Network requests that Offline mode refused, so the activity log can show what an agent tried.
+namespace agents
+
+/// What wanted to go out and the host it wanted to reach. No path, query, port or credentials.
+@derive(Eq, Show)
+pub struct Refusal { pub what: str, pub host: str }
+
+pub service Refusals {
+    /// Takes the refusals since the last call, oldest first.
+    fn drain() -> Vec<Refusal>
+}
+
+/// For a process without a network gate.
+pub layer NoRefusals: Refusals {
+    fn drain() -> Vec<Refusal> { [] }
+}
+
+/// The oldest is dropped first.
+priv const MAX_REFUSALS: u64 = 100
+
+priv const UNKNOWN_HOST: str = "an unknown host"
+
+priv fn host_of(url: str) -> str {
+    let host = (std.url.parse(url) catch { std.Malformed { .. } => return UNKNOWN_HOST }).host
+    if host.is_empty() { UNKNOWN_HOST } else { host }
+}
+
+priv fn new_refusals() -> std.sync.Mutex<std.VecDeque<Refusal>> { std.sync.Mutex.new(std.VecDeque.new<Refusal>()) }
+
+priv fn drop_refusals(move kept: std.sync.Mutex<std.VecDeque<Refusal>>) {
+    let _ = std.sync.Mutex.into_inner(move kept)
+}
+
+/// Wraps the process's network gate and keeps what it refuses for the activity log.
+pub layer RefusalLog: ports.NetGate, Refusals needs { ports.NetGate } {
+    let kept: std.sync.Mutex<std.VecDeque<Refusal>> = new_refusals()
+    defer drop_refusals(move kept)
+
+    fn check(what: str, url: str) fails { ports.Failure } {
+        ports.NetGate.check(what, url) catch {
+            e => {
+                if e.kind is .Offline {
+                    let refusal = Refusal { what: what.clone(), host: host_of(url) }
+                    kept.with { mut list =>
+                        if list.len() >= MAX_REFUSALS { let _ = list.pop_front() }
+                        list.push_back(move refusal)
+                    }
+                }
+                fail e
+            }
+        }
+    }
+    fn drain() -> Vec<Refusal> { 
+        kept.with { mut list =>
+            let out: Vec<Refusal> = []
+            while list.pop_front() is .Some(r) { out.push(r) }
+            out
+        }
+    }
+}

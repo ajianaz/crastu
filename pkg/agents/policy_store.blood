@@ -1,0 +1,91 @@
+/// The approval policy in the store, so that the app that edits it and the host that applies it
+/// can be different processes and a change acts on the next call.
+namespace agents
+
+@derive(Eq, Show)
+pub enum PolicyError {
+    NotAllowed
+    /// A stored row is not understood or not allowed.
+    Damaged { row: PolicyRow }
+    InvalidName
+    Store { message: str }
+}
+
+pub fn PolicyError.text(e: PolicyError) -> str {
+    match e {
+        .NotAllowed => "that setting is not allowed for this kind of action",
+        .Damaged { row } => "a stored policy row is not understood or not allowed (\"${row.agent}\" ${row.risk} ${row.decision}); fix or delete it",
+        .InvalidName => PairingError.InvalidName.text(),
+        .Store { message } => message.clone(),
+    }
+}
+
+priv fn policy_store_failed(e: StoreError) -> PolicyError { .Store { message: e.message.clone() } }
+
+/// A row that is not understood or not allowed fails the whole policy. Skipping it could drop a
+/// Deny or an Ask and leave a looser policy.
+priv fn policy_from_rows(rows: [PolicyRow]) -> Policy fails { PolicyError } {
+    let policy = Policy.new()
+    for row in rows {
+        let accepted = match (Risk.from_name(row.risk), Decision.from_name(row.decision)) {
+            (.Some(risk), .Some(decision)) => if row.agent.is_empty() {
+                policy.set_default(risk, decision)
+            } else {
+                policy.set_override(row.agent, risk, decision)
+            },
+            _ => false,
+        }
+        if !accepted { fail .Damaged { row: row.clone() } }
+    }
+    policy
+}
+
+priv fn policy_row(agent: str, risk: Risk, decision: Decision) -> PolicyRow {
+    PolicyRow { agent: agent.clone(), risk: risk.name(), decision: decision.name() }
+}
+
+priv fn policy_to_rows(p: Policy) -> Vec<PolicyRow> {
+    let rows = [
+        policy_row("", .Change, p.default_for(.Change)),
+        policy_row("", .Delete, p.default_for(.Delete)),
+    ].to_vec()
+    for o in p.overrides() { rows.push(policy_row(o.agent, o.risk, o.decision)) }
+    rows
+}
+
+pub fn load_policy() -> Policy needs { AgentStore } fails { PolicyError } {
+    let rows = AgentStore.policy_rows() catch { e => fail policy_store_failed(e) }
+    policy_from_rows(rows)?
+}
+
+/// Stores the default decision for a risk.
+pub fn set_policy_default(risk: Risk, decision: Decision) needs { AgentStore } fails { PolicyError } {
+    if !decision_allowed(risk, decision) { fail .NotAllowed }
+    AgentStore.put_policy_row(policy_row("", risk, decision)) catch { e => fail policy_store_failed(e) }
+}
+
+/// Stores one agent's override for a risk, or removes it with `.None`.
+pub fn set_policy_override(agent: str, risk: Risk, decision: Option<Decision>)
+    needs { AgentStore } fails { PolicyError } {
+    if !valid_agent_name(agent) { fail .InvalidName }
+    match decision {
+        .Some(d) => {
+            if !decision_allowed(risk, d) { fail .NotAllowed }
+            AgentStore.put_policy_row(policy_row(agent, risk, d)) catch { e => fail policy_store_failed(e) }
+        }
+        .None => AgentStore.delete_policy_row(agent, risk.name()) catch { e => fail policy_store_failed(e) },
+    }
+}
+
+/// Stores `policy` as a whole, replacing what was there.
+pub fn replace_policy(policy: Policy) needs { AgentStore } fails { PolicyError } {
+    AgentStore.replace_policy_rows(policy_to_rows(policy)) catch { e => fail policy_store_failed(e) }
+}
+
+/// Puts the defaults back while the stored policy is damaged. False, and no change, when it reads
+/// fine: a healthy policy is never wiped by a stale confirmation.
+pub fn reset_damaged_policy() -> bool needs { AgentStore } fails { PolicyError } {
+    AgentStore.replace_damaged_policy_rows(policy_to_rows(Policy.new())) catch {
+        e => fail policy_store_failed(e),
+    }
+}

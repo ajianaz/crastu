@@ -1,0 +1,181 @@
+/// What the host keeps: agents, the approval policy, the activity log and the project list.
+/// `SqlStore` is the real layer, `MemoryStore` the one for tests.
+namespace agents
+
+/// Never holds a token, a token hash or a tool argument.
+@derive(Eq, Show)
+pub struct StoreError { pub message: str }
+
+/// `token_hash` is the SHA-256 of the token in hex; the token itself is not kept anywhere.
+pub struct StoredAgent {
+    pub name: str
+    pub token_hash: str
+    pub created_at: str
+    pub revoked: bool
+}
+
+/// A policy row as stored. An empty `agent` is the default of a risk; agent names are never empty.
+@derive(Eq, Show)
+pub struct PolicyRow { pub agent: str, pub risk: str, pub decision: str }
+
+/// One line of the activity log.
+@derive(Eq, Show)
+pub struct Activity {
+    /// The paired agent's name, or for an unpaired call the name the client declared.
+    pub agent: str
+    /// Whether a valid token backed the call.
+    pub paired: bool
+    pub tool: str
+    pub risk: str
+    pub decision: str
+    pub outcome: str
+}
+
+/// `at` is UTC, ISO 8601 with milliseconds.
+@derive(Eq, Show)
+pub struct ActivityEntry { pub at: str, pub activity: Activity }
+
+@derive(Eq, Show, std.Json)
+pub struct Project { pub id: str, pub name: str, pub created_at: str }
+
+pub service AgentStore {
+    /// Oldest first.
+    fn agents() -> Vec<StoredAgent> fails { StoreError }
+    /// False when the name is taken, by a revoked agent too.
+    fn add_agent(name: str, token_hash: str) -> bool fails { StoreError }
+    /// False when no active agent has that name.
+    fn set_token_hash(name: str, token_hash: str) -> bool fails { StoreError }
+    /// False when no agent has that name.
+    fn revoke_agent(name: str) -> bool fails { StoreError }
+
+    fn policy_rows() -> Vec<PolicyRow> fails { StoreError }
+    fn put_policy_row(row: PolicyRow) fails { StoreError }
+    fn delete_policy_row(agent: str, risk: str) fails { StoreError }
+    /// Swaps all rows at once: a reader sees the old rows or the new ones, and a failure keeps the
+    /// old ones.
+    fn replace_policy_rows(rows: [PolicyRow]) fails { StoreError }
+    /// Like `replace_policy_rows`, but only while the stored rows are damaged, checked in the same
+    /// transaction. False, and no change, when they read fine.
+    fn replace_damaged_policy_rows(rows: [PolicyRow]) -> bool fails { StoreError }
+
+    fn log(activity: Activity) fails { StoreError }
+    /// Newest first.
+    fn recent_activity(limit: u64) -> Vec<ActivityEntry> fails { StoreError }
+    /// The newest call backed by `agent`'s token. An unpaired caller that declared the same name
+    /// does not count.
+    fn last_paired_call(agent: str) -> Option<ActivityEntry> fails { StoreError }
+
+    /// Newest first.
+    fn projects() -> Vec<Project> fails { StoreError }
+}
+
+priv struct Memory {
+    agents: Vec<StoredAgent> = []
+    policy: Vec<PolicyRow> = []
+    activity: Vec<ActivityEntry> = []
+    projects: Vec<Project>
+}
+
+/// The format of SQLite's `%Y-%m-%dT%H:%M:%fZ`. `format_rfc3339` drops zeros at the end of a
+/// fraction, so the milliseconds are written here.
+priv fn timestamp() -> str needs { std.sys.Clock } {
+    let ms = std.num.max<i64>(std.sys.Clock.wall().ns, 0) / 1_000_000
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1000 * 1_000_000_000 })
+    let part = ms % 1000
+    let zeros = if part < 10 { "00" } else if part < 100 { "0" } else { "" }
+    whole.replace("Z", ".$zeros${part}Z")
+}
+
+priv fn put_row(mut rows: Vec<PolicyRow>, row: PolicyRow) {
+    rows.retain { r => !(r.agent == row.agent && r.risk == row.risk) }
+    rows.push(row.clone())
+}
+
+/// Keeps everything in this process, starting with `projects`.
+pub layer MemoryStore(move projects: Vec<Project>): AgentStore needs { std.sys.Clock } {
+    let state: std.sync.Mutex<Memory> = new_memory(move projects)
+    defer drop_memory(move state)
+
+    fn agents() -> Vec<StoredAgent> { state.with { mut m => m.agents.clone() } }
+    fn add_agent(name: str, token_hash: str) -> bool {
+        let created_at = timestamp()
+        state.with { mut m =>
+            if m.agents.find_index({ a => a.name == name }) is .Some(_) {
+                false
+            } else {
+                m.agents.push(StoredAgent {
+                    name: name.clone(), token_hash: token_hash.clone(), created_at, revoked: false,
+                })
+                true
+            }
+        }
+    }
+    fn set_token_hash(name: str, token_hash: str) -> bool {
+        state.with { mut m =>
+            let changed = false
+            for a in mut m.agents {
+                if a.name == name && !a.revoked {
+                    a.token_hash = token_hash.clone()
+                    changed = true
+                }
+            }
+            changed
+        }
+    }
+    fn revoke_agent(name: str) -> bool {
+        state.with { mut m =>
+            let changed = false
+            for a in mut m.agents {
+                if a.name == name {
+                    a.revoked = true
+                    changed = true
+                }
+            }
+            changed
+        }
+    }
+
+    fn policy_rows() -> Vec<PolicyRow> { state.with { mut m => m.policy.clone() } }
+    fn put_policy_row(row: PolicyRow) { state.with { mut m => put_row(mut m.policy, row) } }
+    fn delete_policy_row(agent: str, risk: str) {
+        state.with { mut m => m.policy.retain { r => !(r.agent == agent && r.risk == risk) } }
+    }
+    fn replace_policy_rows(rows: [PolicyRow]) { state.with { mut m => m.policy = rows.to_vec() } }
+    fn replace_damaged_policy_rows(rows: [PolicyRow]) -> bool {
+        state.with { mut m =>
+            let damaged = (try policy_from_rows(m.policy)).is_err()
+            if damaged { m.policy = rows.to_vec() }
+            damaged
+        }
+    }
+
+    fn log(activity: Activity) {
+        let entry = ActivityEntry { at: timestamp(), activity: activity.clone() }
+        state.with { mut m => m.activity.push(move entry) }
+    }
+    fn recent_activity(limit: u64) -> Vec<ActivityEntry> {
+        state.with { mut m =>
+            let out: Vec<ActivityEntry> = []
+            let n = m.activity.len()
+            for i in 0..std.num.min(limit, n) { out.push(m.activity[n - 1 - i].clone()) }
+            out
+        }
+    }
+    fn last_paired_call(agent: str) -> Option<ActivityEntry> {
+        state.with { mut m =>
+            let found: Option<ActivityEntry> = .None
+            for e in m.activity {
+                if e.activity.paired && e.activity.agent == agent { found = .Some(e.clone()) }
+            }
+            found
+        }
+    }
+
+    fn projects() -> Vec<Project> { state.with { mut m => m.projects.clone() } }
+}
+
+priv fn new_memory(move projects: Vec<Project>) -> std.sync.Mutex<Memory> {
+    std.sync.Mutex.new(Memory { projects })
+}
+
+priv fn drop_memory(move state: std.sync.Mutex<Memory>) { let _ = std.sync.Mutex.into_inner(move state) }

@@ -1,0 +1,159 @@
+/// The tools agents can call. An app composes its tools as `Toolbox` layers: `CoreTools` at the
+/// bottom and one wrapping layer per feature, which adds its specs and passes other names on.
+namespace agents
+
+pub struct ToolSpec {
+    /// snake_case, unique across features.
+    pub name: str
+    pub description: str
+    pub risk: Risk
+    /// JSON Schema for the arguments, an object.
+    pub input_schema: std.json.Value
+}
+
+/// The message goes to the agent. Do not quote arguments in it.
+@derive(Eq, Show)
+pub enum ToolError {
+    Unknown { name: str }
+    InvalidArgs { message: str }
+    Failed { message: str }
+}
+
+pub fn ToolError.text(e: ToolError) -> str {
+    match e {
+        .Unknown { name } => "unknown tool: $name",
+        .InvalidArgs { message } => "invalid arguments: $message",
+        .Failed { message } => message.clone(),
+    }
+}
+
+/// Runs tools without asking anyone: only `Host.call` may call `Toolbox.call`.
+pub service Toolbox {
+    fn specs() -> Vec<ToolSpec>
+    fn call(name: str, args: std.json.Value) -> std.json.Value fails { ToolError }
+}
+
+/// Every problem in the composed tools at once.
+@derive(Eq, Show)
+pub struct RegistryError { pub problems: Vec<str> }
+
+priv fn is_snake_case(s: str) -> bool {
+    if s.is_empty() || !(s.byte(0) >= 'a' && s.byte(0) <= 'z') { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') { return false }
+    }
+    true
+}
+
+/// The specs sorted by name, or every bad or repeated name.
+pub fn checked_specs(move specs: Vec<ToolSpec>) -> Vec<ToolSpec> fails { RegistryError } {
+    let problems: Vec<str> = []
+    specs.sort_by({ (a: ToolSpec, b: ToolSpec) -> Ordering => a.name.cmp(b.name) })
+    for i in 0..specs.len() {
+        let name: view str = specs[i].name
+        if !is_snake_case(name) { problems.push("tool name \"$name\" must be snake_case") }
+        if i > 0 && specs[i - 1].name == name { problems.push("duplicate tool \"$name\"") }
+    }
+    if !problems.is_empty() { fail RegistryError { problems } }
+    specs
+}
+
+// Jobs, as the core tools need them
+
+pub enum JobState {
+    Queued
+    Running { progress: f64, message: str }
+    Done { result: std.json.Value }
+    Failed { error: str }
+    Cancelled
+}
+
+pub service Jobs {
+    fn status(job: std.Uuid) -> Option<JobState>
+    /// False when there is no such job or it already ended.
+    fn cancel(job: std.Uuid) -> bool
+}
+
+/// For a process that runs no jobs.
+pub layer NoJobs: Jobs {
+    fn status(_job: std.Uuid) -> Option<JobState> { .None }
+    fn cancel(_job: std.Uuid) -> bool { false }
+}
+
+priv fn json_str(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+priv fn state_json(s: JobState) -> std.json.Value {
+    let o = std.json.object()
+    match s {
+        .Queued => o.push("state", json_str("queued")),
+        .Running { progress, message } => {
+            o.push("state", json_str("running"))
+            o.push("progress", json_of("$progress"))
+            o.push("message", json_str(message))
+        }
+        .Done { result } => {
+            o.push("state", json_str("done"))
+            o.push("result", result)
+        }
+        .Failed { error } => {
+            o.push("state", json_str("failed"))
+            o.push("error", json_str(error))
+        }
+        .Cancelled => o.push("state", json_str("cancelled")),
+    }
+    o.finish()
+}
+
+priv fn json_of(text: str) -> std.json.Value {
+    std.json.decode<std.json.Value>(text) ?? std.json.Value.Null
+}
+
+priv const NO_ARGS: str = r#"{"type":"object","properties":{}}"#
+priv const JOB_ARGS: str = r#"{"type":"object","properties":{"job":{"type":"string"}},"required":["job"]}"#
+
+priv fn spec(name: str, description: str, risk: Risk, schema: str) -> ToolSpec {
+    ToolSpec { name: name.clone(), description: description.clone(), risk, input_schema: json_of(schema) }
+}
+
+priv fn job_arg(args: std.json.Value) -> std.Uuid fails { ToolError } {
+    let .Some(job) = args.get_view("job") else {
+        fail .InvalidArgs { message: "`job` (string id) is required" }
+    }
+    let .Str { value } = job else {
+        fail .InvalidArgs { message: "`job` (string id) is required" }
+    }
+    std.Uuid.parse(value) catch {
+        std.Malformed { .. } => fail .InvalidArgs { message: "`job` is not a valid id" },
+    }
+}
+
+/// The tools every Crastu build has.
+pub layer CoreTools: Toolbox needs { AgentStore, Jobs } {
+    fn specs() -> Vec<ToolSpec> {
+        [
+            spec("project_list", "List Crastu projects, newest first.", .Read, NO_ARGS),
+            spec("job_status", "Get the state and progress of a background job.", .Read, JOB_ARGS),
+            spec("job_cancel", "Cancel a queued or running background job.", .Change, JOB_ARGS),
+        ]
+    }
+    fn call(name: str, args: std.json.Value) -> std.json.Value fails { ToolError } {
+        match name {
+            "project_list" => {
+                let projects = AgentStore.projects() catch {
+                    StoreError { message } => fail .Failed { message },
+                }
+                json_of(std.json.encode(projects))
+            }
+            "job_status" => match Jobs.status(job_arg(args)?) {
+                .Some(state) => state_json(state),
+                .None => fail .Failed { message: "there is no such job" },
+            },
+            "job_cancel" => {
+                let cancelled = Jobs.cancel(job_arg(args)?)
+                json_of("{\"cancelled\":$cancelled}")
+            }
+            _ => fail .Unknown { name: name.clone() },
+        }
+    }
+}

@@ -1,0 +1,81 @@
+/// The MCP server that agents start: it lists and calls the host's tools and decides nothing. The
+/// policy, the activity log and the tools live in the host. stdout carries the protocol only.
+namespace agents
+
+/// Where the MCP server sends its calls.
+pub service Backend {
+    fn list() -> Vec<ToolInfo> fails { Refused }
+    fn call(params: CallParams) -> std.json.Value fails { Refused }
+}
+
+priv fn open_socket_client(path: str) -> std.sync.Mutex<Client>
+    needs { std.sys.Unix } fails { IpcError } {
+    std.sync.Mutex.new(Client.connect(path)?)
+}
+
+priv fn close_socket_client(move client: std.sync.Mutex<Client>) needs { std.sys.Net } {
+    std.sync.Mutex.into_inner(move client).close()
+}
+
+/// The host behind the socket at `path`, over one connection.
+pub layer SocketBackend(path: str): Backend needs { std.sys.Unix, std.sys.Net } fails { IpcError } {
+    let client: std.sync.Mutex<Client> = open_socket_client(path)?
+    defer close_socket_client(move client)
+
+    fn list() -> Vec<ToolInfo> fails { Refused } {
+        let tools = client.with { mut c => try c.call(TOOLS_LIST, .Null) }
+        match move tools {
+            .Ok(v) => std.json.decode<Vec<ToolInfo>>(std.json.encode(v)) catch {
+                bad => fail Refused { message: bad.format() },
+            },
+            .Err(e) => fail Refused { message: e.text() },
+        }
+    }
+    fn call(params: CallParams) -> std.json.Value fails { Refused } {
+        let result = client.with { mut c => try c.call(TOOLS_CALL, call_to_wire(params)) }
+        match move result {
+            .Ok(v) => v,
+            .Err(e) => fail Refused { message: e.text() },
+        }
+    }
+}
+
+priv fn mcp_failed(e: mcp.Error) -> Refused { Refused { message: "mcp: ${e.message}" } }
+
+priv fn catalog_of(tools: [ToolInfo]) -> mcp.Catalog fails { Refused } {
+    let listed: Vec<mcp.Tool> = []
+    for t in tools {
+        let schema = mcp.Schema.from_value(t.input_schema) catch { e => fail mcp_failed(e) }
+        listed.push(mcp.Tool.new(t.name.clone(), "${t.description} (risk: ${t.risk})", move schema))
+    }
+    mcp.Catalog.new(tools: move listed) catch { e => fail mcp_failed(e) }
+}
+
+/// Serves MCP on stdin and stdout until the client disconnects. `agent` is the declared label and
+/// `token` goes with every call. A refusal is a tool error that the agent can read, not a protocol
+/// error.
+pub fn serve_mcp(agent: str, token: Option<std.Redacted<str>>, version: str)
+    needs { Backend, std.sys.Stdio } fails { Refused } {
+    let catalog = catalog_of(Backend.list()?)?
+    let session = mcp.Session.new(mcp.Session.Config.new("crastu", version.clone()), move catalog) catch {
+        e => fail mcp_failed(e),
+    }
+    let runner = mcp.stdio.Runner.new()
+    while (runner.next(mut session) catch { e => fail Refused { message: "mcp: ${e.message}" } }) is .Some(event) {
+        let .CallTool { call } = event else { continue }
+        let params = CallParams {
+            agent: agent.clone(),
+            token: token.clone(),
+            name: call.name.clone(),
+            args: json_of(call.arguments_raw),
+        }
+        let result = match try Backend.call(params) {
+            .Ok(value) => {
+                let text = std.json.encode(value)
+                mcp.Tool.Result.text(std.json.format_pretty(text) ?? text)
+            }
+            .Err(e) => mcp.Tool.Result.error(e.message),
+        }
+        let _ = session.reply_tool(call.id, move result)
+    }
+}

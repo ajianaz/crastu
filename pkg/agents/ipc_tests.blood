@@ -1,0 +1,285 @@
+/// Real sockets in a temporary directory.
+namespace agents
+
+priv fn mode_of(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode & 0o777
+}
+
+priv fn refused_listen(path: str) -> str
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    match try listen(path) {
+        .Ok(l) => { l.close(); "" }
+        .Err(e) => e.text(),
+    }
+}
+
+/// Listens and serves like the host command does. False when it cannot listen.
+priv fn host_at(host: Host, path: str) -> bool
+    needs {
+        std.tasks.Tasks, std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc,
+        Toolbox, AgentStore, Approver, Refusals
+    } {
+    if (try listen(path)) is .Ok(l) {
+        serve(host, "1.2.3", l)
+        l.close()
+        return true
+    }
+    false
+}
+
+priv fn wait_for_host(path: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    for _ in 0..500 {
+        if host_answers(path) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Sends `line` as it is and returns the answer, or what broke.
+priv fn exchange_on(fd: std.os.Fd, line: str) -> str needs { std.sys.Net } {
+    let answer: Result<str, str> = try {
+        send_line(fd, line.clone())?
+        let reader = new_line_reader()?
+        let _ = next_line(mut reader, fd)?
+        .Ok(reader.line.to_str()?)
+    } catch { _ => .Err("the connection broke") }
+    match move answer { .Ok(text) | .Err(text) => text }
+}
+
+priv fn raw_exchange(path: str, line: str) -> str needs { std.sys.Unix, std.sys.Net } {
+    if (try std.sys.Unix.connect(path)) is .Ok(fd) {
+        defer std.sys.Net.close_quiet(move fd)
+        return exchange_on(fd, line)
+    }
+    "no connection"
+}
+
+priv const STOP_LINE: str = r#"{"id":9,"method":"host.shutdown"}"#
+
+priv fn talk(path: str) needs { std.sys.Unix, std.sys.Net, std.r#test.Asserts } fails { IpcError, std.json.Bad } {
+    let c = Client.connect(path)?
+    defer c.close()
+    let other = Client.connect(path)?
+    defer other.close()
+    assert std.json.encode(c.call(PING, .Null)?) == r#"{"version":"1.2.3"}"#
+    assert std.json.encode(other.call(PING, .Null)?) == r#"{"version":"1.2.3"}"#
+    let call = CallParams { agent: "claude-code", name: "clip_reject", args: no_args() }
+    assert c.call(TOOLS_CALL, call_to_wire(call))? == json_str("rejected")
+    assert (try c.call("nope", .Null)) == .Err(.Remote { message: "unknown method nope" })
+    let tools = std.json.decode<Vec<ToolInfo>>(std.json.encode(c.call(TOOLS_LIST, .Null)?))?
+    assert tools.len() == 6 && tools[0].name == "asset_delete" && tools[0].risk == "delete"
+    assert raw_exchange(path, "{ not json").contains("bad request")
+    assert raw_exchange(path, r#"{"id":7,"method":"host.ping"}"#).contains("\"id\":7")
+    // The other client stays connected and must not keep the host alive.
+    let _ = c.call(SHUTDOWN, .Null)?
+}
+
+priv fn send_too_much(path: str) needs { std.sys.Unix, std.sys.Net, std.r#test.Asserts } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move fd)
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0..65536 { chunk.push_byte('x') }
+    for _ in 0..MAX_MESSAGE_BYTES / 65536 { std.sys.Net.send(fd, chunk.view_of())? }
+    assert exchange_on(fd, "x").contains("the message is longer than")
+    assert exchange_on(fd, r#"{"id":8,"method":"host.ping"}"#).contains("\"id\":8")
+}
+
+@timeout(ms: 30000)
+test "clients get answers and errors, and shutdown ends the host and removes the socket" {
+    provide {
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools,
+        Says(true), NoRefusals,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("ag")?
+        defer dir.close()?
+        let path = dir.join("s.sock")?
+        let host = Host.new()?
+        scope {
+            let server = fork { host_at(host, path) }
+            assert wait_for_host(path)
+            let talked: Result<(), str> = try { .Ok(talk(path)?) } catch { _ => .Err("a call failed") }
+            assert server.join_ok()
+            assert talked == .Ok(())
+        }
+        assert !std.sys.Fs.exists(path)?
+        assert !host_answers(path)
+    }
+}
+
+@timeout(ms: 30000)
+test "a line over the limit is refused and the connection goes on" {
+    provide {
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, MemoryStore([]), NoJobs, CoreTools, DenyAsk, NoRefusals,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("ag")?
+        defer dir.close()?
+        let path = dir.join("s.sock")?
+        let host = Host.new()?
+        scope {
+            let server = fork { host_at(host, path) }
+            assert wait_for_host(path)
+            let sent = (try send_too_much(path)).is_ok()
+            let _ = raw_exchange(path, STOP_LINE)
+            assert server.join_ok()
+            assert sent
+        }
+    }
+}
+
+priv service Dialog {
+    fn wait_until_open()
+    fn answer(yes: bool)
+}
+
+priv fn drop_channel(move c: std.sync.Channel<bool>) { std.sync.Channel.release(move c) }
+priv fn new_channel() -> std.sync.Channel<bool> { std.sync.Channel.new<bool>(1) }
+
+/// A dialog that stays open until the test answers it.
+priv layer OpenDialog: Approver, Dialog {
+    let opened: std.sync.Channel<bool> = new_channel()
+    let answers: std.sync.Channel<bool> = new_channel()
+    defer drop_channel(move opened)
+    defer drop_channel(move answers)
+
+    fn approve(_request: ApprovalRequest) -> bool {
+        let _ = opened.try_send(true)
+        answers.recv() ?? false
+    }
+    fn wait_until_open() { let _ = opened.recv() ?? false }
+    fn answer(yes: bool) { let _ = answers.try_send(yes) }
+}
+
+@timeout(ms: 30000)
+test "a call that waits for approval does not hold up other clients" {
+    provide {
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools,
+        OpenDialog, NoRefusals,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("ag")?
+        defer dir.close()?
+        let path = dir.join("s.sock")?
+        let host = Host.new()?
+        scope {
+            let server = fork { host_at(host, path) }
+            assert wait_for_host(path)
+            let waiting = fork { raw_exchange(path, r#"{"id":1,"method":"tools.call","params":{"agent":"a","name":"clip_reject"}}"#) }
+            Dialog.wait_until_open()
+            assert raw_exchange(path, r#"{"id":2,"method":"host.ping"}"#).contains("\"id\":2")
+            Dialog.answer(true)
+            assert waiting.join_ok().contains("rejected")
+            let _ = raw_exchange(path, STOP_LINE)
+            assert server.join_ok()
+        }
+    }
+}
+
+/// The modes of the socket and its lock file while a host holds them.
+priv fn modes_while_bound(path: str) -> (u16, u16)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } fails { std.sys.IoError, IpcError } {
+    let l = listen(path)?
+    defer l.close()
+    (mode_of(path)?, mode_of("$path.lock")?)
+}
+
+test "only the owner can reach the socket, and an existing directory keeps its mode" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("ag")?
+        defer dir.close()?
+        let path = dir.join("a/b/s.sock")?
+        assert modes_while_bound(path)? == (0o600, 0o600)
+        assert mode_of(dir.join("a")?)? == 0o700 && mode_of(dir.join("a/b")?)? == 0o700
+        let project = dir.join("project")?
+        std.sys.Fs.create_dir_mode(project, 0o755)?
+        let before = mode_of(project)?
+        let inside = std.path.join(project, "s.sock")
+        assert modes_while_bound(inside)? == (0o600, 0o600)
+        assert mode_of(project)? == before
+        ensure_private_file(dir.join("new.db")?)?
+        assert mode_of(dir.join("new.db")?)? == 0o600
+    }
+}
+
+test "a symlink and a directory of another user are refused" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("ag")?
+        defer dir.close()?
+        std.sys.Fs.create_dir_mode(dir.join("real")?, 0o700)?
+        std.sys.Fs.symlink("real", dir.join("link")?)?
+        assert refused_listen(dir.join("link/s.sock")?).contains("symlinks are refused")
+        for spelled in ["link", "link/", "link/."] {
+            assert (try ensure_owned_dir("${dir.path()}/$spelled")) is .Err(_)
+        }
+        ensure_owned_dir("${dir.path()}/real/")?
+        // Root owns `/`, so as root there is nothing to show.
+        if std.os.current_euid() != .Some(0) {
+            assert refused_listen("/crastu-test.sock").contains("belongs to another user")
+        }
+    }
+}
+
+test "a live host keeps its socket, a dead one is replaced, and a file is never deleted" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("ag")?
+        defer dir.close()?
+        let path = dir.join("s.sock")?
+        let live = listen(path)?
+        assert refused_listen(path).contains("already running")
+        live.close()
+
+        // A socket that nobody listens on, as after a crash.
+        let dead = std.sys.Unix.listen(path, 1)?
+        std.sys.Net.close_quiet(move dead)
+        assert std.sys.Fs.exists(path)?
+        listen(path)?.close()
+
+        // A listener that does not hold our lock counts as live too.
+        let foreign = std.sys.Unix.listen(path, 1)?
+        assert refused_listen(path).contains("already running")
+        std.sys.Net.close_quiet(move foreign)
+
+        let file = dir.join("notes.txt")?
+        std.sys.write_text(file, "mine")?
+        assert refused_listen(file).contains("is not a socket")
+        assert std.sys.Fs.read_text(file)? == "mine"
+    }
+}
+
+@timeout(ms: 30000)
+test "hosts that start together cannot take each other's socket" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("ag")?
+        defer dir.close()?
+        let path = dir.join("s.sock")?
+        for _ in 0..20 {
+            // Every contender finds a dead socket, so every one takes the replace path.
+            let dead = std.sys.Unix.listen(path, 1)?
+            std.sys.Net.close_quiet(move dead)
+            let winners = std.sync.Channel.new<i32>(8)
+            defer std.sync.Channel.release(move winners)
+            let tried = std.sync.Atomic.new<u64>(0)
+            scope {
+                let hosts = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0..8 { hosts.push_linear(fork { contend(path, winners, tried) }) }
+                hosts.drain_with { move t => t.join_ok() }
+            }
+            assert winners.try_recv() is .Ok(_)
+            assert winners.try_recv() is .Err(.Empty)
+        }
+    }
+}
+
+/// Tries to be the host. A winner checks that its socket is the one on disk, and holds it until
+/// all of them have tried.
+priv fn contend(path: str, winners: std.sync.Channel<i32>, tried: std.sync.Atomic<u64>)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let outcome = try listen(path)
+    let _ = tried.fetch_add(1, .AcqRel)
+    if move outcome is .Ok(l) {
+        while tried.load(.Acquire) < 8 { std.sys.Clock.sleep(std.time.millis(1)) }
+        if (try std.sys.Unix.connect(path)) is .Ok(fd) {
+            std.sys.Net.close_quiet(move fd)
+            let _ = winners.try_send(1)
+        }
+        l.close()
+    }
+}

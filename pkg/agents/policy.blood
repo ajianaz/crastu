@@ -1,0 +1,122 @@
+/// Risk tiers and the approval policy: what happens when an agent calls a tool of a given risk.
+namespace agents
+
+/// How much a tool can change the user's data.
+@derive(Copy, Eq, Show)
+pub enum Risk {
+    /// Reads projects, transcripts, clips or memory.
+    Read
+    /// Creates or edits data; always undoable.
+    Change
+    /// Deletes or overwrites data.
+    Delete
+}
+
+pub fn Risk.name(r: Risk) -> str {
+    match r { .Read => "read", .Change => "change", .Delete => "delete" }
+}
+
+pub fn Risk.from_name(name: str) -> Option<Risk> {
+    match name {
+        "read" => .Some(.Read),
+        "change" => .Some(.Change),
+        "delete" => .Some(.Delete),
+        _ => .None,
+    }
+}
+
+/// Listed from loose to strict.
+@derive(Copy, Eq, Show)
+pub enum Decision { Auto, Ask, Deny }
+
+pub fn Decision.name(d: Decision) -> str {
+    match d { .Auto => "auto", .Ask => "ask", .Deny => "deny" }
+}
+
+pub fn Decision.from_name(name: str) -> Option<Decision> {
+    match name {
+        "auto" => .Some(.Auto),
+        "ask" => .Some(.Ask),
+        "deny" => .Some(.Deny),
+        _ => .None,
+    }
+}
+
+priv fn strictness(d: Decision) -> u8 {
+    match d { .Auto => 0, .Ask => 1, .Deny => 2 }
+}
+
+/// Whether the policy may hold `decision` for `risk`: reads are always automatic, and changes are
+/// Ask or Auto.
+pub fn decision_allowed(risk: Risk, decision: Decision) -> bool {
+    match risk {
+        .Read => false,
+        .Change => !(decision is .Deny),
+        .Delete => true,
+    }
+}
+
+/// One agent's own decision for one risk.
+@derive(Eq, Show)
+pub struct Override { pub agent: str, pub risk: Risk, pub decision: Decision }
+
+/// The approval policy from Settings, Agents. Changes and deletions ask unless it says otherwise.
+/// Read and write it through its functions, which keep `decision_allowed` true.
+@derive(Eq, Show)
+pub struct Policy {
+    priv change: Decision = .Ask
+    priv delete: Decision = .Ask
+    priv overrides: Vec<Override> = []
+}
+
+pub fn Policy.new() -> Policy { Policy {} }
+
+/// The default for `risk`, for agents without an override.
+pub fn Policy.default_for(p: Policy, risk: Risk) -> Decision {
+    match risk { .Read => .Auto, .Change => p.change, .Delete => p.delete }
+}
+
+/// False, and no change, when the policy may not hold that decision.
+pub fn Policy.set_default(mut p: Policy, risk: Risk, decision: Decision) -> bool {
+    if !decision_allowed(risk, decision) { return false }
+    match risk {
+        .Read => (),
+        .Change => { p.change = decision }
+        .Delete => { p.delete = decision }
+    }
+    true
+}
+
+/// False, and no change, when the policy may not hold that decision.
+pub fn Policy.set_override(mut p: Policy, agent: str, risk: Risk, decision: Decision) -> bool {
+    if !decision_allowed(risk, decision) { return false }
+    p.overrides.retain { o => !(o.agent == agent && o.risk == risk) }
+    p.overrides.push(Override { agent: agent.clone(), risk, decision })
+    true
+}
+
+pub fn Policy.overrides(p: Policy) -> [Override] from { p } { p.overrides.view_of() }
+
+pub fn Policy.override_for(p: Policy, agent: str, risk: Risk) -> Option<Decision> {
+    for o in p.overrides {
+        if o.agent == agent && o.risk == risk { return .Some(o.decision) }
+    }
+    .None
+}
+
+/// The decision for a paired agent: its override if it has one, else the default.
+pub fn Policy.decide(p: Policy, agent: str, risk: Risk) -> Decision {
+    if risk is .Read { return .Auto }
+    p.override_for(agent, risk) ?? p.default_for(risk)
+}
+
+/// The decision for a caller without a token that declares the name `declared`: the default, or an
+/// override held under that name when it is stricter. An override can only restrict an unpaired
+/// caller, never grant it more; otherwise a Deny would hold only while the agent shows its token.
+pub fn Policy.decide_unpaired(p: Policy, declared: str, risk: Risk) -> Decision {
+    let base = p.default_for(risk)
+    match p.override_for(declared, risk) {
+        .Some(own) if strictness(own) > strictness(base) => own,
+        _ => base,
+    }
+}
