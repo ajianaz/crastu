@@ -17,7 +17,7 @@ r.next(mut s,
 
 - **Views decide nothing.** Every `Button`, `Switch`, `Choices` and `NavItem` has its label, its state and the message it sends. Text fields send the whole new text.
 - **Services** are in `services.blood`, plus `ports.Permissions`. The app provides them over the real packages; `shell.Fake` provides them in memory, with `shell.FakeControl` to set the scene.
-- **`update` returns the focus** when it has to move: the palette field, a dialog or the token box.
+- **`update` returns the focus** when it has to move: the palette field, a dialog, the token box, or the control that opened what just closed. For the last one a control names itself with `Msg.By`.
 - **`Desktop.about()` tells the window about the app**: `executable`, the full path for the command that adds Crastu to an agent, and `has_fonts`, true once the font pairings are bundled. Until then no font choice is shown.
 - **A finished dictation** is announced with `.History(.Refresh)`.
 - **Never log `State` text**: it holds dictations. The types that hold one have no `Show` for that reason, and `Secret` shows a placeholder.

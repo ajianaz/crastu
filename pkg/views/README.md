@@ -45,6 +45,9 @@ On Linux the pictures need clang 19, wgpu-native v29 in `/usr/local` and a Vulka
 
 ## Good to know
 
+- The focus returns to the control that opened the palette or a question. When that control is gone, for example after deleting an entry, nothing has the focus until the next Tab.
+- The list shows the first 160 characters of a dictation; the inspector shows all of it.
+- The one-time token lies above the scrolling part of the Agents page, so it is always in view.
 - `ui.kit` draws only in its own two palettes, so `controls.blood` builds the controls from the same parts of `ui` with our colours.
 - The toolkit draws the focus ring in its own colour, not in the accent.
 - Toasts are in the middle of the bottom edge, so that they never cover the buttons of the inspector.

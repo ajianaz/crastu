@@ -22,10 +22,15 @@ pub struct State {
     pub question: Option<Question> = .None
     pub toasts: Toasts = Toasts {}
     priv focus: Option<Focus> = .None
+    /// The control that opened the palette or the question. It gets the focus back.
+    priv opener: Option<u64> = .None
 }
 
 @derive(Eq, Show)
 pub enum Msg {
+    /// `msg`, sent by the control `from`, so that the focus can come back to it. With `to` the focus
+    /// goes on to that control, unless a question opens first.
+    By { from: u64, to: Option<u64> = .None, msg: Msg }
     Do { command: Command }
     Palette { msg: PaletteMsg }
     Onboarding { msg: OnboardingMsg }
@@ -79,12 +84,32 @@ pub fn start() -> State needs { ports.Permissions, Settings, Offline, Models, Ag
     s
 }
 
+/// Whether something lies over the window and holds the focus.
+priv fn is_covered(s: State) -> bool { s.palette is .Some(_) || s.question is .Some(_) }
+
 /// Applies one message. Returns where the focus has to go, when it has to move.
 pub fn update(
     mut s: State,
     move msg: Msg,
 ) -> Option<Focus> needs { ports.Permissions, Settings, Offline, Models, Agents, History, Desktop } {
+    let was_covered = is_covered(s)
+    let (sent, from, to) = match move msg {
+        .By { from, to, msg: inner } => (inner, Option.Some(from), to)
+        other => (other, Option<u64>.None, Option<u64>.None)
+    }
+    apply(mut s, move sent)
+    let covered = is_covered(s)
+    if covered && !was_covered { s.opener = from }
+    let back = if was_covered && !covered { std.mem.replace(mut s.opener, .None) } else if covered { Option<u64>.None } else { to }
+    let focus = std.mem.replace(mut s.focus, .None)
+    if focus is .None && back is .Some(id) { return .Some(.Control(id)) }
+    focus
+}
+
+priv fn apply(mut s: State, move msg: Msg) needs { ports.Permissions, Settings, Offline, Models, Agents, History, Desktop } {
     match move msg {
+        // Controls name themselves once.
+        .By { msg: inner, .. } => apply(mut s, move inner)
         .Do { command } => run(mut s, command)
         .Palette { msg: m } => if update_palette(mut s, move m) is .Some(command) { run(mut s, command) }
         .Onboarding { msg: m } => update_onboarding(mut s, move m)
@@ -97,7 +122,6 @@ pub fn update(
         .DismissToast { id } => dismiss_toast(mut s.toasts, id)
         .Tick { elapsed_ms } => tick(mut s, elapsed_ms)
     }
-    std.mem.replace(mut s.focus, .None)
 }
 
 /// How long to wait before the next `Tick`; `.None` when nothing moves by itself.
