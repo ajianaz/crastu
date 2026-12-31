@@ -28,6 +28,9 @@ struct core {
     uint32_t key;
     bool held;
     bool other;
+    /* Readings of the real key state in this hold, see core_observe. */
+    bool seen_down;
+    uint32_t ups;
     uint32_t head;
     uint32_t len;
     struct edge queue[QUEUE_CAP];
@@ -64,6 +67,8 @@ static void set_held(struct core *c, bool down, uint64_t at_ms) {
     if (down && QUEUE_CAP - c->len < EDGES_PER_HOLD) return;
     c->held = down;
     c->other = false;
+    c->seen_down = false;
+    c->ups = 0;
     push(c, down ? CRASTU_INPUT_EDGE_DOWN : CRASTU_INPUT_EDGE_UP, at_ms);
 }
 
@@ -113,6 +118,31 @@ void crastu_input_core_resync(uint64_t core, uint32_t down, uint64_t at_ms) {
     pthread_mutex_lock(&c->lock);
     /* A missed up is made up for. A missed down is not: it may already be half a shortcut. */
     if (down == 0) set_held(c, false, at_ms);
+    pthread_mutex_unlock(&c->lock);
+}
+
+uint32_t crastu_input_core_held(uint64_t core) {
+    struct core *c = core_of(core);
+    if (c == NULL) return 0;
+    pthread_mutex_lock(&c->lock);
+    bool held = c->held;
+    pthread_mutex_unlock(&c->lock);
+    return held ? 1 : 0;
+}
+
+void crastu_input_core_observe(uint64_t core, uint32_t down, uint64_t at_ms) {
+    struct core *c = core_of(core);
+    if (c == NULL) return;
+    pthread_mutex_lock(&c->lock);
+    if (c->held && down != 0) {
+        c->seen_down = true;
+        c->ups = 0;
+    } else if (c->held && c->seen_down) {
+        /* Without one "down" in this hold the system may not report this key at all, and
+         * believing it would cut every hold short. */
+        c->ups += 1;
+        if (c->ups >= 2) set_held(c, false, at_ms);
+    }
     pthread_mutex_unlock(&c->lock);
 }
 

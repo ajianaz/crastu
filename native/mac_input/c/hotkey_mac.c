@@ -51,6 +51,11 @@ static bool is_stopping(struct hotkey *h) {
     return stopping;
 }
 
+static bool key_is_down(const struct hotkey *h) {
+    return CGEventSourceKeyState(kCGEventSourceStateHIDSystemState,
+                                 (CGKeyCode)crastu_input_core_keycode(h->core));
+}
+
 static CGEventRef on_event(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *info) {
     (void)proxy;
     struct hotkey *h = info;
@@ -59,9 +64,7 @@ static CGEventRef on_event(CGEventTapProxy proxy, CGEventType type, CGEventRef e
         if (is_stopping(h)) return event;
         CGEventTapEnable(h->tap, true);
         /* The key may have been released while the tap was off. */
-        bool down = CGEventSourceKeyState(kCGEventSourceStateHIDSystemState,
-                                          (CGKeyCode)crastu_input_core_keycode(h->core));
-        crastu_input_core_resync(h->core, down ? 1 : 0, now_ns / 1000000);
+        crastu_input_core_resync(h->core, key_is_down(h) ? 1 : 0, now_ns / 1000000);
         return event;
     }
     if (event == NULL) return event;
@@ -175,6 +178,10 @@ uint32_t crastu_input_hotkey_next(uint64_t hotkey, uint64_t *at_ms) {
     struct hotkey *h = hotkey_of(hotkey);
     *at_ms = 0;
     if (h == NULL) return CRASTU_INPUT_EDGE_NONE;
+    uint32_t edge = crastu_input_core_next(h->core, at_ms);
+    if (edge != CRASTU_INPUT_EDGE_NONE || crastu_input_core_held(h->core) == 0) return edge;
+    crastu_input_core_observe(h->core, key_is_down(h) ? 1 : 0,
+                              clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000);
     return crastu_input_core_next(h->core, at_ms);
 }
 
