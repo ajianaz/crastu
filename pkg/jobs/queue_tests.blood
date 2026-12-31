@@ -198,3 +198,28 @@ test "the queue forgets the oldest finished jobs and keeps the unfinished ones" 
         assert !Queue.cancel(ids[0])
     }
 }
+
+test "forgetting drops the old finished jobs of one kind, and nothing else" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Queue.Live } {
+        let old = send("text", .Cpu)?
+        let other = send("load", .Cpu)?
+        for id in [old, other] {
+            let _ = Queue.take(.Cpu)
+            Queue.finish(id, .Done { result: "words" })
+        }
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let fresh = send("text", .Cpu)?
+        let _ = Queue.take(.Cpu)
+        Queue.finish(fresh, .Done { result: "words" })
+        let waiting = send("text", .Cpu)?
+        assert Queue.forget("text", 5_000) == 1 && Queue.forget("text", 5_000) == 0
+        assert Queue.job(old) is .None && Queue.job(other) is .Some(_) && Queue.job(fresh) is .Some(_)
+        assert [j.id for j in Queue.changes(0).jobs] == [other, fresh, waiting]
+        // The count of the finished ones still holds.
+        for _ in 0..KEPT_FINISHED {
+            let id = send("load", .Cpu)?
+            assert Queue.cancel(id)
+        }
+        assert Queue.job(fresh) is .None && Queue.job(waiting) is .Some(_)
+    }
+}

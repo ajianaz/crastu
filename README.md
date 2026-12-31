@@ -42,9 +42,11 @@ Two parts stay outside Blood because nothing else exists: thin Objective-C shims
 An AI agent reaches Crastu only while "Let agents connect to this app" is on. Most tools that only read answer without asking. These two give away private text, so Crastu shows a window and asks every single time; no setting turns that off, and without the app running they are refused:
 
 - `dictation_history_search`: the full text of the dictations that match, with the app they went to, the language and the time. At most 50 entries per call, and never a deleted one.
-- `transcribe_file`: the full text of one sound or video file. The window shows the path the file really has, after links. The agent also learns whether the file is there and usable, once you have said yes. The file itself is not handed over. This build cannot read media files yet, so the job ends by saying so.
+- `transcribe_file`: the full text of one sound or video file. The window shows the path the file really has, after links. The agent also learns whether the file is there and usable, once you have said yes. The file itself is not handed over. Only a paired agent can use it, and only the agent that started a job can ask for its text with `job_status`. The text and the path are never written to disk: they are in memory for an hour after the job ends, or until Crastu quits. This build cannot read media files yet, so the job ends by saying so.
 
 What you allow goes to the agent, and from there to the service the agent runs on. Crastu cannot take it back, and Offline does not cover it: it stops Crastu's own requests, not the agent's.
+
+One gap is left: Crastu checks before and after it opens the file that it is still the one you agreed to, but a program on this computer that swaps the file and puts it back within that moment would not be noticed.
 
 ## Offline
 

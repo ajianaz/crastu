@@ -80,10 +80,20 @@ pub fn Host.tools(h: Host) -> Vec<ToolInfo> {
     } }
 }
 
-/// The risk of the tool, and whether it asks on every call.
-priv fn Host.terms_of(h: Host, tool: str) -> Option<(Risk, bool)> {
-    for t in h.specs { if t.name == tool { return .Some((t.risk, t.asks)) } }
+/// The risk of the tool, whether it asks on every call, and what it has to do with jobs.
+priv fn Host.terms_of(h: Host, tool: str) -> Option<(Risk, bool, JobUse)> {
+    for t in h.specs { if t.name == tool { return .Some((t.risk, t.asks, t.jobs)) } }
     .None
+}
+
+/// The arguments, with an id that no job has in the place of one that `caller` did not start. So the
+/// answer is the one for a job that does not exist, whatever the tool says then.
+priv fn own_jobs_only(caller: Caller, args: std.json.Value) -> std.json.Value needs { Jobs } {
+    let .Ok(job) = try job_arg(args) else { return args.clone() }
+    if caller is .Paired { name } && Jobs.owner(job) == Option.Some(name.clone()) { return args.clone() }
+    let none = std.json.object()
+    none.push("job", json_str(std.Uuid.nil().text()))
+    none.finish()
 }
 
 /// When the policy cannot be read, only reads go on: a policy that is not known is no reason to
@@ -129,13 +139,17 @@ pub fn record_refusals() -> u64 needs { AgentStore, Refusals } {
 /// Runs a tool for `caller` if the policy, or the person asked, allows it, and logs the outcome.
 /// Unknown tools are refused before anything else.
 pub fn Host.call(h: Host, caller: Caller, tool: str, args: std.json.Value) -> std.json.Value
-    needs { Toolbox, AgentStore, Approver, Refusals } fails { CallError } {
-    let .Some((risk, asks)) = h.terms_of(tool) else { fail .UnknownTool { name: tool.clone() } }
+    needs { Toolbox, AgentStore, Jobs, Approver, Refusals } fails { CallError } {
+    let .Some((risk, asks, job_use)) = h.terms_of(tool) else { fail .UnknownTool { name: tool.clone() } }
     let decided = decide(caller, risk)
     if decided is .Auto && asks { decided = .Ask }
     if decided is .Deny {
         note(caller, tool, .Some(risk), "deny", .Blocked)
         fail .Denied { tool: tool.clone(), risk }
+    }
+    if job_use is .Starts && !caller.is_paired() {
+        note(caller, tool, .Some(risk), "not paired", .Blocked)
+        fail .Tool { message: "$tool is for paired agents, because only the agent that starts a job gets its result. Pair this one in Crastu: Settings, Agents" }
     }
     let args = Toolbox.prepare(tool, args) catch {
         e => {
@@ -159,7 +173,10 @@ pub fn Host.call(h: Host, caller: Caller, tool: str, args: std.json.Value) -> st
     }
     // What the app itself was refused before this call is not this agent's.
     let _ = record_refusals()
-    let result = try Toolbox.call(tool, args)
+    let result = try Toolbox.call(tool, if job_use is .Takes { own_jobs_only(caller, args) } else { args.clone() })
+    if job_use is .Starts && result is .Ok(answer) && caller is .Paired { name } {
+        if (try job_arg(answer)) is .Ok(job) { Jobs.own(job, name) }
+    }
     // A refusal the app itself causes at the same moment can land on this call: the gate does not
     // know who asked.
     let _ = note_refusals(caller, tool, .Some(risk))
@@ -173,7 +190,7 @@ pub fn Host.call(h: Host, caller: Caller, tool: str, args: std.json.Value) -> st
 /// Runs a call as it came over the socket. A token that is presented but unknown, rotated or
 /// revoked is an error and is logged; it never falls back to an unpaired call.
 pub fn Host.call_with_token(h: Host, p: CallParams) -> std.json.Value
-    needs { Toolbox, AgentStore, Approver, Refusals } fails { CallError } {
+    needs { Toolbox, AgentStore, Jobs, Approver, Refusals } fails { CallError } {
     let declared: Caller = .Unpaired { declared: p.agent.clone() }
     let .Some(token) = p.token else { return h.call(declared, p.name, p.args)? }
     let name = resolve_token(token) catch {
@@ -191,7 +208,7 @@ pub struct Refused { pub message: str }
 
 /// Answers one request from the socket. `version` is the app's, for `PING`.
 pub fn Host.answer(h: Host, version: str, method: str, params: std.json.Value) -> std.json.Value
-    needs { Toolbox, AgentStore, Approver, Refusals } fails { Refused } {
+    needs { Toolbox, AgentStore, Jobs, Approver, Refusals } fails { Refused } {
     if method == PING {
         let o = std.json.object()
         o.push("version", json_str(version))
