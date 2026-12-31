@@ -1,0 +1,171 @@
+/// Where a recording is loud enough to be a voice, from its level alone.
+namespace sherpa
+
+/// Levels are measured over 10 ms.
+const FRAME: u64 = 160
+const FRAME_US: u64 = 10_000
+
+/// In decibels. Nothing quieter is heard as speech.
+const QUIET_DB: f32 = -60.0
+
+/// Under this distance between the quiet and the loud parts, the recording has no parts.
+const FLAT_DB: f32 = 12.0
+
+/// The level of every whole frame in decibels, smoothed over three frames.
+priv fn levels_of(samples: [f32]) -> Vec<f32> {
+    let raw: Vec<f32> = Vec.with_capacity(samples.len() / FRAME)
+    let at: u64 = 0
+    while at + FRAME <= samples.len() {
+        let energy: f64 = 0.0
+        for s in samples[at..at + FRAME] {
+            // A broken sample must not turn the whole recording into NaN.
+            if s.is_finite() { energy = energy + s.to_f64() * s.to_f64() }
+        }
+        raw.push((10.0 * std.f64.log10(energy / FRAME.to_f64() + 1e-10)).to_f32())
+        at += FRAME
+    }
+    [((raw[std.num.max(i, 1) - 1] + raw[i] + raw[std.num.min(i + 1, raw.len() - 1)]) / 3.0f32) for i in 0..raw.len()]
+}
+
+/// `levels_of` leaves no NaN.
+priv fn by_level(a: f32, b: f32) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// Frames `start..end`.
+@derive(Copy, Eq, Show)
+struct Run { start: u64, end: u64 }
+
+/// What one look at the levels tells.
+struct Loudness {
+    levels: Vec<f32>
+    /// The level of the quiet and of the loud parts.
+    low: f32
+    high: f32
+    /// For each frame, whether it is one of the loud ones.
+    on: Vec<bool>
+}
+
+fn Loudness.of(samples: [f32]) -> Loudness {
+    let levels = levels_of(samples)
+    let n = levels.len()
+    if n == 0 { return Loudness { levels, low: QUIET_DB, high: QUIET_DB, on: [] } }
+    let sorted = levels.clone()
+    sorted.sort_unstable_by { a, b => by_level(a, b) }
+    let low = sorted[n / 20]
+    let high = sorted[n - 1 - n / 20]
+    let limit = if high - low > FLAT_DB { std.f32.max(low + 0.3f32 * (high - low), high - 32.0f32) } else { low - 1.0f32 }
+    if limit < QUIET_DB { limit = QUIET_DB }
+    let on = [level > limit for level in levels]
+    // A click is no voice, and the closure of a "t" is no pause.
+    flip_short(mut on, true, 3)
+    flip_short(mut on, false, 5)
+    Loudness { levels, low, high, on }
+}
+
+/// Turns runs of `value` shorter than `frames` into the other value, but not at the two ends.
+priv fn flip_short(mut on: Vec<bool>, value: bool, frames: u64) {
+    let at: u64 = 0
+    while at < on.len() {
+        let end = at + 1
+        while end < on.len() && on[end] == on[at] { end += 1 }
+        if on[at] == value && end - at < frames && at > 0 && end < on.len() {
+            for i in at..end { on[i] = !value }
+        }
+        at = end
+    }
+}
+
+/// The loud runs within `start..end`. Two with less than `gap` frames between them are one.
+fn Loudness.runs(l: Loudness, start: u64, end: u64, gap: u64) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    let at = start
+    while at < end {
+        if !l.on[at] { at += 1; continue }
+        let stop = at + 1
+        while stop < end && l.on[stop] { stop += 1 }
+        let last = runs.len()
+        if last > 0 && at - runs[last - 1].end < gap { runs[last - 1].end = stop } else { runs.push(Run { start: at, end: stop }) }
+        at = stop
+    }
+    runs
+}
+
+/// Whether somebody may be speaking in `samples`. Whisper makes up words for a room or a fan, but a
+/// lost word is worse, so this is false only for what is under -80 dBFS all along, or a second and
+/// more of an even sound: no part of it but a click is 2.5 dB louder than its quiet parts.
+fn may_be_voice(samples: [f32]) -> bool {
+    let levels: Vec<f32> = []
+    let at: u64 = 0
+    while at + WINDOW <= samples.len() {
+        let energy: f64 = 0.0
+        for s in samples[at..at + WINDOW] { if s.is_finite() { energy = energy + s.to_f64() * s.to_f64() } }
+        let level = (10.0 * std.f64.log10(energy / WINDOW.to_f64() + 1e-10)).to_f32()
+        // Quieter parts say nothing about the sound beside them.
+        if level > -80.0f32 { levels.push(level) }
+        // Overlapping, so that no rhythm can hide between the windows.
+        at += WINDOW / 2
+    }
+    if levels.len() < 20 { return levels.len() > 0 }
+    levels.sort_unstable_by { a, b => by_level(a, b) }
+    // A click is in two windows.
+    levels[levels.len() - 3] - levels[levels.len() / 5] >= 2.5f32
+}
+
+/// Whether half a second or more of it surely sounds like speech, or like music with a beat.
+fn has_speech(l: Loudness) -> bool {
+    l.runs(0, l.on.len(), SILENCE_FRAMES).any { run => run.end - run.start >= SILENCE_FRAMES && is_speech(l.levels.view_of()[run.start..run.end]) }
+}
+
+/// A pause of this many frames is silence. Shorter ones belong to the speech around them.
+const SILENCE_FRAMES: u64 = 50
+
+/// Speech, silence and noise from the level alone, for systems without a classifier.
+///
+/// Silence is where nothing stands out for half a second. Speech is told from other sound by its
+/// many short dips between syllables: an even sound such as a fan or a held note is `Noise`, but
+/// music with a beat counts as `Speech`, and speech is still heard over an even sound of about its
+/// own level. It never answers `Music`, `Laughter` or `Applause`.
+pub layer Levels: ports.SoundSense {
+    fn sounds(samples: [f32]) -> Vec<ports.SoundSpan> fails { ports.Failure } { sounds_from_levels(samples) }
+}
+
+priv fn sounds_from_levels(samples: [f32]) -> Vec<ports.SoundSpan> {
+    let spans: Vec<ports.SoundSpan> = []
+    let l = Loudness.of(samples)
+    let frames = l.on.len()
+    if frames == 0 { return spans }
+    let end_us = samples.len() * 1_000_000 / ports.SPEECH_RATE.to_u64()
+    let at: u64 = 0
+    for run in l.runs(0, frames, SILENCE_FRAMES) {
+        // The first pause may be short, and starts no span of its own then.
+        let paused = run.start - at >= SILENCE_FRAMES
+        if paused { push_span(mut spans, .Silence, at, run.start) }
+        let kind = if is_speech(l.levels.view_of()[run.start..run.end]) { ports.SoundKind.Speech } else { ports.SoundKind.Noise }
+        push_span(mut spans, kind, if paused { run.start } else { at }, run.end)
+        at = run.end
+    }
+    if frames - at >= SILENCE_FRAMES || spans.is_empty() { push_span(mut spans, .Silence, at, frames) }
+    spans[spans.len() - 1].end_us = end_us
+    spans
+}
+
+priv fn push_span(mut spans: Vec<ports.SoundSpan>, kind: ports.SoundKind, start: u64, end: u64) {
+    spans.push(ports.SoundSpan { kind, start_us: start * FRAME_US, end_us: end * FRAME_US })
+}
+
+priv fn average(levels: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for level in levels { sum = sum + level }
+    sum / levels.len().to_f32()
+}
+
+/// Whether the level falls well below its peaks often enough. In speech about half the frames do.
+priv fn is_speech(levels: [f32]) -> bool {
+    // One word is too short to count dips in.
+    if levels.len() < SILENCE_FRAMES { return true }
+    // Averaged over 70 ms: a syllable lasts longer, and the flutter of a low rumble does not.
+    let sorted: Vec<f32> = [average(levels[i..i + 7]) for i in 0..levels.len() - 6]
+    sorted.sort_unstable_by { a, b => by_level(a, b) }
+    let peak = sorted[sorted.len() * 9 / 10]
+    let low = sorted.find_index { level => level > peak - 5.0f32 } ?? 0
+    low * 100 >= sorted.len() * 15
+}
