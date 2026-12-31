@@ -21,7 +21,7 @@ fn entries_when(want: crastu.desk.Want, ready: |[shell.HistoryEntry]| -> bool) -
 
 /// Runs `body` next to a desk that works in `dir`, and waits for the desk to end.
 @inline
-fn with_desk(dir: str, body: || -> ()) needs { crastu.desk.Desk, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+fn with_desk(dir: str, body: || -> ()) needs { crastu.desk.Desk, jobs.Queue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
     scope {
         let worker = fork { crastu.desk_work.run(dir) }
         body()
@@ -31,7 +31,7 @@ fn with_desk(dir: str, body: || -> ()) needs { crastu.desk.Desk, std.sys.Fs, std
 }
 
 test "a text is in the history with what was heard and how it landed, also after a restart" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, jobs.Queue.Live } {
         let tmp = std.r#test.TempDir.with_prefix("crastu-desk")?
         defer std.r#test.TempDir.close(move tmp)?
         let dir = tmp.path().clone()
@@ -62,7 +62,7 @@ test "a text is in the history with what was heard and how it landed, also after
 }
 
 test "without a database the texts wait in a file, and are stored when it works again" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, jobs.Queue.Live } {
         let tmp = std.r#test.TempDir.with_prefix("crastu-desk")?
         defer std.r#test.TempDir.close(move tmp)?
         let dir = tmp.path().clone()
@@ -91,7 +91,7 @@ test "without a database the texts wait in a file, and are stored when it works 
 }
 
 test "agents are paired, limited and revoked, and a damaged policy is reported" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, jobs.Queue.Live } {
         let tmp = std.r#test.TempDir.with_prefix("crastu-desk")?
         defer std.r#test.TempDir.close(move tmp)?
         let dir = tmp.path().clone()
@@ -122,5 +122,27 @@ test "a desk that never starts lets go of a click, and does not do it later" {
         assert e.kind is .Timeout
         let assert .Some(.Deed { ticket, .. }) = crastu.desk.Desk.next(0)
         assert !crastu.desk.Desk.begin(ticket)
+    }
+}
+
+test "words of a deleted entry are taken out of the files when the other reader is gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, jobs.Queue.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-desk")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = store.database_file(tmp.path())?
+        provide { sql.sqlite.Open(path, .{ busy_ms: 0 }) } {
+            let _ = store.migrate(store.history_schema())?
+            let _ = store.migrate(crastu.history.details_schema())?
+            let id = store.history_add(store.NewDictation { text: "zanzibar", duration_ms: 1 })?
+            sql.tx(|mut tx: sql.Tx| -> () {
+                let _ = tx.exec(sql"SELECT count(*) FROM dictations")?
+                provide { sql.sqlite.Open(path, .{ busy_ms: 0 }) } {
+                    assert crastu.history.delete(id)?
+                    assert (try crastu.history.scrub_owed()) is .Err(_)
+                }
+            })?
+            crastu.history.scrub_owed()?
+            assert !crastu.history.delete(id)?
+        }
     }
 }
