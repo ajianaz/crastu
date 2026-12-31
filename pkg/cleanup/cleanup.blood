@@ -13,8 +13,8 @@ pub enum Style {
     Prose
     /// Like `Prose`, but without the full stop at the very end.
     Chat
-    /// Commands: no capital that dictation added, no full stop at the end, spacing around
-    /// punctuation kept (`git add .`). A model never edits it.
+    /// Commands: always one line, spoken punctuation stays words, no capital that dictation added,
+    /// no full stop at the end, spacing around punctuation kept (`git add .`). A model never edits it.
     Terminal
 }
 
@@ -47,18 +47,26 @@ pub fn Style.for_app(bundle_id: str) -> Style {
 
 /// Applies the rules to `raw`. Cleaning the result again changes nothing.
 pub fn clean(raw: str, options: Options) -> str {
-    let words = split_words(raw)
-    // Taking a word out can bring two others together that now read as a filler or a mark, so the
-    // rules run until no word goes. Each round has fewer words, so this ends.
-    let before = words.items.len() + 1
-    while words.items.len() < before {
-        before = words.items.len()
-        if options.style != .Terminal { attach_loose_marks(mut words) }
-        drop_fillers(mut words, options.vocabulary)
-        apply_spoken_marks(mut words, options.vocabulary)
-        spell_vocabulary(mut words, options.vocabulary)
-        shape_sentences(mut words, options.style)
+    let terms = terms_of(options.vocabulary)
+    // What one round takes out can make the rest read as another filler or mark, so rounds go on
+    // until one changes nothing. A round never adds a word or a mark that was not spoken.
+    let text = clean_once(raw, options.style, terms)
+    while true {
+        let next = clean_once(text, options.style, terms)
+        if next == text { break }
+        text = next
     }
+    text
+}
+
+priv fn clean_once(text: str, style: Style, terms: Terms) -> str {
+    let words = split_words(text)
+    if style == .Terminal { keep_one_line(mut words) } else { attach_loose_marks(mut words) }
+    drop_fillers(mut words, terms)
+    // In a shell a line break runs the command, and `;` and `?` mean something else.
+    if style != .Terminal { apply_spoken_marks(mut words, terms) }
+    spell_vocabulary(mut words, terms)
+    shape_sentences(mut words, style)
     join_words(words)
 }
 
@@ -68,7 +76,7 @@ pub fn clean(raw: str, options: Options) -> str {
 priv fn finish(edited: str, ruled: str, options: Options) -> str {
     let words = split_words(edited)
     let before = split_words(ruled)
-    spell_vocabulary(mut words, options.vocabulary)
+    spell_vocabulary(mut words, terms_of(options.vocabulary))
     words.tail = before.tail
     if words.items.len() > 0 && before.items.len() > 0 { words.items[0].breaks = before.items[0].breaks }
     shape_sentences(mut words, options.style)
