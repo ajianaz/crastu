@@ -1,12 +1,13 @@
 /// The crash note. A Blood program already reports its own end: a trap, and SIGSEGV, SIGBUS, SIGILL,
 /// SIGFPE, SIGTRAP and SIGABRT (on an alternate stack, so stack overflow too), write `blood trap: ...` or
-/// `blood crash: ...` and a backtrace to standard error, then exit or die by the signal, so the system's
+/// `blood crash: ...` and a backtrace to standard error (and an error nobody caught `blood failure: ...`), then exit or die by the signal, so the system's
 /// own crash report still happens. An app started from Finder has nobody reading standard error. So
 /// this file only gives that report a place to land, and installs no signal handler of its own.
 ///
 /// `stderr.raw` takes everything written to standard error, also by system libraries, and those lines
-/// may hold a path. `tick` empties it while the app lives, `finish` deletes it, and the next start
-/// copies the runtime's own report from it to `crash.txt` and deletes it.
+/// may hold a path. `tick` empties it while the app lives and `finish` at the end; a crash after that
+/// still lands in it. The next start copies the runtime's own report from it to `crash.txt` and deletes
+/// it.
 namespace logs
 
 pub const CRASH_FILE: str = "crash.txt"
@@ -54,18 +55,24 @@ pub fn Session.capture_crashes(mut s: Session) -> bool needs { std.sys.Fs, std.s
     true
 }
 
-/// Call it about once a second. What was there at the last call and did not end the process is noise,
-/// not a report, and is dropped, so the file stays small and holds only the last moments.
+/// Call it about once a second. What was there at the last call did not end the process, so it is
+/// noise and is dropped, with what followed it: nothing stays for more than two calls. A report is
+/// kept, because the process that wrote it is still dying. (One written in the instant between this
+/// check and the truncation is lost.)
 pub fn Session.tick(mut s: Session) needs { std.sys.Fs } {
     let .Some(file) = s.capture else { return }
     let size = std.sys.Fs.size(file) ?? 0
-    if size > 0 && size == s.captured && (try std.sys.Fs.truncate(file, 0)).is_ok() { size = 0 }
+    if size > 0 && s.captured > 0 {
+        let dying = size <= RAW_BYTES && !crash_report(read_end(file_in(s, RAW_FILE), RAW_BYTES).text, "").is_empty()
+        if !dying && (try std.sys.Fs.truncate(file, 0)).is_ok() { size = 0 }
+    }
     s.captured = size
 }
 
-priv fn end_capture(move file: std.os.Fd, dir: str) needs { std.sys.Fs } {
+/// Standard error keeps pointing at the file, so that a crash on the way out is not lost.
+priv fn end_capture(move file: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.truncate(file, 0) ?? ()
     std.sys.Fs.close_quiet(move file)
-    std.sys.Fs.remove(std.path.join(dir, RAW_FILE)) ?? ()
 }
 
 /// Turns what a dead session left on standard error into its `crash.txt`: the runtime's own lines
@@ -84,7 +91,7 @@ priv fn crash_report(raw: str, home: str) -> str {
     let out = ""
     let lines: u64 = 0
     for line in raw.lines() {
-        let starts = line.starts_with("blood trap: ") || line.starts_with("blood crash: ")
+        let starts = line.starts_with("blood trap: ") || line.starts_with("blood crash: ") || line.starts_with("blood failure: ")
         let continues = lines > 0 && (line == "backtrace:" || line.starts_with("  #") || line.starts_with("  [... "))
         if !starts && !continues { continue }
         out.push(safe_text(line, home, LINE_CHARS))

@@ -3,6 +3,7 @@ namespace logs
 test "a crash note keeps the runtime's own lines and nothing else" {
     let raw = "model /Users/alice/m.onnx failed\nblood crash: SIGABRT (signal 6)\nnoise with private words\nbacktrace:\n  #0 0x55 in f at /Users/alice/x.blood:3\n  [... 9 frames repeated ...]\n  another library\nbacktrace:\n"
     assert crash_report(raw, "/Users/alice") == "blood crash: SIGABRT (signal 6)\nbacktrace:\n  #0 0x55 in f at ~/x.blood:3\n  [... 9 frames repeated ...]\nbacktrace:\n"
+    assert crash_report("noise\nblood failure: std.sys.IoError\n", "") == "blood failure: std.sys.IoError\n"
     assert crash_report("backtrace:\n  #0 0x1\nwarning\n", "") == ""
 }
 
@@ -22,18 +23,24 @@ priv fn noise_then_tick(mut s: Session, text: str) -> u64 needs { std.sys.Fs } {
     (std.sys.Fs.read(raw) ?? []).len()
 }
 
-test "noise is dropped one tick later, and the file at the end" {
+test "noise is dropped one tick later and at the end, a report is not" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, FakeStderr } {
         let s = Session.start(SessionConfig { root: "/l", home: "", app: "crastu", version: "1" }, 1)?
         let raw = file_in(s, RAW_FILE)
         assert s.capture_crashes()
         // New text stays for a tick: it may be the report of a process that is dying.
         assert noise_then_tick(mut s, "abc") == 3
-        assert noise_then_tick(mut s, "def") == 6
-        assert noise_then_tick(mut s, "") == 0
-        assert noise_then_tick(mut s, "x") == 1
+        assert noise_then_tick(mut s, "def") == 0
+        // Noise before every tick must not pile up either.
+        let most: u64 = 0
+        for _ in 0..1000 { most = std.num.max(most, noise_then_tick(mut s, "a line of noise\n")) }
+        assert most <= 32
+        // A report stays however often the app still ticks.
+        let _ = noise_then_tick(mut s, "\nblood trap: x\n")
+        assert noise_then_tick(mut s, "more") > 0
+        assert noise_then_tick(mut s, "more") > 0
         s.finish(.Ok, 0)
-        assert !std.sys.Fs.exists(raw)?
+        assert std.sys.Fs.read(raw)?.is_empty()
     }
 }
 
@@ -48,7 +55,7 @@ test "a terminal keeps its standard error" {
 }
 
 @derive(Copy, Eq)
-priv enum Death { Trap, Segv, Killed, Clean }
+priv enum Death { Trap, Segv, Killed, Clean, AfterFinish }
 
 /// Runs a session in a child process that dies as told, and returns its wait status. The pipe that
 /// `child_report` puts on standard error stands in for an app without a terminal.
@@ -67,8 +74,9 @@ priv fn live_and_die(root: str, how: Death) needs { std.sys.Fs, std.sys.Clock, s
     s.tick()
     s.tick()
     std.sys.Stdio.eprintln("late noise from $root")
-    if caught { end_as(how) }
+    if caught && how != Death.AfterFinish { end_as(how) }
     s.finish(.Ok, 0)
+    if how == Death.AfterFinish { end_as(.Trap) }
 }
 
 priv fn end_as(how: Death) needs { std.sys.ProcSys } {
@@ -78,7 +86,7 @@ priv fn end_as(how: Death) needs { std.sys.ProcSys } {
         .Trap => numbers[numbers.len() + 5] = 1,
         .Segv => { let _ = std.sys.ProcSys.kill(me, 11) },
         .Killed => { let _ = std.sys.ProcSys.kill(me, 9) },
-        .Clean => {},
+        .Clean | .AfterFinish => {},
     }
 }
 
@@ -138,5 +146,15 @@ test "a killed run has no note and a clean one has an end" {
         assert std.sys.wait_exit(clean.status) is .Code(0)
         assert clean.end == RunEnd.Finished(.Ok)
         assert clean.note == "no note" && !clean.raw_left
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "a crash after the end record still counts as a crash" {
+    provide { std.test.TrapChild, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.ProcSys, Stderr.Live } {
+        let a = after(.AfterFinish)?
+        assert std.sys.wait_exit(a.status) is .Code(101)
+        assert a.end == RunEnd.Crashed { explained: true }
+        assert a.note.starts_with("blood trap: bounds_check in ") && !a.raw_left && !a.leaked
     }
 }
