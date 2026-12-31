@@ -141,3 +141,73 @@ test "the list shows the start of a long dictation on one line" {
     assert std.text.char_count(short) == EXCERPT + 1
     assert excerpt("short") == "short"
 }
+
+test "deleting all asks first, and says how many go" {
+    provide { Fake } {
+        let s = history_window()
+        // Not offered before the number is known.
+        assert s.dictation_page().delete_all is .None
+        let _ = exchange(mut s, 0)
+        let assert .Some(b) = s.dictation_page().delete_all
+        send(mut s, .History(.SearchTyped("Oke")))
+        assert update(mut s, b.msg.clone()) == Option<Focus>.Some(.Dialog)
+        let assert .Some(d) = s.dialog()
+        assert d.title == "Delete all 4 dictations?" && d.text.contains("cannot be undone")
+        send(mut s, .Cancel)
+        let _ = exchange(mut s, 0)
+        assert calls().is_empty()
+        send(mut s, b.msg.clone())
+        send(mut s, .Confirm)
+        // Nothing is claimed before it happened.
+        assert s.history.entries.len() == 1 && s.toasts.items().is_empty()
+        let assert .Some(running) = s.dictation_page().delete_all
+        assert running.label == "Deleting" && !running.enabled
+        send(mut s, .History(.AskDeleteAll))
+        assert s.dialog() is .None
+        assert exchange(mut s, 0)
+        assert calls() == ["delete_all"] && s.history.entries.is_empty() && s.dictation_page().delete_all is .None
+        assert only_toast(s) == "All dictations were deleted."
+    }
+}
+
+test "a deletion that failed keeps the list and says so each time" {
+    provide { Fake } {
+        let s = history_window()
+        let _ = exchange(mut s, 0)
+        change() { mut w => w.broken = ["delete_all"] }
+        for n in 1..3u64 {
+            send(mut s, .History(.AskDeleteAll))
+            send(mut s, .Confirm)
+            let _ = exchange(mut s, 0)
+            assert s.toasts.items().len() == n && s.history.entries.len() == 4
+        }
+        assert last(toast_texts(s)) == "Could not delete the dictations: delete_all is broken"
+        let assert .Some(b) = s.dictation_page().delete_all
+        assert b.enabled
+    }
+}
+
+test "words that may still be on disk are named until a retry succeeds" {
+    provide { Fake } {
+        let s = history_window()
+        change() { mut w => w.broken = ["scrub_words"] }
+        let _ = exchange(mut s, 0)
+        send(mut s, .History(.AskDeleteAll))
+        send(mut s, .Confirm)
+        let _ = exchange(mut s, 0)
+        // The entries are gone, but it does not say that all is well.
+        assert s.history.entries.is_empty() && s.toasts.items().is_empty()
+        let assert .Some(n) = s.dictation_page().words_left
+        let assert .Some(again) = n.action
+        send(mut s, again.msg.clone())
+        let _ = exchange(mut s, 0)
+        assert s.dictation_page().words_left is .Some(_)
+        // The entry that came in between is not deleted by another try.
+        change() { mut w => w.broken = []; w.history = [entry("9", 31, 11, "Notes", "Baru")] }
+        send(mut s, .History(.Refresh))
+        send(mut s, again.msg.clone())
+        let _ = exchange(mut s, 0)
+        assert s.dictation_page().words_left is .None && s.history.entries.len() == 1
+        assert calls() == ["delete_all", "scrub_words", "scrub_words"] && s.toasts.items().is_empty()
+    }
+}
