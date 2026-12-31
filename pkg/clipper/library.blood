@@ -1,4 +1,9 @@
-/// The suggested clips and the user's decisions, in SQLite. Run `store.migrate` on `clips_schema`
+/// The suggested clips and the user's decisions, in SQLite.
+///
+/// One rule holds for everything an agent can do here: it adds clips and marks clips that the user has
+/// not decided on. It never changes or removes a suggestion, and never keeps the next run from making
+/// one. `library_agents_tests.blood` checks that with random calls.
+/// Run `store.migrate` on `clips_schema`
 /// once after opening the database. What was said is private: nothing here shows or logs it.
 namespace clipper
 
@@ -29,8 +34,13 @@ pub fn clips_schema() -> store.Schema {
             lift_reason TEXT NOT NULL,
             below_line INTEGER NOT NULL,
             state TEXT NOT NULL DEFAULT 'open',
-            -- The user decided on it or moved it, so no new run takes it away.
+            -- The user decided on it or moved it, so no new run takes it away and no agent changes it.
             touched INTEGER NOT NULL DEFAULT 0,
+            -- An agent made it from another clip, by moving its ends.
+            copied INTEGER NOT NULL DEFAULT 0,
+            -- Once the user has touched it, no other clip is suggested for its moment. Not for what an
+            -- agent brought in, unless the user accepts or moves it.
+            settles INTEGER NOT NULL DEFAULT 1,
             created_ms INTEGER NOT NULL
         )",
         "CREATE INDEX clips_by_source ON clips (source)",
@@ -138,7 +148,7 @@ priv fn clip_of(r: ClipRow) -> Clip fails { sql.Error } {
     }
 }
 
-/// Clips that a new run leaves alone: accepted ones, and what the user decided on or moved. What only
+/// Clips that the user's next run leaves alone: accepted ones, and what the user decided on or moved. What only
 /// an agent rejected comes back as open, for the user to judge.
 priv const KEPT: str = "(state = 'accepted' OR touched)"
 
@@ -146,23 +156,35 @@ priv const KEPT: str = "(state = 'accepted' OR touched)"
 /// so only the words it was scored for count as settled.
 priv const LONGEST_MOMENT_US: u64 = 180_000_000
 
-/// Stores the result of a run on `source` (`Facts.fingerprint`) in place of the last one. A moment
-/// that was decided while the run was busy is not stored a second time.
-pub fn save_clips(source: str, candidates: [Candidate]) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+/// Stores the result of a run on `source` (`Facts.fingerprint`). The user's run takes the place of the
+/// last one; what an agent started only adds. A moment that is settled or already there is not stored
+/// a second time.
+pub fn save_clips(source: str, candidates: [Candidate], by: Decider) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_ms()
+    let user = by == .User
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        let _ = tx.exec(sql"DELETE FROM clips WHERE source = $source AND NOT ${sql.frag(KEPT)}")?
-        let kept = [span_from(r) for r in tx.query_as<SpanRow>(settled(source))?]
+        if user { let _ = tx.exec(sql"DELETE FROM clips WHERE source = $source AND NOT ${sql.frag(KEPT)}")? }
+        let there = if user { settled(source) } else { sql"SELECT start_us, end_us FROM clips WHERE source = $source" }
+        let taken = [span_from(r) for r in tx.query_as<SpanRow>(there)?]
         for c in candidates {
-            if kept.any({ k => overlaps(k, c.span, OVERLAP_PERCENT) }) { continue }
             let (start, end, s) = (c.span.start_us.to_i64(), c.span.end_us.to_i64(), c.score.clone())
             let (first, last) = (c.first_word.to_i64(), c.last_word.to_i64())
+            if !user {
+                // A wish of the agent can still lift what is there.
+                let _ = tx.exec(sql"UPDATE clips SET lift = ${c.lift}, lift_reason = ${c.lift_reason}
+                    WHERE source = $source AND first_word = $first AND last_word = $last AND NOT touched AND lift < ${c.lift}")?
+            }
+            if taken.any({ t => overlaps(t, c.span, OVERLAP_PERCENT) }) { continue }
+            let same = tx.scalar<i64>(sql"SELECT count(*) FROM clips
+                WHERE source = $source AND first_word = $first AND last_word = $last AND NOT copied")?
+            if same > 0 { continue }
             let _ = tx.exec(sql"INSERT INTO clips
                 (source, start_us, end_us, first_word, last_word, text, scored_first, scored_last,
-                    scored_start_us, scored_end_us, rubric, scorer, marks, total, passed, reason, lift, lift_reason, below_line, created_ms)
+                    scored_start_us, scored_end_us, rubric, scorer, marks, total, passed, reason, lift, lift_reason,
+                    below_line, settles, created_ms)
                 VALUES ($source, $start, $end, $first, $last, ${c.text}, $first, $last,
                     $start, $end, ${s.rubric}, ${s.scorer.key()}, ${std.json.encode(s.marks)}, ${s.total}, ${s.passed}, ${s.reason},
-                    ${c.lift}, ${c.lift_reason}, ${c.below_line}, $now)")?
+                    ${c.lift}, ${c.lift_reason}, ${c.below_line}, $user, $now)")?
         }
     })?
 }
@@ -172,12 +194,13 @@ priv struct SpanRow { start_us: i64, end_us: i64 }
 
 priv fn span_from(r: SpanRow) -> Span { Span { start_us: r.start_us.to_u64(), end_us: r.end_us.to_u64() } }
 
-/// The spans of the clips that a new run leaves alone.
+/// The spans of clips that the user has decided on or moved. What an agent accepted stays in the list,
+/// but other suggestions may come next to it.
 priv fn settled(source: str) -> sql.Query {
     let most = LONGEST_MOMENT_US.to_i64()
     sql"SELECT CASE WHEN end_us - start_us > $most THEN scored_start_us ELSE start_us END AS start_us,
             CASE WHEN end_us - start_us > $most THEN scored_end_us ELSE end_us END AS end_us
-        FROM clips WHERE source = $source AND ${sql.frag(KEPT)} ORDER BY id"
+        FROM clips WHERE source = $source AND settles AND touched ORDER BY id"
 }
 
 /// The moments of `source` that are settled, for `SuggestOptions.decided`.
@@ -194,7 +217,7 @@ pub fn list_clips(source: str, scorer: Scorer, all: bool) -> ClipList needs { sq
     let clips: Vec<Clip> = []
     let hidden: u32 = 0
     for row in sql"SELECT id, source, start_us, end_us, first_word, last_word, text,
-            (first_word <> scored_first OR last_word <> scored_last) AS moved,
+            (copied OR first_word <> scored_first OR last_word <> scored_last) AS moved,
             rubric, scorer, marks, total, passed, reason, lift, lift_reason, below_line, state
         FROM clips WHERE source = $source ORDER BY below_line, total + lift DESC, start_us, id".query_as<ClipRow>()? {
         let low = row.state == "open" && !row.passed && !row.moved && row.lift < MOST_LIFT
@@ -207,10 +230,11 @@ pub fn list_clips(source: str, scorer: Scorer, all: bool) -> ClipList needs { sq
     ClipList { clips, hidden }
 }
 
-/// What became of `move_clip`.
+/// What became of a change to a clip.
 @derive(Copy, Eq, Show)
-pub enum MoveResult {
-    Moved
+pub enum Outcome {
+    /// `clip` is the one that has the change now.
+    Done { clip: i64 }
     /// No such clip in this source.
     NoClip
     /// No word of the video in that range.
@@ -219,44 +243,70 @@ pub enum MoveResult {
     UsersClip
     /// Longer than an agent may make a clip.
     TooLong
+    /// An agent has made as many clips for this source as it may.
+    TooMany
 }
+
+/// Clips that agents can make from others in one source, while the user has not looked at them.
+priv const MOST_COPIES: i64 = 20
+
+@derive(Copy, sql.Row)
+priv struct Hands { touched: bool, copied: bool }
 
 /// Moves the start and end of a clip to other words of `facts`, the facts of its source. The scores
 /// stay with the words they were given for: the clip says `moved`, and a decision taken now counts
-/// for preferences but not for agreement. Back on its old words, everything holds again. An agent can
-/// only move what the user has not touched, and a clip that an agent had accepted is open again.
-pub fn move_clip(clip: i64, first_word: u64, last_word: u64, facts: ports.Facts, by: Decider) -> MoveResult
-    needs { sql.Db } fails { sql.Error } {
+/// for preferences but not for agreement. Back on its old words, everything holds again.
+///
+/// An agent does not move a suggestion. It gets a copy with the new ends, open and marked as `moved`,
+/// and the suggestion stays for the user to judge. Its own copies it can move further.
+pub fn move_clip(clip: i64, first_word: u64, last_word: u64, facts: ports.Facts, by: Decider) -> Outcome
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let .Some((span, text)) = stretch_at(facts, first_word, last_word) else { return .NoWords }
     let user = by == .User
+    let now = now_ms()
     let (start, end, first, last) = (span.start_us.to_i64(), span.end_us.to_i64(), first_word.to_i64(), last_word.to_i64())
-    sql.tx_write(|mut tx: sql.Tx| -> MoveResult {
-        let known = tx.scalar_opt<bool>(sql"SELECT touched FROM clips WHERE id = $clip AND source = ${facts.fingerprint}")?
-        let .Some(touched) = known else { return .NoClip }
-        if touched && !user { return .UsersClip }
+    sql.tx_write(|mut tx: sql.Tx| -> Outcome {
+        let source = facts.fingerprint.clone()
+        let known = tx.query_opt<Hands>(sql"SELECT touched, copied FROM clips WHERE id = $clip AND source = $source")?
+        let .Some(hands) = known else { return .NoClip }
+        if !user && hands.touched { return .UsersClip }
         if !user && span.len_us() > LONGEST_MOMENT_US { return .TooLong }
-        let _ = tx.exec(sql"UPDATE clips SET start_us = $start, end_us = $end, text = $text, touched = touched OR $user,
-                state = CASE WHEN $user OR (first_word = $first AND last_word = $last) THEN state ELSE 'open' END,
-                first_word = $first, last_word = $last
-            WHERE id = $clip")?
-        .Moved
+        if user || hands.copied {
+            let _ = tx.exec(sql"UPDATE clips SET start_us = $start, end_us = $end, text = $text,
+                    state = CASE WHEN $user OR (first_word = $first AND last_word = $last) THEN state ELSE 'open' END,
+                    first_word = $first, last_word = $last, touched = touched OR $user, settles = settles OR $user
+                WHERE id = $clip")?
+            return .Done { clip }
+        }
+        let copies = tx.scalar<i64>(sql"SELECT count(*) FROM clips WHERE source = $source AND copied AND NOT touched")?
+        if copies >= MOST_COPIES { return .TooMany }
+        let copy = tx.scalar<i64>(sql"INSERT INTO clips
+            (source, start_us, end_us, first_word, last_word, text, scored_first, scored_last, scored_start_us,
+                scored_end_us, rubric, scorer, marks, total, passed, reason, lift, lift_reason, below_line,
+                copied, settles, created_ms)
+            SELECT source, $start, $end, $first, $last, $text, scored_first, scored_last, scored_start_us,
+                scored_end_us, rubric, scorer, marks, total, passed, reason, lift, lift_reason, below_line, 1, 0, $now
+            FROM clips WHERE id = $clip RETURNING id")?
+        .Done { clip: copy }
     })?
 }
 
-/// Accepts or rejects a clip, which can also change an earlier decision. False when there is no
-/// such clip.
-pub fn decide(clip: i64, accepted: bool, by: Decider) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+/// Accepts or rejects a clip. The user can change an earlier decision, also an agent's; an agent
+/// cannot change one of the user.
+pub fn decide(clip: i64, accepted: bool, by: Decider) -> Outcome needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_ms()
     let state = if accepted { "accepted" } else { "rejected" }
     let user = by == .User
-    sql.tx_write(|mut tx: sql.Tx| -> bool {
-        if tx.exec(sql"UPDATE clips SET state = $state, touched = touched OR $user WHERE id = $clip")? == 0 { return false }
+    sql.tx_write(|mut tx: sql.Tx| -> Outcome {
+        let .Some(touched) = tx.scalar_opt<bool>(sql"SELECT touched FROM clips WHERE id = $clip")? else { return .NoClip }
+        if touched && !user { return .UsersClip }
+        let _ = tx.exec(sql"UPDATE clips SET state = $state, touched = $user, settles = settles OR ($user AND $accepted) WHERE id = $clip")?
         let _ = tx.exec(sql"INSERT INTO clip_decisions
             (clip, accepted, decider, moved, rubric, scorer, marks, total, passed, decided_ms)
-            SELECT id, $accepted, ${by.name()}, first_word <> scored_first OR last_word <> scored_last,
+            SELECT id, $accepted, ${by.name()}, copied OR first_word <> scored_first OR last_word <> scored_last,
                 rubric, scorer, marks, total, passed, $now FROM clips WHERE id = $clip")?
         if user { keep_preferences(mut tx)? }
-        true
+        .Done { clip }
     })?
 }
 

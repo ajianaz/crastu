@@ -114,7 +114,7 @@ test "a long video and a long wish stay within bounds" {
         let got = suggest_with_model(facts, options, Preferences {})?
         let asked = AskedLog.asked()
         // Each number is right in one part only.
-        assert wished_times(script_of(facts).words, "uang")?.len() == 2
+        assert wished_passages(script_of(facts).words, "uang")?.len() == 2
         // Two parts, then one question for each pick.
         assert asked.count == 4
         for i in 0..2 {
@@ -141,17 +141,57 @@ test "a passage the model names becomes a clip, however weak it is" {
 }
 
 test "named passages take half of the list at most" {
-    let facts = spoken(talk(200))
-    let all = std.text.join(["$i" for i in 0..200], ",")
-    provide { Finder("{\"passages\":[$all]}") } {
-        let options = wishing("anything at all")
-        options.limit = 10
-        options.extra = 0
-        let script = script_of(facts)
-        // Named one by one from the front, they would all come from the first minutes.
-        let got = pick(script, facts, options, .Some(wished_times(script.words, "x")?))
-        assert got.len() == 10
-        let front = facts.info.duration_us / 4
-        assert got.count({ c => c.span.end_us < front }) >= 5
+    let weak = "and um so uh that was it like um for the day."
+    let good = "Why do most people never save money at all? The secret is to pay 1 thing first. So the point is simple."
+    let facts = spoken("${std.text.repeat("$weak ", 60)}${std.text.repeat("$good ", 60)}")
+    let front = facts.words[60 * 11].start_us
+    let options = short_clips()
+    options.limit = 10
+    options.extra = 0
+    let named = [Span { start_us: facts.words[i * 11].start_us, end_us: facts.words[i * 11 + 10].end_us } for i in 0..60]
+    let got = pick(script_of(facts), facts, options, .Some(named))
+    assert got.len() == 10 && got.count({ c => c.span.end_us <= front }) == 5
+}
+
+test "a named passage is in the clip that is said to have it" {
+    // Two thousand words without punctuation. The model names a passage of forty.
+    let facts = facts_with(stream(4000, 0), 1_200_000_000)
+    let part = Span { start_us: facts.words[2000].start_us, end_us: facts.words[2039].end_us }
+    let got = pick(script_of(facts), facts, SuggestOptions {}, .Some([part]))
+    let named = got.filter({ c => c.lift_reason == NAMED_NOTE })
+    assert named.len() == 1 && holds(named[0].span, part)
+    // One that is longer than a clip may be is there for the most part.
+    let long = Span { start_us: part.start_us, end_us: part.start_us + 25_000_000 }
+    let most = pick(script_of(facts), facts, short_clips(), .Some([long])).filter({ c => c.lift_reason == NAMED_NOTE })
+    assert most.len() == 1 && shared_us(most[0].span, long) * 2 > short_clips().longest_us
+}
+
+test "a named passage that is decided is not suggested again" {
+    let facts = talk_about_salary()
+    let assert .Some(at) = facts.words.find_index({ w => w.text == "gaji" })
+    let part = Span { start_us: facts.words[at].start_us, end_us: facts.words[at].end_us }
+    let options = short_clips()
+    options.decided = [Span { start_us: part.start_us - 5_000_000, end_us: part.end_us + 5_000_000 }]
+    let got = pick(script_of(facts), facts, options, .Some([part]))
+    assert !got.is_empty() && got.all({ c => !c.text.contains("gaji") && c.lift == 0 })
+}
+
+/// Names the first forty passages of every part.
+priv layer Eager: provider.TextModel {
+    fn reply(_instructions: str, input: str) -> str fails { ports.Failure } {
+        let read = std.json.decode<WishInput>(input) catch { _ => fail ports.Failure { kind: .Model, message: "marks" } }
+        std.json.encode(WishReply { passages: [read.passages[i].n for i in 0..40] })
+    }
+    fn model() -> str { "judge-1" }
+}
+
+test "every part of a long video gets its share of the named half" {
+    let facts = spoken(talk(2000))
+    provide { Eager } {
+        let named = wished_passages(script_of(facts).words, "uang")?
+        assert named.len() == 80 && named[0].start_us == 0 && named[1].start_us > 1_000_000_000 && named[2].start_us < 10_000_000
+        let got = suggest_with_model(facts, SuggestOptions { wish: "uang" }, Preferences {})?.candidates
+        let picked = got.filter({ c => c.lift_reason == NAMED_NOTE })
+        assert picked.any({ c => c.span.start_us < 300_000_000 }) && picked.any({ c => holds(c.span, named[1]) })
     }
 }

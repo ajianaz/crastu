@@ -18,10 +18,10 @@ priv layer Stored: Clips needs { sql.Db, std.sys.Clock } {
     fn list(source: str, all: bool) -> ClipList fails { ports.Failure } {
         list_clips(source, judge(), all) catch { _ => fail unusable() }
     }
-    fn decide(clip: i64, accepted: bool, by: Decider) -> bool fails { ports.Failure } {
+    fn decide(clip: i64, accepted: bool, by: Decider) -> Outcome fails { ports.Failure } {
         clipper.decide(clip, accepted, by) catch { _ => fail unusable() }
     }
-    fn move_ends(clip: i64, first_word: u64, last_word: u64, by: Decider) -> MoveResult fails { ports.Failure } {
+    fn move_ends(clip: i64, first_word: u64, last_word: u64, by: Decider) -> Outcome fails { ports.Failure } {
         move_clip(clip, first_word, last_word, talk_of_a(), by) catch { _ => fail unusable() }
     }
 }
@@ -52,7 +52,7 @@ test "an agent suggests, lists, accepts and rejects" {
         let _ = store.migrate(clips_schema())?
         assert use("clip_suggest", r#"{"source":"a"}"#) == "{\"job\":\"$JOB\"}"
         assert use("clip_suggest", r#"{"source":"a","look_for":"gaji"}"#) == "{\"job\":\"$JOB\"}"
-        save_clips("a", clips_like(2, .Model { name: "judge-1" }, 5))?
+        save_clips("a", clips_like(2, .Model { name: "judge-1" }, 5), .User)?
         let ids = [c.id for c in list_clips("a", judge(), true)?.clips]
         assert use("clip_accept", "{\"clip\":${ids[0]}}") == "{\"clip\":${ids[0]},\"state\":\"accepted\"}"
         assert use("clip_reject", "{\"clip\":${ids[1]}}") == "{\"clip\":${ids[1]},\"state\":\"rejected\"}"
@@ -62,13 +62,15 @@ test "an agent suggests, lists, accepts and rejects" {
         assert listed.clips[0].scored_by == "model" && listed.clips[0].model == .Some("judge-1")
         assert listed.clips[0].rubric == 1 && listed.clips[0].marks.len() == 4
         assert listed.clips[0].first_word == 0 && listed.clips[0].last_word == 9 && !listed.clips[0].scores_are_for_old_words
-        let there = "{\"clip\":${ids[0]},\"first_word\":3,\"last_word\":12}"
-        assert use("clip_move", there) == there
+        let moved = std.json.decode<Moved>(use("clip_move", "{\"clip\":${ids[0]},\"first_word\":3,\"last_word\":12}"))?
+        assert moved.clip != ids[0] && moved.first_word == 3 && moved.last_word == 12
         let after = std.json.decode<Listing>(use("clip_list", r#"{"source":"a"}"#))?
-        let assert .Some(moved) = after.clips.find({ c => c.clip == ids[0] })
-        assert moved.first_word == 3 && moved.scores_are_for_old_words && moved.state == "open"
-        assert decide(ids[1], true, .User)?
-        assert use("clip_move", "{\"clip\":${ids[1]},\"first_word\":3,\"last_word\":12}") == "the user has already decided on this clip or moved it"
+        let assert .Some(copy) = after.clips.find({ c => c.clip == moved.clip })
+        assert copy.first_word == 3 && copy.scores_are_for_old_words && copy.state == "open" && after.clips.len() == 3
+        assert decides(ids[1], true, .User)?
+        let users = "the user has already decided on this clip or moved it; only they can change it, in the window"
+        assert use("clip_reject", "{\"clip\":${ids[1]}}") == users && use("clip_accept", "{\"clip\":${ids[1]}}") == users
+        assert use("clip_move", "{\"clip\":${ids[1]},\"first_word\":3,\"last_word\":12}") == users
         // Only the last one was the user's.
         assert agreement(1, .Model { name: "judge-1" })?.decisions() == 1
     }

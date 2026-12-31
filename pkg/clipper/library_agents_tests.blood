@@ -1,0 +1,199 @@
+/// What agents can do to the list, against the rule at the top of `library.blood`.
+namespace clipper
+
+priv fn stored(facts: ports.Facts) -> Vec<Clip> needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    save_clips("video-1", suggest(facts, short_clips())?, .User)?
+    everything()?
+}
+
+priv fn everything() -> Vec<Clip> needs { sql.Db } fails { sql.Error } { list_clips("video-1", judge(), true)?.clips }
+
+test "an agent's move makes a copy and leaves the suggestion" {
+    provide { Fresh } {
+        let _ = store.migrate(clips_schema())?
+        let facts = spoken(talk(40))
+        let before = stored(facts)?
+        let clip = before[1].clone()
+        let assert .Done { clip: copy } = move_clip(clip.id, clip.first_word, clip.last_word + 11, facts, .Agent)?
+        assert copy != clip.id
+        let after = everything()?
+        assert after.len() == before.len() + 1 && before.all({ b => after.contains(b) })
+        let made = clip_now(copy)?
+        assert made.moved && made.state == .Open && made.last_word == clip.last_word + 11 && made.score == clip.score
+        // It moves its own copy in place, and its acceptance does not hold for other words.
+        assert decides(copy, true, .Agent)?
+        assert move_clip(copy, clip.first_word, clip.last_word + 22, facts, .Agent)? == .Done { clip: copy }
+        assert clip_now(copy)?.state == .Open && everything()?.len() == before.len() + 1
+        // The user's verdict on the suggestion still counts, the one on the copy does not.
+        assert decides(clip.id, true, .User)? && decides(copy, false, .User)?
+        assert agreement(1, .Heuristic)?.decisions() == 1
+        assert preferences()?.liked.len() == 1 && preferences()?.disliked.len() == 1
+    }
+}
+
+test "an agent cannot touch what the user has decided on or moved" {
+    provide { Fresh } {
+        let _ = store.migrate(clips_schema())?
+        let facts = spoken(talk(40))
+        let clips = stored(facts)?
+        assert decides(clips[0].id, true, .User)?
+        assert move_clip(clips[1].id, clips[1].first_word, clips[1].last_word + 11, facts, .User)? == .Done { clip: clips[1].id }
+        let before = everything()?
+        for i in 0..2 {
+            assert decide(clips[i].id, false, .Agent)? == .UsersClip
+            assert decide(clips[i].id, true, .Agent)? == .UsersClip
+            assert move_clip(clips[i].id, 0, 5, facts, .Agent)? == .UsersClip
+        }
+        assert everything()? == before
+        assert sql"SELECT count(*) FROM clip_decisions".scalar<i64>()? == 1
+    }
+}
+
+test "copies are bounded in length and number" {
+    provide { Fresh } {
+        let _ = store.migrate(clips_schema())?
+        let facts = spoken(talk(120))
+        let clip = stored(facts)?[0].clone()
+        assert move_clip(clip.id, 0, facts.words.len() - 1, facts, .Agent)? == .TooLong
+        for i in 0..MOST_COPIES.to_u64() { assert move_clip(clip.id, i, i + 20, facts, .Agent)? is .Done { .. } }
+        assert move_clip(clip.id, 0, 5, facts, .Agent)? == .TooMany
+        // The user is not limited.
+        assert move_clip(clip.id, 0, 5, facts, .User)? == .Done { clip: clip.id }
+    }
+}
+
+test "four long clips accepted by an agent leave the next run whole" {
+    provide { Fresh } {
+        let _ = store.migrate(clips_schema())?
+        let facts = spoken(talk(110))
+        let clips = stored(facts)?
+        let quarter = facts.words.len() / 4
+        let copies: Vec<i64> = []
+        for i in 0..4 {
+            let assert .Done { clip } = move_clip(clips[i].id, i * quarter, (i + 1) * quarter - 1, facts, .Agent)?
+            assert decides(clip, true, .Agent)?
+            copies.push(clip)
+        }
+        assert decided_spans("video-1")?.is_empty()
+        for c in copies { assert decides(c, false, .User)? }
+        assert decided_spans("video-1")?.is_empty()
+        let options = short_clips()
+        options.decided = decided_spans("video-1")?
+        assert suggest(facts, options)?.len() == clips.len()
+        // One that the user takes over does settle its moment.
+        assert decides(copies[0], true, .User)?
+        assert decided_spans("video-1")? == [clip_now(copies[0])?.span]
+    }
+}
+
+test "a run of an agent adds and lifts, and takes nothing away" {
+    provide { Fresh } {
+        let _ = store.migrate(clips_schema())?
+        let facts = talk_about_salary()
+        let few = short_clips()
+        few.limit = 3
+        few.extra = 0
+        save_clips("video-1", suggest(facts, few)?, .User)?
+        let before = everything()?
+        let wish = wishing("gaji keberanian")
+        save_clips("video-1", suggest(facts, wish)?, .Agent)?
+        let after = everything()?
+        for b in before { assert after.any({ a => a.id == b.id && a.span == b.span && a.state == b.state && a.score == b.score }) }
+        assert after.len() > before.len() && after[0].text.contains("gaji")
+        // What an agent accepts settles nothing.
+        for a in after { let _ = decide(a.id, true, .Agent)? }
+        assert decided_spans("video-1")?.is_empty()
+        // The same run again finds everything there.
+        save_clips("video-1", suggest(facts, wish)?, .Agent)?
+        assert everything()?.len() == after.len()
+        // A lift only goes up, and not on the user's clips.
+        let low = suggest(facts, short_clips())?
+        save_clips("video-1", low, .Agent)?
+        assert everything()?[0].lift > 0
+    }
+}
+
+@derive(Copy, sql.Row)
+priv struct Touched { id: i64 }
+
+/// One thing an agent does, with whatever ids and words come up.
+priv fn agent_acts(mut t: std.Tape, facts: ports.Facts) needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    let clips = everything()?
+    let id = if clips.is_empty() { 1 } else { clips[t.pick(clips.len())].id }
+    match t.pick(5) {
+        0 => { let _ = decide(id, true, .Agent)? }
+        1 => { let _ = decide(id, false, .Agent)? }
+        2 => {
+            let first = t.pick(facts.words.len())
+            let _ = move_clip(id, first, first + t.pick(400), facts, .Agent)?
+        }
+        3 => {
+            // Move and accept, as in the case that was found.
+            if move_clip(id, t.pick(facts.words.len()), t.pick(facts.words.len()), facts, .Agent)? is .Done { clip } {
+                let _ = decide(clip, true, .Agent)?
+            }
+        }
+        _ => {
+            let options = short_clips()
+            options.limit = t.pick(20).to_u32()
+            options.wish = if t.pick(2) == 0 { "" } else { "day $id" }
+            options.decided = decided_spans("video-1")?
+            save_clips("video-1", suggest(facts, options)?, .Agent)?
+        }
+    }
+}
+
+/// The user looks for clips again.
+priv fn next_run(facts: ports.Facts) needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    let options = short_clips()
+    options.decided = decided_spans("video-1")?
+    save_clips("video-1", suggest(facts, options)?, .User)?
+}
+
+/// One random case of the rule, true when it holds.
+priv fn rule_holds(mut t: std.Tape, facts: ports.Facts) -> bool
+    needs { sql.Db, std.sys.Clock } fails { sql.Error, store.NewerSchema, ports.Failure } {
+    let _ = store.migrate(clips_schema())?
+    let clips = stored(facts)?
+    // Some are the user's before the agent comes.
+    for c in clips {
+        match t.pick(8) {
+            0 => { let _ = decide(c.id, true, .User)? }
+            1 => { let _ = decide(c.id, false, .User)? }
+            2 => { let _ = move_clip(c.id, c.first_word, c.last_word + 11, facts, .User)? }
+            _ => {}
+        }
+    }
+    let before = everything()?
+    let numbers = agreement(1, .Heuristic)?
+    let taste = preferences()?
+    // The next run as it would be without any agent.
+    let options = short_clips()
+    options.decided = decided_spans("video-1")?
+    let expected = suggest(facts, options)?
+
+    for _ in 0..t.pick(25) { agent_acts(mut t, facts)? }
+
+    // Nothing is gone or changed but the state of clips that the user has not decided on.
+    let after = everything()?
+    let intact = before.all({ b => after.any({ a =>
+        a.id == b.id && a.span == b.span && a.text == b.text && a.score == b.score && a.moved == b.moved && a.lift >= b.lift
+    }) })
+    let users = [u.id for u in sql"SELECT id FROM clips WHERE touched ORDER BY id".query_as<Touched>()?]
+    let kept = before.all({ b => !users.contains(b.id) || after.contains(b) })
+    let same = agreement(1, .Heuristic)? == numbers && preferences()? == taste
+
+    // The user rejects what an agent made, and looks again.
+    for a in after { if a.moved && !users.contains(a.id) { let _ = decide(a.id, false, .User)? } }
+    next_run(facts)?
+    let now = everything()?
+    let whole = expected.all({ e => now.any({ n => n.span == e.span && n.score == e.score }) })
+    intact && kept && same && whole
+}
+
+test "whatever agents do, no suggestion and no decision of the user is lost" {
+    let facts = spoken(talk(60))
+    verify.property(seed: 77, trials: 60) { mut t =>
+        provide { Fresh } { rule_holds(mut t, facts) ?? false }
+    }
+}

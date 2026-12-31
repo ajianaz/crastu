@@ -17,8 +17,12 @@ priv fn clips_like(n: u64, scorer: Scorer, value: u32) -> Vec<Candidate> {
 /// Stores `n` clips in a source of their own and decides on all of them.
 priv fn history(source: str, n: u64, scorer: Scorer, value: u32, accepted: bool, by: Decider)
     needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    save_clips(source, clips_like(n, scorer, value))?
-    for c in list_clips(source, judge(), true)?.clips { assert decide(c.id, accepted, by)? }
+    save_clips(source, clips_like(n, scorer, value), .User)?
+    for c in list_clips(source, judge(), true)?.clips { assert decides(c.id, accepted, by)? }
+}
+
+priv fn decides(clip: i64, accepted: bool, by: Decider) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    decide(clip, accepted, by)? == .Done { clip }
 }
 
 /// The user agrees with every score of `scorer`: as many decisions as it takes.
@@ -33,11 +37,13 @@ test "clips come back as they were stored, best first" {
         let low = clips_like(2, judge(), 2)
         let best = Candidate { span: Span { start_us: 50_000_000, end_us: 70_000_000 }, text: "It's \"best\"", ..low[0].clone() }
         best.score = scored(judge(), 5)
-        save_clips("a", [low[0].clone(), best.clone(), low[1].clone()])?
+        best.first_word = 50
+        best.last_word = 69
+        save_clips("a", [low[0].clone(), best.clone(), low[1].clone()], .User)?
         let got = list_clips("a", judge(), false)?
         assert got.hidden == 0 && got.clips.len() == 3
         assert got.clips[0].span == best.span && got.clips[0].text == best.text && got.clips[0].score == best.score
-        assert got.clips[0].first_word == 0 && got.clips[0].last_word == 9 && !got.clips[0].moved
+        assert got.clips[0].first_word == 50 && got.clips[0].last_word == 69 && !got.clips[0].moved
         assert got.clips[0].state == .Open && got.clips[0].source == "a"
         assert got.clips[1].span == low[0].span && got.clips[2].span == low[1].span
         assert list_clips("b", judge(), false)?.clips.is_empty()
@@ -47,16 +53,16 @@ test "clips come back as they were stored, best first" {
 test "a new run replaces open clips and keeps decided ones" {
     provide { Fresh } {
         let _ = store.migrate(clips_schema())?
-        save_clips("a", clips_like(3, .Heuristic, 3))?
+        save_clips("a", clips_like(3, .Heuristic, 3), .User)?
         let first = list_clips("a", judge(), false)?.clips
-        assert decide(first[0].id, true, .User)? && decide(first[1].id, false, .User)?
-        save_clips("other", clips_like(1, .Heuristic, 3))?
+        assert decides(first[0].id, true, .User)? && decides(first[1].id, false, .User)?
+        save_clips("other", clips_like(1, .Heuristic, 3), .User)?
         assert decided_spans("a")? == [first[0].span, first[1].span]
-        save_clips("a", clips_like(3, judge(), 5))?
+        save_clips("a", clips_like(3, judge(), 5), .User)?
         let now = list_clips("a", judge(), false)?.clips
         assert [c.state for c in now] == [ClipState.Open, ClipState.Accepted, ClipState.Rejected]
         assert now[0].id > first[2].id
-        assert !decide(first[2].id, true, .User)?
+        assert !decides(first[2].id, true, .User)?
         assert list_clips("other", judge(), false)?.clips.len() == 1
     }
 }
@@ -65,8 +71,8 @@ test "the agreement figure changes with every decision" {
     provide { Fresh } {
         let _ = store.migrate(clips_schema())?
         let version = current_rubric().version
-        save_clips("a", clips_like(2, judge(), 5))?
-        save_clips("b", clips_like(2, judge(), 1))?
+        save_clips("a", clips_like(2, judge(), 5), .User)?
+        save_clips("b", clips_like(2, judge(), 1), .User)?
         let good = list_clips("a", judge(), true)?.clips
         let bad = list_clips("b", judge(), true)?.clips
         assert agreement(version, judge())?.percent() is .None
@@ -80,7 +86,7 @@ test "the agreement figure changes with every decision" {
             (bad[1].id, false, .Some(100)),
         ]
         for (clip, accepted, percent) in steps {
-            assert decide(clip, accepted, .User)?
+            assert decides(clip, accepted, .User)?
             let status = scoring_status(judge())?
             assert status.percent == percent && status.agreement == agreement(version, judge())?
         }
@@ -110,7 +116,7 @@ test "nothing is hidden before the threshold, whatever the setting says" {
     provide { Fresh } {
         let _ = store.migrate(clips_schema())?
         let version = current_rubric().version
-        save_clips("new", clips_like(4, judge(), 1))?
+        save_clips("new", clips_like(4, judge(), 1), .User)?
         assert !set_hiding(version, judge(), true)?
         // Even a setting that got into the database some other way does not hide.
         let _ = sql"INSERT INTO clip_hiding (rubric, scorer) VALUES ($version, ${judge().key()})".exec()?
@@ -147,10 +153,10 @@ test "a new model or rubric starts from zero, with hiding off" {
             assert agreement(rubric, scorer)?.decisions() == 0
             assert !set_hiding(rubric, scorer, true)?
         }
-        save_clips("new", clips_like(3, next, 1))?
+        save_clips("new", clips_like(3, next, 1), .User)?
         assert list_clips("new", next, false)?.hidden == 0
         // Low clips of the model before are in sight too: the switch is off for the one in use.
-        save_clips("old", clips_like(3, judge(), 1))?
+        save_clips("old", clips_like(3, judge(), 1), .User)?
         assert list_clips("old", judge(), false)?.hidden == 3 && list_clips("old", next, false)?.hidden == 0
         // Trust that comes later does not turn it on by itself.
         earn_trust(next)?
@@ -168,7 +174,9 @@ test "an agent's decisions change the clip but vouch for nothing" {
         assert preferences()? == Preferences {}
         // The user's word stays the one that counts when an agent changes the clip after it.
         let clip = list_clips("a", judge(), true)?.clips[0].id
-        assert decide(clip, false, .User)? && decide(clip, true, .Agent)?
+        assert decides(clip, false, .User)?
+        assert decide(clip, true, .Agent)? == .UsersClip
+        assert list_clips("a", judge(), true)?.clips.find({ c => c.id == clip }) is .Some(c) && c.state == .Rejected
         assert agreement(current_rubric().version, judge())?.rejected() == 1
     }
 }
@@ -183,8 +191,8 @@ test "the preferences are a bounded summary for the next run" {
             text: "Video ${std.text.repeat("panjang ", 200)}",
             first_word: i, last_word: i, score: scored(.Heuristic, 3), lift: 0, below_line: false,
         } for i in 0..300]
-        save_clips("a", long)?
-        for c in list_clips("a", judge(), true)?.clips { assert decide(c.id, c.id % 3 != 0, .User)? }
+        save_clips("a", long, .User)?
+        for c in list_clips("a", judge(), true)?.clips { assert decides(c.id, c.id % 3 != 0, .User)? }
         let p = preferences()?
         assert p.accepted + p.rejected == RECENT
         assert p.liked.len() == EXAMPLES && p.disliked.len() == EXAMPLES
@@ -212,9 +220,9 @@ test "a whole run: facts to stored clips to a decision to the next run" {
         let _ = store.migrate(clips_schema())?
         let facts = spoken(talk(40))
         let first = suggest_with_model(facts, preferences()?.applied(short_clips()), preferences()?)?
-        save_clips(facts.fingerprint, first.candidates)?
+        save_clips(facts.fingerprint, first.candidates, .User)?
         let best = list_clips(facts.fingerprint, judge(), false)?.clips[0]
-        assert decide(best.id, false, .User)?
+        assert decides(best.id, false, .User)?
         let options = short_clips()
         options.decided = decided_spans(facts.fingerprint)?
         for c in suggest(facts, options)? { assert c.span != best.span }
@@ -224,12 +232,12 @@ test "a whole run: facts to stored clips to a decision to the next run" {
 test "what only an agent rejected comes back as open" {
     provide { Fresh } {
         let _ = store.migrate(clips_schema())?
-        save_clips("a", clips_like(4, judge(), 3))?
+        save_clips("a", clips_like(4, judge(), 3), .User)?
         let clips = list_clips("a", judge(), true)?.clips
-        assert decide(clips[0].id, false, .Agent)? && decide(clips[1].id, true, .Agent)?
-        assert decide(clips[2].id, false, .User)? && decide(clips[2].id, false, .Agent)?
-        assert decided_spans("a")? == [clips[1].span, clips[2].span]
-        save_clips("a", clips_like(4, judge(), 3))?
+        assert decides(clips[0].id, false, .Agent)? && decides(clips[1].id, true, .Agent)?
+        assert decides(clips[2].id, false, .User)?
+        assert decided_spans("a")? == [clips[2].span]
+        save_clips("a", clips_like(4, judge(), 3), .User)?
         assert [c.state for c in list_clips("a", judge(), true)?.clips] == [ClipState.Open, ClipState.Accepted, ClipState.Rejected, ClipState.Open]
     }
 }
@@ -237,12 +245,12 @@ test "what only an agent rejected comes back as open" {
 test "a decision during a run does not store the moment twice" {
     provide { Fresh } {
         let _ = store.migrate(clips_schema())?
-        save_clips("a", clips_like(2, judge(), 5))?
+        save_clips("a", clips_like(2, judge(), 5), .User)?
         // The run began here, without a decision.
         let result = clips_like(2, judge(), 5)
         result[0].span.start_us += 1_000_000
-        assert decide(list_clips("a", judge(), true)?.clips[0].id, true, .User)?
-        save_clips("a", result)?
+        assert decides(list_clips("a", judge(), true)?.clips[0].id, true, .User)?
+        save_clips("a", result, .User)?
         let clips = list_clips("a", judge(), true)?.clips
         assert clips.len() == 2 && clips[0].state == .Accepted && clips[1].state == .Open
     }
@@ -255,20 +263,21 @@ test "the next best and the wished come in their order, and a wished clip is not
         assert set_hiding(1, judge(), true)?
         let c = clips_like(4, judge(), 1)
         c[1].lift = MOST_LIFT
+        c[1].lift_reason = "You asked."
         c[2].score = scored(judge(), 5)
         c[2].below_line = true
         c[3].score = scored(judge(), 5)
-        save_clips("a", c)?
+        save_clips("a", c, .User)?
         let got = list_clips("a", judge(), false)?
         assert got.hidden == 1
         assert [x.first_word for x in got.clips] == [30, 10, 20]
-        assert [x.below_line for x in got.clips] == [false, false, true] && got.clips[1].lift == MOST_LIFT
+        assert [x.below_line for x in got.clips] == [false, false, true] && got.clips[1].lift == MOST_LIFT && got.clips[1].lift_reason == "You asked."
     }
 }
 
 /// A run over a talk of forty sentences, stored.
 priv fn stored_talk(facts: ports.Facts) -> Clip needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
-    save_clips(facts.fingerprint, suggest(facts, short_clips())?)?
+    save_clips(facts.fingerprint, suggest(facts, short_clips())?, .User)?
     list_clips(facts.fingerprint, judge(), true)?.clips[1].clone()
 }
 
@@ -282,24 +291,24 @@ test "a moved clip gets its new words and keeps its old scores as old" {
         let _ = store.migrate(clips_schema())?
         let facts = spoken(talk(40))
         let clip = stored_talk(facts)?
-        assert decide(clip.id, false, .User)?
+        assert decides(clip.id, false, .User)?
         // One sentence more in front.
-        assert move_clip(clip.id, clip.first_word - 10, clip.last_word, facts, .User)? == .Moved
+        assert move_clip(clip.id, clip.first_word - 10, clip.last_word, facts, .User)? == .Done { clip: clip.id }
         let moved = clip_now(clip.id)?
         assert moved.moved && moved.score == clip.score && moved.state == .Rejected
         assert moved.span.end_us == clip.span.end_us && moved.span.start_us < clip.span.start_us
         assert moved.text.ends_with(clip.text) && moved.text.len() > clip.text.len()
         // Accepted as it is now. The verdict on what was scored stays a rejection.
-        assert decide(clip.id, true, .User)?
+        assert decides(clip.id, true, .User)?
         let a = agreement(1, .Heuristic)?
         assert a.decisions() == 1 && a.rejected() == 1
         assert preferences()?.accepted == 1
         assert sql"SELECT count(*) FROM clip_decisions WHERE moved".scalar<i64>()? == 1
         // Back on its words, the next decision is about the scores again.
-        assert move_clip(clip.id, clip.first_word, clip.last_word, facts, .User)? == .Moved
+        assert move_clip(clip.id, clip.first_word, clip.last_word, facts, .User)? == .Done { clip: clip.id }
         let back = clip_now(clip.id)?
         assert !back.moved && back.span == clip.span && back.text == clip.text
-        assert decide(clip.id, true, .User)? && agreement(1, .Heuristic)?.accepted() == 1
+        assert decides(clip.id, true, .User)? && agreement(1, .Heuristic)?.accepted() == 1
     }
 }
 
@@ -308,40 +317,23 @@ test "a clip the user moved survives the next run" {
         let _ = store.migrate(clips_schema())?
         let facts = spoken(talk(40))
         let clip = stored_talk(facts)?
-        assert move_clip(clip.id, clip.first_word, clip.last_word + 10, facts, .User)? == .Moved
-        save_clips(facts.fingerprint, suggest(facts, short_clips())?)?
+        assert move_clip(clip.id, clip.first_word, clip.last_word + 10, facts, .User)? == .Done { clip: clip.id }
+        save_clips(facts.fingerprint, suggest(facts, short_clips())?, .User)?
         assert clip_now(clip.id)?.moved
     }
 }
 
-test "an agent moves only what the user has not touched" {
-    provide { Fresh } {
-        let _ = store.migrate(clips_schema())?
-        let facts = spoken(talk(40))
-        let clip = stored_talk(facts)?
-        // Its own acceptance does not hold for other words.
-        assert decide(clip.id, true, .Agent)?
-        assert move_clip(clip.id, clip.first_word, clip.last_word + 10, facts, .Agent)? == .Moved
-        assert clip_now(clip.id)?.state == .Open
-        assert decide(clip.id, true, .User)?
-        let kept = clip_now(clip.id)?
-        assert move_clip(clip.id, clip.first_word, clip.last_word, facts, .Agent)? == .UsersClip
-        assert clip_now(clip.id)? == kept
-        // The user's taste is what the user saw.
-        assert kept.text.starts_with(preferences()?.liked[0][0..40])
-    }
-}
-
-test "a low clip that was moved is not hidden" {
+test "a low clip that was moved is not hidden, one with a weak hint of the wish is" {
     provide { Fresh } {
         let _ = store.migrate(clips_schema())?
         earn_trust(judge())?
         assert set_hiding(1, judge(), true)?
-        let facts = spoken(talk(40))
-        save_clips("video-1", clips_like(2, judge(), 1))?
+        let c = clips_like(2, judge(), 1)
+        c[1].lift = LIFT_PER_WORD
+        save_clips("video-1", c, .User)?
         let clips = list_clips("video-1", judge(), true)?.clips
         assert list_clips("video-1", judge(), false)?.hidden == 2
-        assert move_clip(clips[0].id, 0, 19, facts, .Agent)? == .Moved
+        assert move_clip(clips[0].id, 0, 19, spoken(talk(40)), .User)? == .Done { clip: clips[0].id }
         let now = list_clips("video-1", judge(), false)?
         assert now.hidden == 1 && now.clips.len() == 1 && now.clips[0].id == clips[0].id
     }
@@ -361,29 +353,20 @@ test "a clip does not move to words that are not there" {
         other.fingerprint = "video-2"
         assert move_clip(clip.id, 0, 5, other, .User)? == .NoClip
         assert clip_now(clip.id)? == clip
-        assert move_clip(clip.id, 0, 0, facts, .User)? == .Moved && clip_now(clip.id)?.text == "The"
+        assert move_clip(clip.id, 0, 0, facts, .User)? == .Done { clip: clip.id } && clip_now(clip.id)?.text == "The"
     }
 }
 
-test "an agent cannot use a moved clip to block a video" {
+test "a clip over the whole video settles only the words it was scored for" {
     provide { Fresh } {
         let _ = store.migrate(clips_schema())?
         let facts = spoken(talk(120))
         let clip = stored_talk(facts)?
-        let last = facts.words.len() - 1
-        assert decide(clip.id, false, .User)?
-        assert move_clip(clip.id, 0, last, facts, .Agent)? == .UsersClip
-        assert clip_now(clip.id)?.span == clip.span
-        // Another one, that nobody has decided on.
-        let assert .Some(open) = list_clips("video-1", judge(), true)?.clips.find({ c => c.state == .Open })
-        assert move_clip(open.id, 0, last, facts, .Agent)? == .TooLong
-        // Only the user can, and that does not end the suggestions either.
-        assert move_clip(open.id, 0, last, facts, .User)? == .Moved && decide(open.id, true, .User)?
-        let options = short_clips()
-        options.decided = decided_spans("video-1")?
-        let next = suggest(facts, options)?
-        assert next.len() > 10
-        save_clips("video-1", next)?
-        assert list_clips("video-1", judge(), true)?.clips.len() > 10
+        assert move_clip(clip.id, 0, facts.words.len() - 1, facts, .User)? == .Done { clip: clip.id }
+        assert decides(clip.id, true, .User)?
+        assert decided_spans("video-1")? == [clip.span]
+        // Three minutes or less settle all of it.
+        assert move_clip(clip.id, 0, 99, facts, .User)? == .Done { clip: clip.id }
+        assert decided_spans("video-1")? == [clip_now(clip.id)?.span]
     }
 }

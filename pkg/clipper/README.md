@@ -16,7 +16,7 @@ The app runs `store.migrate(clips_schema())` once, provides `provider.TextModel`
 
 ## Moving a clip
 
-`move_clip` takes new first and last words, numbered as in `Facts.words`. The scores stay with the words they were given for, so the clip says `moved`. A decision on it is logged as such and counts for preferences, not for agreement. A verdict from before the move keeps counting, because it was about what was scored. An agent can only move clips that the user has not decided on or moved, to at most three minutes.
+For the user, `move_clip` takes new first and last words, numbered as in `Facts.words`. The scores stay with the words they were given for, so the clip says `moved`. A decision on it is logged as such and counts for preferences, not for agreement. A verdict from before the move keeps counting, because it was about what was scored. 
 
 ## Scores are advice
 
@@ -35,7 +35,17 @@ For the user's last decision on each clip: the share of accepted clips that pass
 
 Hiding low scores is possible from 80, with at least 30 decisions and at least 10 of each kind. A scorer that marks at random passes at exactly 30 decisions at most about once in 800 tries. The user still has to turn it on, for that scorer. It stops by itself when agreement falls. A new model or rubric version starts from zero, and low clips of the one before show again. `list_clips` always says how many clips it left out.
 
-Two limits. While low scores are hidden the user rarely decides on them, so new decisions say little about clips that failed. And agents decide too, through `clip_accept` and `clip_reject`: those decisions are logged and change the clip, but do not count, because an agent that follows the scores would vouch for them. What only an agent rejected is open again after the next run.
+Two limits. While low scores are hidden the user rarely decides on them, so new decisions say little about clips that failed. And agents decide too, through `clip_accept` and `clip_reject`: those decisions are logged and change the clip, but do not count, because an agent that follows the scores would vouch for them. 
+
+## What agents can do
+
+They add clips and mark clips that the user has not decided on. They never change or remove a suggestion, and never keep the user's next run from making one. So:
+
+- `clip_move` makes a copy with the new ends, at most three minutes long and twenty per source. The suggestion stays.
+- A run that an agent starts adds to the list (`save_clips` with `.Agent`). Only the user's run replaces it.
+- Only the user settles a moment. What an agent accepted stays in the list, and other suggestions can come next to it.
+- What the user has decided on or moved is refused, and the answer says so.
+- What only an agent rejected is open again after the user's next run.
 
 ## What is stored
 

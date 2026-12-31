@@ -7,7 +7,9 @@ pub struct Span { pub start_us: u64, pub end_us: u64 }
 
 pub fn Span.len_us(s: Span) -> u64 { less(s.end_us, s.start_us) }
 
-priv fn holds_time(s: Span, us: u64) -> bool { us >= s.start_us && us < s.end_us }
+priv fn holds(s: Span, part: Span) -> bool { s.start_us <= part.start_us && part.end_us <= s.end_us }
+
+priv fn shared_us(a: Span, b: Span) -> u64 { less(std.num.min(a.end_us, b.end_us), std.num.max(a.start_us, b.start_us)) }
 
 priv const OVERLAP_PERCENT: u32 = 20
 
@@ -87,21 +89,20 @@ priv fn checked(facts: ports.Facts) -> view ports.Facts from { facts } fails { p
 /// good without having been asked for.
 priv const WISHED_SHARE: u64 = 50
 
-/// `wished` are the times that a model named for the wish, best first. Without a model it is `.None`,
+/// `wished` are the passages that a model named for the wish, best first. Without a model it is `.None`,
 /// and shared words have to do.
-priv fn pick(script: Script, facts: ports.Facts, options: SuggestOptions, wished: Option<Vec<u64>>) -> Vec<Candidate> {
+priv fn pick(script: Script, facts: ports.Facts, options: SuggestOptions, wished: Option<Vec<Span>>) -> Vec<Candidate> {
     let words: [ports.Word] = script.words
     let rubric = current_rubric()
     let hits = if wished is .None { hits_of(words, wish_words(options.wish)) } else { [] }
-    let times = wished ?? []
+    let named = wished ?? []
     let found: Vec<Candidate> = []
     let ranks: Vec<(u32, u32, u64)> = []
     for s in stretches(words, facts, options) {
         let score = heuristic_score(rubric, words, s.first, s.last, facts)
         let shared = shared_words(hits, s.first, s.last)
-        let named = times.any({ t => holds_time(s.span, t) })
-        let lift = if named { MOST_LIFT } else { lift_for(shared.len()) }
-        let lift_reason = if named { NAMED_NOTE.clone() } else if shared.is_empty() { "" } else { shared_note(shared) }
+        let lift = lift_for(shared.len())
+        let lift_reason = if shared.is_empty() { "" } else { shared_note(shared) }
         ranks.push((score.total + lift, s.seams, less_apart(s.span.len_us(), options.target_us)))
         found.push(Candidate {
             span: s.span, first_word: script.at[s.first], last_word: script.at[s.last],
@@ -113,15 +114,25 @@ priv fn pick(script: Script, facts: ports.Facts, options: SuggestOptions, wished
     let most = options.limit.to_u64() + options.extra.to_u64()
     let picks: Vec<u64> = []
     // What a model named comes first: it can be weak, and would otherwise never be looked at.
-    for t in times {
+    for part in named {
         if picks.len() * 100 >= most * WISHED_SHARE { break }
-        if picks.any({ p => holds_time(found[p].span, t) }) { continue }
-        let free = order.find_index({ i => holds_time(found[i].span, t) && is_free(found, picks, found[i].span, options) })
-        if free is .Some(at) { picks.push(order[at]) }
+        if picks.any({ p => holds(found[p].span, part) }) { continue }
+        let whole = order.find_index({ i => holds(found[i].span, part) && is_free(found, picks, found[i].span, options) })
+        // No clip can hold all of it, so one with most of it has to do.
+        let free = if whole is .Some(_) { whole } else { order.find_index({ i => mostly(found[i].span, part, options) && is_free(found, picks, found[i].span, options) }) }
+        if free is .Some(at) {
+            let i = order[at]
+            picks.push(i)
+            lift_named(mut found[i])
+        }
     }
     for i in order {
         if picks.len() >= most { break }
         if is_free(found, picks, found[i].span, options) { picks.push(i) }
+    }
+    for p in picks {
+        if named.any({ part => holds(found[p].span, part) }) { lift_named(mut found[p]) }
+        ranks[p].0 = found[p].score.total + found[p].lift
     }
     picks.sort_by({ (a: u64, b: u64) -> Ordering => better(ranks[a], ranks[b], found[a].span, found[b].span) })
     let picked = [found[i].clone() for i in picks]
@@ -131,6 +142,16 @@ priv fn pick(script: Script, facts: ports.Facts, options: SuggestOptions, wished
     }
     draw_line(mut picked, options.limit)
     picked
+}
+
+/// Whether more than half of `part` is in `span`, or of what a clip can hold of it.
+priv fn mostly(span: Span, part: Span, options: SuggestOptions) -> bool {
+    shared_us(span, part) * 2 > std.num.min(part.len_us(), options.longest_us)
+}
+
+priv fn lift_named(mut c: Candidate) {
+    c.lift = MOST_LIFT
+    c.lift_reason = NAMED_NOTE.clone()
 }
 
 /// Whether `span` keeps clear of what is decided and what is picked.
@@ -159,8 +180,7 @@ priv fn better(a: (u32, u32, u64), b: (u32, u32, u64), x: Span, y: Span) -> Orde
 
 /// Whether more than `percent` of the shorter span lies in the other.
 priv fn overlaps(a: Span, b: Span, percent: u32) -> bool {
-    let shared = less(std.num.min(a.end_us, b.end_us), std.num.max(a.start_us, b.start_us))
-    shared * 100 > std.num.min(a.len_us(), b.len_us()) * percent.to_u64()
+    shared_us(a, b) * 100 > std.num.min(a.len_us(), b.len_us()) * percent.to_u64()
 }
 
 /// Every stretch of a wanted length between good seams. Each part of the video uses the best seams
@@ -172,11 +192,29 @@ priv fn stretches(words: [ports.Word], facts: ports.Facts, options: SuggestOptio
     let good = with_seams_between([s for s in all if s.strength >= 2], [s for s in all if s.strength == 1], words, most, 0)
     let used = with_seams_between(good, [s for s in all if s.strength == 0], words, most, BLIND_STEP_US)
     let found = stretches_between(words, facts, used, options)
-    if !found.is_empty() || all.is_empty() { return found }
-    // No two good seams are a wanted length apart, as with 15 to 16 seconds of long sentences. A clip
-    // that stops in a sentence, and says so, is better than an empty list without a word.
+    if all.is_empty() { return found }
+    // Where no two good seams are a wanted length apart, as with 15 to 16 seconds of long sentences,
+    // a clip that stops in a sentence, and says so, is better than none without a word.
     let step = std.num.min(TIGHT_STEP_US, less(options.longest_us, options.shortest_us))
-    stretches_between(words, facts, with_seams_between([all[0], all[all.len() - 1]], all, words, 0, step), options)
+    let tight = with_seams_between([all[0], all[all.len() - 1]], all, words, 0, step)
+    for gap in uncovered(found, facts.info.duration_us) {
+        if gap.len_us() < options.shortest_us { continue }
+        let inside = [s for s in tight if seam_time(s, words) >= gap.start_us && seam_time(s, words) <= gap.end_us]
+        found.append_move(stretches_between(words, facts, inside, options))
+    }
+    found
+}
+
+/// The parts of the video that no stretch reaches. `found` is sorted by start.
+priv fn uncovered(found: [Stretch], duration_us: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let from: u64 = 0
+    for s in found {
+        if s.span.start_us > from { out.push(Span { start_us: from, end_us: s.span.start_us }) }
+        from = std.num.max(from, s.span.end_us)
+    }
+    if from < duration_us { out.push(Span { start_us: from, end_us: duration_us }) }
+    out
 }
 
 /// `at`, and between two of them that are more than `most_us` apart also those of `more` that keep
