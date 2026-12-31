@@ -110,6 +110,37 @@ test "stopping keeps the part for a later resume" {
     }
 }
 
+priv fn stop_at_end(p: Progress) -> Step { if p.done == p.total { .Stop } else { .Continue } }
+
+test "stopping on the last report is honoured, for a fresh file and for one already there" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault {}), Gate("") } {
+            assert (try download(m, dir, stop_at_end)) is .Err(.Cancelled)
+            assert names(dir)? == ["a.onnx.part"]
+            assert failure_of(m, dir) is .None
+            assert (try download(m, dir, stop_at_end)) is .Err(.Cancelled)
+            assert names(dir)? == ["a.onnx"]
+            assert offsets() == [0u64]
+        }
+    }
+}
+
+test "the model folder is only made under the lock" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), FakeServer(weights(), Fault {}), Gate("") } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let .Some(lock) = std.sys.Fs.try_lock_path("$dir/tiny")? else { return }
+        defer lock.release()
+        assert failure_of(model(weights()), dir) is .Some(.Busy)
+        assert !std.sys.Fs.exists("$dir/tiny")?
+    }
+}
+
 test "fewer bytes than promised is an error and the part stays" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
