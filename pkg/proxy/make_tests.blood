@@ -77,6 +77,34 @@ test "two jobs for one source make one file" {
     }
 }
 
+test "one copy runs at a time and other work goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
+        let films = [film(tmp.path(), "a")?, film(tmp.path(), "b")?, film(tmp.path(), "c")?]
+        provide { jobs.Queue.Live, Proxies.Folder(owned_folder(owner, tmp.join("proxies")?), Settings {}), ProxyWorker } {
+            scope {
+                let running = fork { jobs.run_jobs(.{ cpu: 1 }) }
+                defer std.tasks.Task.join_ok(move running)
+                defer jobs.Queue.close()
+                Bench.hold(true)
+                let ids = [id for f in films if request(f)? is .Some(id)]
+                assert ids.len() == 3
+                wait_copies(1)
+                // The only CPU slot is free for ingest and downloads.
+                assert wait_for(jobs.Queue.submit("download", .Cpu, "")?) is .Done
+                assert Bench.copies().len() == 1
+                assert jobs.Queue.job(ids[1]) is .Some(jobs.Job { status: .Queued, .. })
+                Bench.hold(false)
+                for id in ids { assert wait_for(id) is .Done }
+                assert Proxies.usage().files == 3
+            }
+        }
+    }
+}
+
 test "cancelling leaves nothing, and a job that waited for it takes over" {
     provide { std.sys.Host, std.tasks.PoolTasks, BenchLive, FakeDisk, FakeMedia } {
         let tmp = std.r#test.TempDir.new()?
