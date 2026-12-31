@@ -5,15 +5,11 @@
 ///     blood run models.cli.main -- verify DIR ID
 ///     blood run models.cli.main -- remove DIR ID
 ///
-/// Ctrl-C keeps the part; the next `download` resumes it. `HTTPS_PROXY` is honoured.
+/// Ctrl-C keeps the part; the next `download` resumes it. `HTTPS_PROXY` is honoured, and nothing is
+/// downloaded while `CRASTU_OFFLINE` is on.
 namespace models.cli
 
 priv const USAGE: str = "usage: list DIR | download DIR ID | verify DIR ID | remove DIR ID"
-
-/// Whoever types the command asks for the request, so there is no Offline switch here.
-priv layer Asked: ports.NetGate {
-    fn check(_what: str, _url: str) fails { ports.Failure } {}
-}
 
 /// What the client and the downloader use of the machine.
 priv bundle Machine = {
@@ -59,7 +55,12 @@ priv fn run(args: Vec<str>) -> u8 needs { Machine, std.tasks.Tasks, tls.Tls } fa
     2
 }
 
+/// Whoever types the command asks for the request, so only the environment can switch Offline on.
 priv fn download(m: models.Model, dir: str) -> str needs { Machine, std.tasks.Tasks, tls.Tls } fails { models.Error } {
+    provide { core.NetGate(store.offline_from_env() ?? false) } { fetch(m, dir)? }
+}
+
+priv fn fetch(m: models.Model, dir: str) -> str needs { Machine, std.tasks.Tasks, tls.Tls, ports.NetGate } fails { models.Error } {
     let shown: u64 = 0
     if std.sys.Env.var("HTTPS_PROXY") is .Some(text) {
         let .Some(proxy) = proxy_address(text) else {
@@ -68,11 +69,11 @@ priv fn download(m: models.Model, dir: str) -> str needs { Machine, std.tasks.Ta
         let hosts = std.sync.Shared.new_mutex<Vec<str>>([])
         defer { let _ = std.sync.Shared.release_mutex(move hosts) }
         let config = http.ClientReactorConfig { allow_private_ips: true }
-        return provide { Tickets(hosts), Tunnels(hosts, proxy), http.Client.Reactor(config), Asked } {
+        return provide { Tickets(hosts), Tunnels(hosts, proxy), http.Client.Reactor(config) } {
             models.download(m, dir) { p => show(p, mut shown) }?
         }
     }
-    provide { http.DnsLookup, http.Client.Live, Asked } { models.download(m, dir) { p => show(p, mut shown) }? }
+    provide { http.DnsLookup, http.Client.Live } { models.download(m, dir) { p => show(p, mut shown) }? }
 }
 
 /// One line per tenth of the model.

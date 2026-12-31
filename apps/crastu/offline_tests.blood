@@ -1,0 +1,210 @@
+/// Issue 22: with Offline on, a whole session and every tool of an agent open no connection, and what
+/// was refused is known by name. The parts are the app's own down to the sockets and the name lookup,
+/// where every attempt is counted and refused.
+namespace crastu.offline_tests
+
+/// The attempts to reach another computer.
+shareable service Tries {
+    fn add(what: str);
+    fn all() -> Vec<str>;
+}
+
+layer Tally: Tries {
+    let seen: std.sync.Mutex<Vec<str>> = no_tries()
+    fn add(what: str) { seen.with { mut s => s.push(what.clone()) } }
+    fn all() -> Vec<str> { seen.with { mut s => s.clone() } }
+}
+
+fn no_tries() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new<Vec<str>>([]) }
+
+fn refuse(how: str) -> std.sys.IoError needs { Tries } {
+    Tries.add(how)
+    std.sys.IoError { path: "the network", kind: .Denied }
+}
+
+layer NoNet: std.sys.Net needs { std.sys.Net, Tries } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail refuse("socket") }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail refuse("connect") }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail refuse("connect") }
+    fn connect_fd(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail refuse("connect") }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail refuse("send") }
+    ..
+}
+
+/// Knows every name, so that whoever asks goes on to connect.
+layer NoNames: std.sys.Dns needs { Tries } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        Tries.add("lookup $host")
+        ["203.0.113.7"]
+    }
+}
+
+/// The address is still known from before Offline went on, so the request itself is what is stopped.
+layer Remembered: crastu.text_model.Addresses needs { crastu.text_model.Addresses } {
+    fn is_known(_host: str) -> bool { true }
+    ..
+}
+
+layer Yes: agents.Approver { fn approve(_request: agents.ApprovalRequest) -> bool { true } }
+
+/// What an agent gives each tool. A new tool needs a line here, with arguments that make it do its work.
+fn arguments(tool: str, file: str, job: str) -> Option<str> {
+    match tool {
+        "project_list" => .Some("{}")
+        "job_status" | "job_cancel" => .Some("{\"job\":\"$job\"}")
+        "dictation_history_search" => .Some(r#"{"words":"zanzibar"}"#)
+        "transcribe_file" => .Some("{\"path\":\"$file\"}")
+        _ => .None
+    }
+}
+
+fn parsed(text: str) -> std.json.Value {
+    let assert .Ok(v) = try std.json.decode<std.json.Value>(text)
+    v
+}
+
+/// The app with all its threads. Needs `NoNet` and `NoNames` over the machine. Returns what agents' activity log says was refused, and why the
+/// download and the test of the model failed.
+fn session(dir: str, offline: bool) -> (Vec<str>, str, str) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, tls.Tls } {
+    let assert .Ok(catalogue) = try models.Catalogue.builtin()
+    let folder: Option<str> = .Some(dir.clone())
+    let (settings, readable) = crastu.prefs.load(folder)
+    provide {
+        crastu.wired_tests.Base, crastu.host_switch.Live(false), core.NetGate(offline),
+        http.DnsLookup, crastu.text_model.Known, Remembered, http.ClientFetch(cleanup.client_config()),
+        crastu.prefs.Stored(settings, readable), crastu.wired_tests.Outside,
+        crastu.prefs.ShellOffline(false), crastu.downloads.ShellModels(catalogue, folder), crastu.front.Desktop(shell.AboutInfo {}),
+    } {
+        let line = std.sync.Channel.new<dictation.Job>(0)
+        let replies = std.sync.Channel.new<dictation.Reply>(0)
+        let starts = std.sync.Channel.new<u64>(0)
+        let script: Vec<Result<ports.Transcript, ports.Failure>> = [crastu.composed_tests.heard("um, send the zanzibar report")]
+        let refused: Vec<str> = []
+        let (download, trial) = ("", "")
+        scope {
+            let desk = fork { crastu.desk_work.run(folder) }
+            let speech = fork { crastu.composed_tests.listen(line, replies, script) }
+            let downloads = fork { crastu.downloads.run(catalogue, folder) }
+            let addresses = fork { crastu.text_model.keep_warm(starts) }
+            let keys = fork { crastu.keys.run() }
+            let trials = fork { crastu.trials.run() }
+            let r = crastu.composed_tests.Rig { app: crastu.state.App.start() }
+            for (key, value) in [
+                (crastu.prefs.CLEANUP_PROVIDER_KEY, "openai"), (crastu.prefs.CLEANUP_URL_KEY, "https://models.example/v1"),
+                (crastu.prefs.CLEANUP_MODEL_KEY, "small"),
+            ] { crastu.prefs.Prefs.put(key.clone(), .Some(.Str { value: value.clone() })) ?? () }
+            assert r.until(line, replies, starts) { a => a.shell.cleanup.key.state == .Absent }
+
+            // A dictation, cleaned by the rules, and in the history.
+            assert crastu.wired_tests.says(mut r, line, replies, starts, 1).contains("zanzibar report")
+            assert r.until(line, replies, starts) { a => a.shell.history.entries.any({ e => e.how is .Some(_) }) }
+            // The test of the model, and a download.
+            if crastu.wired_tests.tried(mut r, line, replies, starts) is .Failed { reason } { trial = reason.clone() }
+            let id = r.app.shell.models.rows[0].info.id.clone()
+            assert (try shell.Models.download(id)).is_ok()
+            download = failure_of(crastu.downloads.KIND)
+
+            refused = every_tool(dir)
+
+            crastu.app.finish(mut r.app, line, replies, 5_000)
+            dictation.hang_up(line)
+            starts.close()
+            crastu.downloads.stop()
+            crastu.approvals.Board.close()
+            crastu.host_switch.Switch.close()
+            crastu.trials.Trials.close()
+            crastu.keys.Keys.close()
+            crastu.desk.Desk.close()
+            std.tasks.Task.join_ok(move speech)
+            std.tasks.Task.join_ok(move downloads)
+            std.tasks.Task.join_ok(move addresses)
+            std.tasks.Task.join_ok(move keys)
+            std.tasks.Task.join_ok(move trials)
+            std.tasks.Task.join_ok(move desk)
+        }
+        std.sync.Channel.release(move line)
+        std.sync.Channel.release(move replies)
+        std.sync.Channel.release(move starts)
+        (refused, download, trial)
+    }
+}
+
+/// Calls every tool that the app offers, as its host does. Returns the refusals in the activity log.
+fn every_tool(dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, jobs.Queue, core.NetSwitch } {
+    let file = std.path.join(dir, "talk.wav")
+    let assert .Ok(_) = try std.sys.write_text(file, "not a real sound")
+    let assert .Ok(path) = try store.database_file(dir)
+    let run: Result<Vec<str>, str> = try {
+        provide {
+            sql.sqlite.Open(path, .{}), agents.SqlStore, crastu.agent_host.QueueJobs, crastu.agent_host.Tools, Yes,
+            crastu.agent_host.GateRefusals,
+        } {
+            let host = agents.Host.new()?
+            let caller: agents.Caller = .Unpaired { declared: "helper" }
+            let job = "0193a7e2-0000-7000-8000-000000000000"
+            for t in agents.Toolbox.specs() {
+                // Every tool that asks has to look at its arguments first. A layer in between that forgets
+                // to pass `prepare` on gives them back as they are.
+                if t.asks { assert (try agents.Toolbox.prepare(t.name, parsed(r#"{"no such argument":1}"#))).is_err() }
+                let args = arguments(t.name, file, job)
+                assert args is .Some(_)
+                let answer = try host.call(caller, t.name, parsed(args ?? "{}"))
+                if answer is .Err(e) { assert !e.text().contains("arguments") }
+                if t.name == tools.HISTORY_SEARCH {
+                    let assert .Ok(found) = answer
+                    assert found.encode().contains("zanzibar")
+                }
+                if t.name == tools.TRANSCRIBE_FILE {
+                    assert answer.is_ok()
+                    // Until the app can read media.
+                    assert failure_of(tools.TRANSCRIBE_JOB).contains("cannot read sound")
+                }
+            }
+            let _ = agents.record_refusals()
+            .Ok([
+                "${e.activity.agent}: ${e.activity.decision}" for e in agents.AgentStore.recent_activity(100)?
+                if e.activity.decision.starts_with("refused")
+            ])
+        }
+    } catch { _ => .Err("the tools or the database failed") }
+    let assert .Ok(lines) = move run
+    lines
+}
+
+/// Waits until the job of that kind is over, and returns why it failed.
+fn failure_of(kind: str) -> str needs { jobs.Queue, std.sys.Clock } {
+    for _ in 0..1_000 {
+        for j in jobs.Queue.changes(0).jobs {
+            if j.kind == kind && j.status is .Failed { reason } { return reason.clone() }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    ""
+}
+
+test "with Offline on, a session and every tool open no connection, and each refusal has a name and a host" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, Tally } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let (refused, download, trial) = provide { NoNet, NoNames } { session(tmp.path(), true) }
+        assert Tries.all() == []
+        assert trial == "Offline: text cleanup from models.example refused"
+        assert download.starts_with("Offline: model download ") && download.ends_with(" refused")
+        // What the app itself was refused is in the log as the app's, not as the agent's.
+        assert refused.contains("crastu: refused: text cleanup from models.example")
+        assert refused.any({ l => l.starts_with("crastu: refused: model download ") && l.contains(" from ") })
+        assert !refused.any({ l => l.starts_with("helper") || l.contains("unknown host") })
+    }
+}
+
+test "the same session with Offline off does try, so the count above means something" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, Tally } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let (refused, _, _) = provide { NoNet, NoNames } { session(tmp.path(), false) }
+        assert refused == []
+        let tries = Tries.all()
+        assert tries.contains("lookup models.example") && tries.contains("connect")
+        assert tries.any({ t => t.starts_with("lookup ") && t != "lookup models.example" })
+    }
+}
