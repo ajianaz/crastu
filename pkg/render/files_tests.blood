@@ -1,0 +1,88 @@
+namespace render
+
+/// The number of the film's frame shown at `t`.
+priv fn film_at(t: f64) -> u8 needs { Frames } fails { ports.Failure } {
+    let p = Picture {}
+    Frames.load(.Video, "film.mp4", t, mut p)?
+    p.pixels[0]
+}
+
+test "a video read forward stays open and shows every frame at its time" {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+        for i in 0u64..FILM { assert film_at(i.to_f64() / 30.0)?.to_u64() == i }
+        assert MediaControl.world().0 == 1
+        // Moments between two frames.
+        assert film_at(0.05)? == 1
+        assert film_at(0.0666)? == 1
+        assert film_at(0.0667)? == 2
+    }
+}
+
+test "the same time gives the same frame in any order" {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+        for i in 0u64..200 {
+            let n = i * 37 % 100
+            assert film_at(n.to_f64() / 30.0)?.to_u64() == std.num.min(n, FILM - 1)
+        }
+    }
+}
+
+test "the last frame stays after the end, however it is reached" {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+        assert film_at(400.0)? == 89
+        assert film_at(3.0)? == 89
+        assert film_at(2.9)? == 87
+        assert film_at(2.99)? == 89
+        assert film_at(-1.0)? == 0
+        assert film_at(std.f64.NAN)? == 0
+    }
+}
+
+test "two places in one film each keep their reader" {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+        for i in 0u64..20 {
+            assert film_at(i.to_f64() / 30.0)?.to_u64() == i
+            assert film_at((i + 66).to_f64() / 30.0)?.to_u64() == i + 66
+        }
+        assert MediaControl.world().0 == 2
+    }
+}
+
+test "memory stays near the limit, and closing gives everything back" {
+    // Room for one reader: two frames of 576 bytes.
+    provide { std.sys.MemFs, Direct, FakeMedia } {
+        provide { FileFrames(1200) } {
+            for i in 0u64..20 {
+                let _ = film_at((i * 29 % 90).to_f64() / 30.0)?
+                assert MediaControl.world().1 <= 1
+            }
+        }
+        assert MediaControl.world().1 == 0
+    }
+}
+
+test "an image is decoded once and premultiplied" {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+        let png = image.png_encode(image.Image { w: 2, h: 1, pixels: [200, 100, 0, 128, 10, 20, 30, 255] })?
+        std.sys.Fs.write("a.png", png)?
+        let p = Picture {}
+        Frames.load(.Image, "a.png", 0.0, mut p)?
+        assert !p.opaque
+        assert p.pixels == [100, 50, 0, 128, 10, 20, 30, 255]
+        std.sys.Fs.remove("a.png")?
+        let again = Picture {}
+        Frames.load(.Image, "a.png", 5.0, mut again)?
+        assert again.pixels == p.pixels
+    }
+}
+
+test "a file that is missing or no picture is a failure with a kind" {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+        std.sys.write_text("text.png", "hello")?
+        let p = Picture {}
+        for asset in ["none.png", "text.png"] {
+            assert (try Frames.load(.Image, asset, 0.0, mut p)) is .Err(ports.Failure { kind: .Unsupported, .. })
+        }
+        assert (try Frames.load(.Video, "film.txt", 0.0, mut p)) is .Err(ports.Failure { kind: .Unsupported, .. })
+    }
+}

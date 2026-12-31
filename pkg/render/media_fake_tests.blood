@@ -1,0 +1,116 @@
+/// A `ports.Media` for tests: every video is 90 frames at 30 a second, 16 by 9 pixels, each filled with
+/// its number. What is written is kept, and appears as a file so that names can be checked.
+namespace render
+
+@derive(Copy)
+priv struct FakeFile { id: u64, next: u64 }
+
+priv struct MediaWorld {
+    last: u64 = 0
+    opened: u64 = 0
+    readers: Vec<FakeFile> = []
+    frames: Vec<Vec<u8>> = []
+    sound: Vec<f32> = []
+    writers: u64 = 0
+    /// `write_frame` fails at this frame.
+    broken_at: Option<u64> = .None
+}
+
+priv service MediaControl {
+    fn world() -> (u64, u64, u64);
+    fn frames() -> Vec<Vec<u8>>;
+    fn sound() -> Vec<f32>;
+    fn break_at(frame: u64);
+}
+
+priv const FILM: u64 = 90
+
+/// When frame `i` starts, rounded down as many files have it.
+priv fn film_us(i: u64) -> u64 { i * 1_000_000 / 30 }
+
+priv layer FakeMedia: ports.Media, MediaControl needs { std.sys.Fs } {
+    let state: std.sync.Mutex<MediaWorld> = new_media_world()
+    defer drop_media_world(move state)
+
+    /// How many readers were opened ever, are open now, and how many writers are open.
+    fn world() -> (u64, u64, u64) { state.with { mut w => (w.opened, w.readers.len(), w.writers) } }
+    fn frames() -> Vec<Vec<u8>> { state.with { mut w => w.frames.clone() } }
+    fn sound() -> Vec<f32> { state.with { mut w => w.sound.clone() } }
+    fn break_at(frame: u64) { state.with { mut w => w.broken_at = .Some(frame) } }
+
+    fn probe(_path: str) -> ports.MediaInfo fails { ports.Failure } { fail not_faked() }
+    fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } {
+        if !path.ends_with(".mp4") { fail ports.Failure { kind: .Unsupported, message: "not a video" } }
+        state.with { mut w =>
+            let next: u64 = 0
+            while next < FILM && film_us(next + 1) <= want.start_us { next += 1 }
+            w.last += 1
+            w.opened += 1
+            w.readers.push(FakeFile { id: w.last, next })
+            w.last
+        }
+    }
+    fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
+        state.with { mut w =>
+            let at = w.readers.find_index { r => r.id == reader } ?? fail not_faked()
+            let n = w.readers[at].next
+            if n >= FILM { return .None }
+            w.readers[at].next = n + 1
+            pixels.clear()
+            for _ in 0u64..16 * 9 { pixels.push_bytes([n.to_u8(), n.to_u8(), n.to_u8(), 255]) }
+            .Some(ports.FrameInfo { at_us: film_us(n), width: 16, height: 9 })
+        }
+    }
+
+    fn open_audio(_path: str, _rate: u32, _channels: u32, _start_us: u64) -> u64 fails { ports.Failure } { fail not_faked() }
+    fn read_audio(_reader: u64, mut _out: Vec<f32>, _most: u64) -> u64 fails { ports.Failure } { fail not_faked() }
+
+    fn create(path: str, _spec: ports.WriteSpec) -> u64 fails { ports.Failure } {
+        std.sys.write_text(path, "film") catch { _ => fail not_faked() }
+        state.with { mut w =>
+            w.writers += 1
+            w.frames = []
+            w.sound = []
+        }
+        1000
+    }
+    fn write_frame(_writer: u64, rgba: [u8]) fails { ports.Failure } {
+        state.with { mut w =>
+            if w.broken_at == .Some(w.frames.len()) { fail ports.Failure { kind: .Internal, message: "disk full" } }
+            w.frames.push(rgba.to_vec())
+        }
+    }
+    fn write_audio(_writer: u64, samples: [f32]) fails { ports.Failure } { state.with { mut w => for s in samples { w.sound.push(s) } } }
+    fn finish(_writer: u64) fails { ports.Failure } { state.with { mut w => w.writers -= 1 } }
+
+    fn open_copy(_source: str, _target: str, _max_height: u32) -> u64 fails { ports.Failure } { fail not_faked() }
+    fn copy_step(_copy: u64) -> Option<f32> fails { ports.Failure } { fail not_faked() }
+
+    fn close(id: u64) {
+        state.with { mut w =>
+            if id == 1000 && w.writers > 0 { w.writers -= 1 }
+            w.readers.retain { r => r.id != id }
+        }
+    }
+}
+
+priv fn new_media_world() -> std.sync.Mutex<MediaWorld> { std.sync.Mutex.new(MediaWorld {}) }
+
+priv fn drop_media_world(move w: std.sync.Mutex<MediaWorld>) { let _ = std.sync.Mutex.into_inner(move w) }
+
+priv fn not_faked() -> ports.Failure { ports.Failure { kind: .Internal, message: "not in the fake" } }
+
+/// The asset is the path.
+priv layer Direct: Assets {
+    fn path(asset: str) -> str fails { ports.Failure } { asset.clone() }
+}
+
+/// Every sample is its own number.
+priv layer Counting: Sound {
+    fn read(from: u64, count: u64, _rate: u32, mut out: Vec<f32>) fails { ports.Failure } {
+        for i in from..from + count {
+            out.push(i.to_f32())
+            out.push(i.to_f32())
+        }
+    }
+}
