@@ -20,6 +20,12 @@ priv fn set_override(mut s: State, name: str, kind: CallKind, level: Option<Leve
     send(mut s, .Agents(.SetOverride { name: name.clone(), kind, level }))
 }
 
+/// Presses Rotate and says yes.
+priv fn rotate(mut s: State, name: str) -> Option<Focus> needs { Ready } {
+    send(mut s, .Agents(.AskRotate(name.clone())))
+    update(mut s, .Confirm)
+}
+
 test "pairing shows the token once and lists the agent" {
     provide { Fake } {
         let s = agents_window([])
@@ -70,7 +76,7 @@ test "a failed pairing keeps the name for a correction" {
 test "rotating shows a new token and says the old one is dead" {
     provide { Fake } {
         let s = agents_window(["tole"])
-        assert update(mut s, .Agents(.Rotate("tole"))) == Option<Focus>.Some(.TokenBox)
+        assert rotate(mut s, "tole") == Option<Focus>.Some(.TokenBox)
         let .Some(t) = s.agents_page().token else { assert false; return }
         assert t.title == "New token for tole" && t.notes[0] == "The old token no longer works."
     }
@@ -79,7 +85,7 @@ test "rotating shows a new token and says the old one is dead" {
 test "the token reaches the clipboard only through Copy and is never printed" {
     provide { Fake } {
         let s = agents_window(["tole", "other"])
-        send(mut s, .Agents(.Rotate("tole")))
+        let _ = rotate(mut s, "tole")
         type_name(mut s, "x")
         set_override(mut s, "other", .Delete, .Some(.Ask))
         send(mut s, .Agents(.Refresh))
@@ -95,11 +101,13 @@ test "a second token is refused while one is on screen" {
     provide { Fake } {
         let s = agents_window(["tole", "other"])
         type_name(mut s, "third")
-        send(mut s, .Agents(.Rotate("tole")))
+        let _ = rotate(mut s, "tole")
         let page = s.agents_page()
         assert !page.pair.enabled && !page.agents[0].actions[0].enabled && page.agents[0].actions[1].enabled
-        assert update(mut s, .Agents(.Rotate("other"))) is .None
-        send(mut s, .Agents(.Rotate("tole")))
+        for name in ["other", "tole"] {
+            assert update(mut s, .Agents(.AskRotate(name.clone()))) is .None
+            assert s.question is .None
+        }
         send(mut s, .Agents(.Pair))
         for t in toast_texts(s) { assert t.contains("Done first") }
         assert calls() == ["rotate tole"]
@@ -115,8 +123,8 @@ test "a revoked or missing agent cannot be rotated" {
         let s = agents_window(["tole"])
         change() { mut w => w.agents.agents[0].revoked = true }
         send(mut s, .Agents(.Refresh))
-        send(mut s, .Agents(.Rotate("tole")))
-        send(mut s, .Agents(.Rotate("ghost")))
+        send(mut s, .Agents(.AskRotate("tole")))
+        send(mut s, .Agents(.AskRotate("ghost")))
         assert toast_texts(s) == ["tole is not an active agent.", "ghost is not an active agent."]
         assert calls().is_empty()
         let card = s.agents_page().agents[0].clone()
@@ -127,7 +135,7 @@ test "a revoked or missing agent cannot be rotated" {
 test "the box closes when its agent is revoked elsewhere" {
     provide { Fake } {
         let s = agents_window(["tole"])
-        send(mut s, .Agents(.Rotate("tole")))
+        let _ = rotate(mut s, "tole")
         change() { mut w => w.agents.agents[0].revoked = true }
         send(mut s, .Agents(.Refresh))
         assert s.agents.issued is .None
@@ -137,7 +145,7 @@ test "the box closes when its agent is revoked elsewhere" {
 test "revoking needs the confirmation and closes only its own box" {
     provide { Fake } {
         let s = agents_window(["tole", "other"])
-        send(mut s, .Agents(.Rotate("tole")))
+        let _ = rotate(mut s, "tole")
         assert update(mut s, .Agents(.AskRevoke("other"))) == Option<Focus>.Some(.Dialog)
         let .Some(d) = s.dialog() else { assert false; return }
         assert d.title == "Revoke other?" && d.confirm.label == "Revoke"
@@ -162,7 +170,7 @@ test "every way off the page forgets the token and the question" {
     for away in [Command.OpenSettings(.Appearance), Command.Go(.Dictation), Command.OpenSettings(.Privacy)] {
         provide { Fake } {
             let s = agents_window(["tole"])
-            send(mut s, .Agents(.Rotate("tole")))
+            let _ = rotate(mut s, "tole")
             send(mut s, .Agents(.AskRevoke("tole")))
             send(mut s, .Do(.ToggleInspector))
             send(mut s, .Do(.OpenSettings(.Agents)))
@@ -205,11 +213,12 @@ test "other defaults are set at once, and no change writes nothing" {
     }
 }
 
-test "an override belongs to one agent and only Auto for deletions is asked" {
+test "an override belongs to one agent" {
     provide { Fake } {
         let s = agents_window(["tole", "other"])
         set_override(mut s, "tole", .Change, .Some(.Auto))
-        assert s.question is .None
+        assert calls().is_empty()
+        send(mut s, .Confirm)
         set_override(mut s, "tole", .Delete, .Some(.Auto))
         let .Some(d) = s.dialog() else { assert false; return }
         assert d.title == "Let tole delete things without asking?"
@@ -225,6 +234,37 @@ test "an override belongs to one agent and only Auto for deletions is asked" {
         set_override(mut s, "tole", .Change, .Some(.Deny))
         set_override(mut s, "ghost", .Delete, .Some(.Deny))
         assert calls().len() == before
+    }
+}
+
+test "every change that ends in Auto is asked, and nothing else" {
+    provide { Fake } {
+        change() { mut w => w.agents.defaults.change = .Auto }
+        let s = agents_window(["tole"])
+        // Already Auto by default: nothing is gained.
+        set_override(mut s, "tole", .Change, .Some(.Auto))
+        set_override(mut s, "tole", .Change, .Some(.Ask))
+        assert s.question is .None && calls().len() == 2
+        // Back to a default that is Auto.
+        set_override(mut s, "tole", .Change, .None)
+        assert s.question is .Some(_) && calls().len() == 2
+        send(mut s, .Confirm)
+        assert calls()[2] == "set_override tole Changes Default"
+        // The agent is still asked about, so Deny to Ask needs no question.
+        set_override(mut s, "tole", .Delete, .Some(.Deny))
+        set_override(mut s, "tole", .Delete, .None)
+        assert s.question is .None && calls().len() == 5
+    }
+}
+
+test "Rotate is asked first, because it cuts the agent off" {
+    provide { Fake } {
+        let s = agents_window(["tole"])
+        assert update(mut s, .Agents(.AskRotate("tole"))) == Option<Focus>.Some(.Dialog)
+        let .Some(d) = s.dialog() else { assert false; return }
+        assert d.title == "Give tole a new token?" && d.confirm.label == "Rotate"
+        send(mut s, .Cancel)
+        assert calls().is_empty() && s.agents.issued is .None
     }
 }
 
@@ -253,19 +293,19 @@ test "a damaged policy blocks its settings until it is reset" {
         change() { mut w => w.agents.policy_damaged = true }
         let s = agents_window(["tole"])
         let page = s.agents_page()
-        assert page.damaged is .Some(_) && !page.policy[0].enabled && !page.agents[0].overrides[0].enabled
+        assert page.notices.len() == 1 && !page.policy[0].enabled && !page.agents[0].overrides[0].enabled
         set_default(mut s, .Delete, .Deny)
         set_override(mut s, "tole", .Change, .Some(.Auto))
         for t in toast_texts(s) { assert t.contains("damaged") }
         assert calls().is_empty() && s.question is .None
         // Rotate and Revoke still work.
-        send(mut s, .Agents(.Rotate("tole")))
+        let _ = rotate(mut s, "tole")
         assert s.agents.issued is .Some(_)
         send(mut s, .Agents(.AskResetPolicy))
         let .Some(d) = s.dialog() else { assert false; return }
         assert d.confirm.label == "Reset policy"
         send(mut s, .Confirm)
-        assert calls() == ["rotate tole", "reset_policy"] && s.agents_page().damaged is .None
+        assert calls() == ["rotate tole", "reset_policy"] && s.agents_page().notices.is_empty()
         send(mut s, .Agents(.AskResetPolicy))
         assert s.question is .None
     }
@@ -283,12 +323,45 @@ test "a policy that was fixed behind the question is not reset" {
     }
 }
 
-test "a failed read keeps the list and says why" {
+test "until a first read works the page claims nothing" {
+    provide { Fake } {
+        change() { mut w => w.broken = ["agents"]; w.agents.defaults.delete = .Auto }
+        let s = agents_window([])
+        let page = s.agents_page()
+        assert page.notices[0].title == "Could not read the agents." && page.notices[0].text == "agents is broken"
+        assert page.no_agents is .None && page.no_calls is .None
+        for c in page.policy { assert !c.enabled }
+        assert s.header().agents.label == "MCP"
+        // The control says Ask, but that is not known, so it is refused aloud.
+        set_default(mut s, .Delete, .Ask)
+        assert only_toast(s).starts_with("The policy could not be read") && calls().is_empty()
+        change() { mut w => w.broken = [] }
+        let .Some(again) = page.notices[0].action else { assert false; return }
+        send(mut s, again.msg.clone())
+        assert s.agents_page().notices.is_empty() && s.agents_page().policy[1].selected == 1
+        assert s.agents_page().policy[1].enabled && s.agents_page().no_agents is .Some(_)
+    }
+}
+
+test "a later failed read keeps the list and says why" {
     provide { Fake } {
         let s = agents_window(["tole"])
         change() { mut w => w.broken = ["agents"] }
         send(mut s, .Agents(.Refresh))
-        assert only_toast(s) == "Could not read the agents: agents is broken" && s.agents.snapshot.agents.len() == 1
+        assert s.agents_page().notices.len() == 1 && s.agents.snapshot.agents.len() == 1
+        assert s.agents_page().policy[0].enabled
+    }
+}
+
+test "a revoke counts at once, also when the read after it fails" {
+    provide { Fake } {
+        let s = agents_window(["tole"])
+        let _ = rotate(mut s, "tole")
+        change() { mut w => w.broken = ["agents"] }
+        send(mut s, .Agents(.AskRevoke("tole")))
+        send(mut s, .Confirm)
+        assert s.agents.issued is .None
+        assert s.agents_page().agents[0].badge.label == "Revoked"
     }
 }
 

@@ -1,7 +1,8 @@
 /// Settings, Agents: the paired agents, the approval policy and the one-time token box.
 ///
 /// A new token is refused while one is on screen, because it is shown only once. Everything that
-/// gives an agent more freedom or takes its access away is asked first.
+/// lets an agent act without asking, or cuts it off, is confirmed first. Until the agents have been read
+/// once, the page says so and claims nothing about them.
 namespace shell
 
 /// The variable the MCP shim reads the token from.
@@ -16,6 +17,10 @@ pub struct Issued { pub agent: str, pub token: Secret, pub rotated: bool }
 @derive(Eq, Show)
 pub struct AgentsState {
     pub snapshot: AgentsSnapshot = AgentsSnapshot {}
+    /// False until the first read worked: `snapshot` says nothing then.
+    pub known: bool = false
+    /// Why the last read failed.
+    pub unread: Option<str> = .None
     /// What is typed in the name field.
     pub name: str = ""
     pub issued: Option<Issued> = .None
@@ -25,7 +30,7 @@ pub struct AgentsState {
 pub enum AgentsMsg {
     NameTyped { text: str }
     Pair
-    Rotate { name: str }
+    AskRotate { name: str }
     AskRevoke { name: str }
     AskResetPolicy
     SetDefault { kind: CallKind, level: Level }
@@ -80,7 +85,7 @@ pub struct CallLine { pub at: str, pub who: str, pub tool: str, pub result: str 
 @derive(Eq, Show)
 pub struct AgentsPage {
     pub about: str
-    pub damaged: Option<Notice>
+    pub notices: Vec<Notice>
     pub name_label: str
     pub name_placeholder: str
     pub name_help: str
@@ -101,32 +106,47 @@ pub fn State.agents_page(s: State) -> AgentsPage {
     let a = s.agents
     let snap = a.snapshot
     let allowed = is_allowed_name(a.name)
+    let can_edit = a.known && !snap.policy_damaged
     AgentsPage {
         about: "AI agents reach Crastu through MCP. Each paired agent has its own token; a caller without one only ever gets the default policy."
-        damaged: if snap.policy_damaged {
-            .Some(Notice {
-                tone: .Danger
-                title: "The approval policy is damaged: the host allows reads only."
-                text: "Changes and deletions are refused until the policy is reset. The policy settings below are disabled until then; pairing, Rotate and Revoke still work."
-                action: .Some(button(.Danger, "Reset policy to defaults", .Agents(.AskResetPolicy)))
-            })
-        } else { .None }
+        notices: agents_notices(a)
         name_label: "Agent name"
         name_placeholder: "claude-code"
         name_help: "Letters a-z, digits, '-', '_' and '.'; up to 64 characters."
         name_error: if allowed || a.name.is_empty() { .None } else { .Some(NAME_RULE) }
         pair: Button { label: "Pair", kind: .Primary, enabled: allowed && a.issued is .None, msg: .Agents(.Pair) }
         token: match a.issued { .Some(t) => .Some(token_box(t)), .None => .None }
-        agents: [agent_card(x, a.issued is .None, !snap.policy_damaged) for x in snap.agents]
-        no_agents: if snap.agents.is_empty() {
+        agents: [agent_card(x, a.issued is .None, can_edit) for x in snap.agents]
+        no_agents: if a.known && snap.agents.is_empty() {
             .Some("No agents are paired yet. Pair one above, then add its token to the client's configuration.")
         } else { .None }
         policy_about: "Applies to every agent without an override of its own, and to callers without a token. Reads always run automatically."
-        policy: [default_choices(k, default_level(snap.defaults, k), !snap.policy_damaged) for k in KINDS]
+        policy: [default_choices(k, default_level(snap.defaults, k), can_edit) for k in KINDS]
         calls: [call_line(c) for c in snap.recent]
-        no_calls: if snap.recent.is_empty() { .Some("No agent has called Crastu yet.") } else { .None }
+        no_calls: if a.known && snap.recent.is_empty() { .Some("No agent has called Crastu yet.") } else { .None }
         refresh: button(.Ghost, "Refresh", .Agents(.Refresh))
     }
+}
+
+priv fn agents_notices(a: AgentsState) -> Vec<Notice> {
+    let notices: Vec<Notice> = []
+    if a.unread is .Some(why) {
+        notices.push(Notice {
+            tone: .Danger
+            title: "Could not read the agents."
+            text: why.clone()
+            action: .Some(button(.Secondary, "Try again", .Agents(.Refresh)))
+        })
+    }
+    if a.snapshot.policy_damaged {
+        notices.push(Notice {
+            tone: .Danger
+            title: "The approval policy is damaged: the host allows reads only."
+            text: "Changes and deletions are refused until the policy is reset. The policy settings below are disabled until then; pairing, Rotate and Revoke still work."
+            action: .Some(button(.Danger, "Reset policy to defaults", .Agents(.AskResetPolicy)))
+        })
+    }
+    notices
 }
 
 priv const NAME_RULE: str = "Use 1 to 64 characters of a-z, 0-9, '-', '_' and '.'."
@@ -169,7 +189,7 @@ priv fn agent_card(a: Agent, can_rotate: bool, can_edit: bool) -> AgentCard {
         last_call
         overrides: [override_choices(a, k, can_edit) for k in KINDS]
         actions: [
-            Button { label: "Rotate", kind: .Secondary, enabled: can_rotate, msg: .Agents(.Rotate(a.name.clone())) }
+            Button { label: "Rotate", kind: .Secondary, enabled: can_rotate, msg: .Agents(.AskRotate(a.name.clone())) }
             button(.Danger, "Revoke", .Agents(.AskRevoke(a.name.clone())))
         ]
         note: .None
@@ -219,7 +239,10 @@ priv fn update_agents(mut s: State, move msg: AgentsMsg) needs { Agents, Desktop
     match move msg {
         .NameTyped { text } => s.agents.name = move text
         .Pair => pair_agent(mut s)
-        .Rotate { name } => rotate_agent(mut s, name)
+        .AskRotate { name } => {
+            if refuse_second_token(mut s) { return }
+            if s.agents.is_active(name) { ask(mut s, .RotateToken(move name)) } else { complain_inactive(mut s, name) }
+        }
         .AskRevoke { name } => {
             if s.agents.is_active(name) { ask(mut s, .RevokeAgent(move name)) } else { refresh_agents(mut s) }
         }
@@ -227,20 +250,22 @@ priv fn update_agents(mut s: State, move msg: AgentsMsg) needs { Agents, Desktop
             if s.agents.snapshot.policy_damaged { ask(mut s, .ResetPolicy) } else { refresh_agents(mut s) }
         }
         .SetDefault { kind, level } => {
-            if refuse_damaged(mut s) || !levels_of(kind).contains(level) { return }
+            if refuse_policy(mut s) || !levels_of(kind).contains(level) { return }
             if default_level(s.agents.snapshot.defaults, kind) == level { return }
-            if level == Level.Auto { ask(mut s, .AllowAuto { agent: .None, kind }) } else { save_default(mut s, kind, level) }
+            if level == Level.Auto { ask(mut s, .AllowAuto { agent: .None, kind, level: .Some(level) }) } else { save_default(mut s, kind, level) }
         }
         .SetOverride { name, kind, level } => {
-            if refuse_damaged(mut s) { return }
+            if refuse_policy(mut s) { return }
             let .Some(i) = s.agents.snapshot.agents.find_index({ a => a.name == name && !a.revoked }) else {
                 refresh_agents(mut s)
                 return
             }
             if override_level(s.agents.snapshot.agents[i], kind) == level { return }
             if level is .Some(l) && !levels_of(kind).contains(l) { return }
-            if level == Option.Some(Level.Auto) && kind == CallKind.Delete {
-                ask(mut s, .AllowAuto { agent: .Some(move name), kind })
+            let by_default = default_level(s.agents.snapshot.defaults, kind)
+            let now = override_level(s.agents.snapshot.agents[i], kind) ?? by_default
+            if (level ?? by_default) == Level.Auto && now != Level.Auto {
+                ask(mut s, .AllowAuto { agent: .Some(move name), kind, level })
             } else { save_override(mut s, name, kind, level) }
         }
         .CopyToken => if s.agents.issued is .Some(t) {
@@ -252,7 +277,12 @@ priv fn update_agents(mut s: State, move msg: AgentsMsg) needs { Agents, Desktop
     }
 }
 
-priv fn refuse_damaged(mut s: State) -> bool {
+/// True, with a word about it, while the stored policy is not known or not understood.
+priv fn refuse_policy(mut s: State) -> bool {
+    if !s.agents.known {
+        complain(mut s, "The policy could not be read, so it cannot be changed yet.")
+        return true
+    }
     if s.agents.snapshot.policy_damaged {
         complain(mut s, "The policy is damaged: reset it before changing it.")
         return true
@@ -264,10 +294,12 @@ priv fn refuse_damaged(mut s: State) -> bool {
 /// elsewhere is of no use, so its box closes.
 priv fn refresh_agents(mut s: State) needs { Agents } {
     let snap = try { Agents.snapshot()? } catch {
-        e => { complain(mut s, "Could not read the agents: ${e.message}"); return }
+        e => { s.agents.unread = .Some(e.message); return }
     }
     clean_snapshot(mut snap)
     s.agents.snapshot = move snap
+    s.agents.known = true
+    s.agents.unread = .None
     let useless = match s.agents.issued { .Some(t) => !s.agents.is_active(t.agent), .None => false }
     if useless { s.agents.issued = .None }
 }
@@ -290,11 +322,16 @@ priv fn pair_agent(mut s: State) needs { Agents } {
     show_token(mut s, Issued { agent: name, token, rotated: false })
 }
 
+priv fn complain_inactive(mut s: State, name: str) needs { Agents } {
+    complain(mut s, "$name is not an active agent.")
+    refresh_agents(mut s)
+}
+
+/// The answer to the Rotate question.
 priv fn rotate_agent(mut s: State, name: str) needs { Agents } {
     if refuse_second_token(mut s) { return }
     if !s.agents.is_active(name) {
-        complain(mut s, "$name is not an active agent.")
-        refresh_agents(mut s)
+        complain_inactive(mut s, name)
         return
     }
     let token = try { Agents.rotate(name)? } catch {
@@ -323,7 +360,13 @@ priv fn save_override(mut s: State, name: str, kind: CallKind, level: Option<Lev
 // The answers to the questions
 
 priv fn revoke_agent(mut s: State, name: str) needs { Agents } {
-    try { Agents.revoke(name)? } catch { e => complain(mut s, "Could not revoke $name: ${e.message}") }
+    try {
+        Agents.revoke(name)?
+        // True at once, even when the read below fails.
+        for a in mut s.agents.snapshot.agents { if a.name == name { a.revoked = true } }
+        let shown = match s.agents.issued { .Some(t) => t.agent == name, .None => false }
+        if shown { s.agents.issued = .None }
+    } catch { e => complain(mut s, "Could not revoke $name: ${e.message}") }
     refresh_agents(mut s)
 }
 
@@ -334,10 +377,10 @@ priv fn reset_policy(mut s: State) needs { Agents } {
     refresh_agents(mut s)
 }
 
-priv fn allow_auto(mut s: State, agent: Option<str>, kind: CallKind) needs { Agents } {
+priv fn allow_auto(mut s: State, agent: Option<str>, kind: CallKind, level: Option<Level>) needs { Agents } {
     match agent {
         .None => save_default(mut s, kind, .Auto)
-        .Some(name) => if s.agents.is_active(name) { save_override(mut s, name, kind, .Some(.Auto)) } else {
+        .Some(name) => if s.agents.is_active(name) { save_override(mut s, name, kind, level) } else {
             complain(mut s, "Could not save the policy: $name is not an active agent")
             refresh_agents(mut s)
         }

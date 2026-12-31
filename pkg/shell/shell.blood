@@ -46,9 +46,11 @@ pub enum Msg {
 pub enum Question {
     RemoveModel { id: str }
     RevokeAgent { name: str }
+    RotateToken { name: str }
     ResetPolicy
-    /// For everything without an override (`agent` is `.None`) or for one agent.
-    AllowAuto { agent: Option<str>, kind: CallKind }
+    /// For everything without an override (`agent` is `.None`) or for one agent, which gets
+    /// `level`: Auto, or `.None` to follow a default that is Auto.
+    AllowAuto { agent: Option<str>, kind: CallKind, level: Option<Level> }
     DeleteEntry { id: str }
 }
 
@@ -128,6 +130,11 @@ priv fn run(mut s: State, command: Command) needs { Settings, Offline, Models, A
         .SetFont { font } => { s.appearance.font = font; save(mut s, FONT_KEY, .Some(font_word(font))) }
         .SetDensity { density } => { s.appearance.density = density; save(mut s, DENSITY_KEY, .Some(density_word(density))) }
         .SetMotion { motion } => { s.appearance.motion = motion; save(mut s, MOTION_KEY, motion_word(motion)) }
+        .SetHotkey { key } => { s.shortcut.key = key; save(mut s, HOTKEY_KEY, .Some(hotkey_word(key))) }
+        .SetHold { on } => { s.shortcut.hold = on; save(mut s, HOLD_KEY, .Some("$on")) }
+        .Perform { action } => try { Desktop.perform(action)? } catch {
+            e => complain(mut s, "${action.label()} did not work: ${e.message}")
+        }
     }
 }
 
@@ -144,7 +151,7 @@ priv fn go(mut s: State, to: Nav) needs { Offline, Models, Agents, History, Desk
             .Models => refresh_models(mut s)
             .Agents => refresh_agents(mut s)
             .About => s.about = Desktop.about()
-            .Appearance | .Privacy => ()
+            .Appearance | .Shortcuts | .Privacy => ()
         }
     }
 }
@@ -166,8 +173,9 @@ priv fn confirm(mut s: State, q: Question) needs { Models, Agents, History } {
     match q {
         .RemoveModel { id } => remove_model(mut s, id)
         .RevokeAgent { name } => revoke_agent(mut s, name)
+        .RotateToken { name } => rotate_agent(mut s, name)
         .ResetPolicy => reset_policy(mut s)
-        .AllowAuto { agent, kind } => allow_auto(mut s, agent, kind)
+        .AllowAuto { agent, kind, level } => allow_auto(mut s, agent, kind, level)
         .DeleteEntry { id } => delete_entry(mut s, id)
     }
 }
@@ -189,8 +197,9 @@ priv fn question_text(s: State, q: Question) -> (str, str, str) {
             ("Remove $name?", "The downloaded file ($size) is deleted from this computer. Whatever uses the model stops working until you download it again.", "Remove")
         }
         .RevokeAgent { name } => ("Revoke $name?", "Its token stops working at once. This cannot be undone; pair a new agent to give access again.", "Revoke")
+        .RotateToken { name } => ("Give $name a new token?", "Its token stops working at once. The agent is cut off until its client has the new one.", "Rotate")
         .ResetPolicy => ("Reset the policy to the defaults?", "Changes and deletions go back to Ask and every per-agent setting is removed.", "Reset policy")
-        .AllowAuto { agent, kind } => {
+        .AllowAuto { agent, kind, .. } => {
             let verb = match kind { .Change => "change things", .Delete => "delete things" }
             match agent {
                 .None => ("Let anything $verb without asking?", "Auto lets any local process $verb without asking, including callers that have no token.", "Allow Auto")

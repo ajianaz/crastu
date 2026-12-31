@@ -19,7 +19,7 @@ r.next(mut s,
 - **Services** are in `services.blood`, plus `ports.Permissions`. The app provides them over the real packages; `shell.Fake` provides them in memory, with `shell.FakeControl` to set the scene.
 - **`update` returns the focus** when it has to move: the palette field, a dialog or the token box.
 - **A finished dictation** is announced with `.History(.Refresh)`.
-- **Never log `State` text**: it holds dictations. `State` and `HistoryState` have no `Show` for that reason, and `Secret` shows a placeholder.
+- **Never log `State` text**: it holds dictations. The types that hold one have no `Show` for that reason, and `Secret` shows a placeholder.
 
 Keys the views bind: ⌘K `.Palette(.Open)`, ⌘B `.Do(.ToggleSidebar)`, ⌥⌘B `.Do(.ToggleInspector)`, ⌘, `.Do(.Go(.Settings))`; in the palette up, down, Enter and Escape are `.Up`, `.Down`, `.Enter` and `.Close`.
 
@@ -27,12 +27,15 @@ Keys the views bind: ⌘K `.Palette(.Open)`, ⌘B `.Do(.ToggleSidebar)`, ⌥⌘B
 
 - **Left out**: Voice, Clipper, Editor and Memory; the Settings pages without a v0.1 feature; the screen recording permission and YuNet in the setup; a warning toast and an action on a toast, which nothing used.
 - **Left to the views and `ui.kit`**: column widths, text cursor, arrow keys in a row of choices, colours per state, sliders and selects.
-- **Shortcut**: the four keys of `ports.HotkeyKey` instead of Option+Space and its variants. The choice is stored.
+- **Shortcut**: the four keys of `ports.HotkeyKey` instead of Option+Space and its variants. The choice is stored and can be changed in Settings, Shortcuts. When `State.shortcut` changes, the app restarts its `ports.Hotkey`.
 - **Permissions**: `NotAsked` counts as an answer; the button reads the status before it asks, and asks nothing when access is already granted.
+- **Confirmed first**: everything that ends in Auto, also for one agent's Changes or by going back to a default that is Auto, and Rotate. DESIGN.md asks for fewer of these.
+- **Agents that could not be read** give a notice with Try again instead of a toast; until a first read works, the page shows no counts and its policy is disabled.
+- **Setup** offers Whisper only, since the recogniser needs no Silero VAD, and its last step lists what is not ready yet.
 - **Offline** stops running downloads at once instead of at the next tick.
 - **Sizes** in the setup use the same units as Settings (639.4 MB, was 609 MB), and an unknown size is TBD, as in DESIGN.md.
 - **A name over 64 characters** shows the error under the field; it is no longer cut while typing.
-- **New**: the dictation history, a link to each licence, the number of agents in the header.
+- **New**: the dictation history, Paste last, Copy last and Quit (`Desktop.perform`), a link to each licence, the number of agents in the header.
 
 ## Screens
 
@@ -46,6 +49,7 @@ Keys the views bind: ⌘K `.Palette(.Open)`, ⌘B `.Do(.ToggleSidebar)`, ⌥⌘B
 | Settings, Appearance | `s.appearance_page()` | `Appearance` | `.Do(.SetTheme(..))`, `.SetFont`, `.SetDensity`, `.SetMotion` |
 | Settings, Models and licences | `s.models_page()` | `ModelsState` | `.Models(ModelsMsg)` |
 | Settings, Agents | `s.agents_page()` | `AgentsState` | `.Agents(AgentsMsg)` |
+| Settings, Shortcuts | `s.shortcuts_page()` | `Shortcut` | `.Do(.SetHotkey(key))`, `.Do(.SetHold(on))` |
 | Settings, Privacy | `s.privacy_page()` | `State.offline` | `.Do(.ToggleOffline)` |
 | Settings, About | `s.about_page()` | `AboutInfo` | `.About(AboutMsg)` |
 | Command palette, when open (⌘K) | `s.palette_view()` | `Palette` | `.Palette(PaletteMsg)` |
