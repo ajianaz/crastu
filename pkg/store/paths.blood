@@ -49,22 +49,39 @@ priv const OTHERS: u16 = 0o077
 /// `CRASTU_DATA` may name one the user shares on purpose.
 pub fn make_data_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.exists(dir)? { return }
-    if std.path.parent_view(dir) is .Some(parent) { std.sys.Fs.make_dir_all(parent)? }
-    std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR)?
+    // A bare name such as `data` has the working folder as its parent.
+    let parent = std.path.parent_view(dir)
+    if parent is .Some(p) { if !p.is_empty() { std.sys.Fs.make_dir_all(p.to_owned())? } }
+    try { std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR)? } catch {
+        // Another process made it in the meantime.
+        std.sys.IoError { path, kind } => if !(kind is .Exists) { fail std.sys.IoError { path, kind } }
+    }
 }
 
 /// The database file inside `dir`, ready for `sql.sqlite.Open`: folder and file exist and are
-/// private. SQLite gives its `-wal` and `-shm` files the mode of the database.
+/// private. SQLite gives new `-wal` and `-shm` files the mode of the database; ones that a crash left
+/// behind are made private here.
 pub fn database_file(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     make_data_dir(dir)?
     let path = std.path.join(dir, DATABASE_FILE)
-    make_private_file(path)?
+    if !std.sys.Fs.exists(path)? { std.sys.close_quiet(move open_private(path)?) }
+    for file in [path.clone(), "$path-wal", "$path-shm"] { make_private(file)? }
     path
 }
 
-/// Makes sure `path` is a file only the user can read, creating it empty when it is missing.
-priv fn make_private_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Takes the file `path` away from everybody but the user, if there is one. A private file is not
+/// opened: closing it would drop the locks this process may hold on it.
+priv fn make_private(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.mode & OTHERS != 0 {
+        std.sys.close_quiet(move open_private(path)?)
+    }
+}
+
+/// Opens `path` for reading and writing as a file only the user can read, creating it empty when it
+/// is missing.
+pub fn open_private(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, PRIVATE_FILE)?
-    defer std.sys.close_quiet(move fd)
+    errdefer std.sys.close_quiet(move fd)
     if std.sys.Fs.stat_fd(fd)?.mode & OTHERS != 0 { std.sys.set_file_mode(fd, PRIVATE_FILE)? }
+    move fd
 }
