@@ -1,0 +1,63 @@
+/// Fakes and helpers for the tests of this package.
+namespace agents
+
+/// Tools of a pretend feature: a change, a deletion, and a read that wants the network.
+priv layer ClipTools: Toolbox needs { Toolbox, ports.NetGate } {
+    fn specs() -> Vec<ToolSpec> {
+        let all = Toolbox.specs()
+        all.push(spec("clip_reject", "Reject", .Change, NO_ARGS))
+        all.push(spec("asset_delete", "Delete", .Delete, NO_ARGS))
+        all.push(spec("fetch_page", "Fetch", .Read, NO_ARGS))
+        all
+    }
+    fn call(name: str, args: std.json.Value) -> std.json.Value fails { ToolError } {
+        match name {
+            "clip_reject" => json_str("rejected"),
+            "asset_delete" => json_str("deleted"),
+            "fetch_page" => {
+                ports.NetGate.check("page fetch", "https://user:pw@Example.org:8443/secret/path?token=abc123#frag") catch {
+                    e => fail .Failed { message: e.message },
+                }
+                json_str("fetched")
+            }
+            _ => Toolbox.call(name, args)?,
+        }
+    }
+}
+
+/// The person at the dialog, who always gives the same answer.
+priv layer Says(yes: bool): Approver {
+    fn approve(_request: ApprovalRequest) -> bool { yes }
+}
+
+priv layer Online: ports.NetGate {
+    fn check(_what: str, _url: str) fails { ports.Failure } {}
+}
+
+priv layer Offline: ports.NetGate {
+    fn check(what: str, _url: str) fails { ports.Failure } {
+        fail ports.Failure { kind: .Offline, message: "Offline: $what refused" }
+    }
+}
+
+priv fn unpaired(name: str) -> Caller { .Unpaired { declared: name.clone() } }
+priv fn paired(name: str) -> Caller { .Paired { name: name.clone() } }
+
+priv fn no_args() -> std.json.Value { json_of("{}") }
+
+/// A call as it comes over the socket, answered as text.
+priv fn ask_host(host: Host, agent: str, token: Option<str>, tool: str) -> Result<str, str>
+    needs { Toolbox, AgentStore, Approver, Refusals } {
+    let wire = std.json.object()
+    wire.push("agent", json_str(agent))
+    wire.push("name", json_str(tool))
+    if token is .Some(t) { wire.push("token", json_str(t)) }
+    match try host.answer("1.2.3", TOOLS_CALL, wire.finish()) {
+        .Ok(v) => .Ok(std.json.encode(v)),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+priv fn says(result: Result<str, str>, part: str) -> bool {
+    match result { .Ok(_) => false, .Err(message) => message.contains(part) }
+}

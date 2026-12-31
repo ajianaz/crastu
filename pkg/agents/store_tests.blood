@@ -1,0 +1,77 @@
+/// The same checks on both stores, so tests on `MemoryStore` say something about the real one.
+namespace agents
+
+priv fn row(agent: str, risk: str, decision: str) -> PolicyRow {
+    PolicyRow { agent: agent.clone(), risk: risk.clone(), decision: decision.clone() }
+}
+
+priv fn call_by(agent: str, paired: bool, tool: str) -> Activity {
+    Activity { agent: agent.clone(), paired, tool: tool.clone(), risk: "read", decision: "auto", outcome: "ok" }
+}
+
+priv fn check_agents() needs { AgentStore, std.r#test.Asserts } fails { StoreError } {
+    assert AgentStore.add_agent("tole", "h1")?
+    assert AgentStore.add_agent("other", "h2")?
+    assert !AgentStore.add_agent("tole", "h3")?
+    assert AgentStore.set_token_hash("tole", "h4")?
+    assert AgentStore.revoke_agent("tole")?
+    assert !AgentStore.revoke_agent("nobody")?
+    assert !AgentStore.set_token_hash("tole", "h5")?
+    assert !AgentStore.set_token_hash("nobody", "h5")?
+    assert !AgentStore.add_agent("tole", "h6")?
+    let all = AgentStore.agents()?
+    assert all.len() == 2
+    assert all[0].name == "tole" && all[0].token_hash == "h4" && all[0].revoked
+    assert all[1].name == "other" && !all[1].revoked
+    assert all[0].created_at.len() == "2026-11-12T10:00:00.000Z".len()
+    assert all[0].created_at.ends_with("Z")
+}
+
+priv fn check_policy() needs { AgentStore, std.r#test.Asserts } fails { StoreError } {
+    AgentStore.put_policy_row(row("", "delete", "deny"))?
+    AgentStore.put_policy_row(row("tole", "delete", "auto"))?
+    AgentStore.put_policy_row(row("tole", "delete", "ask"))?
+    AgentStore.put_policy_row(row("tole", "change", "auto"))?
+    AgentStore.delete_policy_row("tole", "change")?
+    assert AgentStore.policy_rows()?.contains(row("tole", "delete", "ask"))
+    assert AgentStore.policy_rows()?.len() == 2
+    assert !AgentStore.replace_damaged_policy_rows([row("", "change", "auto")])?
+    assert AgentStore.policy_rows()?.len() == 2
+    AgentStore.replace_policy_rows([row("x", "delete", "maybe")])?
+    assert AgentStore.policy_rows()? == [row("x", "delete", "maybe")]
+    assert AgentStore.replace_damaged_policy_rows([row("", "change", "ask")])?
+    assert AgentStore.policy_rows()? == [row("", "change", "ask")]
+}
+
+priv fn check_activity() needs { AgentStore, std.r#test.Asserts } fails { StoreError } {
+    assert AgentStore.last_paired_call("tole")? == .None
+    AgentStore.log(call_by("tole", false, "a"))?
+    assert AgentStore.last_paired_call("tole")? == .None
+    AgentStore.log(call_by("tole", true, "b"))?
+    AgentStore.log(call_by("tole", true, "c"))?
+    AgentStore.log(call_by("tole", false, "d"))?
+    let .Some(last) = AgentStore.last_paired_call("tole")? else { assert false; return }
+    assert last.activity == call_by("tole", true, "c")
+    assert last.at.len() == "2026-11-12T10:00:00.000Z".len()
+    let newest = AgentStore.recent_activity(2)?
+    assert newest.len() == 2
+    assert newest[0].activity == call_by("tole", false, "d")
+    assert newest[1].activity == call_by("tole", true, "c")
+    assert AgentStore.recent_activity(100)?.len() == 4
+}
+
+test "the memory store keeps agents, policy and activity" {
+    provide { std.sys.Clock.Live } {
+        provide { MemoryStore([]) } { check_agents()? }
+        provide { MemoryStore([]) } { check_policy()? }
+        provide { MemoryStore([]) } { check_activity()? }
+    }
+}
+
+test "the SQLite store keeps agents, policy and activity" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        provide { sql.sqlite.Memory, SqlStore } { check_agents()? }
+        provide { sql.sqlite.Memory, SqlStore } { check_policy()? }
+        provide { sql.sqlite.Memory, SqlStore } { check_activity()? }
+    }
+}
