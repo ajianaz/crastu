@@ -10,9 +10,7 @@ pub fn kept_schema() -> store.Schema {
             name TEXT PRIMARY KEY,
             source TEXT NOT NULL,
             clip INTEGER NOT NULL UNIQUE,
-            layout TEXT,
-            -- The user took the decision back, which the clipper has no word for.
-            reopened INTEGER NOT NULL DEFAULT 0
+            layout TEXT
         )",
         // For every clip that has the word. `heard` tells whether the word is still that one.
         "CREATE TABLE clip_texts (
@@ -62,7 +60,7 @@ priv fn decision_of(word: str) -> shell.Decision { match word { "accepted" => .A
 // Names
 
 @derive(sql.Row)
-priv struct NameRow { name: str, clip: i64, layout: Option<str>, reopened: bool }
+priv struct NameRow { name: str, clip: i64, layout: Option<str> }
 
 /// The names of the clips of `source`, by the number the clipper has for them. New ones get one: the
 /// name of the clip that had the same words and is gone, if there was one.
@@ -70,14 +68,15 @@ priv fn names_for(source: str, clips: [clipper.Clip]) -> Map<i64, NameRow> needs
     let out: Map<i64, NameRow> = Map.new()
     let there: Set<i64> = Set.new()
     for c in clips { let _ = there.insert(c.id) }
-    let read = sql"SELECT name, clip, layout, reopened FROM clip_names WHERE source = $source"
+    let read = sql"SELECT name, clip, layout FROM clip_names WHERE source = $source"
     for r in read.query_as<NameRow>()? {
         if there.contains(r.clip) { out.insert(r.clip, r.clone()) }
     }
     let new: Vec<(str, i64)> = []
     for c in clips {
         if out.contains(c.id) { continue }
-        let name = "$source:${c.first_word}-${c.last_word}"
+        // Letters, digits and dashes only: the check tool for agents takes no others.
+        let name = "$source-${c.first_word}-${c.last_word}"
         // An agent's version of a clip can have the words of another one.
         if out.values_view().any({ r => r.name == name }) || new.any({ n => n.0 == name }) { name = "$name-${c.id}" }
         new.push((name, c.id))
@@ -86,7 +85,7 @@ priv fn names_for(source: str, clips: [clipper.Clip]) -> Map<i64, NameRow> needs
     sql.tx_write(|mut tx: sql.Tx| -> () {
         for (name, clip) in new {
             let _ = tx.exec(sql"INSERT INTO clip_names (name, source, clip) VALUES ($name, $source, $clip)
-                ON CONFLICT(name) DO UPDATE SET clip = excluded.clip, reopened = 0")?
+                ON CONFLICT(name) DO UPDATE SET clip = excluded.clip")?
         }
     })?
     for r in read.query_as<NameRow>()? { if there.contains(r.clip) { out.insert(r.clip, r.clone()) } }
@@ -202,10 +201,4 @@ priv fn keep_search(source: str, found: shell.Finding) needs { sql.Db } fails { 
     let (speech, sound): (Option<i64>, bool) = match found { .TooLittle { speech_ms, has_sound } => (.Some(speech_ms.to_i64()), has_sound), _ => (.None, true) }
     let _ = sql"INSERT INTO clip_searches (source, speech_ms, has_sound) VALUES ($source, $speech, $sound)
         ON CONFLICT(source) DO UPDATE SET speech_ms = excluded.speech_ms, has_sound = excluded.has_sound".exec()?
-}
-
-/// What the readings of all films take in the database.
-priv fn facts_bytes() -> u64 needs { sql.Db } fails { sql.Error } {
-    // The table is the one of `ingest`, which has no function for it yet; a test holds on to its shape.
-    sql"SELECT coalesce(sum(length(CAST(data AS BLOB))), 0) FROM facts".scalar<i64>()?.to_u64()
 }

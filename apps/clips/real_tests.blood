@@ -1,0 +1,147 @@
+/// `RealFilms`: the real player with a loudspeaker that is made up, and a film that FFmpeg makes.
+namespace clips
+
+/// The loudspeaker of a computer that plays ten times as fast.
+priv fn listen() needs { Board, mix.fakes.Control, std.sys.Clock } {
+    while !Board.is_closed() {
+        mix.fakes.Control.pull(4_800)
+        wait_ms(10)
+    }
+}
+
+priv fn caption_fonts() -> render.Fonts needs { std.sys.Fs } fails { std.sys.IoError, render.FontError } {
+    render.Fonts.new("Inter", std.sys.Fs.read("pkg/render/fonts/Inter-SemiBold.ttf")?)?
+}
+
+/// `run_crastu` with the real `apps/film`.
+priv fn run_with_films(dir: str, fonts: render.Fonts, act: Act) needs {
+    Stage, ports.Media, mix.Speaker, mix.fakes.Control, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log
+} {
+    let path = std.path.join(dir, "crastu.db")
+    make_database(path)
+    provide {
+        FakeSenses, jobs.Queue.Live, core.NetGate(false), ingest.Desk.Live, Board.Live, FakeApp, film.Player.Live, RealFilms(fonts.clone()),
+        FakeScreen, PageClips, PageStorage, proxy.Proxies.Off,
+    } {
+        scope {
+            let player = fork { film.run_player(fonts) }
+            let ear = fork { listen() }
+            film.Player.fit(90, 160)
+            run_threads(dir, path, act)
+            film.Player.close()
+            std.tasks.Task.join_ok(move ear)
+            std.tasks.Task.join_ok(move player)
+        }
+    }
+}
+
+/// Until the player shows what `is_so` looks for, at most 20 seconds.
+priv fn until_plays(is_so: shell.Playback -> bool) -> shell.Playback needs { shell.Clips, std.sys.Clock } {
+    for _ in 0..4000 {
+        let now = shell.Clips.playback()
+        if is_so(now) { return now }
+        wait_ms(5)
+    }
+    assert false
+    shell.Clips.playback()
+}
+
+priv fn plays_and_pauses(mut p: Page, clip: str) needs { shell.Clips, std.sys.Clock } {
+    ask(mut p, .Play { clip: clip.clone(), format: .Tall, captions: .Bold })
+    assert shell.Clips.playback().playing
+    let on = until_plays() { x => x.at_ms > 1_000 && x.picture > 0 }
+    assert on.playing && on.clip == .Some(clip.clone())
+    // Another look goes on from there.
+    ask(mut p, .Play { clip: clip.clone(), format: .Square, captions: .Off })
+    let _ = settle(p)
+    let later = until_plays() { x => x.at_ms > on.at_ms }
+    assert later.playing
+    ask(mut p, .Pause)
+    let _ = settle(p)
+    // The sound says once more where exactly it stopped.
+    let (still, same) = (shell.Clips.playback(), 0u64)
+    for _ in 0..200 {
+        wait_ms(20)
+        let now = shell.Clips.playback()
+        same = if now.at_ms == still.at_ms { same + 1 } else { 0 }
+        still = now
+        if same == 10 { break }
+    }
+    assert same == 10 && !still.playing && still.at_ms >= later.at_ms && still.picture > 0
+    assert shell.Clips.take_problem() is .None
+}
+
+priv fn watches(film: str) needs { Stage, shell.Clips, std.sys.Clock } {
+    let p = Page {}
+    let found = searched(mut p, film)
+    plays_and_pauses(mut p, found.sources[0].clips[0].id)
+}
+
+test "a clip plays in the real player, pauses, and goes on in another look" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, StageLive, mix.fakes.World.Live([]) } {
+        let fonts = caption_fonts()?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-clips")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let film = tmp.join("talk.mp4")?
+        std.sys.write_text(film, "film 170")?
+        provide { FakeMedia } { run_with_films(tmp.path(), fonts, .Watches { film }) }
+    }
+}
+
+priv const PLACES: [str; 4] = ["/usr/local/bin", "/usr/bin", "/opt/homebrew/bin", "/opt/local/bin"]
+
+/// In the places where `scripts/ci/local-gates.sh` looks.
+priv fn programs() -> Option<media.Programs> needs { std.sys.Fs } {
+    for place in PLACES { if is_file("$place/ffmpeg") && is_file("$place/ffprobe") { return .Some(media.Programs { ffmpeg: "$place/ffmpeg", ffprobe: "$place/ffprobe" }) } }
+    .None
+}
+
+priv fn real_film(film: str) needs { Stage, shell.Clips, std.sys.Clock } {
+    let p = Page {}
+    Stage.set(.Said { words: talk(8) })
+    let s = chosen_film(mut p, film)
+    assert s.sources[0].duration_ms >= 39_900 && s.sources[0].duration_ms <= 40_200
+    ask(mut p, .FindClips { source: s.sources[0].id.clone(), brief: shell.Private { text: "" }, length: .Upto { seconds: 20 } })
+    let clip = until(p, has_clips).sources[0].clips[0].clone()
+    plays_and_pauses(mut p, clip.id)
+    // The sound is a plain tone, so the check may have something to say about it.
+    ask(mut p, .Export { clips: [clip.id.clone()], format: .Tall, captions: .Bold, anyway: true })
+    let moving = false
+    for _ in 0..20_000 {
+        let state = export_state(shell.Clips.snapshot(), clip.id)
+        if state is .Some(.Running { part }) && part > 0.0 { moving = true }
+        if state is .Some(.Done { .. } | .Failed { .. }) { break }
+        wait_ms(5)
+    }
+    assert moving && export_state(shell.Clips.snapshot(), clip.id) is .Some(.Done { .. })
+    ask(mut p, .ShowFile { clip: clip.id.clone() })
+    let _ = settle(p)
+    Stage.set(.Files { paths: [Stage.props().shown[0].clone(), "${clip.end_ms - clip.start_ms}"] })
+}
+
+@tag("ffmpeg")
+@timeout(ms: 180000)
+test "a real film is read, watched and exported as a file that plays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, StageLive, mix.fakes.World.Live([]) } {
+        let assert .Some(tools) = programs()
+        let fonts = caption_fonts()?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-clips")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let film = tmp.join("talk.mp4")?
+        let make = std.sys.command(tools.ffmpeg)
+        for a in [
+            "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=10:d=40", "-f", "lavfi", "-i", "sine=f=220:r=48000:d=40",
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", film.clone(),
+        ] { std.sys.arg(mut make, a) }
+        let _ = std.sys.Process.run(make)?
+        provide { media.Ffmpeg(tools) } {
+            run_with_films(tmp.path(), fonts, .RealFilm { film })
+            let left = Stage.props().files
+            let info = ports.Media.probe(left[0])?
+            let assert .Some(v) = info.video
+            let want = (std.num.parse_u64(left[1]) ?? 0) * 1000
+            assert v.width == 1080 && v.height == 1920 && info.audio is .Some(_)
+            assert info.duration_us + 200_000 > want && info.duration_us < want + 200_000
+        }
+    }
+}

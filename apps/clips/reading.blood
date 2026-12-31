@@ -79,6 +79,9 @@ priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
 
 /// Takes in what the queue did since the last time.
 priv fn follow_queue(mut b: Book) needs { sql.Db, std.sys.Fs, jobs.Queue } fails { sql.Error } {
+    // A job that ends or begins while this looks must not make a film look idle, so it counts when it
+    // was there before or after. The next look has the change.
+    let busy = orders_at_work()
     let news = jobs.Queue.changes(b.cursor)
     if news.jobs.is_empty() { return }
     let found = false
@@ -100,10 +103,16 @@ priv fn follow_queue(mut b: Book) needs { sql.Db, std.sys.Fs, jobs.Queue } fails
             reload_clips(mut b, i)?
         }
     }
-    let busy: Vec<ingest.Order> = []
-    for j in jobs.Queue.active() { if j.kind != "ingest-hash" && ingest.order_of(j) is .Some(o) { busy.push(o.clone()) } }
+    for o in orders_at_work() { busy.push(o.clone()) }
     for f in mut b.films { f.active = busy.any({ o => is_about(o, f) }) }
     b.cursor = news.cursor
+}
+
+/// Of the jobs that read a film. The full hash is nothing the user waits for.
+priv fn orders_at_work() -> Vec<ingest.Order> needs { jobs.Queue } {
+    let out: Vec<ingest.Order> = []
+    for j in jobs.Queue.active() { if j.kind != "ingest-hash" && ingest.order_of(j) is .Some(o) { out.push(o.clone()) } }
+    out
 }
 
 priv fn is_about(o: ingest.Order, f: Film) -> bool {

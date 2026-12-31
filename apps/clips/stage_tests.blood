@@ -118,7 +118,11 @@ priv layer FakeMedia: ports.Media needs { Stage, std.sys.Fs, std.sys.Clock } {
             audio: if text.contains("silent") { .None } else { .Some(ports.AudioInfo { codec: "aac", rate: 48000, channels: 2 }) }
         }
     }
-    fn open_video(path: str, _want: ports.VideoWant) -> u64 fails { ports.Failure } { Stage.open_reel(film_seconds(film_text(path)?)) }
+    fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } {
+        let id = Stage.open_reel(film_seconds(film_text(path)?))
+        let _ = Stage.turn(id, want.start_us / 500_000)
+        id
+    }
     fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
         wait_while_held()
         let (at, seconds) = Stage.turn(reader, 1)
@@ -126,11 +130,15 @@ priv layer FakeMedia: ports.Media needs { Stage, std.sys.Fs, std.sys.Clock } {
         pixels = Vec.filled(96 * 54 * 4, 90)
         .Some(ports.FrameInfo { at_us: at * 500_000, width: 96, height: 54 })
     }
-    fn open_audio(path: str, _rate: u32, _channels: u32, _start_us: u64) -> u64 fails { ports.Failure } { Stage.open_reel(film_seconds(film_text(path)?)) }
+    fn open_audio(path: str, rate: u32, channels: u32, start_us: u64) -> u64 fails { ports.Failure } {
+        let all = film_seconds(film_text(path)?) * rate.to_u64() * channels.to_u64()
+        let id = Stage.open_reel(all)
+        let _ = Stage.turn(id, start_us * rate.to_u64() / 1_000_000 * channels.to_u64())
+        id
+    }
     fn read_audio(reader: u64, mut out: Vec<f32>, most: u64) -> u64 fails { ports.Failure } {
         wait_while_held()
-        let (at, seconds) = Stage.turn(reader, most)
-        let total = seconds * 16_000
+        let (at, total) = Stage.turn(reader, most)
         let n = std.num.min(most, total - std.num.min(at, total))
         for _ in 0..n { out.push(0.5) }
         n
@@ -178,6 +186,7 @@ priv layer FakeApp: FileDialog, FileShow, Choices needs { Stage, std.sys.Clock }
         Stage.set(.Asked)
         judge_says(5)
     }
+    fn look() -> (shell.ClipFormat, shell.CaptionLook) { (.Square, .Highlight) }
     fn proxy_limit_gb() -> Option<u64> { Stage.props().limit }
 }
 
@@ -195,6 +204,10 @@ priv layer FakeFilms: Films needs { Stage, jobs.Queue, std.sys.Fs, std.sys.Clock
         std.sys.write_text(path, name) catch { _ => fail ports.Failure { kind: .Internal, message: "The disk is full" } }
         Stage.set(.Made { path: path.clone(), piece: piece.clone() })
         .Written { path, findings }
+    }
+    fn judge(piece: Piece) -> check.Report fails { ports.Failure } {
+        Stage.set(.Made { path: "judged", piece: piece.clone() })
+        check.Report { findings: [check.Finding { severity: .P0, rule: .EndsInWord, start_us: 0, end_us: 1, place: .None, layer: .None, message: "It ends in a word.", fix: "Move the end." }], skipped: [] }
     }
     fn play(clip: str, piece: Piece) { Stage.set(.Now { playing: Playing { clip: .Some(clip.clone()), playing: true }, piece: .Some(piece.clone()) }) }
     fn pause() {
