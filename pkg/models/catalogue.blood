@@ -1,0 +1,114 @@
+/// The models Crastu may offer. Every entry states its licence and whether it may ship commercially;
+/// a catalogue holding a `Denied` entry does not load, so a non-commercial model can never slip in.
+namespace models
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Task { SpeechToText, VoiceActivity, TextToSpeech, FaceDetection, Embedding }
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "status", rename_all: "snake_case")
+pub enum Commercial {
+    /// Plain commercial use: MIT, Apache-2.0, CC-BY-4.0 with attribution.
+    Allowed
+    /// Commercial use with extra terms, which the user is shown: OpenRAIL-M, Gemma Terms of Use.
+    Conditional { note: str }
+    /// Not shippable: non-commercial or gated research licences.
+    Denied
+}
+
+/// One file of a model, pinned by size and content.
+@derive(Eq, Show, std.Json)
+pub struct ModelFile {
+    /// A plain name, without folders.
+    pub name: str
+    pub url: str
+    /// 64 lower-case hex characters.
+    pub sha256: str
+    pub size_bytes: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Model {
+    /// Also the name of the model's folder.
+    pub id: str
+    pub name: str
+    pub task: Task
+    /// SPDX id where one exists, otherwise the licence's own name.
+    pub licence: str
+    pub licence_url: str
+    pub commercial: Commercial
+    pub files: Vec<ModelFile>
+    pub attribution: Option<str>
+    pub note: Option<str>
+}
+
+pub fn Model.size_bytes(m: Model) -> u64 {
+    m.files.fold(0u64, { sum, f => sum + f.size_bytes })
+}
+
+/// Models that passed every rule: the only way to build one is `from_json` or `new`.
+pub struct Catalogue { priv models: Vec<Model> }
+
+/// The catalogue that ships with Crastu.
+pub fn Catalogue.builtin() -> Catalogue fails { Error } { Catalogue.from_json(BUILTIN)? }
+
+pub fn Catalogue.from_json(json: str) -> Catalogue fails { Error } {
+    let models = std.json.decode<Vec<Model>>(json) catch { e => fail Error.Unreadable { problem: "$e" } }
+    Catalogue.new(move models)?
+}
+
+pub fn Catalogue.new(move models: Vec<Model>) -> Catalogue fails { Error } {
+    // Lower case, because macOS and Windows folders ignore it.
+    let ids: Set<str> = Set.new()
+    for m in models {
+        if problem_with(m) is .Some(problem) { fail Error.Invalid { id: m.id.clone(), problem } }
+        if !ids.insert(std.text.lower(m.id)) {
+            fail Error.Invalid { id: m.id.clone(), problem: "duplicate id" }
+        }
+    }
+    Catalogue { models }
+}
+
+pub fn Catalogue.all(c: Catalogue) -> [Model] { c.models.view_of() }
+
+pub fn Catalogue.get(c: Catalogue, id: str) -> Option<view Model> {
+    for m in c.models {
+        if m.id == id { return .Some(m) }
+    }
+    .None
+}
+
+/// The first rule `m` breaks.
+priv fn problem_with(m: Model) -> Option<str> {
+    if name_problem(m.id) is .Some(problem) { return .Some("id $problem") }
+    match m.commercial {
+        .Allowed => {}
+        .Conditional { note } => if note.trim().is_empty() {
+            return .Some("conditional licences need a note for the user")
+        }
+        .Denied => return .Some("licence does not allow commercial use; it cannot be in the shipped catalogue")
+    }
+    if m.licence.trim().is_empty() || !m.licence_url.starts_with("https://") {
+        return .Some("licence and an https licence_url are required")
+    }
+    if m.files.is_empty() { return .Some("a model needs at least one file") }
+    let names: Set<str> = Set.new()
+    for f in m.files {
+        if name_problem(f.name) is .Some(problem) { return .Some("file name $problem") }
+        if !names.insert(std.text.lower(f.name)) { return .Some("two files share the name ${f.name}") }
+        if !f.url.starts_with("https://") { return .Some("download url must be https") }
+        if f.size_bytes == 0 { return .Some("size_bytes must be above 0") }
+        if !is_sha256(f.sha256) { return .Some("sha256 must be 64 lower-case hex characters") }
+    }
+    .None
+}
+
+priv fn is_sha256(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 {
+        let b = s.byte(i)
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
