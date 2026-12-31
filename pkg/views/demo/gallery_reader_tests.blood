@@ -1,0 +1,239 @@
+/// What the controls of the gallery tell a screen reader, and where they draw their value.
+namespace views.demo.gallery
+
+priv struct Said { flags: u8, label: str, value: str }
+
+priv fn said(d: Desk, path: str) -> Said {
+    let tree = d.scene.a11y.curr
+    let .Some(n) = d.scene.a11y.node(at(path)) else { return Said { flags: 0, label: "nothing at $path", value: "" } }
+    Said { flags: n.flags, label: part(tree.name_bytes(), n.label_at, n.label_len), value: part(tree.name_bytes(), n.value_at, n.value_len) }
+}
+
+priv fn part(bytes: [u8], from: u32, len: u32) -> str {
+    let own: Vec<u8> = []
+    for i in from.to_u64()..(from + len).to_u64() { own.push(bytes[i]) }
+    std.text.from_utf8(own) ?? "?"
+}
+
+priv fn is_on(d: Desk, path: str) -> bool { said(d, path).flags & ui.CHECKED != 0 }
+
+/// The value, the least and the most that a control tells.
+priv fn range(d: Desk, path: str) -> (f32, f32, f32) {
+    let .Some(node) = d.scene.slab.v.decl.find(at(path)) else { return (-1.0, -1.0, -1.0) }
+    for m in d.scene.slab.v.decl.marks {
+        if m.node == node && (m.extra == ui.engine.MARK_SLIDER || m.extra == ui.engine.MARK_RANGE_ADJ || m.extra == ui.engine.MARK_RANGE) {
+            return (std.f32.from_bits(m.aux0), std.f32.from_bits(m.aux1), std.f32.from_bits(m.aux2))
+        }
+    }
+    (-2.0, -2.0, -2.0)
+}
+
+/// The middle of a node, from left to right.
+priv fn middle(d: Desk, path: str) -> f32 {
+    let r = d.scene.rect_of(at(path)) ?? ui.Rect.zero()
+    r.x + r.w * 0.5
+}
+
+priv const ENDS: str = "window/page/body/columns/right/sliders/length/bar/ends"
+
+test "a checkbox, a switch and a segment tell whether they are on" {
+    provide { shell.Fake } {
+        let d = desk()
+        for turn in [true, false] {
+            assert is_on(d, "$TICKS/on") == turn && is_on(d, "$TICKS/off") != turn
+            assert is_on(d, "$TICKS/switch/track") == turn && is_on(d, "$TICKS/switch-off/track") != turn
+            send(mut d, note("follow"))
+            send(mut d, note("keep"))
+        }
+        send(mut d, note("ratio 1"))
+        assert !is_on(d, "$SEGMENTS/0/option") && is_on(d, "$SEGMENTS/1/option") && !is_on(d, "$SEGMENTS/2/option")
+    }
+}
+
+test "an icon button has a label" {
+    provide { shell.Fake } { assert said(desk(), "$RIGHT/small/icons/rest").label == "Split clip" }
+}
+
+test "a slider tells its value and draws it from left to right" {
+    provide { shell.Fake } {
+        let d = desk()
+        assert range(d, BAR) == (72.0, 0.0, 100.0) && said(d, BAR).value == "72 %"
+        let bar = d.scene.rect_of(at(BAR)) ?? ui.Rect.zero()
+        for value in [0u64, 25, 100] {
+            send(mut d, note("volume $value"))
+            assert range(d, BAR).0 == value.to_f32()
+            let there = bar.x + 8.0 + (bar.w - 16.0) * value.to_f32() / 100.0
+            assert (middle(d, "$BAR/parts/place/thumb") - there).abs() < 1.0
+        }
+        send(mut d, note("volume 25"))
+        let done = d.scene.rect_of(at("$BAR/parts/line/line/done")) ?? ui.Rect.zero()
+        assert done.x == bar.x && (done.w - (bar.w - 16.0) * 0.25).abs() < 1.0
+    }
+}
+
+test "both ends of a range have a name, a value and limits that keep them apart" {
+    provide { shell.Fake } {
+        let d = desk()
+        let (low, high) = (said(d, "$ENDS/low"), said(d, "$ENDS/high"))
+        assert low.label == "Clip length, minimum" && low.value == "30 seconds"
+        assert high.label == "Clip length, maximum" && high.value == "60 seconds"
+        assert range(d, "$ENDS/low") == (30.0, 0.0, 55.0) && range(d, "$ENDS/high") == (60.0, 35.0, 120.0)
+        let bar = d.scene.rect_of(at("$RIGHT/sliders/length/bar")) ?? ui.Rect.zero()
+        for (name, part) in [("low", 0.25f32), ("high", 0.5)] {
+            assert (middle(d, "$RIGHT/sliders/length/bar/parts/$name/thumb") - (bar.x + 8.0 + (bar.w - 16.0) * part)).abs() < 1.0
+        }
+    }
+}
+
+test "each end of a range moves with the keys and never passes the other" {
+    provide { shell.Fake } {
+        let d = desk()
+        focus(mut d, "$ENDS/low")
+        for (key, low) in [(ui.KeyIn.Right, 31.0f32), (.Left, 30.0), (.PageUp, 40.0), (.Up, 41.0), (.Down, 40.0), (.PageDown, 30.0), (.Space, 30.0), (.End, 55.0), (.Right, 55.0), (.PageUp, 55.0), (.Home, 0.0), (.Left, 0.0)] {
+            press(mut d, key)
+            assert d.state.shortest == low && d.state.longest == 60.0 && has_focus(d, "$ENDS/low")
+        }
+        send(mut d, note("length 30060"))
+        press(mut d, .Tab)
+        assert has_focus(d, "$ENDS/high")
+        for (key, high) in [(ui.KeyIn.Left, 59.0f32), (.Right, 60.0), (.PageDown, 50.0), (.Enter, 50.0), (.Home, 35.0), (.Left, 35.0), (.PageDown, 35.0), (.End, 120.0), (.Right, 120.0)] {
+            press(mut d, key)
+            assert d.state.longest == high && d.state.shortest == 30.0 && has_focus(d, "$ENDS/high")
+        }
+    }
+}
+
+priv fn x_of(bar: ui.Rect, value: f32) -> f32 { bar.x + 8.0 + (bar.w - 16.0) * value / 120.0 }
+
+test "the pointer drags the nearer end, up to the other one" {
+    provide { shell.Fake } {
+        let d = desk()
+        let bar = d.scene.rect_of(at("$RIGHT/sliders/length/bar")) ?? ui.Rect.zero()
+        let y = bar.y + bar.h * 0.5
+        for (from, to, low, high) in [(30.0f32, 40.0f32, 40.0f32, 60.0f32), (40.0, 110.0, 55.0, 60.0), (60.0, 90.0, 55.0, 90.0), (90.0, 2.0, 55.0, 60.0), (10.0, 10.0, 10.0, 60.0), (100.0, 100.0, 10.0, 100.0)] {
+            input(mut d, .Move { x: x_of(bar, from), y })
+            input(mut d, .Down { x: x_of(bar, from), y })
+            input(mut d, .Move { x: x_of(bar, (from + to) * 0.5), y })
+            input(mut d, .Move { x: x_of(bar, to), y })
+            input(mut d, .Up { x: x_of(bar, to), y })
+            assert d.state.shortest == low && d.state.longest == high
+        }
+    }
+}
+
+test "a range whose ends lie on each other can still be opened at both sides" {
+    provide { shell.Fake } {
+        let d = desk()
+        send(mut d, note("length 5"))
+        focus(mut d, "$ENDS/high")
+        press(mut d, .Right)
+        assert d.state.longest == 6.0
+        send(mut d, note("length 115120"))
+        focus(mut d, "$ENDS/low")
+        press(mut d, .Left)
+        assert d.state.shortest == 114.0
+    }
+}
+
+test "an open select tells which row is marked" {
+    provide { shell.Fake } {
+        let d = desk()
+        focus(mut d, "$SELECT/value")
+        assert said(d, "$SELECT/value").value == "Indonesian"
+        press(mut d, .Down)
+        press(mut d, .Down)
+        let now = said(d, "$SELECT/value")
+        assert now.value == "English" && now.label == "Language" && now.flags & ui.EXPANDED != 0
+        press(mut d, .Escape)
+        assert said(d, "$SELECT/value").value == "Indonesian"
+    }
+}
+
+test "a press anywhere else closes an open select" {
+    provide { shell.Fake } {
+        let d = desk()
+        // The empty page, the empty header, the select itself.
+        for (x, y) in [(5.0f32, HEIGHT - 5.0), (WIDTH - 5.0, 5.0), (middle(d, "$SELECT/value"), (d.scene.rect_of(at("$SELECT/value")) ?? ui.Rect.zero()).y + 5.0)] {
+            assert click(mut d, "$SELECT/value") && d.state.language.open
+            input(mut d, .Move { x, y })
+            input(mut d, .Down { x, y })
+            input(mut d, .Up { x, y })
+            assert !d.state.language.open
+        }
+        for path in ["$LEFT/buttons/0/cells/rest", "$TICKS/on", "$BAR"] {
+            assert click(mut d, "$SELECT/value") && d.state.language.open
+            assert click(mut d, path) && !d.state.language.open && has_focus(d, path)
+        }
+    }
+}
+
+test "Tab closes an open select and goes on" {
+    provide { shell.Fake } {
+        let d = desk()
+        assert click(mut d, "$SELECT/value")
+        press(mut d, .Tab)
+        assert !d.state.language.open && !has_focus(d, "$SELECT/value") && !d.scene.focused().is_none()
+    }
+}
+
+test "Escape closes an open select also when something else has the focus" {
+    provide { shell.Fake } {
+        let d = desk()
+        focus(mut d, "$LEFT/buttons/0/cells/rest")
+        send(mut d, note("open"))
+        assert d.state.language.open
+        press(mut d, .Escape)
+        assert !d.state.language.open && has_focus(d, "$SELECT/value")
+    }
+}
+
+test "a select without options is disabled, and one that lost some keeps to those left" {
+    provide { shell.Fake } {
+        let d = desk()
+        d.state.language.options = ["Only one"]
+        d.state.language.selected = 4
+        d.state.language.at = 4
+        d.state.language.open = true
+        show(mut d)
+        assert said(d, "$SELECT/value").value == "Only one"
+        d.state.language.options = []
+        show(mut d)
+        assert said(d, "$SELECT/value").flags & ui.DISABLED != 0 && !is_shown(d, "$SELECT/below/rows")
+    }
+}
+
+test "a long value of a select stays on its line" {
+    provide { shell.Fake } {
+        let d = desk()
+        let before = d.scene.rect_of(at("$SELECT/value/chosen")) ?? ui.Rect.zero()
+        d.state.language.options[0] = "Indonesian as it is spoken in the videos of this channel and nowhere else"
+        show(mut d)
+        assert d.scene.rect_of(at("$SELECT/value/chosen")) == .Some(before)
+    }
+}
+
+test "closing the dialog gives the focus back to what opened it" {
+    provide { shell.Fake } {
+        for key in [ui.KeyIn.Escape, .Enter] {
+            let d = desk()
+            focus(mut d, "$RIGHT/small/tips/ask")
+            press(mut d, .Enter)
+            assert d.state.asks
+            press(mut d, key)
+            assert !d.state.asks && has_focus(d, "$RIGHT/small/tips/ask")
+        }
+    }
+}
+
+test "a low window scrolls to the last control" {
+    provide { shell.Fake } {
+        let d = Desk { scene: ui.Scene.open<shell.Msg>(2048, MIN_WIDTH, views.MIN_HEIGHT), screen: ui.FakeShell {}, state: State.new() }
+        show(mut d)
+        let path = "$LEFT/choices/lists/rest/select/value"
+        assert (d.scene.rect_of(at(path)) ?? ui.Rect.zero()).y > views.MIN_HEIGHT
+        input(mut d, .Move { x: 300.0, y: 300.0 })
+        input(mut d, .Wheel { x: 300.0, y: 300.0, dx: 0.0, dy: 2000.0 })
+        let r = d.scene.rect_of(at(path)) ?? ui.Rect.zero()
+        assert r.y > 0.0 && r.bottom() < views.MIN_HEIGHT && r.right() < MIN_WIDTH
+    }
+}

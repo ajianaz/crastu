@@ -1,5 +1,5 @@
 #!/bin/sh
-# Repository rules for the Blood workspace: file size, layers, colour literals.
+# Repository rules for the Blood workspace: file size, layers, colour and font literals.
 set -u
 bad=0
 fail() { echo "rules: $1"; bad=1; }
@@ -29,6 +29,10 @@ done
 literals=$(git ls-files 'apps/*.blood' 'pkg/views/*.blood' | grep -v _tests.blood | xargs -r grep -nE 'Color\.(rgb|rgba|hex)|0x[0-9A-Fa-f]{6,8}' || true)
 [ -z "$literals" ] || fail "colours belong in pkg/design:
 $literals"
+# The names of the font families as labels of the setting are fine; a page takes its fonts from design.
+fonts=$(git ls-files 'apps/crastu/*.blood' 'pkg/views/*.blood' | grep -v _tests.blood | xargs -r grep -nE 'FACE_[A-Z]|(size_pt|line_height|letter_spacing|scale): *[0-9]|Font\.[a-z_]+\([^)]*[0-9]' || true)
+[ -z "$fonts" ] || fail "fonts and their sizes belong in pkg/design:
+$fonts"
 # GPUI belongs to the frozen Rust version only.
 gpui=$(git grep -il gpui -- pkg native 'apps/*.blood' workspace.blood package.lock scripts ':!scripts/ci/rules.sh' || true)
 [ -z "$gpui" ] || fail "GPUI is not used in the Blood version: $gpui"

@@ -1,0 +1,232 @@
+/// More controls of the design board: a button that works, a disabled field, checkbox,
+/// select, tabs and tooltip; `sliders.blood` has the sliders. They follow `controls.blood`, and the first screen that needs one of
+/// them can use it as it is; until then the gallery in `demo` shows them.
+namespace views
+
+priv const FIELD_DISABLED: f32 = 0.55
+priv const TICK: f32 = 12.0
+priv const SPINNER: f32 = 13.0
+/// The height of a line of text, in sizes of its font.
+priv const ONE_LINE: f32 = 1.3
+
+/// A button while its work runs. It takes no input.
+pub fn button_busy(mut v: ui.View<shell.Msg>, key: str, kind: shell.ButtonKind, label: str, w: ui.Sizing, l: Look) {
+    let look = button_style(kind, l)
+    let st = v.style(look)
+    v.row(key, ui.Box { style: st, w, h: .Fixed(l.hit), gap: design.SPACE_8, align: .Center, justify: .Center }) { mut v =>
+        v.describe(ui.DISABLED, "busy")
+        v.describe_label(label)
+        ui.kit.spinner(mut v, "spinner", SPINNER, look.color ?? l.t.text)
+        let ink = v.style(ui.Style { font: look.font, color: look.color })
+        v.text("label", label, ink)
+        v.decorative()
+    }
+}
+
+/// A field that cannot be edited now.
+pub fn field_disabled(mut v: ui.View<shell.Msg>, key: str, label: str, value: str, l: Look) {
+    let st = v.style(ui.Style {
+        bg: .Some(l.t.raised)
+        border_w: LINE
+        border: .Some(l.t.edge())
+        radius: design.RADIUS_CONTROL
+        pad: ui.Insets.xy(design.SPACE_12, 0.0)
+        opacity: FIELD_DISABLED
+    })
+    v.row(key, ui.Box { h: .Fixed(l.hit + design.SPACE_4), align: .Center, style: st }) { mut v =>
+        v.describe(ui.DISABLED, value)
+        v.describe_label(label)
+        prose(mut v, "value", value, l.f.body(), l.t.text)
+        v.decorative()
+    }
+}
+
+/// A box to tick, with its label. Space, Enter and a click on either change it.
+pub fn check_row(mut v: ui.View<shell.Msg>, key: str, s: shell.Switch, l: Look) {
+    let owner = v.scope_id().child(key)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(l.hit), gap: design.SPACE_8, align: .Center }) { mut v =>
+        if s.enabled { clickable(mut v, s.msg) } else { v.describe(ui.DISABLED, "") }
+        v.describe_switch(s.on)
+        v.describe_label(s.label)
+        let whole = v.style(ui.Style { opacity: if s.enabled { 1.0 } else { DISABLED } })
+        v.row("tick", ui.Box { w: .Hug, style: whole }) { mut v => checkbox(mut v, "box", s.on, owner, l) }
+        words(mut v, "label", s.label, l.f.body(), if s.enabled { l.t.text } else { l.t.text_3 })
+        v.decorative()
+    }
+}
+
+/// One value out of a list that opens below. The caller holds `open` and `at`, the marked row.
+@derive(Eq, Show)
+pub struct Select { pub label: str, pub options: Vec<str>, pub selected: u64, pub open: bool = false, pub at: u64 = 0, pub enabled: bool = true }
+
+@derive(Copy, Eq, Show)
+pub enum SelectStep {
+    Open
+    Close
+    /// Mark a row.
+    At(u64)
+    /// Take a row and close.
+    Pick(u64)
+}
+
+/// The focus stays on the closed part: Down opens, the arrows, Home and End mark a row, Enter and
+/// Space take it, Escape closes, and so does everything that takes the focus elsewhere. Without options it is disabled.
+pub fn select(mut v: ui.View<shell.Msg>, key: str, s: Select, l: Look, send: |SelectStep| -> shell.Msg) {
+    let enabled = s.enabled && !s.options.is_empty()
+    let open = s.open && enabled
+    let at = std.num.min(s.at, std.num.max(s.options.len(), 1) - 1)
+    v.stack(key, ui.Box { h: .Fixed(l.hit) }) { mut v =>
+        let owner = v.scope_id().child("value")
+        if open {
+            // Also when something else has the focus, for example after a screen reader opened it.
+            v.key(.Escape, ui.Mods {}, .By { from: owner.bits, to: .Some(owner.bits), msg: send(.Close) })
+            // Before the closed part, so that Tab goes from there to the next control and not to a row.
+            select_rows(mut v, s, at, owner, l, send)
+        }
+        let st = v.style(ui.Style {
+            bg: .Some(l.t.surface)
+            hover_bg: .Some(l.t.raised)
+            pressed_bg: .Some(l.t.surface)
+            border_w: LINE
+            border: .Some(if open { l.t.accent } else { l.t.edge() })
+            radius: design.RADIUS_CONTROL
+            pad: ui.Insets.xy(design.SPACE_12, 0.0)
+            opacity: if enabled { 1.0 } else { DISABLED }
+            focus_for: owner
+        })
+        v.row("value", ui.Box { h: .Fill, gap: design.SPACE_8, align: .Center, style: st }) { mut v =>
+            let chosen = if s.selected < s.options.len() { s.options[s.selected].clone() } else { "" }
+            if enabled {
+                clickable(mut v, send(if open { .Close } else { .Open }))
+                select_keys(mut v, s.options.len(), at, open, send)
+            }
+            // The focus is here and not on the rows, so this tells a screen reader which one is marked.
+            v.describe((if open { ui.EXPANDED } else { 0 }) | (if enabled { 0 } else { ui.DISABLED }), if open { s.options[at] } else { chosen })
+            v.describe_label(s.label)
+            words(mut v, "label", s.label, l.f.body(), l.t.text_2)
+            one_line(mut v, "chosen", chosen, l.f.body(), l.t.text)
+            icon(mut v, "arrow", if open { "up" } else { "down" }, TICK, l.t.text)
+        }
+        // Tab and a press anywhere else take the focus away, and it stays where it went. This is always
+        // here, because `ui` tells only a node that had it when it got the focus.
+        if enabled {
+            v.on_input_masked(ui.InputMask.of(.Blur)) { move _e =>
+                if open { .Send(.By { from: owner.bits, to: .None, msg: send(.Close) }) } else { .Pass }
+            }
+        }
+    }
+}
+
+/// Text that fills the width of one line and ends in dots when it is too long.
+priv fn one_line<Msg>(mut v: ui.View<Msg>, key: str, text: str, font: ui.Font, ink: ui.Color) {
+    let st = v.style(ui.Style { font, color: .Some(ink) })
+    v.text_box(key, text, .Fill, .Fixed(font.size_pt * ONE_LINE), st)
+}
+
+priv fn select_keys(mut v: ui.View<shell.Msg>, count: u64, at: u64, open: bool, send: |SelectStep| -> shell.Msg) {
+    let none = ui.Mods {}
+    if !open {
+        v.on_key(.Down, none, send(.Open))
+        return
+    }
+    let last = count - 1
+    v.on_key(.Up, none, send(.At(if at == 0 { 0 } else { at - 1 })))
+    v.on_key(.Down, none, send(.At(std.num.min(at + 1, last))))
+    v.on_key(.Home, none, send(.At(0)))
+    v.on_key(.End, none, send(.At(last)))
+    v.on_key(.Enter, none, send(.Pick(at)))
+    v.on_key(.Space, none, send(.Pick(at)))
+    // Back would go to the rows, which are gone then: the first press only closes.
+    v.on_key(.Tab, ui.Mods { shift: true }, send(.Close))
+}
+
+priv fn select_rows(mut v: ui.View<shell.Msg>, s: Select, at: u64, owner: ui.Id, l: Look, send: |SelectStep| -> shell.Msg) {
+    let below = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("below", ui.Box { style: below, pad: ui.Insets { left: 0.0, top: l.hit + design.SPACE_8, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let panel = v.style(ui.Style {
+            overlay: true
+            bg: .Some(l.t.raised)
+            border_w: LINE
+            border: .Some(l.t.border)
+            radius: design.RADIUS_CARD
+            pad: ui.Insets.all(design.SPACE_4)
+            shadow_blur: design.SPACE_24
+            shadow_dy: design.SPACE_8
+            shadow_alpha: 0.25
+        })
+        v.col("rows", ui.Box { style: panel }) { mut v =>
+            for i in 0..s.options.len() {
+                let on = i == s.selected
+                let row = v.style(ui.Style {
+                    bg: .Some(if i == at { l.t.border } else { ui.Color.clear() })
+                    hover_bg: .Some(l.t.border)
+                    radius: design.RADIUS_CONTROL
+                    pad: ui.Insets.xy(design.SPACE_8, 0.0)
+                })
+                v.row_ix(i, ui.Box { h: .Fixed(l.hit), align: .Center, style: row }) { mut v =>
+                    // The row goes away, so the focus belongs to the closed part.
+                    v.on_click(.By { from: owner.bits, to: .Some(owner.bits), msg: send(.Pick(i)) })
+                    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                    v.describe_label(s.options[i])
+                    one_line(mut v, "option", s.options[i], l.f.body(), if on && i != at { l.t.accent } else { l.t.text })
+                    if on { icon(mut v, "tick", "check", SMALL_ICON, l.t.accent) }
+                }
+                // The press takes the focus from the closed part, which closes the list before the click.
+                v.on_input_masked(ui.InputMask.of(.Down)) { move _e => .Send(.By { from: owner.bits, to: .Some(owner.bits), msg: send(.Pick(i)) }) }
+            }
+        }
+    }
+}
+
+/// The parts of one page. Left and Right move the choice, as in `segments`.
+pub fn tabs(mut v: ui.View<shell.Msg>, key: str, c: shell.Choices, l: Look) {
+    let height = l.hit + design.SPACE_4
+    v.stack(key, ui.Box { h: .Fixed(height) }) { mut v =>
+        v.col("rule", ui.Box { h: .Fill, justify: .End }) { mut v => divider(mut v, l) }
+        v.row("items", ui.Box { gap: design.SPACE_4 }) { mut v =>
+            let group = v.scope_id()
+            for i in 0..c.labels.len() {
+                let on = i == c.selected
+                let st = ui.Style {
+                    font: ui.Font.aligned(design.TYPE_BODY, if on { l.f.semibold } else { l.f.regular }, .Center)
+                    radius: design.RADIUS_CONTROL
+                    pad: ui.Insets.xy(design.SPACE_12, 0.0)
+                    bg: .Some(ui.Color.clear())
+                    color: .Some(if on { l.t.text } else { l.t.text_2 })
+                    hover_color: .Some(l.t.text)
+                }
+                v.col_ix(i, ui.Box { w: .Hug }) { mut v =>
+                    pressable(mut v, "option", c.labels[i], .Hug, height - MARK_WIDTH, st, if c.enabled { .Some(c.msgs[i].clone()) } else { .None }, l)
+                    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                    if c.enabled { choice_keys(mut v, c, i, group) }
+                    let mark = v.style(ui.Style { bg: .Some(if !on { ui.Color.clear() } else if c.enabled { l.t.accent } else { l.t.text_3 }) })
+                    v.col("mark", ui.Box { h: .Fixed(MARK_WIDTH), style: mark }) { mut _v => }
+                }
+            }
+        }
+    }
+}
+
+/// `body` draws one control; `text` and its shortcut appear below while the pointer is on it. The
+/// control itself needs the same words as its label, because `ui` does not tell `draw` about the focus.
+pub fn with_tooltip(mut v: ui.View<shell.Msg>, key: str, text: str, keys: str, l: Look, body: |mut ui.View<shell.Msg>| -> ()) {
+    let shown = v.hover_within(v.scope_id().child(key))
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed(l.hit) }) { mut v =>
+        body(mut v)
+        if shown {
+            let below = v.style(ui.Style { overlay: true, blocks_input: false })
+            v.col("below", ui.Box { w: .Hug, style: below, pad: ui.Insets { left: 0.0, top: l.hit + design.SPACE_4, right: 0.0, bottom: 0.0 } }) { mut v =>
+                tooltip(mut v, "tip", text, keys, l)
+            }
+        }
+    }
+}
+
+/// The label of a tooltip by itself.
+pub fn tooltip<Msg>(mut v: ui.View<Msg>, key: str, text: str, keys: str, l: Look) {
+    let st = v.style(ui.Style { bg: .Some(l.t.text), radius: design.RADIUS_CONTROL, pad: ui.Insets.xy(design.SPACE_8, design.SPACE_4) })
+    v.row(key, ui.Box { w: .Hug, gap: design.SPACE_4, style: st }) { mut v =>
+        words(mut v, "text", text, l.f.label(), l.t.bg)
+        if !keys.is_empty() { words(mut v, "keys", keys, l.f.figures(), l.t.bg) }
+    }
+}

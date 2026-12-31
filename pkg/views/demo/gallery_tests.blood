@@ -1,0 +1,278 @@
+/// Every control of the gallery with the keyboard and the pointer.
+namespace views.demo.gallery
+
+priv layer World = { shell.Fake }
+
+priv struct Turn { state: State, sent: Vec<shell.Msg> = [] }
+
+/// The gallery without a display.
+priv struct Desk { scene: ui.Scene<shell.Msg>, screen: ui.FakeShell, state: State }
+
+priv fn desk() -> Desk needs { World } {
+    let d = Desk { scene: ui.Scene.open<shell.Msg>(2048, WIDTH, HEIGHT), screen: ui.FakeShell {}, state: State.new() }
+    show(mut d)
+    d
+}
+
+priv fn show(mut d: Desk) {
+    d.scene.invalidate()
+    let _ = d.scene.step_with(d.state, mut d.screen, ui.OutlineText {}, { g, mut v => draw(g, mut v) })
+}
+
+priv fn send(mut d: Desk, msg: shell.Msg) needs { World } {
+    let focus = update(mut d.state, msg.clone())
+    show(mut d)
+    if focus is .Some(f) { input(mut d, .Focus { id: views.focus_id(f, ui.Id.root()) }) }
+}
+
+priv fn input(mut d: Desk, event: ui.Input) needs { World } {
+    let turn = Turn { state: d.state.clone() }
+    // The toolkit's own test loop cannot call services, so the messages are applied after it.
+    d.scene.input_with(mut turn, event, { a, mut v => draw(a.state, mut v) }, { mut a, move msg, move cmds => a.sent.push(move msg); cmds })
+    for msg in turn.sent { send(mut d, msg) }
+    show(mut d)
+}
+
+priv fn press(mut d: Desk, key: ui.KeyIn) needs { World } { input(mut d, .Key { key, mods: ui.Mods {} }) }
+
+priv fn focus(mut d: Desk, path: str) needs { World } { input(mut d, .Focus { id: at(path) }) }
+
+priv fn has_focus(d: Desk, path: str) -> bool { d.scene.focused() == at(path) }
+
+priv fn is_shown(d: Desk, path: str) -> bool { d.scene.rect_of(at(path)) is .Some(_) }
+
+/// Presses and releases at a part of a node's width.
+priv fn click_at(mut d: Desk, path: str, part: f32) -> bool needs { World } {
+    let .Some(r) = d.scene.rect_of(at(path)) else { return false }
+    let (x, y) = (r.x + r.w * part, r.y + r.h * 0.5)
+    input(mut d, .Move { x, y })
+    input(mut d, .Down { x, y })
+    input(mut d, .Up { x, y })
+    true
+}
+
+priv fn click(mut d: Desk, path: str) -> bool needs { World } { click_at(mut d, path, 0.5) }
+
+priv const TICKS: str = "window/page/body/columns/left/choices/ticks/rest"
+priv const SEGMENTS: str = "window/page/body/columns/left/choices/segments/rest/choice"
+priv const SELECT: str = "window/page/body/columns/left/choices/lists/live/select"
+priv const TABS: str = "window/page/body/columns/right/tabs/rest/items"
+priv const BAR: str = "window/page/body/columns/right/sliders/rest/bar"
+
+test "Tab goes through the enabled controls in reading order and each one shows its focus" {
+    provide { shell.Fake } {
+        let d = desk()
+        let seen: Vec<ui.Id> = []
+        while true {
+            press(mut d, .Tab)
+            let id = d.scene.focused()
+            if id.is_none() || seen.contains(id) || seen.len() > 200 { break }
+            assert d.scene.focus_visible()
+            // The node that the toolkit draws the ring around.
+            assert d.scene.slab.shown.focus_anchor != ui.NO_NODE
+            seen.push(id)
+        }
+        let order: Vec<str> = ["window/page/top/theme/0/option"]
+        for r in 0..KINDS.len() {
+            for key in ["rest", "hover", "pressed", "focus"] { order.push("$LEFT/buttons/$r/cells/$key") }
+        }
+        for path in ["$LEFT/fields/row/rest/field", "$LEFT/fields/row/focus/field", "$LEFT/fields/row/error/field", "$SEGMENTS/0/option", "$SEGMENTS/1/option", "$TICKS/on", "$TICKS/off", "$TICKS/switch/track", "$TICKS/switch-off/track", "$SELECT/value", BAR, "$RIGHT/sliders/length/bar/ends/low", "$RIGHT/sliders/length/bar/ends/high", "$TABS/0/option", "$TABS/1/option", "$RIGHT/small/icons/rest", "$RIGHT/small/tips/ask", "$RIGHT/small/tips/split/button"] { order.push(path.clone()) }
+        let next: u64 = 0
+        for path in order {
+            let i: Option<u64> = seen.find_index { x => x == at(path) }
+            let there = i is .Some(n) && n >= next
+            if !there { let _ = dbg(path.clone()) }
+            assert there
+            next = i ?? 0
+        }
+        for path in ["$LEFT/buttons/0/cells/disabled", "$LEFT/buttons/0/cells/loading", "$LEFT/fields/row/disabled/field", "$LEFT/choices/segments/disabled/choice/0/option", "$LEFT/choices/ticks/disabled/on/tick", "$LEFT/choices/ticks/disabled/on/switch/track", "$LEFT/choices/lists/disabled/select/value", "$RIGHT/sliders/disabled/bar", "$RIGHT/sliders/length-disabled/bar/ends/low", "$RIGHT/small/icons/disabled", "$RIGHT/tabs/disabled/items/0/option"] {
+            assert is_shown(d, path) && !seen.contains(at(path))
+        }
+    }
+}
+
+test "a button is pressed with Space, Enter and the pointer, unless it is disabled or busy" {
+    provide { shell.Fake } {
+        let d = desk()
+        for r in 0..KINDS.len() {
+            focus(mut d, "$LEFT/buttons/$r/cells/rest")
+            press(mut d, .Space)
+            press(mut d, .Enter)
+            assert click(mut d, "$LEFT/buttons/$r/cells/rest")
+            assert d.state.presses == 3 * (r + 1)
+        }
+        for key in ["disabled", "loading"] { assert click(mut d, "$LEFT/buttons/0/cells/$key") }
+        assert d.state.presses == 3 * KINDS.len()
+    }
+}
+
+test "a checkbox and a switch change with Space, Enter and a click on the label" {
+    provide { shell.Fake } {
+        let d = desk()
+        focus(mut d, "$TICKS/on")
+        press(mut d, .Space)
+        assert !d.state.follow && has_focus(d, "$TICKS/on")
+        press(mut d, .Enter)
+        assert d.state.follow
+        assert click(mut d, "$TICKS/on/label")
+        assert !d.state.follow
+        focus(mut d, "$TICKS/switch/track")
+        press(mut d, .Space)
+        assert !d.state.keep
+        press(mut d, .Enter)
+        assert d.state.keep
+        assert click(mut d, "$LEFT/choices/ticks/disabled/on/tick") && click(mut d, "$LEFT/choices/ticks/disabled/on/switch/track")
+        assert !d.state.follow && d.state.keep
+    }
+}
+
+test "the arrows move segments and tabs, stop at the ends and take the focus along" {
+    provide { shell.Fake } {
+        let d = desk()
+        for group in [SEGMENTS, TABS] {
+            focus(mut d, "$group/0/option")
+            press(mut d, .Left)
+            assert has_focus(d, "$group/0/option")
+            for _ in 0..3u64 { press(mut d, .Right) }
+            assert has_focus(d, "$group/2/option")
+            press(mut d, .Left)
+            assert has_focus(d, "$group/1/option")
+        }
+        assert d.state.ratio == 1 && d.state.tab == 1
+        press(mut d, .Tab)
+        press(mut d, .Space)
+        assert d.state.tab == 2
+    }
+}
+
+test "a select is opened, searched and closed from the keyboard" {
+    provide { shell.Fake } {
+        let d = desk()
+        let value = "$SELECT/value"
+        focus(mut d, value)
+        press(mut d, .Down)
+        assert d.state.language.open && d.state.language.at == 0
+        for (key, row) in [(ui.KeyIn.Up, 0u64), (.Down, 1), (.End, 2), (.Down, 2), (.Home, 0), (.Down, 1)] {
+            press(mut d, key)
+            assert d.state.language.at == row && has_focus(d, value)
+        }
+        press(mut d, .Escape)
+        assert !d.state.language.open && d.state.language.selected == 0
+        press(mut d, .Enter)
+        press(mut d, .End)
+        press(mut d, .Enter)
+        assert !d.state.language.open && d.state.language.selected == 2 && has_focus(d, value)
+        press(mut d, .Space)
+        assert d.state.language.open && d.state.language.at == 2
+        press(mut d, .Up)
+        press(mut d, .Space)
+        assert !d.state.language.open && d.state.language.selected == 1
+        press(mut d, .Down)
+        press(mut d, .Tab)
+        assert !d.state.language.open && d.state.language.selected == 1 && !has_focus(d, value)
+    }
+}
+
+test "a click takes an option and gives the focus back to the select" {
+    provide { shell.Fake } {
+        let d = desk()
+        assert click(mut d, "$SELECT/value")
+        assert click(mut d, "$SELECT/below/rows/2")
+        assert !d.state.language.open && d.state.language.selected == 2
+        assert has_focus(d, "$SELECT/value")
+    }
+}
+
+test "a slider follows the arrows, the page keys and the ends" {
+    provide { shell.Fake } {
+        let d = desk()
+        focus(mut d, BAR)
+        for (key, value) in [(ui.KeyIn.Right, 73.0f32), (.Up, 74.0), (.Left, 73.0), (.Down, 72.0), (.PageDown, 62.0), (.PageUp, 72.0), (.Space, 72.0), (.Enter, 72.0), (.Home, 0.0), (.Left, 0.0), (.End, 100.0), (.Right, 100.0)] {
+            press(mut d, key)
+            assert d.state.volume == value && has_focus(d, BAR)
+        }
+    }
+}
+
+test "a slider goes to where the pointer presses and stays there" {
+    provide { shell.Fake } {
+        let d = desk()
+        assert click_at(mut d, BAR, 0.5)
+        assert d.state.volume == 50.0
+        assert click_at(mut d, BAR, 0.0) && d.state.volume == 0.0
+        assert click_at(mut d, "$RIGHT/sliders/disabled/bar", 0.5) && d.state.volume == 0.0
+    }
+}
+
+test "a field takes text, also with spaces, and a disabled one does not" {
+    provide { shell.Fake } {
+        let d = desk()
+        focus(mut d, "$LEFT/fields/row/rest/field")
+        input(mut d, .Commit { text: " live now" })
+        assert d.state.name == "Podcast #12 live now"
+        assert click(mut d, "$LEFT/fields/row/disabled/field")
+        input(mut d, .Commit { text: "x" })
+        assert d.state.name == "Podcast #12 live now"
+    }
+}
+
+test "the dialog starts on its safe answer and closes with Escape, Enter and its buttons" {
+    provide { shell.Fake } {
+        let d = desk()
+        let buttons = "window/question/place/panel/inside/buttons"
+        for key in [ui.KeyIn.Escape, .Enter, .Space] {
+            focus(mut d, "$RIGHT/small/tips/ask")
+            press(mut d, .Enter)
+            assert d.state.asks && has_focus(d, "$buttons/cancel")
+            press(mut d, key)
+            assert !d.state.asks
+        }
+        send(mut d, note("ask"))
+        press(mut d, .Tab)
+        assert has_focus(d, "$buttons/confirm") && d.scene.slab.shown.focus_anchor != ui.NO_NODE
+        press(mut d, .Space)
+        assert !d.state.asks
+    }
+}
+
+test "a tooltip shows while the pointer is on its control" {
+    provide { shell.Fake } {
+        let d = desk()
+        let split = "$RIGHT/small/tips/split"
+        assert !is_shown(d, "$split/below/tip")
+        let .Some(r) = d.scene.rect_of(at("$split/button")) else { assert false; return }
+        input(mut d, .Move { x: r.x + 5.0, y: r.y + 5.0 })
+        assert is_shown(d, "$split/below/tip")
+        input(mut d, .Move { x: 1.0, y: HEIGHT - 1.0 })
+        assert !is_shown(d, "$split/below/tip")
+    }
+}
+
+test "a toast is dismissed from the keyboard" {
+    provide { shell.Fake } {
+        let d = desk()
+        send(mut d, .About(.CopyDiagnostics))
+        focus(mut d, "window/toasts/0/dismiss")
+        assert d.scene.slab.shown.focus_anchor != ui.NO_NODE
+        press(mut d, .Space)
+        assert d.state.shell.toasts.items().is_empty()
+    }
+}
+
+test "the gallery is sound in every theme and density" {
+    let found: Vec<str> = []
+    for theme in [shell.Theme.Graphite, .Paper, .Signal] {
+        for density in [shell.Density.Compact, .Comfortable] {
+            provide { shell.Fake } {
+                let d = desk()
+                for m in [shell.Msg.Do(.SetTheme(theme)), .Do(.SetDensity(density)), note("open")] { send(mut d, m) }
+                let look: ui.tokens.Theme = if theme is .Paper { .Light } else { .Dark }
+                let list = ui.lint_layout(d.scene, ui.LayoutLintConfig { theme: look, check_viewport_read: true })
+                ui.lint_contrast(d.scene, ui.ContrastConfig { theme: look }, mut list)
+                for f in list { found.push("$theme, $density: ${f.rule} ${f.detail} (${f.measured} against ${f.limit}) at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}") }
+            }
+        }
+    }
+    for line in found { let _ = dbg(line.clone()) }
+    assert found.is_empty()
+}
