@@ -1,0 +1,68 @@
+/// Tab goes through every screen that `--pictures` saves. `ui` draws the focus ring only around a
+/// style with `focus_for`, so a control that forgets it is a Tab stop that nobody can see.
+namespace views.demo.pictures
+
+/// The ring lies from 2 to 3.5 outside of its control. Half a point of it may be cut off.
+priv const RING: f32 = 3.0
+priv const STOPS: u64 = 200
+
+priv struct Walk { stops: u64 = 0, problems: Vec<str> = [] }
+
+priv fn input(mut scene: ui.Scene<shell.Msg>, p: Picture, event: ui.Input) {
+    let shown = p.state.clone()
+    scene.input_with(mut shown, event, { s, mut v => draw(s, p.size.0, mut v) }, { mut _s, move _msg, move cmds => cmds })
+}
+
+priv fn step(mut scene: ui.Scene<shell.Msg>, mut screen: ui.FakeShell, p: Picture) {
+    scene.invalidate()
+    let _ = scene.step_with(p.state, mut screen, ui.OutlineText {}, { s, mut v => draw(s, p.size.0, mut v) })
+}
+
+/// What is wrong with the ring of the control that has the focus.
+priv fn problem(scene: ui.Scene<shell.Msg>, id: ui.Id) -> Option<str> {
+    let at = scene.rect_of(id) ?? ui.Rect.zero()
+    let node = scene.slab.shown.focus_anchor
+    if node == ui.NO_NODE { return .Some("no ring at ${at.x},${at.y} ${at.w}x${at.h}") }
+    let i = node.to_u64()
+    let r = scene.slab.shown.presented[i].inset(-RING)
+    let clip = scene.slab.shown.clip[i]
+    // The toolkit scrolls a control into view without room around it, so a page may cut off one line of
+    // the ring at its lower or upper edge. The other three lines are there.
+    let sides = r.x < clip.x || r.right() > clip.right()
+    let ends = r.y < clip.y && r.bottom() > clip.bottom()
+    if clip.w > 0.0 && (sides || ends) { .Some("the ring ${r.x},${r.y} ${r.w}x${r.h} is cut off by ${clip.x},${clip.y} ${clip.w}x${clip.h}") } else { .None }
+}
+
+/// Presses Tab until the focus comes round.
+priv fn walk(p: Picture) -> Walk {
+    let scene = ui.Scene.open<shell.Msg>(1024, p.size.0, p.size.1)
+    let screen = ui.FakeShell {}
+    step(mut scene, mut screen, p)
+    let seen: Vec<ui.Id> = []
+    let out = Walk {}
+    while seen.len() < STOPS {
+        input(mut scene, p, .Key { key: .Tab, mods: ui.Mods {} })
+        // The second frame has what the first one scrolled into view.
+        for _ in 0..2u64 { step(mut scene, mut screen, p) }
+        let id = scene.focused()
+        if id.is_none() || seen.contains(id) { break }
+        seen.push(id)
+        if problem(scene, id) is .Some(text) { out.problems.push(text) }
+    }
+    out.stops = seen.len()
+    out
+}
+
+test "Tab shows where it is on every screen" {
+    let found: Vec<str> = []
+    for name in NAMES {
+        provide { shell.Fake } {
+            let w = walk(picture(name, true))
+            // Every screen has two controls or more, and the walk ends before its limit.
+            if w.stops < 2 || w.stops >= STOPS { found.push("$name: ${w.stops} stops") }
+            for text in w.problems { found.push("$name: $text") }
+        }
+    }
+    for line in found { let _ = dbg(line.clone()) }
+    assert found.is_empty()
+}

@@ -89,6 +89,8 @@ Column order: **rail, left sidebar, content, right inspector**.
 
 Settings > Models and licences: one card per model with the name, use and size, the licence badge, a status line, a progress bar while downloading (track `border`, fill `accent`) and one button (Download, Cancel or Remove; Remove asks first). With Offline on a card shows the reason "Offline is on" next to a disabled Download and a `warn` notice heads the page.
 
+Keyboard focus: every control shows a ring 2 pt outside its edge. The boards draw it 2 px wide in the accent; the Blood toolkit draws it 1.5 pt wide in grey (its text colour at 80 percent) and has no setting for that, so the app differs from the boards here. The contrast stays above 3:1 in every theme.
+
 Licence badges: `Commercial OK` (accent-soft), `Conditional` (warn), `Non-commercial` (danger), `User-installed` (outline), `Provider terms` (outline), `Local`, `Cloud, your key`.
 
 ## 7. Screens in v1
