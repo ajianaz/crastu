@@ -1,0 +1,44 @@
+/// Export of a mix as a WAV file, at a loudness.
+namespace mix
+
+/// How close to the target is close enough, in LU.
+priv const TOLERANCE: f64 = 0.1
+/// Renders after the first one. The limiter takes level away, so one correction is often not
+/// enough; a mix that is still off after these has no room left under the ceiling.
+priv const MAX_CORRECTIONS: u64 = 4
+/// Never raise a mix by more than this (24 dB): a recording of room noise stays quiet.
+priv const MAX_BOOST: f32 = 15.848932
+
+pub struct WavExport {
+    /// A complete WAV file: 24-bit stereo with dither.
+    pub wav: Vec<u8>
+    /// Measured on what was written. Off target when the ceiling or the boost limit is in the way.
+    pub lufs: Option<f64>
+    /// The master gain that was used. A mixer built with it plays exactly what was written.
+    pub master_gain: f32
+}
+
+/// Renders the samples `from` up to `to` as a WAV file, at `target_lufs` or, with `.None`, at the
+/// level of the mix. The mixer keeps its own master gain.
+pub fn Mixer.export_wav(mut m: Mixer, from: u64, to: u64, target_lufs: Option<f64>) -> WavExport fails { Error } {
+    if target_lufs is .Some(t) { if !std.f64.is_finite(t) { fail .Gain } }
+    let own_gain = m.master_gain
+    let buffer = audio.Buffer { sample_rate: m.sample_rate, samples: m.bounce(from, to)? }
+    let lufs = measure_lufs(buffer.samples, m.sample_rate, 2)
+    for _ in 0..MAX_CORRECTIONS {
+        let (.Some(target), .Some(now)) = (target_lufs, lufs) else { break }
+        if (target - now).abs() <= TOLERANCE { break }
+        let limit = own_gain.abs() * MAX_BOOST
+        let gain = std.f32.clamp(m.master_gain * gain_to_target(now, target), -limit, limit)
+        if gain == m.master_gain { break }
+        m.master_gain = gain
+        m.seek(from)
+        m.process(mut buffer.samples)
+        lufs = measure_lufs(buffer.samples, m.sample_rate, 2)
+    }
+    let used = m.master_gain
+    m.master_gain = own_gain
+    m.seek(to)
+    let wav = audio.encode_wav_i24(buffer) catch { _ => fail .Wav }
+    WavExport { wav, lufs, master_gain: used }
+}
