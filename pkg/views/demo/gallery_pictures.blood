@@ -1,0 +1,163 @@
+/// Saves the gallery as pictures: one per theme and density with every state, and one per theme with
+/// the dialog.
+///
+/// Only one control at a time can be under the pointer or hold the focus. So each state is really
+/// brought about with the pointer or the keyboard focus, and the control is copied from that frame
+/// into the picture of the page.
+namespace views.demo.gallery
+
+@derive(Copy, Eq)
+priv enum Hold { Hover, Press, Focus }
+
+/// Room around a control for its focus ring.
+priv const RING: f32 = 5.0
+/// Room for the tooltip below its button.
+priv const TIP: f32 = 40.0
+
+priv const LEFT: str = "window/page/columns/left"
+priv const RIGHT: str = "window/page/columns/right"
+
+priv struct Shot { path: str, hold: Hold, below: f32 = 0.0, right: f32 = 0.0 }
+
+priv fn shots() -> Vec<Shot> {
+    let out: Vec<Shot> = []
+    for r in 0..KINDS.len() {
+        out.push(Shot { path: "$LEFT/buttons/$r/cells/hover", hold: .Hover })
+        out.push(Shot { path: "$LEFT/buttons/$r/cells/pressed", hold: .Press })
+        out.push(Shot { path: "$LEFT/buttons/$r/cells/focus", hold: .Focus })
+    }
+    out.push(Shot { path: "$LEFT/choices/segments/hover/choice/2/option", hold: .Hover })
+    for path in ["$LEFT/fields/row/focus/field", "$LEFT/choices/segments/focus/choice/0/option", "$LEFT/choices/ticks/focus/on", "$LEFT/choices/ticks/focus/off", "$LEFT/choices/ticks/focus/switch/track", "$LEFT/choices/ticks/focus/switch-off/track", "$RIGHT/sliders/focus/bar", "$RIGHT/tabs/focus/items/0/option"] {
+        out.push(Shot { path: path.clone(), hold: .Focus })
+    }
+    out.push(Shot { path: "$RIGHT/tabs/rest/items/1/option", hold: .Hover })
+    out.push(Shot { path: "$RIGHT/small/tips/split/button", hold: .Hover, below: TIP, right: 2.0 * TIP })
+    out
+}
+
+/// The node at a path of keys; a number is a row's index.
+pub fn at(path: str) -> ui.Id {
+    let id = ui.Id.root()
+    for part in path.split("/") {
+        let i: Option<u64> = try std.num.parse_u64(part)
+        id = match i { .Some(n) => id.index(n), .None => id.child(part) }
+    }
+    id
+}
+
+/// One frame as the window host returns it: rows of BGRA.
+priv struct Frame { w: u64, h: u64, bytes: Vec<u8> }
+
+priv struct Camera { win: ui.Window, scene: ui.Scene<shell.Msg> }
+
+priv fn Camera.input(mut c: Camera, g: State, event: ui.Input) {
+    let seen = View { state: g.clone() }
+    c.scene.input_with(mut seen, event, { a, mut v => draw(a.state, mut v) }, { mut _a, move _msg, move cmds => cmds })
+}
+
+/// What the toolkit's loop holds. Nothing is changed while pictures are taken.
+priv struct View { state: State }
+
+priv fn Camera.take(mut c: Camera, g: State) -> Option<Frame> needs { ui.WindowHost } {
+    // Two frames: the first one measures the text that the second one places.
+    for _ in 0..2u64 {
+        c.scene.invalidate()
+        let kind = c.scene.step_host_with(g, mut c.win, { g, mut v => draw(g, mut v) })
+        if !(kind is ui.engine.FrameKind.Idle) { let _ = c.win.present_offscreen(mut c.scene, kind, c.scene.wants_frame()) }
+    }
+    let size = c.win.pixel_size()
+    let f = Frame { w: size.w.to_u64(), h: size.h.to_u64(), bytes: [] }
+    f.bytes = std.Vec.filled(f.w * f.h * 4, 0u8)
+    if f.bytes.is_empty() || c.win.read_pixels(mut f.bytes.slice_mut(0, f.w * f.h * 4)) == 0 { return .None }
+    .Some(f)
+}
+
+/// Copies the part of `from` that shows `r`, in points.
+priv fn paste(mut to: Frame, from: Frame, r: ui.Rect) {
+    let scale = to.w.to_f32() / WIDTH
+    let (x0, y0) = ((std.num.max(r.x, 0.0) * scale).to_u64(), (std.num.max(r.y, 0.0) * scale).to_u64())
+    let (x1, y1) = (std.num.min((r.right() * scale).to_u64(), to.w), std.num.min((r.bottom() * scale).to_u64(), to.h))
+    for y in y0..y1 {
+        for i in ((y * to.w + x0) * 4)..((y * to.w + x1) * 4) { to.bytes[i] = from.bytes[i] }
+    }
+}
+
+priv fn write(move f: Frame, path: str) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    let i: u64 = 0
+    while i + 3 < f.bytes.len() {
+        f.bytes.swap(i, i + 2)
+        i += 4
+    }
+    let png = try { image.png_encode(image.Image { w: f.w.to_u32(), h: f.h.to_u32(), pixels: move f.bytes })? } catch { e => { std.sys.Stdio.eprintln("$e"); return false } }
+    try { std.sys.Fs.write(path, png)?; true } catch { e => { std.sys.Stdio.eprintln("$e"); false } }
+}
+
+/// The page with every state in its place.
+priv fn sheet(mut c: Camera, g: State) -> Option<Frame> needs { ui.WindowHost } {
+    let .Some(page) = c.take(g) else { return .None }
+    for s in shots() {
+        let .Some(r) = c.scene.rect_of(at(s.path)) else { return .None }
+        let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+        match s.hold {
+            .Hover => c.input(g, .Move { x, y })
+            .Press => { c.input(g, .Move { x, y }); c.input(g, .Down { x, y }) }
+            .Focus => c.input(g, .Focus { id: at(s.path) })
+        }
+        let .Some(f) = c.take(g) else { return .None }
+        paste(mut page, f, ui.Rect.new(r.x - RING, r.y - RING, r.w + 2.0 * RING + s.right, r.h + 2.0 * RING + s.below))
+        c.input(g, .Cancel)
+        c.input(g, .Move { x: 1.0, y: HEIGHT - 1.0 })
+        c.input(g, .Focus { id: ui.Id.none() })
+    }
+    .Some(page)
+}
+
+/// The select that is open keeps the focus on the page.
+priv fn page(theme: shell.Theme, density: shell.Density, fonts: bool) -> State needs { Services } {
+    let w = shell.FakeControl.world()
+    w.about.has_fonts = fonts
+    w.broken = ["open_logs"]
+    shell.FakeControl.set_world(w)
+    let g = State.new()
+    for m in [shell.Msg.Do(.SetTheme(theme)), .Do(.SetDensity(density))] { let _ = update(mut g, m.clone()) }
+    g
+}
+
+pub fn save_all(folder: str, fonts: Option<str>) -> u8 needs { ui.WindowHost, Services, std.sys.Stdio, std.sys.Fs } {
+    let failed: u64 = 0
+    for theme in [shell.Theme.Graphite, .Paper, .Signal] {
+        for density in [shell.Density.Compact, .Comfortable] {
+            for asks in [false, true] {
+                if asks && density is .Comfortable { continue }
+                let g = page(theme, density, fonts is .Some(_))
+                if asks { let _ = update(mut g, note("ask")) } else {
+                    for m in [shell.Msg.About(.CopyDiagnostics), .About(.OpenLogs), note("open"), note("at 1")] { let _ = update(mut g, m.clone()) }
+                }
+                let t = match theme { .Graphite => "graphite", .Paper => "paper", .Signal => "signal" }
+                let kind = if asks { "dialog" } else if density is .Compact { "compact" } else { "comfortable" }
+                let path = "$folder/gallery-$t-$kind.png"
+                if !save(g, asks, fonts, path) {
+                    std.sys.Stdio.eprintln("could not save $path")
+                    failed += 1
+                }
+            }
+        }
+    }
+    if failed == 0 { 0 } else { 1 }
+}
+
+priv fn save(g: State, asks: bool, fonts: Option<str>, path: str) -> bool needs { ui.WindowHost, std.sys.Stdio, std.sys.Fs } {
+    let theme: ui.tokens.Theme = if views.look(g.shell).t.light { .Light } else { .Dark }
+    let c = Camera { win: ui.Window.open(WIDTH, HEIGHT, "Crastu", theme, .Standard {}), scene: ui.Scene.open<shell.Msg>(2048, WIDTH, HEIGHT) }
+    if !c.win.is_open() { return false }
+    defer c.win.close()
+    if fonts is .Some(folder) {
+        for f in design.font_files() { if !c.win.font(f.face, "$folder/${f.path}", 0) { return false } }
+    }
+    let frame = if asks {
+        let _ = c.take(g)
+        c.input(g, .Focus { id: views.focus_id(.Dialog, ui.Id.root()) })
+        c.take(g)
+    } else { sheet(mut c, g) }
+    match move frame { .Some(f) => write(move f, path), .None => false }
+}

@@ -1,0 +1,264 @@
+/// Every control in every state of the design board (`docs/design/boards/Components-Core.html`),
+/// drawn with the controls of `pkg/views`. `--gallery` opens it and `--gallery-pictures` saves it.
+///
+/// The controls send messages of the shell. Those that only this page knows send their change as the
+/// text of a palette search, for example `tab 2`.
+namespace views.demo.gallery
+
+pub const WIDTH: f32 = 1440.0
+pub const HEIGHT: f32 = 1240.0
+
+priv const NAMES: f32 = 84.0
+priv const FIELD: f32 = 196.0
+priv const LIST_WIDTH: f32 = 220.0
+
+layer Services = { shell.Fake }
+
+pub struct State {
+    pub shell: shell.State
+    pub ratio: u64 = 0
+    pub tab: u64 = 0
+    pub language: views.Select = views.Select { label: "Language", options: ["Indonesian", "English", "Detect automatically"], selected: 0 }
+    pub volume: f32 = 72.0
+    pub follow: bool = true
+    pub keep: bool = true
+    pub name: str = "Podcast #12"
+    /// Whether the dialog is open.
+    pub asks: bool = false
+    /// How often a button was pressed.
+    pub presses: u64 = 0
+}
+
+pub fn State.new() -> State needs { Services } { State { shell: shell.start() } }
+
+priv fn note(text: str) -> shell.Msg { .Palette(.Typed(text.clone())) }
+
+/// Applies one message. Returns where the focus goes, as `shell.update` does.
+pub fn update(mut g: State, move msg: shell.Msg) -> Option<shell.Focus> needs { Services } {
+    let (inner, to) = match msg.clone() { .By { to, msg: m, .. } => (m, to), m => (m, Option<u64>.None) }
+    let .Palette { msg: change } = inner else { return shell.update(mut g.shell, move msg) }
+    let .Typed { text } = change else { return .None }
+    let cut: u64 = text.find(" ") ?? text.len()
+    let word = "${text[..cut]}"
+    let rest = "${text[std.num.min(cut + 1, text.len())..]}"
+    let n: u64 = std.num.parse_u64(rest) ?? 0
+    match word {
+        "press" => g.presses += 1
+        "name" => g.name = rest
+        "ratio" => g.ratio = n
+        "tab" => g.tab = n
+        "volume" => g.volume = n.to_f32()
+        "follow" => g.follow = !g.follow
+        "keep" => g.keep = !g.keep
+        "open" => { g.language.open = true; g.language.at = g.language.selected }
+        "close" => g.language.open = false
+        "at" => g.language.at = n
+        "pick" => { g.language.selected = n; g.language.open = false }
+        "ask" => { g.asks = true; return .Some(.Dialog) }
+        "answer" => g.asks = false
+        _ => ()
+    }
+    match to { .Some(id) => .Some(.Control(id)), .None => .None }
+}
+
+/// The question over the page.
+pub fn dialog() -> shell.Dialog {
+    shell.Dialog {
+        title: "Delete this dictation?"
+        text: "The text is deleted from this computer. This cannot be undone."
+        cancel: shell.Button { label: "Cancel", kind: .Secondary, msg: note("answer") }
+        confirm: shell.Button { label: "Delete", kind: .Danger, msg: note("answer") }
+    }
+}
+
+pub fn draw(g: State, mut v: ui.View<shell.Msg>) {
+    let l = views.look(g.shell)
+    let back = v.style(ui.Style { bg: .Some(l.t.bg) })
+    v.stack("window", ui.Box { h: .Fill, style: back }) { mut v =>
+        v.col("page", ui.Box { h: .Fill }) { mut v =>
+            top(mut v, g, l)
+            views.divider(mut v, l)
+            v.row("columns", ui.Box { gap: 28.0, pad: ui.Insets.xy(28.0, design.SPACE_24) }) { mut v =>
+                v.col("left", ui.Box { w: .Fixed(778.0), gap: 28.0 }) { mut v =>
+                    buttons(mut v, l)
+                    fields(mut v, g, l)
+                    choices(mut v, g, l)
+                }
+                v.col("right", ui.Box { gap: 28.0 }) { mut v =>
+                    sliders(mut v, g, l)
+                    tab_rows(mut v, g, l)
+                    badges(mut v, l)
+                    small(mut v, l)
+                }
+            }
+        }
+        if g.asks { views.question(mut v, dialog(), l) }
+        views.toasts(mut v, g.shell.toasts.items(), l)
+    }
+}
+
+priv fn section(mut v: ui.View<shell.Msg>, key: str, title: str, l: views.Look, body: |mut ui.View<shell.Msg>| -> ()) {
+    v.col(key, ui.Box { gap: design.SPACE_12 }) { mut v =>
+        views.section_title(mut v, "title", title, l)
+        body(mut v)
+    }
+}
+
+/// A small name above `body`.
+priv fn named(mut v: ui.View<shell.Msg>, key: str, name: str, w: ui.Sizing, l: views.Look, body: |mut ui.View<shell.Msg>| -> ()) {
+    v.col(key, ui.Box { w, gap: design.SPACE_8 }) { mut v =>
+        views.words(mut v, "name", name, l.f.label(), l.t.text_2)
+        body(mut v)
+    }
+}
+
+/// The three settings that change the look, with the real messages of the shell.
+priv fn top(mut v: ui.View<shell.Msg>, g: State, l: views.Look) {
+    let a = g.shell.appearance
+    let st = v.style(ui.Style { bg: .Some(l.t.surface), pad: ui.Insets.xy(28.0, design.SPACE_12) })
+    v.row("top", ui.Box { gap: design.SPACE_20, align: .Center, style: st }) { mut v =>
+        views.section_title(mut v, "title", "Core components", l)
+        views.segments(mut v, "theme", choices_of("Theme", ["Graphite", "Paper", "Signal"], match a.theme { .Graphite => 0, .Paper => 1, .Signal => 2 }, [.Do(.SetTheme(.Graphite)), .Do(.SetTheme(.Paper)), .Do(.SetTheme(.Signal))]), l)
+        if g.shell.about.has_fonts {
+            views.segments(mut v, "font", choices_of("Font", ["Inter", "Space Grotesk", "IBM Plex"], match a.font { .Inter => 0, .SpaceGrotesk => 1, .IbmPlex => 2 }, [.Do(.SetFont(.Inter)), .Do(.SetFont(.SpaceGrotesk)), .Do(.SetFont(.IbmPlex))]), l)
+        }
+        views.segments(mut v, "density", choices_of("Density", ["Compact", "Comfortable"], match a.density { .Compact => 0, .Comfortable => 1 }, [.Do(.SetDensity(.Compact)), .Do(.SetDensity(.Comfortable))]), l)
+    }
+}
+
+priv fn choices_of(title: str, labels: [str], selected: u64, move msgs: Vec<shell.Msg>, enabled: bool = true) -> shell.Choices {
+    shell.Choices { title: title.clone(), about: "", labels: [x.clone() for x in labels], selected, enabled, msgs: move msgs }
+}
+
+/// Choices that send `word 0`, `word 1` and so on.
+priv fn own(title: str, labels: [str], selected: u64, word: str, enabled: bool = true) -> shell.Choices {
+    choices_of(title, labels, selected, [note("$word $i") for i in 0..labels.len()], enabled)
+}
+
+priv const KINDS: [(str, shell.ButtonKind, str); 5] = [
+    ("Primary", .Primary, "Find clips"), ("Secondary", .Secondary, "Replace"), ("Ghost", .Ghost, "Cancel")
+    ("Danger", .Danger, "Delete"), ("Quiet danger", .QuietDanger, "Remove")
+]
+
+priv fn buttons(mut v: ui.View<shell.Msg>, l: views.Look) {
+    section(mut v, "buttons", "Buttons", l) { mut v =>
+        let tracks = [ui.GridTrack.Fixed(NAMES), .Fr(1.0), .Fr(1.0), .Fr(1.0), .Fr(1.0), .Fr(1.0), .Fr(1.0)]
+        let line = ui.Box { gap: design.SPACE_12, align: .Center }
+        v.grid("head", line, tracks) { mut v =>
+            for name in ["", "Default", "Hover", "Pressed", "Focus", "Disabled", "Loading"] { v.row(if name == "" { "none" } else { name }, ui.Box {}) { mut v => views.words(mut v, "name", name, l.f.label(), l.t.text_2) } }
+        }
+        for r in 0..KINDS.len() {
+            let (name, kind, label) = KINDS[r]
+            v.row_ix(r, ui.Box {}) { mut v => v.grid("cells", line, tracks) { mut v =>
+                v.row("name", ui.Box { h: .Fixed(l.hit), align: .Center }) { mut v => views.words(mut v, "text", name, l.f.label(), l.t.text_2) }
+                for key in ["rest", "hover", "pressed", "focus", "disabled"] {
+                    views.button_wide(mut v, key, shell.Button { label: label.clone(), kind, enabled: key != "disabled", msg: note("press") }, .Fill, l)
+                }
+                views.button_busy(mut v, "loading", kind, "Working", .Fill, l)
+            } }
+        }
+    }
+}
+
+priv fn fields(mut v: ui.View<shell.Msg>, g: State, l: views.Look) {
+    section(mut v, "fields", "Text fields", l) { mut v =>
+        v.row("row", ui.Box { gap: design.SPACE_12 }) { mut v =>
+            for (key, state, value, help) in [("rest", "Default", g.name.clone(), "Shown in the project list"), ("focus", "Focus", g.name.clone(), "Shown in the project list"), ("error", "Error", "", "A project name is required"), ("disabled", "Disabled", g.name.clone(), "Locked while exporting")] {
+                v.col(key, ui.Box { gap: design.SPACE_4 }) { mut v =>
+                    views.words(mut v, "state", state, l.f.label_strong(), l.t.text_2)
+                    views.words(mut v, "label", "Project name", l.f.label_strong(), l.t.text)
+                    if key == "disabled" { views.field_disabled(mut v, "field", "Project name", value, l) } else {
+                        views.field(mut v, "field", "Project name", "Name", value, key == "error", l) { move text => note("name $text") }
+                    }
+                    views.words(mut v, "help", help, l.f.label(), if key == "error" { l.t.danger } else { l.t.text_2 })
+                }
+            }
+        }
+    }
+}
+
+priv fn language(step: views.SelectStep) -> shell.Msg {
+    match step { .Open => note("open"), .Close => note("close"), .At(i) => note("at $i"), .Pick(i) => note("pick $i") }
+}
+
+/// The columns are the states of the board; the last select is the one that opens.
+priv fn choices(mut v: ui.View<shell.Msg>, g: State, l: views.Look) {
+    section(mut v, "choices", "Choices", l) { mut v =>
+        v.row("segments", ui.Box { gap: design.SPACE_24 }) { mut v =>
+            for (key, name) in [("rest", "Segmented"), ("hover", "Hover on the last"), ("focus", "Focus"), ("disabled", "Disabled")] {
+                named(mut v, key, name, .Hug, l) { mut v => views.segments(mut v, "choice", own("Aspect ratio", ["9:16", "1:1", "16:9"], g.ratio, "ratio", key != "disabled"), l) }
+            }
+        }
+        v.row("ticks", ui.Box { gap: design.SPACE_24 }) { mut v =>
+            for (key, name) in [("rest", "Checkbox and switch"), ("focus", "Focus")] {
+                named(mut v, key, name, .Hug, l) { mut v =>
+                    views.check_row(mut v, "on", shell.Switch { label: "Follow the active speaker", on: g.follow, enabled: true, msg: note("follow") }, l)
+                    views.check_row(mut v, "off", shell.Switch { label: "Cut filler words", on: !g.follow, enabled: true, msg: note("follow") }, l)
+                    views.switch(mut v, "switch", shell.Switch { label: "Keep model loaded", on: g.keep, enabled: true, msg: note("keep") }, l)
+                    views.switch(mut v, "switch-off", shell.Switch { label: "Allow downloads", on: !g.keep, enabled: true, msg: note("keep") }, l)
+                }
+            }
+            named(mut v, "disabled", "Disabled", .Hug, l) { mut v =>
+                for on in [true, false] {
+                    v.col(if on { "on" } else { "off" }, ui.Box { w: .Hug, gap: design.SPACE_8 }) { mut v =>
+                        views.check_row(mut v, "tick", shell.Switch { label: "Diarisation (needs a model)", on, enabled: false, msg: note("") }, l)
+                        views.switch(mut v, "switch", shell.Switch { label: "Local HTTP server", on, enabled: false, msg: note("") }, l)
+                    }
+                }
+            }
+        }
+        v.row("lists", ui.Box { gap: design.SPACE_24 }) { mut v =>
+            named(mut v, "disabled", "Select, disabled", .Fixed(LIST_WIDTH), l) { mut v =>
+                views.select(mut v, "select", views.Select { enabled: false, open: false, ..g.language.clone() }, l, language)
+            }
+            named(mut v, "live", "Select, focus and open", .Fixed(LIST_WIDTH), l) { mut v => views.select(mut v, "select", g.language, l, language) }
+            named(mut v, "rest", "Select, closed", .Fixed(LIST_WIDTH), l) { mut v =>
+                views.select(mut v, "select", views.Select { open: false, ..g.language.clone() }, l, language)
+            }
+        }
+    }
+}
+
+priv fn sliders(mut v: ui.View<shell.Msg>, g: State, l: views.Look) {
+    section(mut v, "sliders", "Sliders", l) { mut v =>
+        for (key, label) in [("rest", "Voiceover volume"), ("focus", "Focus"), ("disabled", "Disabled")] {
+            let s = views.Slider { label: label.clone(), shown: "${g.volume.to_u64()} %", value: g.volume, min: 0.0, max: 100.0, step: 1.0, enabled: key != "disabled" }
+            views.slider(mut v, key, s, l) { x => note("volume ${x.to_u64()}") }
+        }
+    }
+}
+
+priv fn tab_rows(mut v: ui.View<shell.Msg>, g: State, l: views.Look) {
+    section(mut v, "tabs", "Tabs", l) { mut v =>
+        for (key, enabled) in [("rest", true), ("focus", true), ("disabled", false)] {
+            views.tabs(mut v, key, own("Inspector", ["Transcript", "Captions", "Framing"], g.tab, "tab", enabled), l)
+        }
+    }
+}
+
+priv fn badges(mut v: ui.View<shell.Msg>, l: views.Look) {
+    section(mut v, "badges", "Licence and source badges", l) { mut v =>
+        v.row("row", ui.Box { gap: design.SPACE_8 }) { mut v =>
+            for (label, tone) in [("Commercial OK", shell.Tone.Accent), ("Conditional", .Warn), ("Non-commercial", .Danger), ("Local", .Neutral)] {
+                views.badge(mut v, label, shell.Badge { label: label.clone(), tone }, l)
+            }
+        }
+    }
+}
+
+priv fn small(mut v: ui.View<shell.Msg>, l: views.Look) {
+    section(mut v, "small", "Shortcuts, tooltip and dialog", l) { mut v =>
+        v.row("keys", ui.Box { gap: design.SPACE_8, align: .Center }) { mut v =>
+            for (keys, does) in [("⌘K", "Search"), ("⌥Space", "Dictate"), ("Space", "Play"), ("⇧⌘E", "Export")] {
+                views.keycap(mut v, keys, keys, l)
+                views.words(mut v, does, does, l.f.label(), l.t.text_2)
+            }
+        }
+        v.row("tips", ui.Box { gap: design.SPACE_12 }) { mut v =>
+            views.button(mut v, "ask", shell.Button { label: "Open the dialog", kind: .Secondary, msg: note("ask") }, l)
+            views.with_tooltip(mut v, "split", "Split clip at playhead", "⌘B", l) { mut v =>
+                views.button(mut v, "button", shell.Button { label: "Split clip", kind: .Secondary, msg: note("press") }, l)
+            }
+        }
+    }
+}
