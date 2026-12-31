@@ -1,0 +1,68 @@
+/// The captions of a film: which words, and how they look.
+namespace film
+
+/// The words spoken in the film with the user's corrections, in seconds of the film.
+priv fn caption_words(order: FilmOrder, s: Stretch) -> Vec<render.WordTiming> {
+    let out: Vec<render.WordTiming> = []
+    let last: f64 = 0.0
+    for i in words_in(order.facts, s) {
+        let w = order.facts.words[i]
+        let start = std.f64.max(std.f64.max(w.start_us.to_f64() / 1.0e6 - s.start(), 0.0), last)
+        let end = std.f64.max(std.f64.min(w.end_us.to_f64() / 1.0e6 - s.start(), s.length()), start)
+        let text = w.text.clone()
+        for c in order.corrections { if c.word == i { text = c.text.clone() } }
+        // A correction may be several words: they share the time.
+        let parts = pieces(text)
+        let each = (end - start) / std.num.max(parts.len(), 1).to_f64()
+        for k in 0..parts.len() {
+            let from = start + k.to_f64() * each
+            out.push(render.WordTiming.new(parts[k], from, from + each))
+            last = from
+        }
+    }
+    out
+}
+
+/// The indices of the words that are heard for at least half of their length.
+priv fn words_in(facts: ports.Facts, s: Stretch) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..facts.words.len() {
+        let w = facts.words[i]
+        let middle = (w.start_us.to_f64() + w.end_us.to_f64()) / 2.0e6 - s.start()
+        if middle >= 0.0 && middle < s.length() { out.push(i) }
+    }
+    out
+}
+
+/// The longest run of letters that the renderer takes as a word.
+priv const LONGEST: u64 = 200
+
+/// `text` at its white space, and very long runs cut.
+priv fn pieces(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in text.chars() {
+        let space = std.text.is_whitespace(c)
+        if (space || word.len() >= LONGEST) && word.len() > 0 {
+            out.push(word.clone())
+            word = ""
+        }
+        if !space { std.text.push_char(mut word, c) }
+    }
+    if word.len() > 0 { out.push(word) }
+    out
+}
+
+priv const WHITE: render.Rgba = render.Rgba { r: 255, g: 255, b: 255, a: 255 }
+priv const YELLOW: render.Rgba = render.Rgba { r: 255, g: 214, b: 10, a: 255 }
+
+/// The place comes from `render.CaptionStyle.for_frame`, clear of what apps draw over a tall video.
+priv fn caption_style(look: Captions, width: u32, height: u32) -> render.CaptionStyle {
+    let plain = render.CaptionStyle { font_size: 72.0, words_per_page: 5, ..render.CaptionStyle.for_frame(width, height) }
+    let pop = render.PopIn { from_scale: 0.85, curve: .Spring { spring: render.Spring { duration: 0.3, bounce: 0.25 } } }
+    match look {
+        .Bold | .Off => plain,
+        .Highlight => render.CaptionStyle { highlight: .Some(render.Highlight { color: YELLOW }), pop_in: .Some(pop), ..plain },
+        .Karaoke => render.CaptionStyle { karaoke: .Some(render.Karaoke { fill: YELLOW }), unspoken_opacity: 0.75, ..plain },
+    }
+}
