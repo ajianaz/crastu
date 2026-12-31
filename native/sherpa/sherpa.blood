@@ -1,5 +1,5 @@
 /// Speech to text with Whisper, through the sherpa-onnx C API. The app provides
-/// `sherpa.Stt` (the C shim) and `sherpa.Whisper(config, everything)` and asks for `ports.Transcriber`.
+/// `sherpa.Stt` (the C shim) and `sherpa.Gate.Live` and `sherpa.Whisper(config)` and asks for `ports.Transcriber`.
 namespace sherpa
 
 /// Where the model runs. Core ML works on macOS only; elsewhere sherpa-onnx falls back to the CPU.
@@ -40,16 +40,29 @@ pub shareable extern service Stt {
     fn close(h: u64) = "crastu_stt_close"
 }
 
+/// Whether sound that is surely not speech reaches the model too: open it for a recording in which nothing
+/// was heard, when the user asks once more. `ports.SpeechOptions` has no word for that.
+pub shareable service Gate {
+    fn set_open(is: bool);
+    fn is_open() -> bool;
+}
+
+pub layer Gate.Live: Gate {
+    let open: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn set_open(is: bool) { open.store(is, .Release) }
+    fn is_open() -> bool { open.load(.Acquire) }
+}
+
 /// Loads the model on `warm_up` or on the first transcription, keeps it, and frees it with the
-/// layer. Audio without speech gives an empty transcript and never reaches the model, except while
-/// `everything` is set: then no sound is taken for silence.
-pub layer Whisper(config: WhisperConfig, everything: std.sync.Atomic<bool>): ports.Transcriber needs { Stt } {
+/// layer. Audio without speech gives an empty transcript and never reaches the model, except while the
+/// `Gate` is open.
+pub layer Whisper(config: WhisperConfig): ports.Transcriber needs { Stt, Gate } {
     let h: u64 = open(config)
     defer release(h)
 
     fn warm_up() fails { ports.Failure } { load(h)? }
     fn transcribe(samples: [f32], options: ports.SpeechOptions) -> ports.Transcript fails { ports.Failure } {
-        provide { Handle(h) } { transcribe_pieces(samples, options, everything.load(.Acquire))? }
+        provide { Handle(h) } { transcribe_pieces(samples, options, Gate.is_open())? }
     }
 }
 
