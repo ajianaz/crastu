@@ -4,22 +4,42 @@ namespace render
 
 /// The words shown at `t`: the last page whose first word has started, until `linger` seconds after
 /// its last word.
-priv fn page_at(words: [WordTiming], per_page: u64, linger: f64, t: f64) -> [WordTiming] from { words } {
-    let per = std.num.max(per_page, 1)
+priv fn page_at(words: [WordTiming], style: CaptionStyle, t: f64) -> [WordTiming] from { words } {
     let page = words[0..0]
     let at: u64 = 0
     while at < words.len() && finite(words[at].start) <= t {
-        let next = at + std.num.min(per, words.len() - at)
+        let next = page_end(words, at, style)
         page = words[at..next]
         at = next
     }
     let end = 0.0
     for w in page { end = std.f64.max(end, finite(w.end)) }
-    if t < end + std.f64.max(finite(linger), 0.0) { page } else { words[0..0] }
+    if t < end + std.f64.max(finite(style.linger), 0.0) { page } else { words[0..0] }
+}
+
+/// Where the page that starts at word `at` ends: when it is full, after a sentence, or before a pause.
+priv fn page_end(words: [WordTiming], at: u64, style: CaptionStyle) -> u64 {
+    let full = at + std.num.min(std.num.max(style.words_per_page, 1), words.len() - at)
+    for i in at + 1..full {
+        if style.break_at_sentences && ends_sentence(words[i - 1].text) { return i }
+        if finite(words[i].start) - finite(words[i - 1].end) > std.f64.max(finite(style.max_pause), 0.0) { return i }
+    }
+    full
+}
+
+/// Whether a word ends in `.`, `!`, `?` or `…`, also with quotes or brackets closed after it.
+priv fn ends_sentence(word: str) -> bool {
+    let last = false
+    for c in word.chars() {
+        let u: u32 = c
+        let closing = u == '"' || u == '\'' || u == ')' || u == ']' || u == 0x201D || u == 0x2019 || u == 0xBB
+        if !closing { last = u == '.' || u == '!' || u == '?' || u == 0x2026 }
+    }
+    last
 }
 
 priv fn draw_caption<L: TextLayout>(words: [WordTiming], style: CaptionStyle, t: f64, opacity: f64, frame: Rect, layout: L, mut ops: Vec<Op>) {
-    let page = page_at(words, style.words_per_page, style.linger, t)
+    let page = page_at(words, style, t)
     // The page as one text, so it wraps and kerns as a sentence, and where each word starts in it.
     let text = ""
     let starts: Vec<u64> = []
