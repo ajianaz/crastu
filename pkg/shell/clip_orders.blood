@@ -1,0 +1,80 @@
+/// What an order changes in what is known, before the app has answered.
+///
+/// The page shows it at once and works on with it, so that a second click in the same moment builds on
+/// the first one. The next snapshot takes its place, also when the order did nothing.
+namespace shell
+
+/// Sends an order and shows what it does.
+priv fn order(mut c: ClipsState, move o: ClipOrder) {
+    match o {
+        .Play { clip, .. } => {
+            let at: u64 = if c.playback.clip == Option.Some(clip.clone()) { c.playback.at_ms } else { 0 }
+            c.playback = Playback { clip: .Some(clip.clone()), playing: true, at_ms: at, picture: c.playback.picture }
+        }
+        .Pause => c.playback.playing = false
+        _ => apply_order(mut c.known, o)
+    }
+    c.orders.push(move o)
+}
+
+/// Something else comes on screen, or the page is left.
+priv fn pause(mut c: ClipsState) { if c.playback.playing { order(mut c, .Pause) } }
+
+/// Brings a source on screen, with one of its clips or none. What belonged to the one before ends.
+priv fn show_source(mut c: ClipsState, source: Option<str>, clip: Option<str>) {
+    if source == c.source && clip == c.clip { return }
+    pause(mut c)
+    if source != c.source {
+        c.hand = .None
+        c.show_low = false
+    }
+    c.source = source.clone()
+    c.clip = clip.clone()
+    c.cursor = .None
+    c.typed_word = .None
+}
+
+priv fn apply_order(mut known: ClipsSnapshot, o: ClipOrder) {
+    match o {
+        .CancelReading { source } => for x in mut known.sources {
+            if x.id == source { for t in mut x.stages { if t.state is .Waiting | .Running { .. } { t.state = .Cancelled } } }
+        }
+        .ReadAgain { source } => for x in mut known.sources {
+            if x.id == source { for t in mut x.stages { if t.state is .Failed { .. } | .Cancelled { t.state = .Waiting } } }
+        }
+        .FindClips { source, .. } => for x in mut known.sources { if x.id == source { x.finding = .Running(0.0) } }
+        .CancelFinding { source } => for x in mut known.sources { if x.id == source { x.finding = .Idle } }
+        .Decide { clip, decision } => for x in mut known.sources {
+            for c in mut x.clips { if c.id == clip { c.decision = decision } }
+        }
+        .Cut { clip, from, to } => on_clip(mut known, clip) { mut c =>
+            if c.words.clone() is .Some(old) {
+                c.start_ms = old.list[from - old.first].start_ms
+                c.end_ms = old.list[to - old.first].end_ms
+                c.words = .Some(ClipWords { from, to, ..old })
+            }
+        }
+        .Correct { clip, word, text } => on_clip(mut known, clip) { mut c =>
+            if c.words.clone() is .Some(old) {
+                old.list[word - old.first].text = text.text.clone()
+                c.words = .Some(move old)
+            }
+        }
+        .SetLayout { clip, layout } => on_clip(mut known, clip) { mut c => c.layout = layout }
+        .Export { clips, format, captions, anyway } => for x in mut known.sources {
+            for c in mut x.clips { if clips.contains(c.id) { c.export = .Some(Export { format, captions, state: .Waiting, anyway }) } }
+        }
+        .CancelExport => for x in mut known.sources {
+            for c in mut x.clips { if is_exporting(c) && c.export is .Some(e) { let run = e.clone(); run.state = .Cancelled; c.export = .Some(run) } }
+        }
+        // The app has to answer these first.
+        .ChooseFiles | .MarkClip { .. } | .Play { .. } | .Pause | .ShowFile { .. } => ()
+    }
+}
+
+/// Changes one clip, whose last export is out of date then.
+priv fn on_clip(mut known: ClipsSnapshot, id: str, edit: |mut Clip| -> ()) {
+    for x in mut known.sources {
+        for c in mut x.clips { if c.id == id { edit(mut c); c.export = .None; c.changed = true } }
+    }
+}

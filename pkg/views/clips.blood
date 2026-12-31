@@ -6,7 +6,7 @@ priv const CARD_MIN: f32 = 236.0
 priv const CARD_COLUMNS: u64 = 3
 priv const CARD_PICTURE: f32 = 66.0
 priv const LINE_HEIGHT: f32 = 60.0
-/// How many bars of loudness are drawn, and how many candidates are marked among them.
+/// How many bars of loudness are drawn, and how many candidates one canvas marks.
 priv const BARS: u64 = 120
 priv const MARKS: u64 = 48
 /// The choices are above each other in a narrower window.
@@ -301,36 +301,57 @@ priv fn source_line(mut v: ui.View<shell.Msg>, x: shell.SourceLine, width: f32, 
             }
         }
         let size = ui.Size.new(std.num.max(width - design.SPACE_12 * 2.0 - LINE * 2.0, 1.0), LINE_HEIGHT)
-        v.canvas("wave", size) { mut c, _ => paint_line(x, size, l, mut c) }
+        v.stack("wave", ui.Box { h: .Fixed(LINE_HEIGHT) }) { mut v =>
+            v.canvas("levels", size) { mut c, _ => paint_levels(x, size, l, mut c) }
+            v.decorative()
+            // One canvas holds only so many triangles.
+            for i in 0..(x.marks.len() + MARKS - 1) / MARKS {
+                v.canvas("marks-$i", size) { mut c, _ => paint_marks(x, i * MARKS, size, l, mut c) }
+                v.decorative()
+            }
+            v.canvas("top", size) { mut c, _ => paint_top(x, size, l, mut c) }
+            v.decorative()
+        }
         v.describe_image(x.label)
     }
 }
 
-priv fn paint_line(x: shell.SourceLine, size: ui.Size, l: Look, mut c: ui.canvas.Ctx) {
+priv fn paint_levels(x: shell.SourceLine, size: ui.Size, l: Look, mut c: ui.canvas.Ctx) {
+    if x.levels.is_empty() { return }
     let middle = size.h * 0.5
     let step = size.w / BARS.to_f32()
     let bar = ui.canvas.StrokeStyle { width: std.num.max(step * 0.5, LINE), ink: l.t.wave, caps: ui.CAP_ROUND }
-    if !x.levels.is_empty() {
-        for i in 0..BARS {
-            let level = std.num.min(std.num.max(x.levels[i * x.levels.len() / BARS], 0.0), 1.0)
-            let half = std.num.max(level * (middle - design.SPACE_4), LINE)
-            let at = (i.to_f32() + 0.5) * step
-            c.line(ui.canvas.Pt.new(at, middle - half), ui.canvas.Pt.new(at, middle + half), bar)
-        }
+    for i in 0..BARS {
+        let level = std.num.min(std.num.max(x.levels[i * x.levels.len() / BARS], 0.0), 1.0)
+        let half = std.num.max(level * (middle - design.SPACE_4), LINE)
+        let at = (i.to_f32() + 0.5) * step
+        c.line(ui.canvas.Pt.new(at, middle - half), ui.canvas.Pt.new(at, middle + half), bar)
     }
-    for i in 0..std.num.min(x.marks.len(), MARKS) {
-        let m = x.marks[i]
-        let from = m.from * size.w
-        let to = std.num.max(m.to * size.w, from + design.SPACE_4)
-        let fill = (if m.selected { l.t.accent } else { l.t.text_3 }).with_alpha(0.3)
-        let edge = ui.canvas.StrokeStyle { width: LINE, ink: if m.selected { l.t.accent } else { l.t.text_3 } }
-        c.tri_solid(ui.canvas.Pt.new(from, 0.0), ui.canvas.Pt.new(to, 0.0), ui.canvas.Pt.new(from, size.h), fill, 0)
-        c.tri_solid(ui.canvas.Pt.new(to, 0.0), ui.canvas.Pt.new(to, size.h), ui.canvas.Pt.new(from, size.h), fill, 0)
-        c.line(ui.canvas.Pt.new(from, 0.0), ui.canvas.Pt.new(from, size.h), edge)
-        c.line(ui.canvas.Pt.new(to, 0.0), ui.canvas.Pt.new(to, size.h), edge)
+}
+
+/// `MARKS` candidates from `first` on, without the chosen one.
+priv fn paint_marks(x: shell.SourceLine, first: u64, size: ui.Size, l: Look, mut c: ui.canvas.Ctx) {
+    for i in first..std.num.min(first + MARKS, x.marks.len()) {
+        if !x.marks[i].selected { paint_mark(x.marks[i], l.t.text_3, size, mut c) }
     }
+}
+
+/// The chosen candidate and the player, over all others.
+priv fn paint_top(x: shell.SourceLine, size: ui.Size, l: Look, mut c: ui.canvas.Ctx) {
+    for m in x.marks { if m.selected { paint_mark(m, l.t.accent, size, mut c) } }
     if x.playhead is .Some(at) {
         let ink = ui.canvas.StrokeStyle { width: LINE * 2.0, ink: l.t.accent }
         c.line(ui.canvas.Pt.new(at * size.w, 0.0), ui.canvas.Pt.new(at * size.w, size.h), ink)
     }
+}
+
+priv fn paint_mark(m: shell.Mark, ink: ui.Color, size: ui.Size, mut c: ui.canvas.Ctx) {
+    let from = m.from * size.w
+    let to = std.num.max(m.to * size.w, from + design.SPACE_4)
+    let fill = ink.with_alpha(0.3)
+    let edge = ui.canvas.StrokeStyle { width: LINE, ink }
+    c.tri_solid(ui.canvas.Pt.new(from, 0.0), ui.canvas.Pt.new(to, 0.0), ui.canvas.Pt.new(from, size.h), fill, 0)
+    c.tri_solid(ui.canvas.Pt.new(to, 0.0), ui.canvas.Pt.new(to, size.h), ui.canvas.Pt.new(from, size.h), fill, 0)
+    c.line(ui.canvas.Pt.new(from, 0.0), ui.canvas.Pt.new(from, size.h), edge)
+    c.line(ui.canvas.Pt.new(to, 0.0), ui.canvas.Pt.new(to, size.h), edge)
 }

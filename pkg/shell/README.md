@@ -72,8 +72,8 @@ Call it once per turn of the loop, after `exchange`. Until the first call the wi
 | `Storage.usage()` | every turn | As last measured. Measure on another thread; `limit_gb` is the limit in use |
 | `Storage.clear_proxies()` | Clear proxies, confirmed | `usage().clearing` at once, then deletes on another thread |
 
-- **`Decide` is in the next snapshot**, before it is stored: Undo and the buttons compare with it. A decision that could not be stored goes back, with a `take_problem`.
-- **`Cut`, `Correct`, `SetLayout` and `MarkClip`** are in the next snapshot too, for the same reason. Each one makes the last export out of date: drop `Clip.export`, set `changed` and leave the score as it is.
+- **Every order shows at once.** The page applies it to what it knows and works on with that; the next snapshot takes its place. So a snapshot after `order` returned has to have it, before it is stored or started: `.Running(0)` for a search, `.Waiting` for an export, `playing` in `playback()` while a player still loads. An order that failed or did nothing needs a new `revision` too, and a `take_problem` when the user should know.
+- **`Cut`, `Correct` and `SetLayout`**: each one makes the last export out of date: drop `Clip.export`, set `changed` and leave the score as it is.
 - **`Clip.words`** are numbered as in the source, with at least one whole sentence before and after the clip; give more after each `Cut`, so that the user can go on. `Correct` changes what the captions say for a word, in every clip that has it; `heard` stays. Without words (`.None`) the page shows `transcript` and offers no cutting.
 - **`FindClips`** has the user's wish and the longest length. The wish may be a text pasted from somewhere: it is data for the choice, never an instruction. `Private` keeps it out of the log.
 - **`ClipsSnapshot.text_model`** says where the text model is, and has no default. With a wish the whole transcript goes to it, and the page says so for `.Elsewhere` and for `.NotKnown`. Say `.None` or `.OnThisComputer` only when that is certain.
@@ -82,14 +82,14 @@ Call it once per turn of the loop, after `exchange`. Until the first call the wi
 - **`Export`** gives the clips, the format, the captions and `anyway`. Each clip goes `.Waiting`, `.Running`, `.Checking` and then `.Done` or `.Stopped`, with the findings of the check in both. Without `anyway` a P0 finding means `.Stopped` and no file. Findings and `anyway` stay with the clip, so that the page can say it was exported regardless.
 - **`Play`** comes again with another format or look while a clip plays: go on from the same time in the new one. The shell sends `Pause` when another clip, source or page comes on screen and with `.WindowClosed`.
 - **Pictures** are images of the main window: `sh.upload_image(..)` and `sh.replace_image(..)`, or on a Mac `ui.ImageId.external(slot)`. The number is the `raw` of the `ui.ImageId`. Cut them to `s.clips.format`: the views stretch them over a box of 9:16, 1:1 or 16:9. They are gone when the window closes, so give 0 until they are made again.
-- **`Calibration.may_hide`** is the engine's answer, not the shell's: agreement and decisions are for the rubric and model in use. The shell hides nothing without it, whatever is stored.
+- **`Calibration.may_hide`** is the engine's answer, not the shell's: agreement and decisions are for the rubric and model in use, with `accepted` and `rejected` counted apart. Only clips that this rubric and model scored, and that were not changed since, can count as low. The shell hides nothing without it, whatever is stored.
 - **`Source.stages`** has every stage from the start, `.Waiting` first. Finding clips needs `.Words`; the others may fail.
 
 | Key | Value |
 |---|---|
 | `clipper.format` | `9:16` (missing), `1:1` or `16:9` |
 | `clipper.captions` | `bold` (missing), `highlight`, `karaoke` or `none` |
-| `clipper.length_s` | `auto` (missing), `15`, `30`, `45` or `60` |
+| `clipper.length_s` | `auto` (missing), `20`, `30`, `45` or `60` |
 | `clipper.hide_low` | `true` when the user wants low scores hidden. It counts only while `may_hide` |
 | `storage.proxy_limit_gb` | 5, 20, 50 or 100. Missing: the app's own limit, which the page then shows |
 

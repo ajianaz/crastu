@@ -31,6 +31,10 @@ pub struct ClipWord {
     pub end_ms: u64
 }
 
+/// What is typed for one word, and for no other.
+@derive(Eq)
+priv struct TypedWord { word: u64, text: str }
+
 @derive(Copy, Eq, Show)
 pub enum WordStep { Left, Right, First, Last }
 
@@ -132,7 +136,7 @@ priv fn update_words(mut s: State, move msg: WordMsg) {
         .EndHere => cut(mut s, x, w, w.from, at)
         .SentenceBefore => if sentence_before(w) is .Some(n) { cut(mut s, x, w, n, w.to) }
         .SentenceAfter => if sentence_after(w) is .Some(n) { cut(mut s, x, w, w.from, n) }
-        .Typed { text } => { s.clips.cursor = .Some(at); s.clips.typed_word = .Some(text.text.clone()) }
+        .Typed { text } => { s.clips.cursor = .Some(at); s.clips.typed_word = .Some(TypedWord { word: at, text: text.text.clone() }) }
         .Save => {
             let before = w.list[at - w.first].text.clone()
             let after = clean(typed_word(s.clips, w).trim(), WORD_MAX)
@@ -141,7 +145,7 @@ priv fn update_words(mut s: State, move msg: WordMsg) {
             s.clips.typed_word = .None
             if after == before || is_exporting(x) { return }
             remember(mut s.clips, x.id, .Word { word: at, before, after: after.clone() })
-            s.clips.orders.push(.Correct { clip: x.id.clone(), word: at, text: Private { text: after } })
+            order(mut s.clips, .Correct { clip: x.id.clone(), word: at, text: Private { text: after } })
         }
     }
 }
@@ -157,13 +161,16 @@ priv fn put_cursor(mut c: ClipsState, w: ClipWords, to: u64) {
 }
 
 /// What is in the field: what was typed, or the word as the captions have it.
-priv fn typed_word(c: ClipsState, w: ClipWords) -> str { c.typed_word.clone() ?? w.list[cursor(c, w) - w.first].text.clone() }
+priv fn typed_word(c: ClipsState, w: ClipWords) -> str {
+    let at = cursor(c, w)
+    match c.typed_word { .Some(t) if t.word == at => t.text.clone(), _ => w.list[at - w.first].text.clone() }
+}
 
 /// Moves the start and the end. Nothing for a clip that would be empty or that is being exported.
 priv fn cut(mut s: State, x: Clip, w: ClipWords, from: u64, to: u64) {
     if from > to || (from == w.from && to == w.to) || is_exporting(x) { return }
     remember(mut s.clips, x.id, .Cut { before: (w.from, w.to), after: (from, to) })
-    s.clips.orders.push(.Cut { clip: x.id.clone(), from, to })
+    order(mut s.clips, .Cut { clip: x.id.clone(), from, to })
 }
 
 priv fn word_button(label: str, enabled: bool, move msg: WordMsg) -> Button {
