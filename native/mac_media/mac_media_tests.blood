@@ -1,0 +1,46 @@
+/// The Blood side on every system, and the shared tests where Apple's frameworks are.
+namespace mac_media
+
+test "the shim's facts become the contract's" {
+    let facts = Facts {
+        duration_us: 5_000_000, nominal_fps: 29.97, has_video: 1, video_codec: 0x61766331, width: 1080, height: 1920,
+        rotation: 90, frame_num: 1001, frame_den: 30000, intra_only: 1, has_audio: 1, audio_codec: 0x61616320,
+        audio_rate: 44100, audio_channels: 1,
+    }
+    let info = info_of(facts)
+    let assert .Some(video) = info.video
+    assert video.codec == "h264" && video.fps_num == 30000 && video.fps_den == 1001
+    assert video.matrix == .Bt709 && video.intra_only && !video.full_range && video.rotation == 90
+    assert info.audio == .Some(ports.AudioInfo { codec: "aac", rate: 44100, channels: 1 })
+    let bare = info_of(Facts { duration_us: 9 })
+    assert bare.video.is_none() && bare.audio.is_none() && bare.duration_us == 9
+    assert codec_name(0x6170636F) == "prores" && codec_name(0x68766331) == "hevc" && codec_name(0x4F707573) == "opus"
+    assert codec_name(0xFFFFFFFF) == "unknown"
+}
+
+test "only what another layer may do is Unsupported" {
+    assert failure_of(2).kind == .Unsupported
+    for status in [3i32, 4, 5, 6, 7, 8, 99] { assert failure_of(status).kind == .Internal }
+}
+
+@target(os: "linux")
+test "other systems answer Unsupported" {
+    provide { Live } {
+        let kinds: Vec<Option<ports.FailureKind>> = [
+            kind_of(try ports.Media.probe("/a.mp4")),
+            kind_of(try ports.Media.open_video("/a.mp4", .{ format: .Luma })),
+            kind_of(try ports.Media.open_audio("/a.mp4", 48000, 2, 0)),
+            kind_of(try ports.Media.open_copy("/a.mp4", "/b.mov", 100)),
+            kind_of(try ports.Media.create("/a.mp4", ports.WriteSpec {
+                width: 64, height: 48, fps_num: 30, fps_den: 1, codec: .Intra, audio_rate: 0,
+            })),
+        ]
+        for kind in kinds { assert kind == .Some(.Unsupported) }
+        assert kind_of(try ports.Media.finish(1)) == .Some(.Internal)
+        ports.Media.close(1)
+    }
+}
+
+priv fn kind_of<T>(result: Result<T, ports.Failure>) -> Option<ports.FailureKind> {
+    match result { .Ok(_) => .None, .Err(failure) => .Some(failure.kind) }
+}

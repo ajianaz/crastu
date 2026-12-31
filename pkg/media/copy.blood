@@ -1,0 +1,79 @@
+/// An intra-only copy of a file, made by one FFmpeg that reports how far it is.
+namespace media
+
+struct Copying { child: Running, duration_us: u64, reached_us: u64, notes: std.bytes.Bytes, failed: bool }
+
+/// How long one step waits for news.
+priv const STEP_NS: u64 = 100_000_000
+
+fn start_copy(programs: Programs, encoder: str, source: str, target: str, max_height: u32) -> Copying
+    needs { std.sys.Process, std.sys.Fs } fails { ports.Failure } {
+    let facts = read_facts(programs, source)?
+    let .Some(picture) = facts.picture else { fail media_base.no_picture() }
+    check_new(target)?
+    let size = media_base.copy_size(picture.info, max_height)
+    let args = quiet()
+    args.append_move(["-nostats", "-progress", "pipe:1", "-stats_period", "0.1"])
+    args.append_move(["-noautorotate", "-copyts"])
+    // The filters turn the picture, so the file must not ask for it once more.
+    if picture.info.rotation != 0 { args.append_move(["-display_rotation", "0"]) }
+    only_file(mut args, source)
+    let matrix = matrix_name(picture.info.matrix)
+    let chain = picture_chain(picture.info, size, "out_color_matrix=$matrix:out_range=tv,format=yuv420p,setsar=1")
+    let base = fraction(picture.time_base, "/")
+    let ticks = if base.num > 0 && base.den > 0 { "${base.num}:${base.den}" } else { "1:1000000" }
+    args.append_move([
+        "-map", "0:${picture.index}", "-vf", "setpts=PTS-round(${facts.start_us}/1000000/TB),$chain",
+        "-fps_mode", "passthrough", "-enc_time_base:v", ticks,
+    ])
+    args.append_move(intra_codec(encoder, size, picture.info.fps_num.to_f64() / picture.info.fps_den.to_f64()))
+    args.append_move(colour_tags(picture.info.matrix, picture.primaries, picture.transfer))
+    if facts.track is .Some(track) {
+        let rate = media_base.copy_rate(track.info.rate)
+        args.append_move(["-map", "0:${track.index}", "-af", sound_chain(track.info, facts.start_us, rate, 2, 0)])
+    }
+    if facts.track.is_some() { args.append_move(sound_codec()) }
+    // One line for each picture goes to us as well, and FFmpeg gives up when nobody is there to take
+    // it. Without that a copy would go on for minutes after Crastu has gone.
+    args.append_move([
+        "-flags", "+global_header", "-max_muxing_queue_size", "65536",
+        "-f", "tee", "[f=mov]${tee_name(target)}|[f=framecrc:select=v:flush_packets=1:onfail=abort]pipe:1",
+    ])
+    Copying {
+        child: Running.new(start(programs.ffmpeg, move args, .Null, .Null)?), duration_us: facts.duration_us,
+        reached_us: 0, notes: std.bytes.Bytes.new(), failed: false,
+    }
+}
+
+fn Copying.stop(move c: Copying) needs { std.sys.Process } {
+    let Copying { child, .. } = move c
+    child.stop()
+}
+
+fn Copying.step(mut c: Copying) -> Option<f32> needs { std.sys.Process } fails { ports.Failure } {
+    if c.failed { fail media_base.broken("The copy could not be completed") }
+    let ended = try { c.child.read_within(mut c.notes, STEP_NS)? == 0 } catch {
+        std.sys.IoError { kind, .. } => kind != .TimedOut,
+    }
+    if ended {
+        if c.child.finish() { return .None }
+        c.failed = true
+        fail media_base.broken("The copy could not be completed")
+    }
+    c.take_notes()
+    if c.duration_us == 0 { return .Some(0.0f32) }
+    .Some(std.num.min((c.reached_us.to_f64() / c.duration_us.to_f64()).to_f32(), 0.999f32))
+}
+
+/// Reads the whole lines among the notes.
+priv fn Copying.take_notes(mut c: Copying) {
+    let used: u64 = 0
+    for i in 0..c.notes.len() { if c.notes.view_of()[i] == 10u8 { used = i + 1 } }
+    let text = c.notes.view_of()[0..used].to_vec().to_str() ?? ""
+    for line in text.lines() {
+        if !line.starts_with("out_time_us=") { continue }
+        let at = std.num.parse_u64(line.trim()[12..line.trim().len()]) ?? 0
+        c.reached_us = std.num.max(c.reached_us, at)
+    }
+    c.notes = std.bytes.Bytes.from_vec(c.notes.view_of()[used..c.notes.len()].to_vec())
+}
