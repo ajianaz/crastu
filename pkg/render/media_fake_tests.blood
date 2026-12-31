@@ -1,9 +1,23 @@
-/// A `ports.Media` for tests: every video is 90 frames at 30 a second, 16 by 9 pixels, each filled with
-/// its number. What is written is kept, and appears as a file so that names can be checked.
+/// A `ports.Media` for tests: a video is 90 frames of 16 by 9 pixels, each filled with its number; its
+/// name says how the times are. What is written is kept, and appears as a file so that names can be checked.
 namespace render
 
 @derive(Copy)
-priv struct FakeFile { id: u64, next: u64 }
+priv struct FakeFile { id: u64, next: u64, kind: FilmKind }
+
+@derive(Copy, Eq)
+priv enum FilmKind {
+    /// 30 a second, rounded down to microseconds.
+    Plain
+    /// 30 a second, rounded to milliseconds as Matroska has it.
+    Millis
+    /// 120 a second, in milliseconds.
+    Fast
+    /// 30000/1001 a second.
+    Ntsc
+    /// A new picture every five seconds, as in a recording of a still screen.
+    Held
+}
 
 priv struct MediaWorld {
     last: u64 = 0
@@ -14,6 +28,8 @@ priv struct MediaWorld {
     writers: u64 = 0
     /// `write_frame` fails at this frame.
     broken_at: Option<u64> = .None
+    finish_fails: bool = false
+    pieces: Vec<u64> = []
 }
 
 priv service MediaControl {
@@ -21,12 +37,28 @@ priv service MediaControl {
     fn frames() -> Vec<Vec<u8>>;
     fn sound() -> Vec<f32>;
     fn break_at(frame: u64);
+    fn break_finish();
+    /// Stereo samples in every `write_audio`.
+    fn pieces() -> Vec<u64>;
 }
 
 priv const FILM: u64 = 90
 
-/// When frame `i` starts, rounded down as many files have it.
-priv fn film_us(i: u64) -> u64 { i * 1_000_000 / 30 }
+/// When frame `i` starts.
+priv fn film_us(kind: FilmKind, i: u64) -> u64 {
+    match kind {
+        .Plain => i * 1_000_000 / 30,
+        .Millis => (i * 1000 + 15) / 30 * 1000,
+        .Fast => (i * 1000 + 60) / 120 * 1000,
+        .Ntsc => i * 1_001_000 / 30,
+        .Held => i * 5_000_000,
+    }
+}
+
+priv fn film_kind(path: str) -> FilmKind {
+    if path == "millis.mp4" { .Millis } else if path == "fast.mp4" { .Fast } else if path == "ntsc.mp4" { .Ntsc }
+    else if path == "held.mp4" { .Held } else { .Plain }
+}
 
 priv layer FakeMedia: ports.Media, MediaControl needs { std.sys.Fs } {
     let state: std.sync.Mutex<MediaWorld> = new_media_world()
@@ -38,15 +70,19 @@ priv layer FakeMedia: ports.Media, MediaControl needs { std.sys.Fs } {
     fn sound() -> Vec<f32> { state.with { mut w => w.sound.clone() } }
     fn break_at(frame: u64) { state.with { mut w => w.broken_at = .Some(frame) } }
 
+    fn break_finish() { state.with { mut w => w.finish_fails = true } }
+    fn pieces() -> Vec<u64> { state.with { mut w => w.pieces.clone() } }
+
     fn probe(_path: str) -> ports.MediaInfo fails { ports.Failure } { fail not_faked() }
     fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } {
         if !path.ends_with(".mp4") { fail ports.Failure { kind: .Unsupported, message: "not a video" } }
         state.with { mut w =>
+            let kind = film_kind(path)
             let next: u64 = 0
-            while next < FILM && film_us(next + 1) <= want.start_us { next += 1 }
+            while next < FILM && film_us(kind, next + 1) <= want.start_us { next += 1 }
             w.last += 1
             w.opened += 1
-            w.readers.push(FakeFile { id: w.last, next })
+            w.readers.push(FakeFile { id: w.last, next, kind })
             w.last
         }
     }
@@ -58,7 +94,7 @@ priv layer FakeMedia: ports.Media, MediaControl needs { std.sys.Fs } {
             w.readers[at].next = n + 1
             pixels.clear()
             for _ in 0u64..16 * 9 { pixels.push_bytes([n.to_u8(), n.to_u8(), n.to_u8(), 255]) }
-            .Some(ports.FrameInfo { at_us: film_us(n), width: 16, height: 9 })
+            .Some(ports.FrameInfo { at_us: film_us(w.readers[at].kind, n), width: 16, height: 9 })
         }
     }
 
@@ -71,6 +107,7 @@ priv layer FakeMedia: ports.Media, MediaControl needs { std.sys.Fs } {
             w.writers += 1
             w.frames = []
             w.sound = []
+            w.pieces = []
         }
         1000
     }
@@ -80,8 +117,18 @@ priv layer FakeMedia: ports.Media, MediaControl needs { std.sys.Fs } {
             w.frames.push(rgba.to_vec())
         }
     }
-    fn write_audio(_writer: u64, samples: [f32]) fails { ports.Failure } { state.with { mut w => for s in samples { w.sound.push(s) } } }
-    fn finish(_writer: u64) fails { ports.Failure } { state.with { mut w => w.writers -= 1 } }
+    fn write_audio(_writer: u64, samples: [f32]) fails { ports.Failure } { 
+        state.with { mut w =>
+            w.pieces.push(samples.len() / 2)
+            for s in samples { w.sound.push(s) }
+        }
+    }
+    fn finish(_writer: u64) fails { ports.Failure } { 
+        state.with { mut w =>
+            w.writers -= 1
+            if w.finish_fails { fail ports.Failure { kind: .Internal, message: "disk full at the end" } }
+        }
+    }
 
     fn open_copy(_source: str, _target: str, _max_height: u32) -> u64 fails { ports.Failure } { fail not_faked() }
     fn copy_step(_copy: u64) -> Option<f32> fails { ports.Failure } { fail not_faked() }

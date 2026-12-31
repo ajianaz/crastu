@@ -14,8 +14,9 @@ pub service Assets {
 /// Reading on is cheaper than a jump up to this far.
 priv const READ_ON_US: u64 = 2_000_000
 
-/// Rounding between seconds and a file's own times.
-priv const SLACK_US: u64 = 1
+/// Some files, Matroska among them, keep times in whole milliseconds, so a frame may say that it
+/// starts a little after the moment that asks for it. Up to 500 frames a second this skips none.
+priv const SLACK_US: u64 = 1000
 
 /// Open readers, whatever their size.
 priv const MAX_READERS: u64 = 8
@@ -89,7 +90,7 @@ priv fn find_reader(readers: [Reader], asset: str, t: u64) -> Option<u64> {
     for i in 0..readers.len() {
         let r = readers[i]
         if r.asset != asset || r.from_us > t { continue }
-        if !r.ended && t > r.now.at_us.saturating_add(READ_ON_US) { continue }
+        if !r.ended && t > r.next.at_us.saturating_add(READ_ON_US) { continue }
         if best is .Some(b) && readers[b].now.at_us >= r.now.at_us { continue }
         best = .Some(i)
     }
@@ -123,7 +124,7 @@ priv fn read_on(mut r: Reader, t: u64) needs { ports.Media } fails { ports.Failu
     while !r.ended && r.next.at_us <= t.saturating_add(SLACK_US) {
         let shown = std.mem.replace(mut r.next, Held {})
         r.next = std.mem.replace(mut r.now, move shown)
-        r.from_us = r.now.at_us
+        r.from_us = r.now.at_us.saturating_sub(SLACK_US)
         r.ended = !read_frame(r.id, mut r.next)?
     }
 }
