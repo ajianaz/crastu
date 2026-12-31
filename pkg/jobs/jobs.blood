@@ -50,11 +50,13 @@ pub shareable service Worker {
 pub shareable service Queue {
     /// Fails once the queue is closed.
     fn submit(kind: str, gate: Gate, input: str) -> core.Id<core.Job> fails { ports.Failure };
+    /// `.None` for an unknown job, or one that finished more than `KEPT_FINISHED` jobs ago.
     fn job(id: core.Id<core.Job>) -> Option<Job>;
     /// Jobs that have not finished, oldest first.
     fn active() -> Vec<Job>;
     /// Every job that changed after `cursor`, in its latest state; start at 0. Steps between two
-    /// calls are merged, the final state is never lost. The interface and `save` poll this.
+    /// calls are merged, the final state is kept until `KEPT_FINISHED` later jobs have finished. The
+    /// interface and `save` poll this.
     fn changes(cursor: u64) -> Changes;
     /// Drops a queued job at once and asks a running one to stop. False when there is nothing to
     /// cancel: the job is unknown or finished.
@@ -69,14 +71,21 @@ pub shareable service Queue {
     priv fn finish(id: core.Id<core.Job>, outcome: Status);
 }
 
-/// How many jobs run at once behind each gate, at least one.
+/// How many finished jobs the queue remembers; the one that finished first goes first.
+pub const KEPT_FINISHED: u64 = 200
+
+/// The most jobs that run at once behind one gate. Both gates together stay within the 64 workers
+/// that one task loop can have, so neither can starve the other.
+pub const MAX_SLOTS: u64 = 32
+
+/// How many jobs run at once behind each gate, from 1 to `MAX_SLOTS`.
 @derive(Copy)
 pub struct Slots { pub cpu: u64 = 2, pub gpu: u64 = 1 }
 
 /// Runs jobs until the queue is closed. Fork it next to the interface.
 pub fn run_jobs(slots: Slots) needs { Queue, Worker, std.tasks.Tasks } {
-    let cpu = std.num.max(slots.cpu, 1)
-    let total = cpu + std.num.max(slots.gpu, 1)
+    let cpu = std.num.clamp(slots.cpu, 1, MAX_SLOTS)
+    let total = cpu + std.num.clamp(slots.gpu, 1, MAX_SLOTS)
     std.tasks.for_n_unordered(total, total) { i => serve(if i < cpu { .Cpu } else { .Gpu }) }
 }
 

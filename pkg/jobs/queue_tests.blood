@@ -170,3 +170,31 @@ test "ids sort by submission, even within a millisecond" {
         for i in 1..ids.len() { assert ids[i - 1] < ids[i] }
     }
 }
+
+test "both gates run however many slots are asked for" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, Queue.Live, Gauge.Live, TestWorker } {
+        scope {
+            let running = fork { run_jobs(.{ cpu: 1000, gpu: 1000 }) }
+            defer std.tasks.Task.join_ok(move running)
+            defer Queue.close()
+            assert finished(send("echo", .Gpu)?) is .Done { .. }
+            assert finished(send("echo", .Cpu)?) is .Done { .. }
+        }
+    }
+}
+
+test "the queue forgets the oldest finished jobs and keeps the unfinished ones" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Queue.Live } {
+        let waiting = send("wait", .Gpu)?
+        let ids: Vec<core.Id<core.Job>> = []
+        for _ in 0..KEPT_FINISHED + 3 {
+            ids.push(send("a", .Cpu)?)
+            let _ = Queue.take(.Cpu)
+            Queue.finish(ids[ids.len() - 1], .Cancelled)
+        }
+        assert Queue.changes(0).jobs.len() == KEPT_FINISHED + 1
+        assert Queue.job(ids[2]) == .None && Queue.job(ids[3]) is .Some(_)
+        assert [j.id for j in Queue.active()] == [waiting]
+        assert !Queue.cancel(ids[0])
+    }
+}

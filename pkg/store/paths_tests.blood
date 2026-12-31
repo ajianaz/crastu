@@ -55,12 +55,14 @@ priv fn all_private(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoErr
     true
 }
 
-test "a readable database from before becomes private" {
+test "readable files from before become private" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let tmp = std.r#test.TempDir.with_prefix("crastu-store")?
         defer std.r#test.TempDir.close(move tmp)?
-        make_readable(tmp.join(DATABASE_FILE)?)?
-        assert mode_of(database_file(tmp.path())?)? == 0o600
+        let files = [DATABASE_FILE, "crastu.db-wal", "crastu.db-shm"]
+        for name in files { make_readable(tmp.join(name)?)? }
+        let _ = database_file(tmp.path())?
+        for name in files { assert mode_of(tmp.join(name)?)? == 0o600 }
     }
 }
 
@@ -68,4 +70,30 @@ priv fn make_readable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } 
     let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
     defer std.sys.close_quiet(move fd)
     std.sys.set_file_mode(fd, 0o644)?
+}
+
+/// Another process creates the folder between the check and the creation.
+priv layer LostRace: std.sys.Fs needs { std.sys.Fs } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        std.sys.Fs.create_dir_mode(path, mode)?
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    ..
+}
+
+test "a folder that another process just made is fine, a file in its place is not" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-store")?
+        defer std.r#test.TempDir.close(move tmp)?
+        provide { LostRace } { let _ = database_file(tmp.join("data")?)? }
+        make_readable(tmp.join("file")?)?
+        assert (try database_file(tmp.join("file")?)) is .Err(_)
+    }
+}
+
+test "the data folder may be a bare name" {
+    provide { std.sys.MemFs } {
+        make_data_dir("data")?
+        assert std.sys.Fs.exists("data")?
+    }
 }

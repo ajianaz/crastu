@@ -79,30 +79,65 @@ test "a deleted dictation is gone from the list and the search, and its id is no
     }
 }
 
-test "clearing leaves no text in the files" {
+/// Whether any file in `dir`, the write-ahead log included, holds `word`.
+priv fn on_disk(dir: str, word: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let want = std.bytes.of_str(word)
+    for entry in std.sys.Fs.list(dir)? {
+        let bytes = std.sys.Fs.read(std.path.join(dir, entry.name))?
+        for i in 0..bytes.len() {
+            if i + want.len() <= bytes.len() && bytes[i..i + want.len()] == want.view_of() { return true }
+        }
+    }
+    false
+}
+
+test "a deleted dictation leaves nothing in the files, even while they are open" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let tmp = std.r#test.TempDir.with_prefix("crastu-history")?
         defer std.r#test.TempDir.close(move tmp)?
-        let path = database_file(tmp.path())?
+        let dir = tmp.path().clone()
+        let path = database_file(dir)?
         provide { sql.sqlite.Open(path, .{}) } {
             let _ = migrate(history_schema())?
-            for i in 0..50 { let _ = say("zanzibar$i kilimanjaro", "notes")? }
+            let secret = say("zanzibar kilimanjaro", "notes")?
+            for i in 0..50 { let _ = say("ordinary$i words", "notes")? }
+            assert on_disk(dir, "zanzibar")?
+            assert history_delete(secret)?
+            assert !on_disk(dir, "zanzibar")? && !on_disk(dir, "kilimanjaro")?
+            assert find("ordinary7")?.len() == 1 && find("words")?.len() == 50
+
             assert history_clear()? == 50
-            assert find("zanzibar")? == []
+            assert !on_disk(dir, "ordinary")?
+            assert find("words")?.is_empty()
             let _ = say("after", "notes")?
             assert find("after")?.len() == 1
         }
-        for entry in std.sys.Fs.list(tmp.path())? {
-            let bytes = std.sys.Fs.read(tmp.join(entry.name)?)?
-            for word in ["zanzibar", "kilimanjaro"] { assert !holds(bytes, word) }
-        }
+        assert !on_disk(dir, "ordinary")?
     }
 }
 
-priv fn holds(bytes: [u8], word: str) -> bool {
-    let want = std.bytes.of_str(word)
-    for i in 0..bytes.len() {
-        if i + want.len() <= bytes.len() && bytes[i..i + want.len()] == want.view_of() { return true }
+/// Clears the history over its own connection.
+priv fn clear_and_retry(dir: str) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    assert (try history_clear()) == .Err(.Busy)
+    assert find("zanzibar")?.is_empty()
+    assert on_disk(dir, "zanzibar")?
+}
+
+test "clearing says so when another connection keeps the old text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-history")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let path = database_file(dir)?
+        provide { sql.sqlite.Open(path, .{}) } {
+            let _ = migrate(history_schema())?
+            let _ = say("zanzibar", "notes")?
+            sql.tx(|mut tx: sql.Tx| -> () {
+                assert tx.scalar<i64>(sql"SELECT count(*) FROM dictations")? == 1
+                provide { sql.sqlite.Open(path, busy_ms: 50) } { clear_and_retry(dir)? }
+            })?
+            scrub()?
+            assert !on_disk(dir, "zanzibar")?
+        }
     }
-    false
 }
