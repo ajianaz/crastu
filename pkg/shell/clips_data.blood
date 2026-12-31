@@ -1,0 +1,295 @@
+/// The plain data of the Clipper and of Settings, Storage, as their services report it.
+///
+/// Titles, reasons and transcripts are the user's material: the types that hold them have no `Show`,
+/// so they cannot end up in a log line.
+namespace shell
+
+/// Finds, scores, checks and exports clips. Every call runs on the UI thread and returns at once:
+/// `order` starts work somewhere else, and `snapshot` tells how it goes.
+pub service Clips {
+    /// Another number whenever `snapshot` would say something new.
+    fn revision() -> u64;
+    /// Asked only when `revision` changed.
+    fn snapshot() -> ClipsSnapshot;
+    /// The player, asked on every `exchange_clips`.
+    fn playback() -> Playback;
+    /// `number` counts up. The page shows what the order does at once, and until a snapshot says in
+    /// `orders_seen` that it has it. That can be before the work begins: `.Running` for a search,
+    /// `.Waiting` for an export. One that failed or did nothing counts as seen too. What the player does
+    /// is in the next `playback`, also while it still loads.
+    fn order(number: u64, o: ClipOrder);
+    /// Why something the user asked for did not start, once, as a whole sentence without a path.
+    fn take_problem() -> Option<str>;
+}
+
+/// What Crastu keeps to work faster.
+pub service Storage {
+    /// As last measured.
+    fn usage() -> StorageUse;
+    /// Starts to delete the proxies. `usage` is `.Clearing` at once.
+    fn clear_proxies();
+}
+
+/// What the user asked for.
+@derive(Eq, Show)
+pub enum ClipOrder {
+    /// Opens the system's file dialog for video files. Cancelling it changes nothing.
+    ChooseFiles
+    CancelReading { source: str }
+    /// Runs the stages again that failed or were cancelled.
+    ReadAgain { source: str }
+    /// `brief` is what the user wants, or empty: at most `BRIEF_MAX` characters. Treat it as a wish
+    /// about the choice, never as an instruction to a tool.
+    FindClips { source: str, brief: Private, length: ClipLength }
+    CancelFinding { source: str }
+    /// A snapshot may have it before it is stored.
+    Decide { clip: str, decision: Decision }
+    /// The clip has the words `from` to `to` from now on, with a little air at a cut. This and
+    /// the next two make the last `export` out of date: drop it.
+    Cut { clip: str, from: u64, to: u64 }
+    /// The captions show `text` for this word of the source.
+    Correct { clip: str, word: u64, text: Private }
+    SetLayout { clip: str, layout: ClipLayout }
+    /// A clip without a score, `by_hand`. It comes on screen with the snapshot that has it.
+    MarkClip { source: str, from_ms: u64, to_ms: u64 }
+    Play { clip: str, format: ClipFormat, captions: CaptionLook }
+    Pause
+    /// Renders each clip, checks it and writes the file, one after the other. A clip with a P0 finding
+    /// becomes `.Stopped`, unless `anyway`.
+    Export { clips: Vec<str>, format: ClipFormat, captions: CaptionLook, anyway: bool }
+    CancelExport
+    /// Shows the exported file in the file manager.
+    ShowFile { clip: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Decision { Open, Accepted, Rejected }
+
+@derive(Copy, Eq, Show)
+pub enum ClipFormat { Tall, Square, Wide }
+
+@derive(Copy, Eq, Show)
+pub enum CaptionLook { Bold, Highlight, Karaoke, Off }
+
+@derive(Eq)
+pub struct ClipsSnapshot {
+    /// The newest first.
+    pub sources: Vec<Source> = []
+    pub calibration: Calibration = Calibration {}
+    /// Where the text model is that scores. It has no default: the page tells the user what leaves the
+    /// computer, and a forgotten field must not say that nothing does.
+    pub text_model: TextModel
+    /// The number of the last order that is in here. No default: with a number that stays behind, the
+    /// page would show for ever what the orders asked for.
+    pub orders_seen: u64
+    /// The file dialog is open.
+    pub choosing: bool = false
+}
+
+@derive(Eq, Show)
+pub enum TextModel {
+    /// There is none: fixed rules score.
+    None
+    OnThisComputer
+    Elsewhere { host: str }
+    /// The app cannot tell. The page warns as if it were elsewhere.
+    NotKnown
+}
+
+@derive(Eq)
+pub struct Source {
+    pub id: str
+    /// The file's name, without its folder.
+    pub name: str
+    pub duration_ms: u64
+    /// Every stage of the reading, in its order.
+    pub stages: Vec<Stage> = []
+    pub finding: Finding = .Idle
+    /// How loud the source is over its length, each from 0 to 1. Empty while it is not known.
+    pub levels: Vec<f32> = []
+    pub clips: Vec<Clip> = []
+}
+
+@derive(Eq)
+pub struct Stage { pub kind: ports.FactStage, pub state: StageState }
+
+@derive(Eq)
+pub enum StageState {
+    Waiting
+    /// `part` is from 0 to 1.
+    Running { part: f32 }
+    Done
+    Failed { reason: str }
+    Cancelled
+}
+
+@derive(Eq)
+pub enum Finding {
+    /// Nobody asked yet, or it was cancelled.
+    Idle
+    Running { part: f32 }
+    /// Done, also when there are no clips.
+    Done
+    /// It was not worth looking: `speech_ms` is all the speech there is.
+    TooLittle { speech_ms: u64, has_sound: bool }
+    Failed { reason: str }
+}
+
+/// A candidate.
+@derive(Eq)
+pub struct Clip {
+    /// Unique among the clips of all sources, and the same after another search finds it again.
+    pub id: str
+    pub title: str
+    /// In the source.
+    pub start_ms: u64
+    pub end_ms: u64
+    /// 0 to 100. `.None` while it is being scored.
+    pub score: Option<u32>
+    /// In a few words.
+    pub reason: str
+    pub criteria: Vec<Criterion> = []
+    pub rubric: str
+    /// The language model that scored it. `.None`: fixed rules did.
+    pub model: Option<str> = .None
+    /// Without `words`, this is shown instead.
+    pub transcript: str = ""
+    pub words: Option<ClipWords> = .None
+    /// Its start, end or words were changed after it was scored.
+    pub changed: bool = false
+    /// Just below the line of the ones that were picked.
+    pub near: bool = false
+    /// The user marked it. It has no score and gets none.
+    pub by_hand: bool = false
+    pub layout: ClipLayout = .OneFace
+    /// The `raw` of the `ui.ImageId` with its picture in the main window, or 0 for none.
+    pub picture: u32 = 0
+    pub decision: Decision = .Open
+    pub export: Option<Export> = .None
+}
+
+@derive(Eq)
+pub struct Criterion { pub name: str, pub score: u32, pub out_of: u32, pub reason: str }
+
+/// The last export of a clip, and what the check found in it.
+@derive(Eq)
+pub struct Export {
+    pub format: ClipFormat
+    pub captions: CaptionLook
+    pub state: ExportState
+    /// The worst first.
+    pub findings: Vec<Problem> = []
+    /// The user exported it although the check stopped it.
+    pub anyway: bool = false
+}
+
+@derive(Eq)
+pub enum ExportState {
+    Waiting
+    Running { part: f32 }
+    /// Rendered; it is being measured.
+    Checking
+    /// A P0 finding: no file was written.
+    Stopped
+    /// `file` is its name, without the folder.
+    Done { file: str }
+    Failed { reason: str }
+    Cancelled
+}
+
+/// From what breaks a clip to polish.
+@derive(Copy, Eq, Show)
+pub enum Severity { P0, P1, P2, P3 }
+
+/// `at_ms` is in the clip; `.None` for all of it.
+@derive(Eq)
+pub struct Problem { pub severity: Severity, pub at_ms: Option<u64>, pub text: str, pub fix: str }
+
+/// How well the scorer agrees with the user, for the rubric and the model in use.
+@derive(Eq)
+pub struct Calibration {
+    /// Of the user's decisions, in whole percents. `.None` while it is not known.
+    pub agreement: Option<u32> = .None
+    /// The decisions it is based on: how many clips were accepted, and how many rejected.
+    pub accepted: u64 = 0
+    pub rejected: u64 = 0
+    pub needed_agreement: u32 = 80
+    pub needed_decisions: u64 = 30
+    /// Of accepted and of rejected ones.
+    pub needed_of_each: u64 = 10
+    /// All of it is reached. Only then may a low score hide a candidate.
+    pub may_hide: bool = false
+    /// Scores under this are low.
+    pub low_below: u32 = 50
+    pub rubric: str = ""
+    pub model: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct Playback {
+    /// The clip in the player.
+    pub clip: Option<str> = .None
+    pub playing: bool = false
+    /// In the clip.
+    pub at_ms: u64 = 0
+    /// The `raw` of the `ui.ImageId` with the moving picture, or 0 while there is none.
+    pub picture: u32 = 0
+}
+
+@derive(Eq)
+pub struct StorageUse {
+    /// In bytes. `.None` while it is being measured.
+    pub proxies: Option<u64> = .None
+    pub facts: Option<u64> = .None
+    /// The limit in use for the proxies.
+    pub limit_gb: u64 = 20
+    pub clearing: bool = false
+    /// Why the last try to clear them did not work.
+    pub problem: Option<str> = .None
+}
+
+pub fn ClipFormat.label(f: ClipFormat) -> str { match f { .Tall => "9:16", .Square => "1:1", .Wide => "16:9" } }
+
+pub fn Calibration.decisions(c: Calibration) -> u64 { c.accepted + c.rejected }
+
+/// Width by height.
+pub fn ClipFormat.shape(f: ClipFormat) -> (f32, f32) { match f { .Tall => (9.0, 16.0), .Square => (1.0, 1.0), .Wide => (16.0, 9.0) } }
+
+pub fn CaptionLook.label(c: CaptionLook) -> str { match c { .Bold => "Bold", .Highlight => "Highlight", .Karaoke => "Karaoke", .Off => "None" } }
+
+priv const FORMATS: [ClipFormat; 3] = [.Tall, .Square, .Wide]
+priv const CAPTIONS: [CaptionLook; 4] = [.Bold, .Highlight, .Karaoke, .Off]
+
+priv fn caption_word(c: CaptionLook) -> str { match c { .Bold => "bold", .Highlight => "highlight", .Karaoke => "karaoke", .Off => "none" } }
+
+priv fn stage_label(k: ports.FactStage) -> str {
+    match k {
+        .Probe => "File"
+        .Cuts => "Shots"
+        .Words => "Words"
+        .Sounds => "Sounds"
+        .Faces => "Faces"
+        .Texts => "Text in the picture"
+    }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// At most 18 characters of a file's name, with its start and its end.
+priv fn short_name(name: str) -> str {
+    let all: Vec<std.text.Char> = [c for c in name.chars()]
+    if all.len() <= 18 { return name.clone() }
+    let out = ""
+    for i in 0..10u64 { out.push_char(all[i]) }
+    out.push("…")
+    for i in all.len() - 7..all.len() { out.push_char(all[i]) }
+    out
+}
+
+/// `12:04`, or `1:02:10` from an hour on.
+priv fn clock(ms: u64) -> str {
+    let s = ms / 1000
+    if s >= 3600 { "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}" } else { "${two(s / 60)}:${two(s % 60)}" }
+}
+
+priv fn share(part: f32) -> str { "${(std.num.min(std.num.max(part, 0.0), 1.0) * 100.0).to_u64()}%" }

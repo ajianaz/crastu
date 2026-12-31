@@ -1,0 +1,172 @@
+/// A `ports.Media` for tests: a video is 90 frames of 16 by 9 pixels, each filled with its number; its
+/// name says how the times are. What is written is kept, and appears as a file so that names can be checked.
+namespace render
+
+@derive(Copy)
+priv struct FakeFile { id: u64, next: u64, kind: FilmKind }
+
+/// Frame `n` starts at `first_us` and `n * den / num` seconds, rounded to `1 / scale` of a second.
+@derive(Copy)
+priv struct FilmKind { num: u64, den: u64, scale: u64, first_us: u64 = 0 }
+
+priv struct MediaWorld {
+    last: u64 = 0
+    opened: u64 = 0
+    readers: Vec<FakeFile> = []
+    frames: Vec<Vec<u8>> = []
+    sound: Vec<f32> = []
+    writers: u64 = 0
+    /// `write_frame` fails at this frame.
+    broken_at: Option<u64> = .None
+    finish_fails: bool = false
+    pieces: Vec<u64> = []
+    spec: Option<ports.WriteSpec> = .None
+}
+
+priv service MediaControl {
+    fn world() -> (u64, u64, u64);
+    fn frames() -> Vec<Vec<u8>>;
+    fn sound() -> Vec<f32>;
+    fn break_at(frame: u64);
+    fn break_finish();
+    /// Stereo samples in every `write_audio`.
+    fn pieces() -> Vec<u64>;
+    fn spec() -> Option<ports.WriteSpec>;
+}
+
+priv const FILM: u64 = 90
+
+// Two films that no rate describes, in place of a scale: 30 a second and 2 ms off at most, and two
+// frames close together every tenth of a second.
+priv const JITTER: u64 = 1
+priv const PAIRS: u64 = 2
+
+/// When frame `i` starts.
+priv fn film_us(k: FilmKind, i: u64) -> u64 {
+    if k.scale == JITTER { return if i == 0 { 0 } else { i * 100_000 / 3 + i * 7919 % 4001 - 2000 } }
+    if k.scale == PAIRS { return if i == 0 { 0 } else { i / 2 * 100_000 + i % 2 * 2000 - 1000 } }
+    k.first_us + ((i * k.den * k.scale * 2 + k.num) / (k.num * 2)) * 1_000_000 / k.scale
+}
+
+/// "30-1-1000.mp4" is 30/1 a second in milliseconds, "30-1-1000-21000.mp4" starts at 21 ms. Any other
+/// name is 30 a second in microseconds, and "held.mp4" has a new picture every five seconds.
+priv fn film_kind(path: str) -> FilmKind {
+    if path == "jitter.mp4" { return FilmKind { num: 30, den: 1, scale: JITTER } }
+    if path == "pairs.mp4" { return FilmKind { num: 10, den: 1, scale: PAIRS } }
+    if path == "held.mp4" { return FilmKind { num: 1, den: 5, scale: 1000 } }
+    let n: Vec<u64> = path.replace(".mp4", "").split("-").map { x => std.num.parse_u64(x) ?? 0 }
+    if n.len() < 3 { return FilmKind { num: 30, den: 1, scale: 1_000_000 } }
+    FilmKind { num: n[0], den: n[1], scale: n[2], first_us: if n.len() > 3 { n[3] } else { 0 } }
+}
+
+priv layer FakeMedia: ports.Media, MediaControl needs { std.sys.Fs } {
+    let state: std.sync.Mutex<MediaWorld> = new_media_world()
+    defer drop_media_world(move state)
+
+    /// How many readers were opened ever, are open now, and how many writers are open.
+    fn world() -> (u64, u64, u64) { state.with { mut w => (w.opened, w.readers.len(), w.writers) } }
+    fn frames() -> Vec<Vec<u8>> { state.with { mut w => w.frames.clone() } }
+    fn sound() -> Vec<f32> { state.with { mut w => w.sound.clone() } }
+    fn break_at(frame: u64) { state.with { mut w => w.broken_at = .Some(frame) } }
+
+    fn break_finish() { state.with { mut w => w.finish_fails = true } }
+    fn pieces() -> Vec<u64> { state.with { mut w => w.pieces.clone() } }
+    fn spec() -> Option<ports.WriteSpec> { state.with { mut w => w.spec } }
+
+    fn probe(path: str) -> ports.MediaInfo fails { ports.Failure } {
+        if !path.ends_with(".mp4") { fail ports.Failure { kind: .Unsupported, message: "not a video" } }
+        let k = film_kind(path)
+        let video = ports.VideoInfo {
+            codec: "h264", width: 16, height: 9, rotation: 0, fps_num: k.num.to_u32(), fps_den: k.den.to_u32(),
+            matrix: .Bt709, full_range: false, intra_only: false,
+        }
+        ports.MediaInfo { duration_us: film_us(k, FILM), video: .Some(video), audio: .None }
+    }
+    fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } {
+        if !path.ends_with(".mp4") { fail ports.Failure { kind: .Unsupported, message: "not a video" } }
+        state.with { mut w =>
+            let kind = film_kind(path)
+            let next: u64 = 0
+            while next < FILM && film_us(kind, next + 1) <= want.start_us { next += 1 }
+            w.last += 1
+            w.opened += 1
+            w.readers.push(FakeFile { id: w.last, next, kind })
+            w.last
+        }
+    }
+    fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
+        state.with { mut w =>
+            let at = w.readers.find_index { r => r.id == reader } ?? fail not_faked()
+            let n = w.readers[at].next
+            if n >= FILM { return .None }
+            w.readers[at].next = n + 1
+            pixels.clear()
+            for _ in 0u64..16 * 9 { pixels.push_bytes([n.to_u8(), n.to_u8(), n.to_u8(), 255]) }
+            .Some(ports.FrameInfo { at_us: film_us(w.readers[at].kind, n), width: 16, height: 9 })
+        }
+    }
+
+    fn open_audio(_path: str, _rate: u32, _channels: u32, _start_us: u64) -> u64 fails { ports.Failure } { fail not_faked() }
+    fn read_audio(_reader: u64, mut _out: Vec<f32>, _most: u64) -> u64 fails { ports.Failure } { fail not_faked() }
+
+    fn create(path: str, spec: ports.WriteSpec) -> u64 fails { ports.Failure } {
+        std.sys.write_text(path, "film") catch { _ => fail not_faked() }
+        state.with { mut w =>
+            w.writers += 1
+            w.frames = []
+            w.sound = []
+            w.pieces = []
+            w.spec = .Some(spec)
+        }
+        1000
+    }
+    fn write_frame(_writer: u64, rgba: [u8]) fails { ports.Failure } {
+        state.with { mut w =>
+            if w.broken_at == .Some(w.frames.len()) { fail ports.Failure { kind: .Internal, message: "disk full" } }
+            w.frames.push(rgba.to_vec())
+        }
+    }
+    fn write_audio(_writer: u64, samples: [f32]) fails { ports.Failure } { 
+        state.with { mut w =>
+            w.pieces.push(samples.len() / 2)
+            for s in samples { w.sound.push(s) }
+        }
+    }
+    fn finish(_writer: u64) fails { ports.Failure } { 
+        state.with { mut w =>
+            w.writers -= 1
+            if w.finish_fails { fail ports.Failure { kind: .Internal, message: "disk full at the end" } }
+        }
+    }
+
+    fn open_copy(_source: str, _target: str, _max_height: u32) -> u64 fails { ports.Failure } { fail not_faked() }
+    fn copy_step(_copy: u64) -> Option<f32> fails { ports.Failure } { fail not_faked() }
+
+    fn close(id: u64) {
+        state.with { mut w =>
+            if id == 1000 && w.writers > 0 { w.writers -= 1 }
+            w.readers.retain { r => r.id != id }
+        }
+    }
+}
+
+priv fn new_media_world() -> std.sync.Mutex<MediaWorld> { std.sync.Mutex.new(MediaWorld {}) }
+
+priv fn drop_media_world(move w: std.sync.Mutex<MediaWorld>) { let _ = std.sync.Mutex.into_inner(move w) }
+
+priv fn not_faked() -> ports.Failure { ports.Failure { kind: .Internal, message: "not in the fake" } }
+
+/// The asset is the path.
+priv layer Direct: Assets {
+    fn path(asset: str) -> str fails { ports.Failure } { asset.clone() }
+}
+
+/// Every sample is its own number.
+priv layer Counting: Sound {
+    fn read(from: u64, count: u64, _rate: u32, mut out: Vec<f32>) fails { ports.Failure } {
+        for i in from..from + count {
+            out.push(i.to_f32())
+            out.push(i.to_f32())
+        }
+    }
+}

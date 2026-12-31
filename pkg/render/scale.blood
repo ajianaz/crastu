@@ -1,0 +1,237 @@
+/// Scaling a part of a picture into a box: a Catmull-Rom filter, which keeps edges crisp when a wide
+/// video is cropped to a tall one, and widens to average when the picture gets smaller. The part can
+/// lie between pixels, so a crop that moves slowly does not jump.
+///
+/// Sums are whole numbers throughout, so every machine and every number of threads gives the same
+/// bytes. Colours are premultiplied by their alpha.
+namespace render
+
+/// Weights add up to this.
+priv const ONE: i64 = 16384
+
+/// One direction of a scaling: for each output pixel, `count` source pixels from `first` on and their
+/// weights. `count` is a multiple of 4; what the filter does not need has weight 0.
+@derive(Eq)
+priv struct Taps { count: u64, first: Vec<u32>, weights: Vec<i16>, copies: bool }
+
+/// The output pixels `from..to` of a box `length` pixels long that shows the source from `start` over
+/// `span`, both in source pixels. The source is `size` pixels long, of which only `low..high` may show: the pixels at those
+/// ends go on for ever, so what a crop cuts off never bleeds in.
+priv fn taps_for(size: u64, low: i64, high: i64, start: f64, span: f64, length: i64, from: i64, to: i64) -> Taps {
+    let step = span / length.to_f64()
+    let stretch = std.f64.max(step, 1.0)
+    let reach = 2.0 * stretch
+    let count = std.num.min((std.f64.ceil(2.0 * reach).to_u64() + 3) / 4 * 4, (size + 3) / 4 * 4)
+    let wide = std.f64.ceil(2.0 * reach).to_i64() + 1
+    let last = size.to_i64() - 1
+    let taps = Taps { count, first: [], weights: [], copies: step == 1.0 && start == std.f64.floor(start) }
+    let line: Vec<f64> = Vec.filled(count, 0.0)
+    for i in from..to {
+        let centre = start + (i.to_f64() + 0.5) * step - 0.5
+        let begin = std.f64.floor(centre - reach).to_i64() + 1
+        let first = std.num.clamp(begin, 0, std.num.max(last + 1 - count.to_i64(), 0))
+        std.slice.fill(mut line, 0.0)
+        let sum = 0.0
+        for k in begin..begin + wide {
+            let w = catmull_rom((k.to_f64() - centre) / stretch)
+            let at = std.num.clamp(k, low, high - 1) - first
+            if w != 0.0 && at >= 0 && at < count.to_i64() {
+                line[at.to_u64()] += w
+                sum += w
+            }
+        }
+        // Rounding may leave a little over; the heaviest pixel takes it, so the sum is exact.
+        let rest = ONE
+        let top: u64 = 0
+        let base = taps.weights.len()
+        for k in 0..count {
+            let w = std.f64.round(line[k] / sum * ONE.to_f64()).to_i64()
+            rest -= w
+            if line[k] > line[top] { top = k }
+            taps.weights.push(w.to_i16())
+        }
+        taps.weights[base + top] += rest.to_i16()
+        taps.first.push(first.to_u32())
+    }
+    taps
+}
+
+priv fn catmull_rom(x: f64) -> f64 {
+    let a = x.abs()
+    if a < 1.0 { (1.5 * a - 2.5) * a * a + 1.0 } else if a < 2.0 { ((2.5 - 0.5 * a) * a - 4.0) * a + 2.0 } else { 0.0 }
+}
+
+/// How a picture falls on the frame: `area` is the visible part of its box.
+@derive(Eq)
+priv struct Placement { area: PixelBox, across: Taps, down: Taps }
+
+/// Scales rows `y0..y1` of the frame, which must lie in the placement, and calls `row` with each one:
+/// its y and its RGBA pixels.
+priv fn scale_rows(p: Placement, picture: Picture, y0: i64, y1: i64, row: (i64, [u8]) -> ()) {
+    let wide = p.across.first.len()
+    let stride = picture.width.to_u64() * 4
+    let source = picture.pixels.view_of()
+    if p.across.copies && p.down.copies && copies_inside(p, picture) {
+        for y in y0..y1 {
+            let at = source_row(p.down, (y - p.area.y0).to_u64()) * stride + source_row(p.across, 0) * 4
+            row(y, source[at..at + wide * 4])
+        }
+        return
+    }
+    // The last `count` source rows, scaled across, with 6 bits below the point.
+    let count = p.down.count
+    let pair = expand(p.across)
+    let short = picture.width.to_u64() < p.across.count
+    let padded: Vec<u8> = Vec.zeroed_u8(if short { p.across.count * 4 } else { 0 })
+    let ring: Vec<i16> = Vec.filled(count * wide * 4, 0)
+    let held: Vec<u64> = Vec.filled(count, std.u64.MAX)
+    let out: Vec<u8> = Vec.zeroed_u8(wide * 4)
+    for y in y0..y1 {
+        let i = (y - p.area.y0).to_u64()
+        let first = p.down.first[i].to_u64()
+        let rows = std.num.min(count, picture.height.to_u64() - first)
+        for sy in first..first + rows {
+            let slot = sy % count
+            if held[slot] == sy { continue }
+            held[slot] = sy
+            let line = source[sy * stride..(sy + 1) * stride]
+            let to = ring.slice_mut(slot * wide * 4, (slot + 1) * wide * 4)
+            if short {
+                let _ = std.slice.copy_bytes(mut padded, line)
+                scale_across(padded, p.across, pair, mut to)
+            } else {
+                scale_across(line, p.across, pair, mut to)
+            }
+        }
+        scale_down(ring, wide * 4, first, count, p.down.weights[i * count..(i + 1) * count], mut out)
+        row(y, out)
+    }
+}
+
+/// The one source pixel an output pixel copies.
+priv fn source_row(t: Taps, i: u64) -> u64 {
+    for k in 0..t.count { if t.weights[i * t.count + k] != 0 { return t.first[i].to_u64() + k } }
+    0
+}
+
+/// Whether a plain copy never repeats an edge pixel.
+priv fn copies_inside(p: Placement, picture: Picture) -> bool {
+    let (w, h) = (p.across.first.len(), p.down.first.len())
+    source_row(p.across, w - 1) - source_row(p.across, 0) == w - 1 && source_row(p.down, h - 1) - source_row(p.down, 0) == h - 1
+        && picture.width > 0
+}
+
+/// The weights as `scale_across` loads them: 32 bytes for every 4, each pair once per channel.
+priv fn expand(t: Taps) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(t.weights.len() * 8)
+    let i: u64 = 0
+    while i < t.weights.len() {
+        for _ in 0u64..4 {
+            out.push_u16_le(t.weights[i].to_u16())
+            out.push_u16_le(t.weights[i + 1].to_u16())
+        }
+        i += 2
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn scale_across(line: [u8], t: Taps, pair: [u8], mut out: [i16]) {
+    // Four RGBA pixels, two and two, channel by channel.
+    let order = std.simd.u8x16.from_array([0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15])
+    let half = std.simd.i32x4.splat(128)
+    let shift = std.simd.i32x4.splat(8)
+    let groups = t.count / 4
+    let w: u64 = 0
+    for i in 0..t.first.len() {
+        let at = t.first[i].to_u64() * 4
+        let sum = std.simd.i32x8.splat(0)
+        for _ in 0..groups {
+            let px = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(std.simd.u8x16.load(line, at), order))
+            sum = sum + std.simd.i16x16.madd(px, std.simd.i16x16.load(pair, w))
+            at += 16
+            w += 32
+        }
+        let s = sum.to_array()
+        let four = std.simd.i32x4.from_array([s[0] + s[4], s[1] + s[5], s[2] + s[6], s[3] + s[7]])
+        let v = ((four + half) >> shift).to_array()
+        let o = i * 4
+        out[o] = v[0].to_i16()
+        out[o + 1] = v[1].to_i16()
+        out[o + 2] = v[2].to_i16()
+        out[o + 3] = v[3].to_i16()
+    }
+}
+
+/// Adds up `count` rows of the ring, from source row `first` on, into bytes. `n` is a multiple of 4.
+@overflow(wrap)
+priv fn scale_down(ring: [i16], n: u64, first: u64, count: u64, weights: [i16], mut out: [u8]) {
+    let low = std.simd.i32x8.splat(0xFFFF)
+    let sixteen = std.simd.i32x8.splat(16)
+    let half = std.simd.i32x8.splat(1 << 19)
+    let shift = std.simd.i32x8.splat(20)
+    let x: u64 = 0
+    let bytes = [0u8; 32]
+    while x < n {
+        // Whole vectors, then the last one again from the end; `n` below 16 goes pixel by pixel.
+        if n - x < 16 {
+            if n < 16 { scale_down_few(ring, n, x, first, count, weights, mut out); return }
+            x = n - 16
+        }
+        let even = half
+        let odd = half
+        let k: u64 = 0
+        while k < count {
+            let a = halves(std.simd.i16x16.load_slice(ring, (first + k) % count * n + x))
+            let b = halves(std.simd.i16x16.load_slice(ring, (first + k + 1) % count * n + x))
+            let w = halves_of_pair(weights[k], weights[k + 1])
+            even = even + std.simd.i16x16.madd(shorts((a & low) | (b << sixteen)), w)
+            odd = odd + std.simd.i16x16.madd(shorts((high(a) & low) | (b & ~low)), w)
+            k += 2
+        }
+        let e = std.simd.i32x8.clamp(even >> shift, 0, 255)
+        let o = std.simd.i32x8.clamp(odd >> shift, 0, 255)
+        (e | (o << std.simd.i32x8.splat(8))).store(mut bytes, 0)
+        let pick = std.simd.u8x16.from_array([0, 1, 4, 5, 8, 9, 12, 13, 16, 16, 16, 16, 16, 16, 16, 16])
+        let left = std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 0), pick)
+        let right = std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 16), pick)
+        let done = [0u8; 32]
+        left.store(mut done, 0)
+        right.store(mut done, 8)
+        std.simd.u8x16.load(done, 0).store(mut out, x)
+        x += 16
+    }
+}
+
+/// The same 32 bytes as wider or narrower lanes.
+@inline(always)
+priv fn halves(v: simd<i16, 16>) -> simd<i32, 8> {
+    let buf = [0u8; 32]
+    v.store(mut buf, 0)
+    std.simd.i32x8.load(buf, 0)
+}
+
+@inline(always)
+priv fn shorts(v: simd<i32, 8>) -> simd<i16, 16> {
+    let buf = [0u8; 32]
+    v.store(mut buf, 0)
+    std.simd.i16x16.load(buf, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn high(v: simd<i32, 8>) -> simd<i32, 8> { v >> std.simd.i32x8.splat(16) }
+
+@inline(always)
+@overflow(wrap)
+priv fn halves_of_pair(a: i16, b: i16) -> simd<i16, 16> {
+    shorts(std.simd.i32x8.splat((a.to_i32() & 0xFFFF) | (b.to_i32() << 16)))
+}
+
+priv fn scale_down_few(ring: [i16], n: u64, from: u64, first: u64, count: u64, weights: [i16], mut out: [u8]) {
+    for x in from..n {
+        let sum: i32 = 1 << 19
+        for k in 0..count { sum += ring[(first + k) % count * n + x].to_i32() * weights[k].to_i32() }
+        out[x] = std.num.clamp(sum >> 20, 0, 255).to_u8()
+    }
+}

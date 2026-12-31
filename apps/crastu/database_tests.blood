@@ -2,6 +2,18 @@ namespace crastu.database
 
 priv fn schema() -> store.Schema { store.Schema { part: "notes", steps: [["CREATE TABLE notes (id INTEGER PRIMARY KEY)"]] } }
 
+/// What a program does on its first start; gives the number of steps it applied.
+priv fn first_start(dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ports.Failure } {
+    try {
+        let path = ready(dir)?
+        provide { sql.sqlite.Open(path, .{}) } { "${store.migrate(schema())?}" }
+    } catch {
+        std.sys.IoError { path, kind } => fail ports.Failure { kind: .Internal, message: "$path: ${kind.message()}" },
+        sql.Error.Busy => fail ports.Failure { kind: .Internal, message: "the database is busy" },
+        _ => fail ports.Failure { kind: .Internal, message: "the database cannot be opened" },
+    }
+}
+
 test "many can open a new database at once" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         // Without the lock a round fails about once in a few hundred.
@@ -10,10 +22,11 @@ test "many can open a new database at once" {
             defer std.r#test.TempDir.close(move tmp)?
             let dir = tmp.path()
             let made: Vec<str> = scope {
-                let a = fork { try { let path = ready(dir)?; provide { sql.sqlite.Open(path, .{}) } { "${store.migrate(schema())?}" } } catch { _ => "failed" } }
-                let b = fork { try { let path = ready(dir)?; provide { sql.sqlite.Open(path, .{}) } { "${store.migrate(schema())?}" } } catch { _ => "failed" } }
-                let c = fork { try { let path = ready(dir)?; provide { sql.sqlite.Open(path, .{}) } { "${store.migrate(schema())?}" } } catch { _ => "failed" } }
-                [a.join_ok(), b.join_ok(), c.join_ok()]
+                let a = fork { first_start(dir)? }
+                let b = fork { first_start(dir)? }
+                let c = fork { first_start(dir)? }
+                let (x, y, z) = (a.join(), b.join(), c.join())
+                [x?, y?, z?]
             }
             made.sort()
             assert made == ["0", "0", "1"]
@@ -27,6 +40,20 @@ test "the file already asks for a write-ahead log when others open it" {
         defer std.r#test.TempDir.close(move tmp)?
         let header = std.sys.Fs.read(ready(tmp.path())?)?
         assert header.len() >= 20 && header[18] == 2 && header[19] == 2
-        assert std.sys.Fs.stat(std.path.join(tmp.path(), "database.lock"))?.mode & 0o077 == 0
+    }
+}
+
+test "a stopped process that holds the lock delays only the first opening" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-database")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = ready(tmp.path())?
+        let held = std.sys.Fs.lock_path_within(path, std.time.millis(1000))?
+        defer std.sys.Fs.Lock.release(move held)
+        let before = std.sys.Clock.now()
+        assert ready(tmp.path())? == path
+        assert std.sys.Clock.now() - before < 1_000_000_000
+        std.sys.Fs.remove("$path.opened")?
+        assert ready(tmp.path())? == path
     }
 }

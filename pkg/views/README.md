@@ -58,7 +58,7 @@ This was looked at on Linux only. The Mac code of `ui` reads files the same way.
 
 ## Keys
 
-`draw` binds these itself: ⌘K palette, ⌘B sidebar, ⌥⌘B inspector, ⌘, Settings; up, down, Enter and Escape in the palette; Escape in a question; Enter in the agent name; left and right in a row of choices. The system-wide shortcuts belong to the app.
+`draw` binds these itself: ⌘K palette, ⌘B sidebar, ⌥⌘B inspector, ⌘, Settings, ⌘Z the last decision, cut or correction on the Clip page; left, right, Home, End, S and E in the words of a clip; up, down, Enter and Escape in the palette; Escape in a question; Enter in the agent name; left and right in a row of choices. The system-wide shortcuts belong to the app.
 
 ## Look at it
 
@@ -75,6 +75,8 @@ On Linux the pictures need clang 19, wgpu-native v29 in `/usr/local` and a Vulka
 
 ## Good to know
 
+- The words of a clip are one control and one stop for Tab. `clip_words.blood` places them itself, because `ui` has no text with words that can be clicked.
+- The Clip page reads the width of the window for its columns and its source line, so it is built again on every step of a resize. The other pages only move.
 - The focus returns to the control that opened the palette or a question. When that control is gone, for example after deleting an entry, nothing has the focus until the next Tab.
 - The list shows the first 160 characters of a dictation; the inspector shows all of it.
 - The one-time token lies above the scrolling part of the Agents page, so it is always in view.

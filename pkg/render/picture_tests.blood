@@ -1,0 +1,169 @@
+namespace render
+
+/// Draws its pictures: an asset named "64x36" is that big, and its colours depend on place and time.
+priv layer Stripes: Frames {
+    fn load(_kind: AssetKind, asset: str, time: f64, mut out: Picture) fails { ports.Failure } {
+        let name = "$asset at $time"
+        if out.name == name { return }
+        let size = asset.split("x")
+        if size.len() != 2 { fail ports.Failure { kind: .Unsupported, message: "no such picture" } }
+        let w = std.num.parse_u64(size[0]) ?? 0
+        let h = std.num.parse_u64(size[1]) ?? 0
+        let shift = (time * 30.0).to_u64()
+        out.pixels.clear()
+        for y in 0..h {
+            for x in 0..w {
+                out.pixels.push(((x * 255) / w).to_u8())
+                out.pixels.push(((y * 255) / h).to_u8())
+                out.pixels.push((((x + shift) / 8 + y / 8) % 2 * 200).to_u8())
+                out.pixels.push(255)
+            }
+        }
+        out.width = w.to_u32()
+        out.height = h.to_u32()
+        out.opaque = true
+        out.name = name
+    }
+}
+
+/// `width` by `height` pixels made by `of`.
+priv fn picture(width: u32, height: u32, of: (u64, u64) -> Rgba) -> Picture {
+    let p = Picture { width, height, name: "made" }
+    for y in 0..height.to_u64() {
+        for x in 0..width.to_u64() {
+            let c = of(x, y)
+            p.pixels.push(c.r)
+            p.pixels.push(c.g)
+            p.pixels.push(c.b)
+            p.pixels.push(c.a)
+            if c.a != 255 { p.opaque = false }
+        }
+    }
+    p
+}
+
+/// `p` over a black frame.
+priv fn shown(p: Picture, crop: Rect, rect: Rect, width: u32, height: u32) -> Surface {
+    let s = Surface.new(width, height)
+    let band = whole_band(s)
+    if place(p, crop, rect, bounds(s)) is .Some(at) { paint_picture(mut s.pixels, band, p, at, 255) }
+    s
+}
+
+test "the filter weights of every pixel add up to one" {
+    for (size, span, length) in [(1920u64, 608.0f64, 1080i64), (1920, 1920.0, 1080), (3840, 3840.0, 100), (5, 5.0, 64), (1, 1.0, 9), (7, 0.4, 13)] {
+        let t = taps_for(size, 0, size.to_i64(), 0.0, span, length, 0, length)
+        assert t.count % 4 == 0
+        for i in 0..t.first.len() {
+            let sum: i64 = 0
+            for k in 0..t.count {
+                sum += t.weights[i * t.count + k].to_i64()
+                assert t.weights[i * t.count + k] == 0 || t.first[i].to_u64() + k < size
+            }
+            assert sum == ONE
+        }
+    }
+}
+
+test "one colour stays that colour at any size" {
+    let c = Rgba.rgb(17, 130, 255)
+    let p = picture(33, 19, { (_x, _y) -> Rgba => c })
+    for (w, h) in [(33u32, 19u32), (100, 100), (7, 5), (1, 1), (64, 3)] {
+        let s = shown(p, WHOLE, Rect.new(0.0, 0.0, w.to_f64(), h.to_f64()), w, h)
+        for y in 0..h { for x in 0..w { assert s.pixel(x, y) == c } }
+    }
+}
+
+test "a picture at its own size is copied exactly" {
+    let p = picture(40, 30, { (x, y) -> Rgba => Rgba.rgb((x * 6).to_u8(), (y * 8).to_u8(), ((x ^ y) * 3).to_u8()) })
+    let s = shown(p, WHOLE, Rect.new(0.0, 0.0, 40.0, 30.0), 40, 30)
+    assert s.pixels == p.pixels
+    // Half of it, shifted by whole pixels, and partly off the frame.
+    let part = shown(p, Rect.new(0.5, 0.0, 0.5, 1.0), Rect.new(-5.0, 0.0, 20.0, 30.0), 40, 30)
+    assert part.pixel(0, 7) == s.pixel(25, 7)
+    assert part.pixel(14, 29) == s.pixel(39, 29)
+    assert part.pixel(15, 7) == Rgba.rgb(0, 0, 0)
+}
+
+test "a picture is never stretched: the middle of the crop fills the box" {
+    // Left third red, middle green, right blue.
+    let p = picture(90, 30, { (x, _y) -> Rgba => if x < 30 { Rgba.rgb(255, 0, 0) } else if x < 60 { Rgba.rgb(0, 255, 0) } else { Rgba.rgb(0, 0, 255) } })
+    let s = shown(p, WHOLE, Rect.new(0.0, 0.0, 30.0, 30.0), 30, 30)
+    for x in 0u32..30 { assert s.pixel(x, 15) == Rgba.rgb(0, 255, 0) }
+    // A crop on the right third shows blue.
+    let right = shown(p, Rect.new(2.0 / 3.0, 0.0, 1.0 / 3.0, 1.0), Rect.new(0.0, 0.0, 60.0, 60.0), 60, 60)
+    assert right.pixel(30, 30) == Rgba.rgb(0, 0, 255)
+}
+
+test "every pixel is taken from its right place" {
+    // A slope of 4 a pixel, so a shift of a quarter pixel shows.
+    let p = picture(60, 60, { (x, y) -> Rgba => Rgba.rgb((x * 4).to_u8(), (y * 4).to_u8(), 0) })
+    for (size, scale) in [(120u32, 2.0f64), (150, 2.5), (60, 1.0), (30, 0.5), (45, 0.75)] {
+        let s = shown(p, WHOLE, Rect.new(0.0, 0.0, size.to_f64(), size.to_f64()), size, size)
+        for i in size / 8..size - size / 8 {
+            let want = ((i.to_f64() + 0.5) / scale - 0.5) * 4.0
+            assert (s.pixel(i, size / 2).r.to_f64() - want).abs() <= 1.0
+            assert (s.pixel(size / 2, i).g.to_f64() - want).abs() <= 1.0
+        }
+    }
+}
+
+test "bars that are cropped away do not darken the edge" {
+    // White between black bars of 14 rows.
+    let p = picture(100, 100, { (_x, y) -> Rgba => if y < 14 || y >= 86 { Rgba.rgb(0, 0, 0) } else { Rgba.rgb(255, 255, 255) } })
+    for size in [31u32, 72, 200, 333] {
+        let s = shown(p, Rect.new(0.0, 0.14, 1.0, 0.72), Rect.new(0.0, 0.0, size.to_f64(), size.to_f64()), size, size)
+        for i in 0..size { assert s.pixel(size / 2, i) == Rgba.rgb(255, 255, 255) }
+    }
+}
+
+test "a picture at half strength is half ground, opaque or not" {
+    let solid = picture(8, 8, { (_x, _y) -> Rgba => Rgba.rgb(200, 100, 0) })
+    let veil = picture(8, 8, { (_x, _y) -> Rgba => Rgba { r: 100, g: 50, b: 0, a: 128 } })
+    for (p, want) in [(solid, Rgba.rgb(150, 100, 50)), (veil, Rgba.rgb(125, 100, 75))] {
+        let s = Surface.new(8, 8)
+        fill_rect(mut s, Rect.new(0.0, 0.0, 8.0, 8.0), Rgba.rgb(100, 100, 100), 1.0)
+        let band = whole_band(s)
+        let at = place(p, WHOLE, Rect.new(0.0, 0.0, 8.0, 8.0), bounds(s))
+        assert at is .Some(_)
+        if at is .Some(a) { paint_picture(mut s.pixels, band, p, a, 128) }
+        let got = s.pixel(4, 4)
+        assert (got.r.to_i64() - want.r.to_i64()).abs() <= 1 && (got.g.to_i64() - want.g.to_i64()).abs() <= 1 && (got.b.to_i64() - want.b.to_i64()).abs() <= 1
+    }
+}
+
+test "clear parts of a picture let the ground through" {
+    // Half covered white, premultiplied.
+    let p = picture(8, 8, { (x, _y) -> Rgba => if x < 4 { Rgba { r: 0, g: 0, b: 0, a: 0 } } else { Rgba { r: 128, g: 128, b: 128, a: 128 } } })
+    let s = Surface.new(8, 8)
+    fill_rect(mut s, Rect.new(0.0, 0.0, 8.0, 8.0), Rgba.rgb(200, 0, 0), 1.0)
+    let band = whole_band(s)
+    let at = place(p, WHOLE, Rect.new(0.0, 0.0, 8.0, 8.0), bounds(s))
+    assert at is .Some(_)
+    if at is .Some(a) { paint_picture(mut s.pixels, band, p, a, 255) }
+    assert s.pixel(1, 4) == Rgba.rgb(200, 0, 0)
+    assert s.pixel(6, 4) == Rgba.rgb(228, 128, 128)
+}
+
+/// The half of the picture that starts at `x`.
+priv fn crop_key(at: f64, x: f64) -> CropKey { CropKey { at, rect: Rect.new(x, 0.0, 0.5, 1.0), ease: .Linear } }
+
+test "a crop travels between its keys and jumps where two meet" {
+    let keys = [crop_key(1.0, 0.0), crop_key(2.0, 0.4), crop_key(2.0, 0.1), crop_key(3.0, 0.1)]
+    assert crop_at([], 5.0) == WHOLE
+    assert crop_at(keys, 0.0).x == 0.0
+    assert (crop_at(keys, 1.5).x - 0.2).abs() < 1.0e-12
+    assert (crop_at(keys, 1.999999).x - 0.4).abs() < 1.0e-5
+    assert crop_at(keys, 2.0).x == 0.1
+    assert crop_at(keys, 9.0).x == 0.1
+}
+
+test "a crop outside the picture or without a size is safe" {
+    let p = picture(16, 9, { (_x, _y) -> Rgba => Rgba.rgb(9, 9, 9) })
+    let nan = std.f64.NAN
+    for crop in [Rect.new(-4.0, 0.0, 9.0, 9.0), Rect.new(0.5, 0.5, 0.0, 0.0), Rect.new(nan, nan, nan, nan), Rect.new(3.0, 3.0, 1.0, 1.0)] {
+        assert shown(p, crop, Rect.new(0.0, 0.0, 10.0, 10.0), 10, 10).pixel(5, 5) == Rgba.rgb(9, 9, 9)
+    }
+    assert place(p, WHOLE, Rect.new(20.0, 0.0, 5.0, 5.0), PixelBox { x0: 0, y0: 0, x1: 10, y1: 10 }) is .None
+    assert place(Picture {}, WHOLE, Rect.new(0.0, 0.0, 5.0, 5.0), PixelBox { x0: 0, y0: 0, x1: 10, y1: 10 }) is .None
+}
