@@ -4,7 +4,7 @@
 # Usage: sh scripts/fetch-native.sh [--test-model]
 #   --test-model   also puts Whisper tiny (110 MB download) into native/sherpa/test-model
 # Several worktrees may run this at once: every step works in its own temporary folder and ends
-# with a rename.
+# with the rename of a file.
 set -eu
 cd "$(dirname "$0")/.."
 pins=native/sherpa/pins.json
@@ -44,52 +44,50 @@ verify() { # verify FILE SHA256 LABEL
     [ "$got" = "$2" ] || { echo "fetch-native: $3 has SHA-256 $got, expected $2" >&2; exit 1; }
 }
 
-# publish FROM TO: renames a finished folder into place. When another run was first, its copy
-# stays; `mv` then put ours inside it, so that is removed.
-publish() {
-    mv "$1" "$2" 2>/dev/null || [ -d "$2" ]
-    rm -rf "$2/$(basename "$1")"
-}
-
-# cached NAME PLATFORM PATH...: makes sure the cache holds these paths of the pinned archive, and
-# sets $dir to their folder. The folder only appears after its archive passed the SHA-256 check.
+# cached NAME PLATFORM PATH...: makes sure the cache holds a tar file with these paths of the pinned
+# archive, and sets $tarball to it. It only appears after the archive passed the SHA-256 check.
+# The cache holds files and no folders, because only a file can be replaced in one step.
 cached() {
     name=$1; on=$2; shift 2
-    sha=$(pin "$name" "$on" sha256)
-    dir=$cache/$name-$(pin "$name" "$on" version)-$on-$(echo "$sha" | cut -c1-12)
-    [ ! -d "$dir" ] || return 0
+    tarball=$cache/$name-$(pin "$name" "$on" version)-$on-$(echo "$key" | cut -c1-12).tar
+    [ ! -f "$tarball" ] || return 0
     mkdir -p "$cache"
     tmp=$(mktemp -d "$cache/tmp.XXXXXX")
     url=$(pin "$name" "$on" url)
     echo "fetch-native: downloading $name for $on" >&2
     curl -fsSL --retry 3 -o "$tmp/archive" "$url"
-    verify "$tmp/archive" "$sha" "$name"
-    mkdir "$tmp/all" "$tmp/out.$$"
+    verify "$tmp/archive" "$(pin "$name" "$on" sha256)" "$name"
+    mkdir "$tmp/all" "$tmp/out"
     tar -xjf "$tmp/archive" -C "$tmp/all"
     for path in "$@"; do
-        mkdir -p "$tmp/out.$$/$(dirname "$path")"
-        cp -R "$tmp/all"/*/"$path" "$tmp/out.$$/$path"
+        mkdir -p "$tmp/out/$(dirname "$path")"
+        cp -R "$tmp/all"/*/"$path" "$tmp/out/$path"
     done
     if [ "$name" = sherpa-onnx ]; then
-        verify "$tmp/out.$$/$(pin onnxruntime "$on" file)" "$(pin onnxruntime "$on" sha256)" onnxruntime
+        verify "$tmp/out/$(pin onnxruntime "$on" file)" "$(pin onnxruntime "$on" sha256)" onnxruntime
     fi
-    publish "$tmp/out.$$" "$dir"
+    COPYFILE_DISABLE=1 tar -cf "$tmp/new.tar" -C "$tmp/out" "$@"
+    mv -f "$tmp/new.tar" "$tarball"
     rm -rf "$tmp"
     tmp=""
 }
 
 # vendored NAME PLATFORM TARGET PATH...: a copy of the cached paths in the git-ignored TARGET.
-# TARGET/.pin holds the hash of the archive it came from.
+# Each file is renamed into place and TARGET/.pin comes last. It holds the hash of the pinned
+# archive and the wanted paths, so a change of either refreshes the cache and the copy.
 vendored() {
     name=$1; on=$2; target=$3; shift 3
     sha=$(pin "$name" "$on" sha256)
-    [ "$(cat "$target/.pin" 2>/dev/null || true)" != "$sha" ] || return 0
+    key=$(echo "$sha $*" | sha256_of -)
+    [ "$(cat "$target/.pin" 2>/dev/null || true)" != "$key" ] || return 0
     cached "$name" "$on" "$@"
     tmp=$(mktemp -d "$target.tmp.XXXXXX")
-    cp -R "$dir" "$tmp/new.$$"
-    echo "$sha" > "$tmp/new.$$/.pin"
-    [ ! -d "$target" ] || mv "$target" "$tmp/old" 2>/dev/null || true
-    publish "$tmp/new.$$" "$target"
+    tar -xf "$tarball" -C "$tmp"
+    echo "$key" > "$tmp/.pin"
+    (cd "$tmp" && find . -type f ! -path ./.pin; echo ./.pin) | while read -r file; do
+        mkdir -p "$target/$(dirname "$file")"
+        mv -f "$tmp/$file" "$target/$file"
+    done
     rm -rf "$tmp"
     tmp=""
 }

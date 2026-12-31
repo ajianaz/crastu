@@ -29,7 +29,7 @@
 // The version in pins.json. Another one may lay out the config structs differently.
 #define SHERPA_VERSION "2.0.1"
 
-// Kept in step with `LoadCode` in sherpa.blood.
+// Kept in step with `load_failure` in sherpa.blood.
 enum {
   LOAD_OK = 0,
   LOAD_NO_ENCODER = 1,
@@ -42,6 +42,9 @@ enum {
   LOAD_MEMORY = 8,
 };
 enum { RUN_NOT_LOADED = -1, RUN_LANGUAGE = -2, RUN_FAILED = -3, RUN_TOO_LONG = -4 };
+
+// 100 ms. sherpa-onnx crashes on a clip of a few samples.
+enum { MIN_SAMPLES = 1600 };
 
 typedef struct {
   __typeof__(&SherpaOnnxGetVersionStr) version;
@@ -181,16 +184,38 @@ static int read_model_info(Stt *h) {
   return ok;
 }
 
-// A tokens file for another model gives empty text, not an error. Whisper has 50,000 and more.
+// Every line must be `symbol id`: sherpa-onnx ends the process on anything after the id. A file for
+// another model gives empty text, not an error, so the size counts too: Whisper has 50,000 and more.
 static int is_whisper_tokens(const char *path) {
   FILE *f = fopen(path, "rb");
   if (!f) return 0;
+  enum { SYMBOL, GAP, ID } at = SYMBOL;
   char buf[16384];
-  size_t n, lines = 0;
-  while ((n = fread(buf, 1, sizeof buf, f)) > 0)
-    for (size_t i = 0; i < n; i++) lines += buf[i] == '\n';
+  size_t n, lines = 0, length = 0; // of the part of the line we are in
+  int ok = 1;
+  while (ok && (n = fread(buf, 1, sizeof buf, f)) > 0) {
+    for (size_t i = 0; ok && i < n; i++) {
+      char c = buf[i];
+      if (c == '\n') {
+        ok = at == ID;
+        at = SYMBOL;
+        length = 0;
+        lines++;
+      } else if (c == ' ' || c == '\t') {
+        ok = (at == SYMBOL && length > 0) || at == GAP;
+        at = GAP;
+      } else if (at == SYMBOL) {
+        length++;
+      } else {
+        if (at == GAP) length = 0;
+        at = ID;
+        ok = c >= '0' && c <= '9' && ++length <= 9;
+      }
+    }
+  }
+  ok = ok && !ferror(f) && (at == ID || (at == SYMBOL && length == 0)); // the last line may lack \n
   fclose(f);
-  return lines >= 50000;
+  return ok && lines >= 50000;
 }
 
 static void *open_in(const char *dir, const char *below) {
@@ -281,11 +306,21 @@ static int knows_language(const Stt *h, const char *code) {
   return *code && !strchr(code, ',') && strstr(h->languages, key) != NULL;
 }
 
+// Whether any 100 ms of the clip is louder than -40 dBFS, as speech into a microphone is.
+static int is_loud(const float *samples, size_t count) {
+  for (size_t at = 0; at + MIN_SAMPLES <= count; at += MIN_SAMPLES) {
+    double energy = 0;
+    for (size_t i = at; i < at + MIN_SAMPLES; i++) energy += (double)samples[i] * samples[i];
+    if (energy > MIN_SAMPLES * 1e-4) return 1;
+  }
+  return 0;
+}
+
 static int64_t run(Stt *h, const float *samples, size_t count, const uint8_t *language,
                    size_t language_len, uint8_t *text, size_t text_cap, uint8_t *heard,
                    size_t heard_cap) {
   if (!h->recognizer) return RUN_NOT_LOADED;
-  if (!samples || count == 0 || count > INT32_MAX) return RUN_FAILED;
+  if (!samples || count < MIN_SAMPLES || count > INT32_MAX) return RUN_FAILED;
   char code[sizeof h->language] = "";
   if (language_len >= sizeof code) return RUN_LANGUAGE;
   if (language_len) memcpy(code, language, language_len);
@@ -303,10 +338,12 @@ static int64_t run(Stt *h, const float *samples, size_t count, const uint8_t *la
   int64_t out = RUN_FAILED;
   if (r && r->text) {
     // English-only models do not report a language.
-    const char *lang = strcmp(h->languages, ",en,") == 0 ? "en" : r->lang ? r->lang : "";
+    int english_only = strcmp(h->languages, ",en,") == 0;
+    const char *lang = english_only ? "en" : r->lang ? r->lang : "";
     size_t len = strlen(r->text), lang_len = strlen(lang);
     // sherpa-onnx catches a failed decode and returns a result without text and language.
-    if (len == 0 && lang_len == 0) {
+    // On an English-only model that looks like a clip without words, so the loudness decides.
+    if (len == 0 && (english_only ? is_loud(samples, count) : lang_len == 0)) {
       out = RUN_FAILED;
     } else if (len > text_cap) {
       out = RUN_TOO_LONG;
@@ -324,7 +361,7 @@ static int64_t run(Stt *h, const float *samples, size_t count, const uint8_t *la
   return out;
 }
 
-// Transcribes one clip of at most 29 seconds. `language` is a Whisper code, empty to detect it.
+// Transcribes one clip of 0.1 to 29 seconds. `language` is a Whisper code, empty to detect it.
 // Returns the length of `text` or a RUN code; `heard` gets the language, padded with zeros.
 int64_t crastu_stt_run(uint64_t handle, const float *samples, size_t count, const uint8_t *language,
                        size_t language_len, uint8_t *text, size_t text_cap, uint8_t *heard,
