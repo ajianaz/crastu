@@ -1,0 +1,96 @@
+/// The pill in every phase, laid out without a window.
+namespace crastu.pill_tests
+
+priv struct Drawn { scene: ui.Scene<u8>, texts: Vec<str> }
+
+priv fn show(p: crastu.pill.Pill) -> Drawn {
+    let scene = ui.Scene.open<u8>(64, crastu.pill.WIDTH, crastu.pill.HEIGHT)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(p, mut shell, ui.OutlineText {}, { s, mut v => crastu.pill.draw(s, mut v) })
+    let texts: Vec<str> = []
+    let decl = scene.slab.v.decl
+    for i in 0..decl.len() {
+        let at = decl.text_at[i].to_u64()
+        let len = decl.text_len[i].to_u64()
+        if len > 0 { texts.push(std.bytes.to_str(decl.bytes[at..(at + len)]) ?? "") }
+    }
+    Drawn { scene: move scene, texts: move texts }
+}
+
+priv fn pill(phase: ports.DictationPhase) -> crastu.pill.Pill { crastu.pill.Pill { phase: phase.clone() } }
+
+priv fn failed(message: str) -> ports.DictationPhase {
+    .Failed { reason: ports.Failure { kind: .Device, message: message.clone() } }
+}
+
+priv fn pill_id() -> ui.Id { ui.key("window").child("pill") }
+
+priv fn edge(d: Drawn) -> Option<ui.Color> {
+    let .Some(i) = d.scene.slab.v.decl.find(pill_id()) else { return .None }
+    d.scene.slab.v.decl.style_of(i.to_u64()).border
+}
+
+/// How tall the third bar is, the tallest one.
+priv fn bar(d: Drawn) -> f32 {
+    let .Some(r) = d.scene.rect_of(pill_id().child("meter").index(2)) else { return -1.0 }
+    r.h
+}
+
+test "every phase keeps the 44 point height, centred, inside the window" {
+    for theme in [design.ThemeName.Graphite, .Paper, .Signal] {
+        for phase in crastu.smoke.phases() {
+            let d = show(crastu.pill.Pill { phase: phase.clone(), theme })
+            let assert .Some(r) = d.scene.rect_of(pill_id())
+            assert r.h == 44.0
+            assert std.f32.abs(r.x + r.w * 0.5 - crastu.pill.WIDTH * 0.5) <= 0.5
+            assert std.f32.abs(r.y + r.h * 0.5 - crastu.pill.HEIGHT * 0.5) <= 0.5
+            assert r.x >= 0.0 && r.w <= crastu.pill.WIDTH
+        }
+    }
+}
+
+test "ready names the key to hold" {
+    assert show(pill(.Idle)).texts == ["Hold Right Option to talk"]
+    assert show(crastu.pill.Pill { key: .Fn }).texts == ["Hold Fn to talk"]
+}
+
+test "listening shows the time, the recording colour and bars that follow the level" {
+    let quiet = show(pill(.Listening { level: 0.0, elapsed_ms: 7_900 }))
+    assert quiet.texts == ["Listening", "00:07"]
+    assert edge(quiet) == .Some(design.theme(.Graphite).record)
+    let loud = show(pill(.Listening { level: 1.0, elapsed_ms: 125_000 }))
+    assert loud.texts == ["Listening", "02:05"]
+    assert bar(quiet) == 3.0 && bar(loud) == 15.0
+    let middle = bar(show(pill(.Listening { level: 0.25, elapsed_ms: 0 })))
+    assert middle > 3.0 && middle < 15.0
+}
+
+test "the working, done and error states" {
+    let working = show(pill(.Transcribing))
+    assert working.texts == ["Transcribing"] && bar(working) == -1.0
+    assert show(pill(.Inserting)).texts == ["Inserting"]
+    assert show(pill(.Done { characters: 1 })).texts == ["Inserted", "1 character"]
+    assert show(pill(.Done { characters: 42 })).texts == ["Inserted", "42 characters"]
+    let error = show(pill(failed("No microphone")))
+    assert error.texts == ["No microphone"]
+    assert edge(error) == .Some(design.theme(.Graphite).danger)
+    assert edge(working) == .Some(design.theme(.Graphite).border)
+}
+
+test "a long failure is shortened to fit the window" {
+    let d = show(pill(failed("The microphone was taken by another app and did not come back in time")))
+    assert std.text.char_count(d.texts[0]) == 52 && d.texts[0].ends_with("…")
+    let assert .Some(r) = d.scene.rect_of(pill_id())
+    assert r.w <= crastu.pill.WIDTH
+}
+
+test "reduced motion stops the spinner and moves the meter in steps" {
+    let spinning = show(pill(.Transcribing))
+    let calm = show(crastu.pill.Pill { phase: .Transcribing, calm: true })
+    assert spinning.scene.slab.v.decl.drifting() && !calm.scene.slab.v.decl.drifting()
+    // Nothing moves by itself in the other states.
+    assert !show(pill(.Listening { level: 0.5, elapsed_ms: 0 })).scene.slab.v.decl.drifting()
+    let a = bar(show(crastu.pill.Pill { phase: .Listening { level: 0.30, elapsed_ms: 0 }, calm: true }))
+    let b = bar(show(crastu.pill.Pill { phase: .Listening { level: 0.35, elapsed_ms: 0 }, calm: true }))
+    assert a == b && a > 3.0
+}

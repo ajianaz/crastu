@@ -1,0 +1,146 @@
+/// The dictation pill: a `ports.DictationPhase` in, a view out. No state, no services.
+/// The look comes from the board `docs/design/boards/Components-AI.html`.
+namespace crastu.pill
+
+/// Room around the pill for its shadow.
+priv const MARGIN: f32 = design.SPACE_24
+pub const WIDTH: f32 = 480.0
+pub const HEIGHT: f32 = design.PILL_HEIGHT + MARGIN + MARGIN
+
+/// The longest text that fits; failures from a system layer can be longer.
+priv const MAX_TEXT: u64 = 52
+
+priv const ICON: f32 = 16.0
+priv const BAR_W: f32 = 3.0
+priv const BAR_GAP: f32 = 2.0
+/// The bars' heights at full level, from the board.
+priv const BARS: [f32; 8] = [6.0, 11.0, 15.0, 9.0, 13.0, 7.0, 12.0, 5.0]
+
+pub struct Pill {
+    pub phase: ports.DictationPhase = .Idle
+    pub key: ports.HotkeyKey = .RightOption
+    pub theme: design.ThemeName = .Graphite
+    /// The system's Reduce Motion setting: no spinning, and a meter that moves in steps.
+    pub calm: bool = false
+}
+
+/// What the pill says in one phase. Plain data, so the wording is tested without drawing.
+@derive(Eq, Show)
+pub struct Face {
+    pub icon: crastu.icons.Icon
+    pub text: str
+    pub muted: bool = false
+    /// A figure beside the text: the time, or a count.
+    pub extra: str = ""
+    pub edge: Edge = .Plain
+    pub meter: Option<f32> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Edge { Plain, Recording, Error }
+
+pub fn face(p: Pill) -> Face {
+    match p.phase {
+        .Idle => Face { icon: .Mic, text: "Hold ${key_name(p.key)} to talk", muted: true }
+        .Listening { level, elapsed_ms } => Face {
+            icon: .Mic
+            text: "Listening"
+            extra: clock(elapsed_ms)
+            edge: .Recording
+            meter: .Some(meter(level, p.calm))
+        }
+        .Transcribing => Face { icon: .Working, text: "Transcribing", muted: true }
+        .Inserting => Face { icon: .Working, text: "Inserting" }
+        .Done { characters } => Face {
+            icon: .Check
+            text: "Inserted"
+            extra: if characters == 1 { "1 character" } else { "$characters characters" }
+        }
+        .Failed { reason } => Face { icon: .Alert, text: shorten(reason.message), edge: .Error }
+    }
+}
+
+pub fn key_name(key: ports.HotkeyKey) -> str {
+    match key {
+        .RightOption => "Right Option"
+        .RightCommand => "Right Command"
+        .Fn => "Fn"
+        .F13 => "F13"
+    }
+}
+
+/// `mm:ss`.
+pub fn clock(ms: u32) -> str {
+    let seconds = ms / 1000
+    let out = ""
+    std.text.push_u64_pad_start(mut out, (seconds / 60).to_u64(), 2, std.text.Char(48))
+    out.push(":")
+    std.text.push_u64_pad_start(mut out, (seconds % 60).to_u64(), 2, std.text.Char(48))
+    out
+}
+
+/// Speech peaks sit low on a linear scale, so the meter shows the square root.
+priv fn meter(level: f32, calm: bool) -> f32 {
+    let shown = std.f32.sqrt(ui.clamp01(level))
+    if calm { (shown * 4.0 + 0.5).to_u32().to_f32() / 4.0 } else { shown }
+}
+
+priv fn shorten(text: str) -> str {
+    if std.text.char_count(text) <= MAX_TEXT { return text.clone() }
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n + 1 == MAX_TEXT { break }
+        std.text.push_char(mut out, c)
+        n += 1
+    }
+    out.push("…")
+    out
+}
+
+pub fn draw<Msg>(p: Pill, mut v: ui.View<Msg>) {
+    let t = design.theme(p.theme)
+    let f = face(p)
+    let icon_ink = match f.icon {
+        .Mic => if f.edge is .Recording { t.record } else { t.text_2 }
+        .Working => t.text_2
+        .Check => t.accent
+        .Alert => t.danger
+    }
+    let edge_ink = match f.edge {
+        .Plain => t.border
+        .Recording => t.record
+        .Error => t.danger
+    }
+    let shell = v.style(ui.Style {
+        radius: design.RADIUS_PILL
+        bg: .Some(t.raised)
+        border_w: 1.0
+        border: .Some(edge_ink)
+        pad: ui.Insets.xy(design.SPACE_16, 0.0)
+        shadow_blur: design.SPACE_24
+        shadow_dy: design.SPACE_8
+        shadow_alpha: 0.22
+    })
+    let words = v.style(ui.Style { font: design.body(), color: .Some(if f.muted { t.text_2 } else { t.text }) })
+    let figures = v.style(ui.Style { font: design.figures(), color: .Some(t.text_2) })
+    v.row("window", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.row("pill", ui.Box { w: .Hug, h: .Fixed(design.PILL_HEIGHT), gap: design.SPACE_8, align: .Center, style: shell }) { mut v =>
+            v.canvas("icon", ui.Size { w: ICON, h: ICON }) { mut c, _ => crastu.icons.paint(f.icon, icon_ink, p.calm, mut c) }
+            if f.meter is .Some(level) { bars(level, t.record, mut v) }
+            v.text("text", f.text, words)
+            if !f.extra.is_empty() { v.text("extra", f.extra, figures) }
+        }
+    }
+}
+
+priv fn bars<Msg>(level: f32, ink: ui.Color, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(ink), radius: 1.0 })
+    v.row("meter", ui.Box { w: .Hug, h: .Fixed(ICON), gap: BAR_GAP, align: .Center }) { mut v =>
+        for i in 0..BARS.len() {
+            // Never shorter than wide: silence is a row of dots, so the pill still shows it listens.
+            let h = BAR_W + (BARS[i] - BAR_W) * level
+            v.row_ix(i, ui.Box { w: .Fixed(BAR_W), h: .Fixed(h), style: bar }) { mut _v => }
+        }
+    }
+}
