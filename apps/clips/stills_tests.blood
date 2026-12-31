@@ -1,0 +1,109 @@
+/// The pictures of the clips in the list.
+namespace clips
+
+priv fn all_have_pictures(s: shell.ClipsSnapshot) -> bool { has_clips(s) && s.sources[0].clips.all({ c => c.picture != 0 }) }
+
+priv fn pictures(film: str) needs { Stage, shell.Clips, std.sys.Clock } {
+    let p = Page {}
+    let clips = searched(mut p, film).sources[0].clips.clone()
+    let s = until(p, all_have_pictures)
+    // One for each and none twice, for the format of the page, the best clip first.
+    let first = Stage.props()
+    assert first.stilled.len() == clips.len() && first.stilled.all({ x => x.ends_with("one 216x216") }) && first.freed.is_empty()
+    assert first.stilled[0].starts_with("${s.sources[0].clips[0].start_ms * 1000}-")
+    let raws: Set<u32> = Set.new()
+    for c in s.sources[0].clips { assert raws.insert(c.picture) }
+
+    // Another layout gets another picture, and in the meantime none that is wrong.
+    let clip = s.sources[0].clips[1].id.clone()
+    Stage.set(.HoldStills { on: true })
+    ask(mut p, .SetLayout { clip: clip.clone(), layout: .Whole })
+    let _ = until(p) { x => clip_named(x, clip).picture == 0 }
+    Stage.set(.HoldStills { on: false })
+    let _ = until(p, all_have_pictures)
+    let again = Stage.props()
+    assert again.stilled.len() == clips.len() + 1 && again.stilled[clips.len()].contains(" whole ") && again.freed.len() == 1
+
+    // A new window has no images, so all are drawn again and none is made.
+    Stage.set(.Window { number: 2 })
+    let new = until(p) { x => all_have_pictures(x) && x.sources[0].clips.all({ c => c.picture > 200 }) }
+    assert new.sources[0].clips.len() == clips.len() && Stage.props().stilled.len() == again.stilled.len()
+    Stage.set(.Window { number: 0 })
+    assert shell.Clips.snapshot(true).sources[0].clips.all({ c => c.picture == 0 })
+}
+
+test "every clip gets a picture, and another one when it shows something else" {
+    provide { Machine, StageLive } { check_film("film 170", false, { film => .Pictures { film: film.clone() } }, []) }
+}
+
+/// So many films with so many clips, without a database.
+priv fn many_films(films: u64, clips: u64) -> Book {
+    let b = Book {}
+    for f in 0..films {
+        let links: Map<str, Link> = Map.new()
+        let shown: Vec<str> = []
+        for c in 0..clips {
+            links.insert("$f-$c", Link { number: 0, by_hand: false, start_us: c, end_us: c + 1, words: .None, title: "", layout: .OneFace })
+            shown.push("$f-$c")
+        }
+        b.films.push(Film { id: "f$f", fingerprint: .Some("f$f"), path: "/a.mp4", rank: "1", links, shown })
+    }
+    b
+}
+
+test "the source on screen comes first, and only so many pictures are kept" {
+    provide { Board.Live } {
+        let b = many_films(5, 40)
+        b.on_page = .Some("f3")
+        let made: Vec<str> = []
+        for i in 0..200u64 {
+            let .Some((at, clip)) = clip_without(b) else { break }
+            assert at == (if i < 40 { 3 } else { (i - 40) / 40 })
+            made.push(clip.clone())
+            b.drawing = .Some(Drawing { job: core.Id { uuid: std.Uuid.nil() }, ticket: i, clip: clip.clone(), view: view_of_clip(b.films[at].links.lookup(clip).unwrap_or(Link { number: 0, by_hand: false, start_us: 0, end_us: 0, words: .None, title: "", layout: .OneFace }), .Tall) })
+            take_still(mut b, i, .Some(Picture { number: 0, width: 1, height: 1, pixels: [0, 0, 0, 255] }))
+        }
+        assert made.len() == MOST_STILLS && Board.still_numbers().len() == MOST_STILLS
+        drop_old_stills(mut b, .Tall)
+        assert Board.still_numbers().len() == MOST_STILLS
+        // Another source comes on screen: what it needs has room, and the last ones go.
+        b.on_page = .Some("f4")
+        drop_old_stills(mut b, .Tall)
+        assert Board.still_numbers().len() == 50 && clip_without(b) == .Some((4, "4-0"))
+        // A picture that comes for a clip that was changed meanwhile does not stay.
+        drop_old_stills(mut b, .Wide)
+        assert Board.still_numbers().is_empty()
+    }
+}
+
+test "a picture waits while another job waits or a clip plays" {
+    provide { Machine, StageLive, sql.sqlite.Memory, jobs.Queue.Live, FakeApp, FakeFilms, Board.Live } {
+        let _ = store.migrate(clipper.clips_schema())?
+        let _ = store.migrate(kept_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-clips")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let film = tmp.join("a.mp4")?
+        std.sys.write_text(film, "film 160")?
+        let b = many_films(1, 2)
+        b.films[0].path = film
+        b.films[0].facts = .Some(read_facts())
+        let other = jobs.Queue.submit("something", .Cpu, "{}")?
+        next_still(mut b)?
+        assert b.drawing is .None
+        assert jobs.Queue.cancel(other)
+        Stage.set(.Now { playing: Playing { playing: true }, piece: .None })
+        next_still(mut b)?
+        assert b.drawing is .None
+        Stage.set(.Now { playing: Playing {}, piece: .None })
+        next_still(mut b)?
+        assert b.drawing is .Some(d) && d.clip == "0-0"
+        next_still(mut b)?
+        assert jobs.Queue.active().len() == 1
+        // One of which nothing can be seen is not tried for ever.
+        let assert .Some(d) = b.drawing.clone()
+        assert jobs.Queue.cancel(d.job)
+        take_still(mut b, d.ticket, .None)
+        next_still(mut b)?
+        assert b.drawing is .Some(e) && e.clip == "0-1" && Board.still_numbers().is_empty()
+    }
+}

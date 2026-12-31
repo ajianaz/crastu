@@ -86,7 +86,10 @@ priv fn serve(mut b: Book, place: Place) needs {
         follow_proxies(mut b)
         if std.sys.Clock.now() >= b.write_again_at { write_rest(mut b, place.exports) }
         look_after(mut b)?
+        b.on_page = Board.looked_at()
+        next_still(mut b)?
         read_touched(mut b)?
+        stop_jobs(mut b)
         publish(mut b)
     }
 }
@@ -97,6 +100,7 @@ priv fn write_rest(mut b: Book, exports: str) needs { Board, jobs.Queue, sql.Db,
     try {
         store_results(mut b)?
         store_ended(mut b)?
+        clean_up(mut b)?
         next_export(mut b, exports)?
         b.write_failed = false
     } catch { e => could_not_write(mut b, e) }
@@ -138,8 +142,10 @@ priv fn look_after(mut b: Book) needs { Board, Choices, proxy.Proxies, jobs.Queu
 /// Quitting. What runs is stopped. Storing how it stands is tried once: after a restart it counts as
 /// cancelled anyway.
 priv fn stop_work(mut b: Book) needs { Board, proxy.Proxies, jobs.Queue, sql.Db, std.sys.Clock } {
+    proxy.Proxies.let_go(b.suspect)
     if !b.write_failed { let _ = try store_results(mut b) }
     for f in mut b.films { end_search(mut f) }
+    if b.drawing.clone() is .Some(d) { let _ = jobs.Queue.cancel(d.job) }
     cancel_exports(mut b)
     if !b.write_failed { let _ = try store_ended(mut b) }
     proxy.Proxies.let_go(b.hold)
@@ -174,6 +180,7 @@ priv fn do_task(mut b: Book, t: Task) needs {
         }
         .Searched { .. } => b.later.push(t.clone())
         .Exported { ticket, result } => take_export(mut b, ticket, result)
+        .Drawn { ticket, picture } => take_still(mut b, ticket, picture)
         .Changed { source } => { touch_source(mut b, source) }
         .ClearProxies => {
             let _ = proxy.Proxies.clear()
@@ -192,30 +199,36 @@ priv fn follow_model(mut b: Book) needs { Choices, core.NetSwitch } {
     b.recount = true
 }
 
-/// Says once why a clip does not play. When it was the proxy that could not be read, the original
-/// takes its place and there is nothing to say.
+/// Says once why a clip does not play. When it was read from a proxy, the original takes its place first:
+/// if that plays, the proxy was to blame and goes, and there is nothing to say. If it does not, it was
+/// something else, such as the loudspeaker.
 priv fn follow_player(mut b: Book) needs { Board, Films, proxy.Proxies } {
-    let failed = Films.now().failed
-    if failed == b.player_failed { return }
-    if failed is .Some(_) && b.hold != 0 {
-        proxy.Proxies.reject(b.hold)
+    let now = Films.now()
+    if b.suspect != 0 && now.failed is .None && now.playing && now.at_ms > b.suspect_ms { proxy.Proxies.reject(std.mem.replace(mut b.suspect, 0)) }
+    if now.failed == b.player_failed { return }
+    if now.failed is .Some(_) && b.hold != 0 {
+        b.suspect = b.hold
+        b.suspect_ms = now.at_ms
         b.hold = 0
-        return show_again(mut b)
+        return show_again(mut b, false)
     }
-    if failed is .Some(why) { Board.say(sentence(why)) }
-    b.player_failed = move failed
+    if now.failed is .Some(why) {
+        proxy.Proxies.let_go(std.mem.replace(mut b.suspect, 0))
+        Board.say(sentence(why))
+    }
+    b.player_failed = now.failed.clone()
 }
 
 /// A proxy that was made for the clip on screen is used at once.
 priv fn follow_proxies(mut b: Book) needs { Films, proxy.Proxies } {
     let made = std.mem.take(mut b.proxied)
-    if b.hold != 0 { return }
+    if b.hold != 0 || b.suspect != 0 { return }
     let .Some(now) = b.on_screen.clone() else { return }
     let .Some(source) = now.source else { return }
     if !made.contains(source.fingerprint) { return }
     // It may be one that the player could not read.
     let place = proxy.Proxies.place_for(source, .Preview)
-    if place.is_proxy() { show_again(mut b) }
+    if place.is_proxy() { show_again(mut b, true) }
     proxy.Proxies.let_go(place.hold)
 }
 
@@ -254,6 +267,7 @@ priv fn without_database(mut b: Book) -> bool needs { Board, Films, jobs.Queue, 
             .Chosen { .. } => { b.choosing = false; Board.say(NO_DATABASE) }
             .Searched { .. } => b.later.push(t.clone())
             .Exported { ticket, result } => take_export(mut b, ticket, result)
+            .Drawn { ticket, picture } => take_still(mut b, ticket, picture)
             .Changed { source } => { touch_source(mut b, source) }
             .ClearProxies => Board.put_usage(shell.StorageUse { problem: .Some(NO_DATABASE) }, true)
         }

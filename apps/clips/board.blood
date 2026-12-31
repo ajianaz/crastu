@@ -11,6 +11,8 @@ priv enum Task {
     Searched { ticket: u64, source: str, by: clipper.Decider, suggestions: clipper.Suggestions }
     /// An export has ended.
     Exported { ticket: u64, result: Result<Made, ports.Failure> }
+    /// A picture for the list was made, or could not be.
+    Drawn { ticket: u64, picture: Option<Picture> }
     /// Somebody else changed the clips of a source.
     Changed { source: str }
     ClearProxies
@@ -22,6 +24,7 @@ priv enum Load {
     Search { source: str, by: clipper.Decider, facts: ports.Facts, options: clipper.SuggestOptions, liked: clipper.Preferences }
     /// Made in `work`, and then moved to `folder`.
     Export { piece: Piece, folder: str, work: str, name: str, anyway: bool }
+    Still { piece: Piece }
 }
 
 /// The player as the user asked for it, until the worker has told the player.
@@ -42,6 +45,10 @@ priv struct Notes {
     usage: shell.StorageUse = shell.StorageUse {}
     clearing: u64 = 0
     asked_dialog: bool = false
+    /// The source on screen.
+    looked_at: Option<str> = .None
+    /// The pictures of the list, by clip.
+    stills: Map<str, Picture> = Map.new()
     ticket: u64 = 0
     loads: Map<u64, Load> = Map.new()
     /// Searches whose clips are in the database.
@@ -58,6 +65,10 @@ pub shareable service Board {
     priv fn revision() -> u64;
     priv fn snapshot(all: bool) -> shell.ClipsSnapshot;
     priv fn wanted() -> Option<(Option<str>, bool)>;
+    priv fn looks_at(source: Option<str>);
+    /// The numbers of the pictures there are, by clip.
+    priv fn still_numbers() -> Map<str, u64>;
+    priv fn still(clip: str) -> Option<Picture>;
     priv fn take_problem() -> Option<str>;
     priv fn usage() -> shell.StorageUse;
     priv fn clear_proxies();
@@ -72,6 +83,9 @@ pub shareable service Board {
     priv fn told_player(number: u64);
     priv fn put_usage(u: shell.StorageUse, cleared: bool);
     priv fn open_dialog();
+    priv fn looked_at() -> Option<str>;
+    /// `.None` takes the picture of the clip away.
+    priv fn put_still(clip: str, picture: Option<Picture>);
 
     // For the jobs and for agents.
     priv fn tell(t: Task);
@@ -123,6 +137,15 @@ pub layer Board.Live: Board {
     fn wanted() -> Option<(Option<str>, bool)> {
         notes.with { mut n => if n.wanted is .Some(w) { .Some((w.clip.clone(), w.playing)) } else { .None } }
     }
+    fn looks_at(source: Option<str>) { notes.with { mut n => n.looked_at = source.clone() } }
+    fn still_numbers() -> Map<str, u64> {
+        notes.with { mut n =>
+            let out: Map<str, u64> = Map.new()
+            for clip in n.stills.keys_view() { if n.stills.get_view(clip) is .Some(p) { out.insert(clip.clone(), p.number) } }
+            out
+        }
+    }
+    fn still(clip: str) -> Option<Picture> { notes.with { mut n => n.stills.lookup(clip) } }
     fn take_problem() -> Option<str> { notes.with { mut n => if n.problems.is_empty() { .None } else { n.problems.try_remove(0) } } }
     fn usage() -> shell.StorageUse {
         notes.with { mut n =>
@@ -166,6 +189,10 @@ pub layer Board.Live: Board {
             if cleared && n.clearing > 0 { n.clearing -= 1 }
         }
     }
+    fn looked_at() -> Option<str> { notes.with { mut n => n.looked_at.clone() } }
+    fn put_still(clip: str, picture: Option<Picture>) {
+        notes.with { mut n => if picture is .Some(p) { n.stills.insert(clip.clone(), p.clone()) } else { let _ = n.stills.remove(clip) } }
+    }
     fn open_dialog() { let _ = dialogs.try_send(1) }
 
     fn tell(t: Task) { let _ = tasks.try_send(t.clone()) }
@@ -188,49 +215,6 @@ priv fn open_bell() -> std.sync.Channel<u64> { std.sync.Channel.unbounded() }
 priv fn release_bell(move line: std.sync.Channel<u64>) { std.sync.Channel.release(move line) }
 priv fn blank_notes() -> std.sync.Mutex<Notes> {
     std.sync.Mutex.new(Notes { head: shell.ClipsSnapshot { text_model: .NotKnown, orders_seen: 0 } })
-}
-
-/// The picture that is on screen now.
-@derive(Copy)
-priv struct OnScreen { window: u64 = 0, number: u64 = 0, raw: u32 = 0 }
-
-priv fn nothing_shown() -> std.sync.Mutex<OnScreen> { std.sync.Mutex.new(OnScreen {}) }
-
-/// Brings the newest picture on screen. 0 while there is none of this clip.
-priv fn on_screen(shown: std.sync.Mutex<OnScreen>, p: Playing) -> u32 needs { Films, Screen } {
-    let window = Screen.window()
-    if window == 0 || p.picture == 0 { return 0 }
-    let old = shown.with { mut s =>
-        // The images of a window that was closed are gone.
-        if s.window != window { s = OnScreen { window } }
-        s
-    }
-    if p.picture <= old.number { return old.raw }
-    let .Some(next) = Films.picture(old.number) else { return old.raw }
-    let number = next.number
-    let raw = Screen.show(next)
-    if raw != 0 { shown.with { mut s => s = OnScreen { window, number, raw } } }
-    raw
-}
-
-/// The Clip page.
-pub layer PageClips: shell.Clips needs { Board, Films, Screen } {
-    let shown: std.sync.Mutex<OnScreen> = nothing_shown()
-
-    fn revision() -> u64 { Board.revision() }
-    fn snapshot(all: bool) -> shell.ClipsSnapshot { Board.snapshot(all) }
-    fn playback() -> shell.Playback {
-        let p = Films.now()
-        let out = shell.Playback { clip: p.clip.clone(), playing: p.playing, at_ms: p.at_ms, picture: on_screen(shown, p) }
-        if Board.wanted() is .Some((clip, playing)) {
-            // The player has not heard of it yet.
-            if clip is .Some(id) && p.clip != .Some(id.clone()) { out = shell.Playback { clip: .Some(id.clone()) } }
-            out.playing = playing
-        }
-        out
-    }
-    fn order(number: u64, o: shell.ClipOrder) { Board.order(number, o) }
-    fn take_problem() -> Option<str> { Board.take_problem() }
 }
 
 /// Settings, Storage.

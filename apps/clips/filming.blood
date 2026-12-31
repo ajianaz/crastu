@@ -5,8 +5,10 @@ namespace clips
 priv struct Asked { clip: Option<str> = .None, playing: bool = false }
 
 /// `fonts` are those of the captions.
-pub layer RealFilms(move fonts: render.Fonts): Films needs { film.Player, jobs.Queue, ports.Media, std.sys.Fs, std.tasks.Tasks } {
+pub layer RealFilms(move fonts: render.Fonts): Films needs { Board, film.Player, jobs.Queue, ports.Media, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let asked: std.sync.Mutex<Asked> = nobody_asked()
+    /// A check reads the whole clip, so there is one at a time.
+    let judging: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
 
     fn make(piece: Piece, folder: str, name: str, anyway: bool, job: core.Id<core.Job>) -> Made fails { ports.Failure } {
         let length_us = piece.end_us - std.num.min(piece.start_us, piece.end_us)
@@ -18,8 +20,20 @@ pub layer RealFilms(move fonts: render.Fonts): Films needs { film.Player, jobs.Q
         }
     }
     fn judge(piece: Piece) -> check.Report fails { ports.Failure } {
-        let found = film.judge(order_for(piece), fonts, { (_stage, _share) -> bool => true })?
+        while judging.with({ mut j => std.mem.replace(mut j, true) }) {
+            if Board.is_closed() { fail trouble("Crastu is closing") }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        defer judging.with { mut j => j = false }
+        let found = film.judge(order_for(piece), fonts, { (_stage, _share) -> bool => !Board.is_closed() })?
         found ?? fail trouble("The check was stopped")
+    }
+    fn still(piece: Piece, width: u32, height: u32) -> Option<Picture> fails { ports.Failure } {
+        if piece.facts.info.video is .None { return .None }
+        let length_us = piece.end_us - std.num.min(piece.start_us, piece.end_us)
+        // Past a fade or the blink at a cut, but still how it begins.
+        let p = film.still(order_for(piece), fonts, std.num.min(1_000_000, length_us / 4), width, height)?
+        .Some(Picture { number: p.number, width: p.width, height: p.height, pixels: p.pixels.clone() })
     }
     fn play(clip: str, piece: Piece) {
         asked.with { mut a => a = Asked { clip: .Some(clip.clone()), playing: true } }
