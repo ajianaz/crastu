@@ -1,0 +1,153 @@
+namespace film
+
+/// `Done` with its path, `Stopped` or `Cancelled`.
+priv fn outcome(m: Made) -> str { match m { .Done { path, .. } => path.clone(), .Stopped { .. } => "stopped", .Cancelled => "cancelled" } }
+
+priv fn files() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = std.sys.Fs.list("out")?.map { e => e.name.clone() }
+    names.sort()
+    names
+}
+
+test "a film is made from the original, whole, under its name" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio } {
+            std.sys.Fs.make_dir_all("out")?
+            let m = make(short_order(), f, "out", "Rahasia: 1/2", false, { (_stage, _share) -> bool => true })?
+            assert outcome(m) == "out/Rahasia  1 2.mp4"
+            assert files()? == ["Rahasia  1 2.mp4"]
+            assert std.sys.Fs.read_text("out/Rahasia  1 2.mp4")? == "film"
+            // Frame by frame from the one shown at the start.
+            let shades = RoomControl.frames()
+            assert shades.len() == 13
+            for i in 0..shades.len() { assert shades[i] == shade(300 + i) }
+            assert RoomControl.sound().len() == 13 * 1600 * 2
+            let .Some(spec) = RoomControl.spec() else { fail lost() }
+            assert spec == ports.WriteSpec { width: 1080, height: 1080, fps_num: 30, fps_den: 1, codec: spec.codec, audio_rate: 48000 }
+            assert !RoomControl.paths().contains("proxy.mp4")
+            assert RoomControl.left_open() == 0
+        }
+    }
+}
+
+test "the sound is as loud as social media wants it, and the check heard it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio } {
+            std.sys.Fs.make_dir_all("out")?
+            for tone in [0.05f32, 0.9] {
+                RoomControl.set_tone(tone)
+                let m = make(FilmOrder { end_us: 11_433_000, ..short_order() }, f, "out", "a", false, { (_stage, _share) -> bool => true })?
+                let lufs = mix.measure_lufs(RoomControl.sound(), 48000, 2) ?? 0.0
+                assert (lufs + 14.0).abs() < 0.5
+                let .Done { report, .. } = m else { fail lost() }
+                for x in report.findings { assert !(x.rule is .Loudness | .TruePeak | .HardStop) }
+                for x in report.skipped { assert !(x.rule is .Loudness | .TextOffWord | .Frozen | .TextOverFace | .StrayShot | .EndsInWord) }
+            }
+        }
+    }
+}
+
+test "a name that is taken gets a number, and nothing is replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio } {
+            std.sys.Fs.make_dir_all("out")?
+            std.sys.write_text("out/a.mp4", "mine")?
+            std.sys.write_text("out/a.part", "also mine")?
+            std.sys.write_text("out/a 2.mp4", "this too")?
+            assert outcome(make(short_order(), f, "out", "a", false, { (_stage, _share) -> bool => true })?) == "out/a 3.mp4"
+            assert std.sys.Fs.read_text("out/a.mp4")? == "mine"
+            assert std.sys.Fs.read_text("out/a.part")? == "also mine"
+            assert files()? == ["a 2.mp4", "a 3.mp4", "a.mp4", "a.part"]
+        }
+    }
+}
+
+test "a clip that breaks is stopped without a file, unless it is wanted anyway" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio } {
+            std.sys.Fs.make_dir_all("out")?
+            // It ends in the middle of a word.
+            let o = FilmOrder { end_us: 10_700_000, ..short_order() }
+            let m = make(o, f, "out", "a", false, { (_stage, _share) -> bool => true })?
+            let .Stopped { report } = m else { fail lost() }
+            assert report.findings[0].severity is .P0 && report.findings[0].rule is .EndsInWord
+            assert files()?.is_empty()
+            let .Done { report: again, .. } = make(o, f, "out", "a", true, { (_stage, _share) -> bool => true })? else { fail lost() }
+            assert again == report
+            // The same without a file.
+            RoomControl.break_finish()
+            assert judge(o, f, { (_stage, _share) -> bool => true })? == .Some(report)
+            assert judge(o, f, { (_stage, share) -> bool => share < 0.5 })? is .None
+            assert RoomControl.left_open() == 0
+            assert files()? == ["a.mp4"]
+        }
+    }
+}
+
+test "a cancelled or failed export leaves nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio } {
+            std.sys.Fs.make_dir_all("out")?
+            assert make(short_order(), f, "out", "a", false, { (stage, _share) -> bool => !(stage is .Listening) })? is .Cancelled
+            assert make(short_order(), f, "out", "a", false, { (stage, share) -> bool => !(stage is .Drawing) || share < 0.5 })? is .Cancelled
+            assert RoomControl.frames().len() == 7
+            assert make(short_order(), f, "out", "a", false, { (stage, _share) -> bool => !(stage is .Finishing) })? is .Cancelled
+            for w in RoomControl.wants() { assert w.max_fps == 0 }
+            assert files()?.is_empty()
+            RoomControl.break_finish()
+            assert (try make(short_order(), f, "out", "a", false, { (_stage, _share) -> bool => true })) is .Err(ports.Failure { .. })
+            assert files()?.is_empty()
+            assert RoomControl.left_open() == 0
+            assert (try make(short_order(), f, "nowhere", "a", false, { (_stage, _share) -> bool => true })) is .Err(ports.Failure { kind: .Permission, .. })
+            assert (try make(FilmOrder { end_us: 0, ..short_order() }, f, "out", "a", false, { (_stage, _share) -> bool => true })) is .Err(ports.Failure { kind: .Unsupported, .. })
+        }
+    }
+}
+
+test "a source without sound gives a film without sound" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio } {
+            std.sys.Fs.make_dir_all("out")?
+            let o = FilmOrder { source: "mute.mp4", ..short_order() }
+            o.facts.info.audio = .None
+            o.facts.words = []
+            assert outcome(make(o, f, "out", "a", false, { (_stage, _share) -> bool => true })?) == "out/a.mp4"
+            let .Some(spec) = RoomControl.spec() else { fail lost() }
+            assert spec.audio_rate == 0 && RoomControl.sound().is_empty()
+        }
+    }
+}
+
+test "names become names of files" {
+    assert file_stem("  ../Halo.. ") == "Halo"
+    assert file_stem("a/b\\c:d") == "a b c d"
+    assert file_stem("...") == "Clip"
+    assert file_stem("") == "Clip"
+    let long = ""
+    for _ in 0u64..100 { long.push("é") }
+    assert file_stem(long).len() <= 122
+}
+
+test "the check gets the source where the film shows it" {
+    let f = facts()
+    f.picture = .Some(ports.Area { x: 0.125, y: 0.0, width: 0.75, height: 1.0 })
+    f.faces = [face(10.0, 20.0, 0.75), face(10.0, 20.0, 0.25)]
+    for layout in [Layout.OneFace, Layout.TwoFaces, Layout.Whole] {
+        let o = FilmOrder { layout, ..order(f) }
+        let s = subject_of(o, composition_of(o))
+        let .Some(faces) = s.faces else { fail lost() }
+        // One of the two fits the narrow crop; the other layouts show both, each once.
+        assert faces.len() == if layout is .OneFace { 1 } else { 2 }
+        for x in faces {
+            assert x.area.x >= 0.0 && x.area.y >= 0.0 && x.area.x + x.area.width <= 1.0001 && x.area.y + x.area.height <= 1.0001
+            assert x.start_us == 0 && x.end_us == 10_000_000
+        }
+        assert s.words.is_some()
+    }
+}

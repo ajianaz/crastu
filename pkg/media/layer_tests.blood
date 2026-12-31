@@ -84,6 +84,48 @@ test "no process stays after its handle or the layer" {
 
 @tag("ffmpeg")
 @timeout(ms: 60000)
+test "a film of uneven frames keeps its times with a highest rate" {
+    provide { std.sys.Host } {
+        let assert .Some(programs) = installed()
+        let folder = std.r#test.TempDir.with_prefix("media-uneven")?
+        defer folder.close() ?? ()
+        let path = "${folder.path()}/uneven.mkv"
+        // A second of 60, then one of 12 a second, then 60 again.
+        let args = quiet()
+        args.append_move([
+            "-f", "lavfi", "-i", "testsrc2=s=64x48:r=60:d=3", "-vf", "select='not(between(t,1,1.999))+not(mod(n,5))'",
+            "-fps_mode", "passthrough", "-c:v", "libx264", path.clone(),
+        ])
+        assert output(programs.ffmpeg, args, 1000)? is .Some(_)
+        provide { Ffmpeg(programs) } {
+            let all = times(path, 0)?
+            assert all.len() == 60 + 12 + 60
+            for start_us in [0u64, 1_050_000, 2_500_000] {
+                let want: Vec<u64> = []
+                for i in 0..all.len() {
+                    // The one that is on screen at the start comes first.
+                    if i + 1 < all.len() && all[i + 1] <= start_us { continue }
+                    if want.is_empty() || media_base.is_wanted(want[want.len() - 1], all[i], 30) { want.push(all[i]) }
+                }
+                assert times_from(path, start_us, 30)? == want
+            }
+        }
+    }
+}
+
+priv fn times(path: str, max_fps: u32) -> Vec<u64> needs { ports.Media } fails { ports.Failure } { times_from(path, 0, max_fps)? }
+
+priv fn times_from(path: str, start_us: u64, max_fps: u32) -> Vec<u64> needs { ports.Media } fails { ports.Failure } {
+    let reader = ports.Media.open_video(path, .{ format: .Luma, start_us, max_fps })?
+    defer ports.Media.close(reader)
+    let out: Vec<u64> = []
+    let pixels: Vec<u8> = []
+    while ports.Media.next_frame(reader, mut pixels)? is .Some(f) { out.push(f.at_us) }
+    out
+}
+
+@tag("ffmpeg")
+@timeout(ms: 60000)
 test "a film may have sound that never comes or comes late" {
     provide { std.sys.Host } {
         let assert .Some(programs) = installed()

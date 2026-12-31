@@ -2,7 +2,7 @@
 ///
 /// A video reader goes forward cheaply and jumps expensively, so a reader that is a little behind the
 /// wanted moment reads on, and any other jump opens a new one. Which way a frame was reached makes no
-/// difference to its pixels. Open readers and decoded images together stay near `limit` bytes; the
+/// difference to its pixels, unless `max_fps` leaves some out: then it may be the one before. Open readers and decoded images together stay near `limit` bytes; the
 /// ones unused for longest go first.
 namespace render
 
@@ -23,8 +23,10 @@ priv const SLACK_US: u64 = ROUNDED_US + 1
 /// Open readers, whatever their size.
 priv const MAX_READERS: u64 = 8
 
-pub layer FileFrames(limit: u64): Frames needs { ports.Media, Assets, std.sys.Fs } {
-    let shelf: std.sync.Mutex<Shelf> = new_shelf(limit)
+/// Videos come at most `width` pixels wide, and with at most `max_fps` frames a second, which is quicker on screen; 0 is
+/// their own size and rate, for a file.
+pub layer FileFrames(limit: u64, width: u32, max_fps: u32): Frames needs { ports.Media, Assets, std.sys.Fs } {
+    let shelf: std.sync.Mutex<Shelf> = new_shelf(limit, width, max_fps)
     defer clear_shelf(move shelf)
 
     fn load(kind: AssetKind, asset: str, time: f64, mut out: Picture) fails { ports.Failure } {
@@ -34,22 +36,25 @@ pub layer FileFrames(limit: u64): Frames needs { ports.Media, Assets, std.sys.Fs
     }
 }
 
-priv fn new_shelf(limit: u64) -> std.sync.Mutex<Shelf> { std.sync.Mutex.new(Shelf { limit }) }
+priv fn new_shelf(limit: u64, width: u32, max_fps: u32) -> std.sync.Mutex<Shelf> { std.sync.Mutex.new(Shelf { limit, width, max_fps }) }
 
-priv struct Shelf { limit: u64, turn: u64 = 0, clocks: Vec<Clock> = [], readers: Vec<Reader> = [], images: Vec<Still> = [] }
+priv struct Shelf { limit: u64, width: u32, max_fps: u32, turn: u64 = 0, clocks: Vec<Clock> = [], readers: Vec<Reader> = [], images: Vec<Still> = [] }
 
 priv struct Still { asset: str, picture: Picture, used: u64 }
 
 /// The even beat of a video: frame `n` starts `n * den / num` seconds after `origin`. Files round the
 /// times of their frames, and frames that were even no longer are; a clip that starts between two
 /// frames then shows some twice and others never. `num` 0: no beat is known.
-priv struct Clock { asset: str, num: f64, den: f64, origin: f64 }
+///
+/// `width` is what to ask for, 0 for the size of the file.
+priv struct Clock { asset: str, num: f64, den: f64, origin: f64, width: u32 = 0 }
 
 /// Reads the beat of `asset` from its rate and its first frame.
-priv fn read_clock(asset: str, path: str) -> Clock needs { ports.Media } fails { ports.Failure } {
+priv fn read_clock(asset: str, path: str, width: u32) -> Clock needs { ports.Media } fails { ports.Failure } {
     let clock = Clock { asset: asset.clone(), num: 0.0, den: 1.0, origin: 0.0 }
     let info = ports.Media.probe(path)?
     let .Some(video) = info.video else { return clock }
+    if width < video.width { clock.width = width }
     if video.fps_num == 0 || video.fps_den == 0 { return clock }
     clock.num = video.fps_num.to_f64()
     clock.den = video.fps_den.to_f64()
@@ -57,7 +62,8 @@ priv fn read_clock(asset: str, path: str) -> Clock needs { ports.Media } fails {
         clock.num = r.0.to_f64()
         clock.den = r.1.to_f64()
     }
-    let id = ports.Media.open_video(path, ports.VideoWant { format: .Rgba })?
+    // Only its time counts, so the smallest frame will do.
+    let id = ports.Media.open_video(path, ports.VideoWant { format: .Luma, width: std.num.min(video.width, 16) })?
     defer ports.Media.close(id)
     let first = Held {}
     if ports.Media.next_frame(id, mut first.pixels)? is .Some(f) { clock.origin = f.at_us.to_f64() }
@@ -96,14 +102,14 @@ priv fn load_video(mut s: Shelf, asset: str, time: f64, mut out: Picture) needs 
     let clock = match (s.clocks.find_index { c => c.asset == asset }) {
         .Some(i) => i,
         .None => {
-            s.clocks.push(read_clock(asset, Assets.path(asset)?)?)
+            s.clocks.push(read_clock(asset, Assets.path(asset)?, s.width)?)
             s.clocks.len() - 1
         }
     }
     let at = match find_reader(s.readers, asset, t) {
         .Some(i) => i,
         .None => {
-            s.readers.push(open_reader(asset, s.clocks[clock], t)?)
+            s.readers.push(open_reader(asset, s.clocks[clock], t, s.max_fps)?)
             s.readers.len() - 1
         }
     }
@@ -143,12 +149,12 @@ priv fn find_reader(readers: [Reader], asset: str, t: u64) -> Option<u64> {
 
 /// Opens `asset` at `t`. Past the end that gives nothing, so it goes back until it finds the last
 /// frame, which then stays.
-priv fn open_reader(asset: str, clock: Clock, t: u64) -> Reader needs { ports.Media, Assets } fails { ports.Failure } {
+priv fn open_reader(asset: str, clock: Clock, t: u64, max_fps: u32) -> Reader needs { ports.Media, Assets } fails { ports.Failure } {
     let path = Assets.path(asset)?
     let start = t
     let back: u64 = 1_000_000
     while true {
-        let id = ports.Media.open_video(path, ports.VideoWant { format: .Rgba, start_us: start })?
+        let id = ports.Media.open_video(path, ports.VideoWant { format: .Rgba, width: clock.width, start_us: start, max_fps })?
         errdefer ports.Media.close(id)
         let r = Reader { asset: asset.clone(), id, now: Held {}, next: Held {}, ended: false, from_us: t, used: 0 }
         if read_frame(id, clock, mut r.now)? {
