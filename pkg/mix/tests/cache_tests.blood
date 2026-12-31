@@ -1,0 +1,69 @@
+namespace mix
+
+@derive(Copy, Eq, Show)
+struct Broken {}
+
+fn take(level: f32, frames: u64) -> Pcm { Pcm { channels: 1, samples: flat(level, frames) } }
+
+test "a take is rendered once per set of inputs" {
+    let cache = PcmCache.new(1_000_000)
+    let renders: u64 = 0
+    for _ in 0..3 {
+        let source = cache.source(PcmKey.of(["hello", "voice-1", "1.0", "48000"])) { renders += 1; take(0.5, 100) }
+        assert source == mono(flat(0.5, 100))
+    }
+    assert renders == 1
+    let _ = cache.source(PcmKey.of(["hello", "voice-2", "1.0", "48000"])) { renders += 1; take(0.25, 100) }
+    assert renders == 2
+    assert cache.bytes() == 800
+}
+
+test "inputs that read the same in a row are still different" {
+    assert PcmKey.of(["ab", "c"]) != PcmKey.of(["a", "bc"])
+    assert PcmKey.of(["a", ""]) != PcmKey.of(["a"])
+    assert PcmKey.of(["1:a"]) != PcmKey.of(["a"])
+    assert PcmKey.of(["a", "b"]) == PcmKey.of(["a", "b"])
+}
+
+/// Renders `name` if it has to and says whether it did.
+fn renders(mut cache: PcmCache, name: str, frames: u64) -> bool {
+    let rendered = false
+    let _ = cache.source(PcmKey.of([name.clone()])) { rendered = true; take(0.1, frames) }
+    rendered
+}
+
+test "the limit holds and the take used longest ago goes first" {
+    let cache = PcmCache.new(1200)
+    assert renders(mut cache, "a", 100)
+    assert renders(mut cache, "b", 100)
+    assert renders(mut cache, "c", 100)
+    assert !renders(mut cache, "a", 100)
+    // Room for one more: `b` goes, not `a`.
+    assert renders(mut cache, "d", 100)
+    assert cache.bytes() == 1200
+    assert !renders(mut cache, "a", 100)
+    assert !renders(mut cache, "c", 100)
+    assert renders(mut cache, "b", 100)
+    // Too large to keep: given, and nothing is thrown out for it.
+    assert renders(mut cache, "huge", 301)
+    assert renders(mut cache, "huge", 301)
+    assert cache.bytes() == 1200
+    assert renders(mut cache, "all of it", 300)
+    assert cache.bytes() == 1200
+}
+
+test "a failed render leaves nothing behind" {
+    let cache = PcmCache.new(1000)
+    let failed = try { let _ = cache.source(PcmKey.of(["x"])) { fail Broken {} }?; false } catch { Broken {} => true }
+    assert failed
+    assert cache.bytes() == 0
+    assert renders(mut cache, "x", 10)
+}
+
+test "a cached take plays like any source" {
+    let cache = PcmCache.new(100_000)
+    let source = cache.source(PcmKey.of(["beep"])) { Pcm { channels: 1, samples: sine(500.0, 0.5, 2000, RATE) } }
+    let clip = Clip { track: .Voice, source: 0, start: 100, length: 2000 }
+    let out = bounced(solo(clip, move source)?, 0, 3000)
+    assert out[2 * 1100] == sine(500.0, 0.5, 2000, RATE)[1000]
+}

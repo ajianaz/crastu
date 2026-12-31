@@ -7,11 +7,13 @@ pub layer Queue.Live: Queue needs { std.sys.Clock, std.sys.Random } {
     defer release_line(move cpu)
     let gpu: std.sync.Channel<core.Id<core.Job>> = new_line()
     defer release_line(move gpu)
+    let copies: std.sync.Channel<core.Id<core.Job>> = new_line()
+    defer release_line(move copies)
 
     fn submit(kind: str, gate: Gate, input: str) -> core.Id<core.Job> fails { ports.Failure } {
         let id = submit_to(book, kind, gate, input)?
         // Refused only after `close`; the job then stays queued, as the others in the line do.
-        let _ = match gate { .Cpu => cpu.send(id), .Gpu => gpu.send(id) }
+        let _ = match gate { .Cpu => cpu.send(id), .Gpu => gpu.send(id), .Copy => copies.send(id) }
         id
     }
     fn job(id: core.Id<core.Job>) -> Option<Job> { book.with { mut b => b.job(id) } }
@@ -29,8 +31,11 @@ pub layer Queue.Live: Queue needs { std.sys.Clock, std.sys.Random } {
         book.with { mut b => b.closed = true }
         cpu.close()
         gpu.close()
+        copies.close()
     }
-    fn take(gate: Gate) -> Option<Job> { match gate { .Cpu => take_from(book, cpu), .Gpu => take_from(book, gpu) } }
+    fn take(gate: Gate) -> Option<Job> {
+        match gate { .Cpu => take_from(book, cpu), .Gpu => take_from(book, gpu), .Copy => take_from(book, copies) }
+    }
     fn finish(id: core.Id<core.Job>, outcome: Status) {
         let now = now_ms()
         book.with { mut b => b.finish(id, outcome, now) }
