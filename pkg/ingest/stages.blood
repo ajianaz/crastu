@@ -1,0 +1,194 @@
+/// What each stage reads and finds. A stage gives its facts as JSON, or `.None` when its job was
+/// cancelled.
+namespace ingest
+
+/// The width of the pictures in which faces and texts are looked for.
+priv const FACE_WIDTH: u32 = 640
+priv const TEXT_WIDTH: u32 = 1280
+/// How often a shot is looked at. A face stays, a caption does not.
+priv const FACE_EVERY_US: u64 = 2_000_000
+priv const TEXT_EVERY_US: u64 = 1_000_000
+/// The next picture is read on to when it is this near, and opened anew when it is further away.
+priv const READ_ON_US: u64 = 500_000
+/// How many samples are asked for at once.
+priv const SAMPLES: u64 = 16_000
+
+/// The job a stage runs in.
+@derive(Copy)
+priv struct Run { job: core.Id<core.Job> }
+
+/// Reports how far it is and says whether to go on.
+priv fn go_on(r: Run, at: u64, of: u64) -> bool needs { jobs.Queue } {
+    jobs.Queue.progress(r.job, (at.to_f64() / std.num.max(of, 1).to_f64()).to_f32(), "")
+    !jobs.Queue.is_cancelled(r.job)
+}
+
+priv fn find_facts(r: Run, stage: ports.FactStage, path: str, known: Option<ports.Facts>, language: Option<str>) -> Option<str>
+    needs { jobs.Queue, ports.Media, ports.WordFinder, ports.PictureSense, ports.SoundSense } fails { ports.Failure } {
+    if stage == .Probe { return .Some(std.json.encode(ports.Media.probe(path)?)) }
+    let .Some(f) = known else { fail ports.Failure { kind: .Internal, message: "The format of the file is not known yet" } }
+    match stage {
+        .Probe => .None,
+        // Nothing to see or to hear is an answer too: none found.
+        .Cuts if f.info.video is .None => .Some(std.json.encode(CutsFound {})),
+        .Faces | .Texts if f.info.video is .None => .Some("[]"),
+        .Words | .Sounds if f.info.audio is .None => .Some("[]"),
+        .Faces | .Texts if f.info.duration_us == 0 => fail ports.Failure { kind: .Unsupported, message: "The length of the file is not known" },
+        .Cuts => as_json<CutsFound>(find_cuts(r, path, f.info.duration_us)?),
+        .Words => as_json<Vec<ports.Word>>(find_words(r, path, f.info.duration_us, language)?),
+        .Sounds => as_json<Vec<ports.SoundSpan>>(find_sounds(r, path, f.info.duration_us)?),
+        .Faces => as_json<Vec<ports.FaceSpan>>(match find_boxes(r, path, f, true)? {
+            .Some(all) => .Some([ports.FaceSpan { start_us: s.start_us, end_us: s.end_us, area: s.area } for s in all]),
+            .None => .None,
+        }),
+        .Texts => as_json<Vec<ports.TextSpan>>(find_boxes(r, path, f, false)?),
+    }
+}
+
+priv fn as_json<T: std.Json>(found: Option<T>) -> Option<str> {
+    let .Some(f) = found else { return .None }
+    .Some(std.json.encode(f))
+}
+
+priv fn find_cuts(r: Run, path: str, duration_us: u64) -> Option<CutsFound> needs { jobs.Queue, ports.Media } fails { ports.Failure } {
+    let reader = ports.Media.open_video(path, ports.VideoWant { format: .Luma, width: CUT_WIDTH })?
+    defer ports.Media.close(reader)
+    let finder = CutFinder.new()
+    let bars = BarFinder {}
+    let pixels: Vec<u8> = []
+    let n: u64 = 0
+    let (last_us, end_us) = (0u64, 0u64)
+    while ports.Media.next_frame(reader, mut pixels)? is .Some(frame) {
+        finder.push(frame.at_us, pixels)
+        watch_bars(mut bars, frame.width, frame.height, pixels)
+        end_us = frame.at_us + std.num.max(frame.at_us - std.num.min(last_us, frame.at_us), 1)
+        last_us = frame.at_us
+        n += 1
+        if n % 16 == 0 && !go_on(r, frame.at_us, duration_us) { return .None }
+    }
+    let picture = find_picture(r, path, std.num.max(duration_us, end_us), bars)?
+    if jobs.Queue.is_cancelled(r.job) { return .None }
+    .Some(CutsFound { cuts_us: finder.finish(), picture, end_us })
+}
+
+/// The width of the pictures that show exactly where a bar ends, and how many are enough.
+priv const BAR_WIDTH: u32 = 960
+priv const BAR_LOOKS: u64 = 12
+
+/// The part of the frame between the bars that the small pictures have.
+priv fn find_picture(r: Run, path: str, duration_us: u64, small: BarFinder) -> Option<ports.Area> needs { jobs.Queue, ports.Media } fails { ports.Failure } {
+    let bars = bars_of(small)
+    if bars == NO_BARS { return .None }
+    let large = BarFinder {}
+    let pixels: Vec<u8> = []
+    for i in 0..BAR_LOOKS {
+        if jobs.Queue.is_cancelled(r.job) { return .None }
+        let start_us = duration_us * (2 * i + 1) / (2 * BAR_LOOKS)
+        let reader = ports.Media.open_video(path, ports.VideoWant { format: .Luma, width: BAR_WIDTH, start_us })?
+        defer ports.Media.close(reader)
+        if ports.Media.next_frame(reader, mut pixels)? is .Some(frame) { watch_bars(mut large, frame.width, frame.height, pixels) }
+    }
+    picture_in(bars, small.width, small.height, exact_bars(large), large.width, large.height)
+}
+
+/// Reads until the piece is full. False when nothing new came: the file has ended.
+priv fn fill_piece(reader: u64, mut piece: Piece) -> bool needs { ports.Media } fails { ports.Failure } {
+    let before = piece.samples.len()
+    while piece.samples.len() < PIECE {
+        if ports.Media.read_audio(reader, mut piece.samples, std.num.min(SAMPLES, PIECE - piece.samples.len()))? == 0 { break }
+    }
+    piece.samples.len() > before
+}
+
+priv fn find_words(r: Run, path: str, duration_us: u64, language: Option<str>) -> Option<Vec<ports.Word>>
+    needs { jobs.Queue, ports.Media, ports.WordFinder } fails { ports.Failure } {
+    let reader = ports.Media.open_audio(path, ports.SPEECH_RATE, 1, 0)?
+    defer ports.Media.close(reader)
+    let all: Vec<ports.Word> = []
+    let piece = Piece {}
+    let heard_us: u64 = 0
+    while fill_piece(reader, mut piece)? {
+        if !go_on(r, heard_us, duration_us) { return .None }
+        let words = ports.WordFinder.words(piece.samples, ports.SpeechOptions { language: language.clone() })?
+        add_words(mut all, move words, piece_start(piece), heard_us)
+        heard_us = piece_end(piece)
+        advance_piece(mut piece)
+    }
+    if !go_on(r, duration_us, duration_us) { return .None }
+    give_length(mut all, heard_us)
+    .Some(all)
+}
+
+priv fn find_sounds(r: Run, path: str, duration_us: u64) -> Option<Vec<ports.SoundSpan>>
+    needs { jobs.Queue, ports.Media, ports.SoundSense } fails { ports.Failure } {
+    let reader = ports.Media.open_audio(path, ports.SPEECH_RATE, 1, 0)?
+    defer ports.Media.close(reader)
+    let all: Vec<ports.SoundSpan> = []
+    let piece = Piece {}
+    // Up to here it is settled. A piece is trusted up to the middle of what it shares with the next.
+    let done_us: u64 = 0
+    let ended = false
+    while !ended {
+        let _ = fill_piece(reader, mut piece)?
+        ended = piece.samples.len() < PIECE
+        let to = if ended { piece_end(piece) } else { piece_end(piece) - sample_us(SHARED / 2) }
+        if !go_on(r, done_us, duration_us) { return .None }
+        if to > done_us { add_sounds(mut all, ports.SoundSense.sounds(piece.samples)?, piece_start(piece), done_us, to) }
+        done_us = to
+        advance_piece(mut piece)
+    }
+    .Some(all)
+}
+
+/// Faces, as texts without a text, or texts.
+priv fn find_boxes(r: Run, path: str, f: ports.Facts, faces: bool) -> Option<Vec<ports.TextSpan>>
+    needs { jobs.Queue, ports.Media, ports.PictureSense } fails { ports.Failure } {
+    let tracks = Tracks {}
+    let pictures = Pictures { width: if faces { FACE_WIDTH } else { TEXT_WIDTH } }
+    let result = try look_at_all(r, path, f, faces, mut tracks, mut pictures)
+    if pictures.reader is .Some(id) { ports.Media.close(id) }
+    if result? { .Some(finish_tracks(mut tracks)) } else { .None }
+}
+
+/// False when the job was cancelled.
+priv fn look_at_all(r: Run, path: str, f: ports.Facts, faces: bool, mut tracks: Tracks, mut pictures: Pictures) -> bool
+    needs { jobs.Queue, ports.Media, ports.PictureSense } fails { ports.Failure } {
+    for look in looks(f.cuts_us, f.info.duration_us, if faces { FACE_EVERY_US } else { TEXT_EVERY_US }) {
+        if !go_on(r, look.from_us, f.info.duration_us) { return false }
+        let boxes: Vec<ports.TextBox> = []
+        // The length of a file can be a little more than its last picture.
+        if picture_at(mut pictures, path, look.at_us)? is .Some(frame) {
+            boxes = if faces {
+                [ports.TextBox { text: "", area: a } for a in ports.PictureSense.faces(frame.width, frame.height, pictures.pixels)?]
+            } else {
+                ports.PictureSense.texts(frame.width, frame.height, pictures.pixels)?
+            }
+        }
+        follow(mut tracks, look, boxes)
+    }
+    go_on(r, 1, 1)
+}
+
+/// Single pictures of a film, in order.
+priv struct Pictures { width: u32, reader: Option<u64> = .None, at_us: u64 = 0, pixels: Vec<u8> = [] }
+
+priv fn picture_at(mut p: Pictures, path: str, at_us: u64) -> Option<ports.FrameInfo> needs { ports.Media } fails { ports.Failure } {
+    if p.reader is .Some(id) {
+        if at_us > p.at_us + READ_ON_US { ports.Media.close(id); p.reader = .None }
+    }
+    let reader = match p.reader {
+        .Some(id) => id
+        .None => {
+            let id = ports.Media.open_video(path, ports.VideoWant { format: .Rgba, width: p.width, start_us: at_us })?
+            p.reader = .Some(id)
+            p.at_us = at_us
+            // The first frame is the one shown at `at_us`, so it may have begun before.
+            return ports.Media.next_frame(id, mut p.pixels)?
+        }
+    }
+    while ports.Media.next_frame(reader, mut p.pixels)? is .Some(frame) {
+        p.at_us = frame.at_us
+        if frame.at_us >= at_us { return .Some(frame) }
+    }
+    .None
+}

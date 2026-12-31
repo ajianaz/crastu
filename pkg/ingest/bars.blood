@@ -1,0 +1,126 @@
+/// Finds black bars: pairs of rows and columns at the edge that stay dark for the whole file, next to a picture
+/// that reaches its edge along most of it. So a dark scene is no bar, and neither is the black around
+/// a speaker in front of a black cloth.
+namespace ingest
+
+/// A pixel brighter than this shows something. Video black is a little above 0 after compression.
+priv const LIT: u8 = 24
+/// In how many of a hundred pictures a pixel of a bar may be lit, for flashes and full-screen titles.
+priv const BAR_LIT_PERCENT: u64 = 1
+/// So few lit pixels in a row are noise of the encoder, which spills over the edge of the picture.
+priv const STRAY_PERCENT: u64 = 3
+priv const SPILL_PERCENT: u64 = 25
+/// A pixel at the edge of the picture is lit at least this often, and this share of the edge is.
+priv const EDGE_LIT_PERCENT: u64 = 5
+priv const EDGE_SHARE_PERCENT: u64 = 80
+
+/// How many rows and columns are bars.
+@derive(Copy, Eq, Show)
+priv struct Bars { left: u64 = 0, top: u64 = 0, right: u64 = 0, bottom: u64 = 0 }
+
+priv const NO_BARS: Bars = Bars {}
+
+/// Counts how often every pixel is lit. All pictures have one size.
+priv struct BarFinder { width: u64 = 0, height: u64 = 0, pictures: u64 = 0, lit: Vec<u32> = [] }
+
+priv fn watch_bars(mut b: BarFinder, width: u32, height: u32, luma: [u8]) {
+    if b.lit.is_empty() {
+        b.width = width.to_u64()
+        b.height = height.to_u64()
+        b.lit = Vec.filled(luma.len(), 0)
+    }
+    // Black between two shots says nothing about bars.
+    if luma.len() != b.lit.len() || is_blank(luma) { return }
+    b.pictures += 1
+    for i in 0..luma.len() { if luma[i] > LIT { b.lit[i] += 1 } }
+}
+
+priv fn bars_of(b: BarFinder) -> Bars {
+    if b.pictures == 0 || b.lit.len() != b.width * b.height { return NO_BARS }
+    let (left, top, right, bottom) = shown_area(b, BAR_LIT_PERCENT, STRAY_PERCENT)
+    // A thin line fills a column and hardly any of a row.
+    if left >= right || top >= bottom { return NO_BARS }
+    let across: u64 = 0
+    let below: u64 = 0
+    for x in left..right {
+        if often_lit(b, x, top) { across += 1 }
+        if often_lit(b, x, bottom - 1) { below += 1 }
+    }
+    let before: u64 = 0
+    let after: u64 = 0
+    for y in top..bottom {
+        if often_lit(b, left, y) { before += 1 }
+        if often_lit(b, right - 1, y) { after += 1 }
+    }
+    let sides = is_edge(before, bottom - top) && is_edge(after, bottom - top) && are_pair(left, b.width - right)
+    let ends = is_edge(across, right - left) && is_edge(below, right - left) && are_pair(top, b.height - bottom)
+    Bars {
+        left: if sides { left } else { 0 }
+        top: if ends { top } else { 0 }
+        right: if sides { b.width - right } else { 0 }
+        bottom: if ends { b.height - bottom } else { 0 }
+    }
+}
+
+/// Bars come in pairs of one size. Dark on one side only is more likely the sky at night, and with
+/// subtitles in one of two bars nobody can tell how high that one is.
+priv fn are_pair(a: u64, b: u64) -> bool { a > 0 && b > 0 && std.num.max(a, b) - std.num.min(a, b) <= 1 }
+
+/// The part of the picture where more than `share` per cent of a row and of a column is lit in more than
+/// `often` per cent of the pictures.
+priv fn shown_area(b: BarFinder, often: u64, share: u64) -> (u64, u64, u64, u64) {
+    let rows: Vec<u64> = Vec.filled(b.height, 0)
+    let columns: Vec<u64> = Vec.filled(b.width, 0)
+    for y in 0..b.height {
+        for x in 0..b.width {
+            if b.lit[y * b.width + x].to_u64() * 100 > b.pictures * often { rows[y] += 1; columns[x] += 1 }
+        }
+    }
+    let (top, bottom) = shown_part(rows, b.width * share)
+    let (left, right) = shown_part(columns, b.height * share);
+    (left, top, right, bottom)
+}
+
+/// Where the bars that are known to be there end, to the pixel. The first rows next to a picture are
+/// the ones an encoder spills into, so more has to be lit than for finding a bar.
+priv fn exact_bars(b: BarFinder) -> Bars {
+    if b.pictures == 0 || b.lit.len() != b.width * b.height { return NO_BARS }
+    let (left, top, right, bottom) = shown_area(b, EDGE_LIT_PERCENT, SPILL_PERCENT)
+    if left >= right || top >= bottom { return NO_BARS }
+    Bars { left, top, right: b.width - right, bottom: b.height - bottom }
+}
+
+/// From the first to after the last row, or column, with more than a hundredth of `least` lit pixels.
+priv fn shown_part(lit: [u64], least: u64) -> (u64, u64) {
+    let (first, after) = (lit.len(), 0u64)
+    for i in 0..lit.len() {
+        if lit[i] * 100 > least { first = std.num.min(first, i); after = i + 1 }
+    }
+    (first, after)
+}
+
+priv fn often_lit(b: BarFinder, x: u64, y: u64) -> bool { b.lit[y * b.width + x].to_u64() * 100 > b.pictures * EDGE_LIT_PERCENT }
+
+priv fn is_edge(lit: u64, of: u64) -> bool { lit * 100 >= of * EDGE_SHARE_PERCENT }
+
+/// One edge in pixels of the large pictures. The small ones know it to a row either way, and a few
+/// large ones cannot make it worse than that.
+priv fn refined(small: u64, large: u64, scale: f64) -> f64 {
+    if small == 0 { return 0.0 }
+    std.f64.clamp(large.to_f64(), (small - 1).to_f64() * scale, (small + 1).to_f64() * scale)
+}
+
+/// The picture between the bars. `small` was seen in every picture, `large` in a few, to be exact.
+priv fn picture_in(small: Bars, small_width: u64, small_height: u64, large: Bars, width: u64, height: u64) -> Option<ports.Area> {
+    if small == NO_BARS || small_width == 0 || small_height == 0 || width == 0 || height == 0 { return .None }
+    let across = width.to_f64() / small_width.to_f64()
+    let down = height.to_f64() / small_height.to_f64()
+    let x = refined(small.left, large.left, across) / width.to_f64()
+    let y = refined(small.top, large.top, down) / height.to_f64()
+    .Some(ports.Area {
+        x: x.to_f32()
+        y: y.to_f32()
+        width: (1.0 - x - refined(small.right, large.right, across) / width.to_f64()).to_f32()
+        height: (1.0 - y - refined(small.bottom, large.bottom, down) / height.to_f64()).to_f32()
+    })
+}

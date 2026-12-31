@@ -1,0 +1,121 @@
+namespace ingest
+
+/// The tools of the rest of the app.
+priv layer NoTools: agents.Toolbox {
+    fn specs() -> Vec<agents.ToolSpec> { [] }
+    fn call(name: str, _args: std.json.Value) -> std.json.Value fails { agents.ToolError } { fail .Unknown { name: name.clone() } }
+}
+
+priv fn ask(args: str) -> str needs { agents.Toolbox } fails { std.json.Bad } {
+    match try agents.Toolbox.call("asset_facts", std.json.Value.parse(args)?) { .Ok(v) => v.encode(), .Err(e) => "error: ${e.text()}" }
+}
+
+/// An imported file with `n` words, a face and a cut.
+priv fn with_words(path: str, n: u64) -> Asset
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ports.Failure, sql.Error, std.sys.IoError, store.NewerSchema } {
+    let _ = store.migrate(facts_schema())?
+    std.sys.write_text(path, "film")?
+    let a = found(path)?
+    let words = [ports.Word { text: "word$i", start_us: i * 1000, end_us: i * 1000 + 500 } for i in 0..n]
+    assert save_stage(a.fingerprint, .Probe, INFO)? && save_stage(a.fingerprint, .Words, std.json.encode(words))?
+    assert save_stage(a.fingerprint, .Cuts, r#"{"cuts_us":[2000],"picture":null}"#)?
+    assert save_stage(a.fingerprint, .Faces, "[{\"start_us\":0,\"end_us\":9000,\"area\":{\"x\":0.1,\"y\":0.1,\"width\":0.2,\"height\":0.2}}]")?
+    a
+}
+
+test "an agent gets the facts of an imported file in parts, each thing once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, NoTools, FactTools } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = with_words(tmp.join("Interview.mp4")?, 1200)?
+        let id = a.id.uuid.text()
+        let start: u64 = 0
+        let words: u64 = 0
+        let others: u64 = 0
+        let parts: u64 = 0
+        while true {
+            let part = std.json.decode<Answer>(ask("{\"asset\":\"$id\",\"start_us\":$start}")?)?
+            assert part.facts.words.len() + part.facts.cuts_us.len() + part.facts.faces.len() <= ANSWER_ENTRIES
+            assert part.facts.words[0].text == "word$words"
+            assert part.facts.done == [.Probe, .Cuts, .Words, .Faces] && part.facts.info.duration_us == 5_000_000
+            words += part.facts.words.len()
+            others += part.facts.cuts_us.len() + part.facts.faces.len()
+            parts += 1
+            let .Some(next) = part.next_us else { break }
+            start = next
+        }
+        assert (words, others, parts) == (1200, 2, 3)
+        let few = std.json.decode<Answer>(ask("{\"asset\":\"$id\",\"start_us\":5000,\"end_us\":7000}")?)?
+        assert few.facts.words.len() == 2 && few.facts.cuts_us.is_empty() && few.next_us == .None
+    }
+}
+
+test "what starts at one moment is told once, wherever a part ends" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, NoTools, FactTools } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = with_words(tmp.join("a.mp4")?, 700)?
+        // Words 498 to 501 begin together: the 500th entry is in the middle of them.
+        let words = [ports.Word { text: "word$i", start_us: if i >= 498 && i <= 501 { 498_000 } else { i * 1000 }, end_us: i * 1000 + 500 } for i in 0..700]
+        assert save_stage(a.fingerprint, .Words, std.json.encode(words))?
+        let id = a.id.uuid.text()
+        let first = std.json.decode<Answer>(ask("{\"asset\":\"$id\"}")?)?
+        assert first.next_us == .Some(498_000) && first.facts.words.len() == 498
+        let second = std.json.decode<Answer>(ask("{\"asset\":\"$id\",\"start_us\":498000}")?)?
+        assert second.facts.words.len() == 202 && second.facts.words[0].text == "word498" && second.next_us == .None
+        // More at one moment than an answer holds: the next part still goes on.
+        let burst = [ports.Word { text: "w", start_us: 7, end_us: 8 } for i in 0..ANSWER_ENTRIES + 50]
+        assert save_stage(a.fingerprint, .Words, std.json.encode(burst))?
+        let crowded = std.json.decode<Answer>(ask("{\"asset\":\"$id\",\"start_us\":7}")?)?
+        assert crowded.next_us == .Some(8) && crowded.facts.words.len() == ANSWER_ENTRIES
+    }
+}
+
+test "a long list goes on with the older files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, NoTools, FactTools } {
+        let _ = store.migrate(facts_schema())?
+        let _ = sql"INSERT INTO contents (fingerprint, quick) VALUES ('f', 'f')".exec()?
+        for i in 0..ANSWER_ENTRIES + 3 {
+            let id = std.Uuid.v7_from(1000 + i, 0, 0).text()
+            let path = "/films/$i.mp4"
+            let _ = sql"INSERT INTO assets (id, path, lost, fingerprint, size, modified_ns, device, inode) VALUES ($id, $path, 0, 'f', 1, 1, 1, 1)".exec()?
+        }
+        let first = std.json.Value.parse(ask("{}")?)?
+        let next = first.get("next_before")?.as_str() ?? ""
+        assert first.get("assets")?.len() == ANSWER_ENTRIES && first.get("assets")?.at(0)?.get("name")?.as_str() == .Some("502.mp4")
+        let rest = std.json.Value.parse(ask("{\"before\":\"$next\"}")?)?
+        assert rest.get("assets")?.len() == 3 && rest.get("assets")?.at(0)?.get("name")?.as_str() == .Some("2.mp4")
+        assert rest.get_view("next_before") is .None && rest.get("total")?.as_u64() == .Some(ANSWER_ENTRIES + 3)
+        assert ask("{\"before\":\"x\"}")? == "error: invalid arguments: `before` is not a valid id"
+    }
+}
+
+test "the list names files, not folders" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, NoTools, FactTools } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = with_words(tmp.join("Interview.mp4")?, 1)?
+        let id = a.id.uuid.text()
+        let said = ask("{}")?
+        assert said == "{\"assets\":[{\"asset\":\"$id\",\"name\":\"Interview.mp4\"}],\"total\":1}"
+    }
+}
+
+test "an agent cannot name a path, and learns nothing about files that were not imported" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, NoTools, FactTools } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = with_words(tmp.join("Interview.mp4")?, 1)?
+        for asset in ["\"${a.path}\"", "\"${a.fingerprint}\"", "\"/etc/passwd\"", "7", "null"] {
+            assert ask("{\"asset\":$asset}")? == "error: invalid arguments: `asset` is not a valid id"
+        }
+        assert ask("{\"asset\":\"017f22e2-79b0-7cc3-98c4-dc0c0c07398f\"}")? == "error: there is no such file"
+        let id = a.id.uuid.text()
+        assert ask("{\"asset\":\"$id\",\"start_us\":-1}")?.starts_with("error: invalid arguments")
+        let _ = sql"DELETE FROM facts".exec()?
+        assert ask("{\"asset\":\"$id\"}")? == "error: the file is not read yet"
+        assert (try agents.Toolbox.call("other", .Null)) == .Err(.Unknown { name: "other" })
+        let specs = agents.checked_specs(agents.Toolbox.specs())?
+        assert specs.len() == 1 && specs[0].risk == .Read && specs[0].input_schema.is_object()
+    }
+}

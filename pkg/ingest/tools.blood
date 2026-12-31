@@ -1,0 +1,124 @@
+/// What agents can ask. They name a file by its id, never by a path, so only what the user imported
+/// can be read, and nothing is read from the disk for them.
+namespace ingest
+
+/// The most entries in one answer, words, spans and cuts together.
+pub const ANSWER_ENTRIES: u64 = 500
+/// The longest text of one entry, in bytes.
+priv const ANSWER_TEXT: u64 = 300
+
+priv const ABOUT: str = "What Crastu knows about an imported video or audio file: format, cuts, words with their times, sounds, faces and texts in the picture. Without `asset` it lists the imported files and their ids, newest first; when there are more than one answer holds, `next_before` is what to give as `before` for the older ones. Entries are those that start from `start_us` on (microseconds); when there are more than one answer holds, `next_us` is where to go on. A list counts only when its stage is in `done`."
+
+priv const ARGS: str = r#"{"type":"object","properties":{"asset":{"type":"string","description":"The id of an imported file"},"start_us":{"type":"integer","minimum":0},"end_us":{"type":"integer","minimum":0},"before":{"type":"string","description":"Without asset: list files that were imported before this one"}}}"#
+
+/// The tools of this package. Provide it over the tools of the app.
+pub layer FactTools: agents.Toolbox needs { agents.Toolbox, sql.Db } {
+    fn specs() -> Vec<agents.ToolSpec> {
+        let all = agents.Toolbox.specs()
+        all.push(agents.ToolSpec { name: "asset_facts", description: ABOUT, risk: .Read, input_schema: std.json.Value.parse(ARGS) ?? std.json.Value.Null })
+        all
+    }
+    fn call(name: str, args: std.json.Value) -> std.json.Value fails { agents.ToolError } {
+        if name == "asset_facts" { asset_facts(args)? } else { agents.Toolbox.call(name, args)? }
+    }
+}
+
+priv fn asset_facts(args: std.json.Value) -> std.json.Value needs { sql.Db } fails { agents.ToolError } {
+    let no_facts = agents.ToolError.Failed { message: "the facts could not be read" }
+    let .Some(asked) = args.get_view("asset") else {
+        let before: Option<core.Id<core.Asset>> = if args.get_view("before") is .Some(b) { .Some(id_arg(b, "before")?) } else { .None }
+        return listed(assets() catch { _ => fail no_facts }, before)
+    }
+    let id = id_arg(asked, "asset")?
+    let start_us = time_arg(args, "start_us", 0)?
+    let end_us = time_arg(args, "end_us", std.u64.MAX)?
+    let .Some(a) = asset(id) catch { _ => fail no_facts } else { fail .Failed { message: "there is no such file" } }
+    let known = facts(a.fingerprint) catch { _ => fail no_facts }
+    let .Some(f) = known else { fail .Failed { message: "the file is not read yet" } }
+    answer(f, start_us, end_us)
+}
+
+priv fn id_arg(v: std.json.Value, name: str) -> core.Id<core.Asset> fails { agents.ToolError } {
+    core.parse_id<core.Asset>(v.as_str() ?? "") catch {
+        std.Malformed { .. } => fail .InvalidArgs { message: "`$name` is not a valid id" }
+    }
+}
+
+priv fn time_arg(args: std.json.Value, name: str, otherwise: u64) -> u64 fails { agents.ToolError } {
+    let .Some(v) = args.get_view(name) else { return otherwise }
+    v.as_u64() ?? fail .InvalidArgs { message: "`$name` must be a time in whole microseconds" }
+}
+
+@derive(std.Json)
+priv struct Listed { asset: str, name: str }
+
+/// The newest files. The name of the file is enough to choose one: its folder says more about the user
+/// than an agent needs.
+priv fn listed(all: [Asset], before: Option<core.Id<core.Asset>>) -> std.json.Value {
+    let out: Vec<Listed> = []
+    let more = for i in 0..all.len() {
+        let a: view Asset = all[all.len() - 1 - i]
+        if before is .Some(b) { if a.id >= b { continue } }
+        if out.len() == ANSWER_ENTRIES { break true }
+        out.push(Listed { asset: a.id.uuid.text(), name: name_of(a.path) })
+    } else { false }
+    let answer = std.json.object()
+    answer.push("assets", as_value(out))
+    answer.push("total", as_value(all.len()))
+    if more { answer.push("next_before", as_value(out[out.len() - 1].asset)) }
+    answer.finish()
+}
+
+priv fn name_of(path: str) -> str {
+    let name = std.path.file_name_view(path)
+    if name is .Some(n) { shortened(n.to_owned()) } else { "unnamed" }
+}
+
+@derive(std.Json)
+priv struct Answer {
+    facts: ports.Facts
+    @std.Json(omit_empty: true)
+    next_us: Option<u64>
+}
+
+/// What starts in `start_us..end_us`, as much of it as one answer holds.
+priv fn answer(f: ports.Facts, start_us: u64, end_us: u64) -> std.json.Value {
+    let starts = [t for t in f.cuts_us]
+    for w in f.words { starts.push(w.start_us) }
+    for s in f.sounds { starts.push(s.start_us) }
+    for s in f.faces { starts.push(s.start_us) }
+    for s in f.texts { starts.push(s.start_us) }
+    starts.retain { t => t >= start_us && t < end_us }
+    starts.sort()
+    let end = end_us
+    let next_us: Option<u64> = .None
+    if starts.len() > ANSWER_ENTRIES {
+        // What starts at one moment stays together, so that nothing is told twice or left out.
+        end = std.num.max(starts[ANSWER_ENTRIES], starts[0] + 1)
+        next_us = .Some(end)
+    }
+    let g = f.clone()
+    g.cuts_us.retain { t => t >= start_us && t < end }
+    g.words.retain { w => w.start_us >= start_us && w.start_us < end }
+    g.sounds.retain { s => s.start_us >= start_us && s.start_us < end }
+    g.faces.retain { s => s.start_us >= start_us && s.start_us < end }
+    g.texts.retain { s => s.start_us >= start_us && s.start_us < end }
+    // Only a broken record has more than this at one moment.
+    g.cuts_us.truncate(ANSWER_ENTRIES)
+    g.words.truncate(ANSWER_ENTRIES)
+    g.sounds.truncate(ANSWER_ENTRIES)
+    g.faces.truncate(ANSWER_ENTRIES)
+    g.texts.truncate(ANSWER_ENTRIES)
+    for w in mut g.words { w.text = shortened(w.text) }
+    for t in mut g.texts { t.text = shortened(t.text) }
+    as_value(Answer { facts: g, next_us })
+}
+
+priv fn shortened(text: str) -> str {
+    if text.len() <= ANSWER_TEXT { return text.clone() }
+    text[0..std.text.floor_char_boundary(text, ANSWER_TEXT)].clone()
+}
+
+priv fn as_value<T: std.Json>(v: T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(v)) catch { std.json.Bad { .. } => .Null }
+}
