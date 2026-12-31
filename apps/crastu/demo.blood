@@ -1,0 +1,93 @@
+/// A scripted dictation for `--demo` and `--smoke`: the real loop, driver and worker thread over
+/// layers that touch neither the keyboard nor the microphone nor another app.
+namespace crastu.demo
+
+/// One press of the key, in milliseconds after the hotkey started.
+@derive(Copy, Eq)
+pub struct Press { pub down_ms: u64, pub up_ms: u64 }
+
+/// The second press is refused by the app, so the demo shows an error too.
+pub fn demo_presses() -> Vec<Press> { [Press { down_ms: 1_500, up_ms: 5_000 }, Press { down_ms: 9_000, up_ms: 11_000 }] }
+pub const DEMO_MS: u64 = 18_000
+
+pub fn smoke_presses() -> Vec<Press> { [Press { down_ms: 10, up_ms: 310 }] }
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+pub layer DemoHotkey(move presses: Vec<Press>): ports.Hotkey needs { std.sys.Clock } {
+    let start: u64 = now_ms()
+    let sent: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn start(_key: ports.HotkeyKey) fails { ports.Failure } {}
+    fn poll() -> Option<ports.HotkeyEvent> {
+        let i = sent.load(.Relaxed)
+        if i / 2 >= presses.len() { return .None }
+        let press = presses[i / 2]
+        let at = if i % 2 == 0 { press.down_ms } else { press.up_ms }
+        if now_ms() - start < at { return .None }
+        sent.store(i + 1, .Relaxed)
+        .Some(if i % 2 == 0 { .Down { at_ms: at } } else { .Up { at_ms: at } })
+    }
+    fn stop() {}
+}
+
+/// Silence at the right rate, with a meter that moves like speech.
+pub layer DemoMic: ports.Mic needs { std.sys.Clock } {
+    let last_ms: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn start() fails { ports.Failure } { last_ms.store(now_ms(), .Relaxed) }
+    fn drain(mut out: Vec<f32>) -> u64 {
+        let now = now_ms()
+        let n = (now - last_ms.load(.Relaxed)) * ports.SPEECH_RATE.to_u64() / 1_000
+        last_ms.store(now, .Relaxed)
+        for _ in 0..n { out.push(0.0) }
+        n
+    }
+    fn level() -> f32 {
+        let t = (now_ms() % 60_000).to_f32() / 1_000.0
+        let wave = std.f32.sin(t * 9.0) * std.f32.sin(t * 3.7)
+        wave * wave * 0.6 + 0.02
+    }
+    fn dropped() -> u64 { 0 }
+    fn stop() {}
+}
+
+/// Accepts the first text and refuses the next.
+pub layer DemoInserter: ports.Inserter {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn focused() -> Option<ports.FocusTarget> {
+        .Some(ports.FocusTarget { pid: 0, bundle_id: "dev.crastu.demo", name: "Demo" })
+    }
+    fn insert(_text: str, _target: ports.FocusTarget) -> ports.InsertReport fails { ports.Failure } {
+        if count.fetch_add(1, .Relaxed) > 0 {
+            fail ports.Failure { kind: .Unsupported, message: "This app does not take text" }
+        }
+        ports.InsertReport { how: .Type, clipboard_restored: true, took_ms: 0 }
+    }
+}
+
+/// Takes `think_ms` for every recording, like a model would.
+pub layer DemoTranscriber(think_ms: u64): ports.Transcriber needs { std.sys.Clock } {
+    fn warm_up() fails { ports.Failure } {}
+    fn transcribe(_samples: [f32], _options: ports.SpeechOptions) -> ports.Transcript fails { ports.Failure } {
+        std.sys.Clock.sleep(std.time.millis(think_ms.to_i64()))
+        ports.Transcript { text: " This text was never  spoken. ", language: .Some("en"), took_ms: think_ms.to_u32() }
+    }
+}
+
+pub fn run(settings: crastu.app.Settings, move presses: Vec<Press>, think_ms: u64) -> u8
+    needs { ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio }
+{
+    let jobs = std.sync.Channel.new<dictation.Job>(0)
+    let replies = std.sync.Channel.new<dictation.Reply>(0)
+    let status: u8 = 0
+    scope {
+        let worker = fork {
+            provide { DemoTranscriber(think_ms) } { dictation.serve(jobs, replies, ports.SpeechOptions { language: .None }) }
+        }
+        provide { DemoHotkey(move presses), DemoMic, DemoInserter } { status = crastu.app.run(settings, jobs, replies) }
+        jobs.close()
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move replies)
+    status
+}

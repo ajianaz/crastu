@@ -1,0 +1,83 @@
+/// The Crastu desktop app: composition root and windows.
+namespace crastu
+
+priv const USAGE: str = "usage: crastu [--demo | --smoke] [--reduce-motion] [--theme graphite|paper|signal]"
+
+@derive(Copy, Eq, Show)
+priv enum Mode { Dictate, Demo, Smoke }
+
+@derive(Copy, Eq)
+priv struct Options { mode: Mode = .Dictate, theme: design.ThemeName = .Graphite, calm: bool = false }
+
+/// `.None` when an argument is not understood.
+priv fn parse(args: [str]) -> Option<Options> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--demo" => o.mode = .Demo
+            "--smoke" => o.mode = .Smoke
+            "--reduce-motion" => o.calm = true
+            "--theme" => {
+                i += 1
+                if i == args.len() { return .None }
+                match args[i] {
+                    "graphite" => o.theme = .Graphite
+                    "paper" => o.theme = .Paper
+                    "signal" => o.theme = .Signal
+                    _ => return .None
+                }
+            }
+            _ => return .None
+        }
+        i += 1
+    }
+    .Some(o)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let .Some(o) = parse(std.os.args()) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let settings = crastu.app.Settings { theme: o.theme, calm: o.calm }
+        match o.mode {
+            .Demo => {
+                settings.until = .Elapsed { ms: crastu.demo.DEMO_MS }
+                return crastu.demo.run(settings, crastu.demo.demo_presses(), 900)
+            }
+            .Smoke => return crastu.smoke.run(settings)
+            .Dictate => {}
+        }
+
+        let jobs = std.sync.Channel.new<dictation.Job>(0)
+        let replies = std.sync.Channel.new<dictation.Reply>(0)
+        let speech = ports.SpeechOptions { language: .None }
+        let status: u8 = 0
+        scope {
+            // >>> SYSTEM LAYERS: the one place where the real ones plug in. Replace each `Missing*`
+            // with the layer from `native/*`. They must be provided here, in the body of `main`,
+            // because only `main` may provide a layer that calls C.
+            let worker = fork {
+                // The recogniser lives on this thread only; it is loaded, used and dropped here.
+                provide { crastu.missing.MissingTranscriber } { dictation.serve(jobs, replies, speech) }
+            }
+            provide {
+                crastu.missing.MissingHotkey,
+                crastu.missing.MissingMic,
+                crastu.missing.MissingInserter,
+                crastu.missing.MissingPermissions,
+            } {
+                crastu.app.ask_for_permissions()
+                status = crastu.app.run(settings, jobs, replies)
+            }
+            // <<< SYSTEM LAYERS
+            jobs.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move replies)
+        status
+    }
+}

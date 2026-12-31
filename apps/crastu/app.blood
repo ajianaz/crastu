@@ -1,0 +1,138 @@
+/// The interface loop: one pill window, and one `Driver` turn per round.
+namespace crastu.app
+
+pub struct Settings {
+    pub key: ports.HotkeyKey = .RightOption
+    pub theme: design.ThemeName = .Graphite
+    /// Reduce Motion. `pkg/ui` cannot read the system setting yet, so the caller says it.
+    pub calm: bool = false
+    pub until: Until = .Quit
+    /// Runs the window without a display.
+    pub headless: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Until {
+    Quit
+    Elapsed { ms: u64 }
+    /// Ends as soon as one text landed.
+    FirstText { within_ms: u64 }
+}
+
+pub const EXIT_OK: u8 = 0
+/// `Until.FirstText` ran out of time.
+pub const EXIT_NO_TEXT: u8 = 1
+pub const EXIT_NO_WINDOW: u8 = 2
+
+/// How long the loop sleeps when nothing moves. Key events and audio wait at most this long.
+priv const ROUND_MS: u64 = 30
+
+@derive(Copy, Eq)
+priv enum Win { Pill }
+
+/// The pill takes no input, so nothing is ever sent.
+@derive(Copy, Eq)
+priv enum Msg { None }
+
+priv struct Shown { pill: crastu.pill.Pill, origin: Option<ui.app.Point> }
+
+/// The window that never takes focus: a click-through overlay above every app and full-screen space.
+priv fn window_spec(s: Shown) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .OverlayHud {
+            size: ui.Size.new(crastu.pill.WIDTH, crastu.pill.HEIGHT)
+            origin: s.origin
+            ignores_mouse: true
+            level: .Status
+        }
+        theme: if design.theme(s.pill.theme).light { .Light } else { .Dark }
+        motion: if s.pill.calm { .Reduced } else { .Full }
+        capacity: 64
+    }
+}
+
+/// Bottom centre of the usable part of a display `(x, y, w, h)`. The window's own margin is the gap
+/// to the edge.
+pub fn bottom_centre(visible: [f32; 4], top_left_origin: bool) -> ui.app.Point {
+    let x = visible[0] + (visible[2] - crastu.pill.WIDTH) * 0.5
+    let y = if top_left_origin { visible[1] + visible[3] - crastu.pill.HEIGHT } else { visible[1] }
+    ui.app.Point.new(x, y)
+}
+
+/// Asks for what dictation needs and the user has not decided yet. The answers arrive later; the
+/// driver keeps trying the hotkey until it is allowed.
+pub fn ask_for_permissions() needs { ports.Permissions } {
+    for p in [ports.Permission.Microphone, ports.Permission.Accessibility, ports.Permission.InputMonitoring] {
+        if ports.Permissions.status(p) != .Granted { ports.Permissions.request(p) }
+    }
+}
+
+/// Runs until `settings.until`. The recogniser listens on the other end of `jobs` and `replies`.
+pub fn run(settings: Settings, jobs: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>) -> u8
+    needs { ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, std.sys.Clock, std.sys.Stdio }
+{
+    let r = if settings.headless { ui.app.Runner.open_headless<Win, Msg>() } else { ui.app.Runner.open<Win, Msg>() }
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    r.set_idle_wait_ms(ROUND_MS)
+    let d = dictation.Driver.new(settings.key)
+    defer d.stop()
+    let shown = Shown {
+        pill: crastu.pill.Pill { key: settings.key, theme: settings.theme, calm: settings.calm }
+        origin: .None
+    }
+    let start = std.sys.Clock.now()
+    let lost: u64 = 0
+    while true {
+        let no_window = r.has_open_error(.Pill)
+        if no_window {
+            if !settings.headless {
+                std.sys.Stdio.eprintln("crastu: could not open the pill window")
+                return EXIT_NO_WINDOW
+            }
+            // Nothing paces the loop now, and trying to open the window again would not help.
+            std.sys.Clock.sleep(std.time.millis(1))
+        } else {
+            let running = r.next(
+                mut shown,
+                { s, mut sh => sh.window_with(.Pill, "Crastu", window_spec(s)) },
+                { _w, s, mut v => crastu.pill.draw(s.pill, mut v) },
+                { mut _s, move _msg, mut _cmds => },
+            )
+            if !running { break }
+        }
+        let now = (std.sys.Clock.now() - start) / 1_000_000
+        d.turn_with(now, jobs, replies)
+        let phase = d.phase(now)
+        let landed = phase is .Done { .. }
+        if !(phase is .Listening { .. }) { follow_pointer(mut r, mut shown) }
+        if phase != shown.pill.phase {
+            shown.pill.phase = move phase
+            r.invalidate(.Pill)
+        }
+        if d.lost_samples() > lost {
+            lost = d.lost_samples()
+            std.sys.Stdio.eprintln("crastu: $lost audio samples were lost")
+        }
+        match settings.until {
+            .Quit => {}
+            .Elapsed { ms } => if now >= ms { return EXIT_OK }
+            .FirstText { within_ms } => {
+                if landed { return EXIT_OK }
+                if now >= within_ms { return EXIT_NO_TEXT }
+            }
+        }
+    }
+    if settings.until is .FirstText { .. } { EXIT_NO_TEXT } else { EXIT_OK }
+}
+
+/// Puts the pill on the display the pointer is on, but never moves it while the user speaks.
+priv fn follow_pointer(mut r: ui.app.Runner<Win, Msg>, mut shown: Shown) needs { ui.WindowHost } {
+    let place: Option<ui.app.Point> = .None
+    let _ = r.with_window(.Pill, { mut sh =>
+        if sh.display_at_pointer() is .Some(m) {
+            place = .Some(bottom_centre(std.simd.f32x4.to_array(m.visible), (m.flags & ui.DISPLAY_TOP_LEFT_ORIGIN) != 0))
+        }
+    })
+    if place is .Some(p) && shown.origin != place { shown.origin = .Some(p) }
+}
