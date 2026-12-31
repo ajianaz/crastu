@@ -80,17 +80,17 @@ test "a shortcut cancels the recording, and its key up does nothing" {
     let r = rig()
     let _ = r.down("Notes")
     let _ = r.tick(400)
-    assert r.send(.Cancelled) == [.DropMic]
+    assert r.send(.Cancelled { at_ms: r.now }) == [.DropMic]
     assert r.m.is_idle()
     assert r.send(.Up { at_ms: r.now }).is_empty()
-    assert r.send(.Cancelled).is_empty()
+    assert r.send(.Cancelled { at_ms: r.now }).is_empty()
 }
 
 test "cancelling keeps the recording that was finished before" {
     let r = rig()
     assert r.speak(1, "Notes") == [.Transcribe { id: 1 }]
     let _ = r.down("Notes")
-    assert r.send(.Cancelled) == [.DropMic]
+    assert r.send(.Cancelled { at_ms: r.now }) == [.DropMic]
     let _ = r.send(said(1, "first"))
     assert r.tick(16) == [.Insert { id: 1, text: "first", target: app("Notes") }]
 }
@@ -151,7 +151,8 @@ test "an empty transcript inserts nothing" {
     let r = rig()
     let _ = r.speak(1, "Notes")
     assert r.send(said(1, " \n\t ")).is_empty()
-    assert r.m.is_idle() && r.tick(16).is_empty()
+    assert r.phase() == .Failed { reason: failure(.Device, "Nothing heard") }
+    assert r.tick(16).is_empty() && !r.m.needs_audio(1) && r.m.spare_ms() is .None
 }
 
 test "no focused app fails before the user speaks" {
@@ -209,7 +210,7 @@ test "a recogniser that takes too long is given up, and its late text is kept bu
     let _ = r.speak(2, "Notes")
     assert r.tick(120_999).is_empty()
     // The worker is still on the first: sending the second now would only let it time out too.
-    assert r.tick(1) == [.Forget { id: 1 }]
+    assert r.tick(1).is_empty()
     assert r.phase() is .Failed { .. }
     assert r.tick(500_000).is_empty()
     assert r.down("Notes").is_empty() && !r.m.is_recording()
@@ -332,7 +333,7 @@ test "a failure during a recording is shown after it" {
     let _ = r.send(.Transcribed { id: 1, result: .Err(failure(.Model, "It broke")) })
     let _ = r.tick(60_000)
     assert r.phase() is .Listening { .. }
-    let _ = r.send(.Cancelled)
+    let _ = r.send(.Cancelled { at_ms: r.now })
     let _ = r.tick(16)
     assert r.phase() is .Failed { .. }
 }
@@ -360,5 +361,5 @@ test "a long recording may take longer" {
     assert r.tick(300_000) == [.StopMic { id: 1 }]
     let _ = r.send(.Captured { id: 1, samples: 4_800_000 })
     assert r.tick(719_999).is_empty()
-    assert r.tick(1) == [.Forget { id: 1 }]
+    assert r.phase() == .Transcribing && r.tick(1).is_empty() && r.phase() is .Failed { .. }
 }
