@@ -28,6 +28,9 @@ pub const EXIT_NO_WINDOW: u8 = 2
 /// How long the loop sleeps when nothing moves. Key events and audio wait at most this long.
 priv const ROUND_MS: u64 = 30
 
+/// The key of the main window's view.
+priv const MAIN: str = "main"
+
 @derive(Copy, Eq)
 priv enum Win { Pill, Main }
 
@@ -52,26 +55,12 @@ priv fn pill_spec(pill: crastu.pill.Pill, origin: Option<ui.app.Point>) -> ui.ap
     }
 }
 
-priv fn main_spec(pill: crastu.pill.Pill) -> ui.app.WindowSpec {
-    let size = crastu.main_window.SIZE
-    let min = crastu.main_window.MIN_SIZE
-    ui.app.WindowSpec {
-        kind: .Standard {
-            initial_size: ui.Size.new(size[0], size[1])
-            min: .Some(ui.Size.new(min[0], min[1]))
-            close: .Ask
-        }
-        theme: if design.theme(pill.theme).light { .Light } else { .Dark }
-        motion: if pill.calm { .Reduced } else { .Full }
-    }
-}
-
 /// The windows, and what a quit from outside means. "Quit" from the system, logging out and
 /// shutting down all wait for the answer.
-priv fn declare(pill: crastu.pill.Pill, origin: Option<ui.app.Point>, main_open: bool, mut sh: ui.app.Shell<Win, crastu.state.Msg>) {
-    sh.window_with(.Pill, "Crastu", pill_spec(pill, origin))
-    if main_open {
-        sh.window_with(.Main, "Crastu", main_spec(pill))
+priv fn declare(s: Shown, mut sh: ui.app.Shell<Win, crastu.state.Msg>) {
+    sh.window_with(.Pill, "Crastu", pill_spec(s.pill, s.origin))
+    if s.app.main_open {
+        sh.window_with(.Main, "Crastu", views.window_spec(s.app.shell))
         sh.on_close(.CloseMain)
     }
     sh.on_quit(crastu.shortcuts.perform(.Quit))
@@ -87,7 +76,7 @@ pub fn bottom_centre(visible: [f32; 4], top_left_origin: bool) -> ui.app.Point {
 
 /// Asks for what dictation needs and the user has not decided yet. The answers arrive later; the
 /// driver keeps trying the hotkey until it is allowed.
-pub fn ask_for_permissions() needs { ports.Permissions } {
+priv fn ask_for_permissions() needs { ports.Permissions } {
     for p in [ports.Permission.Microphone, ports.Permission.Accessibility, ports.Permission.InputMonitoring] {
         if ports.Permissions.status(p) != .Granted { ports.Permissions.request(p) }
     }
@@ -110,6 +99,8 @@ pub fn run(
     r.set_quit_policy(.Explicit)
     r.set_idle_wait_ms(ROUND_MS)
     let app = crastu.state.App.start()
+    // The setup asks for one permission at a time.
+    if app.shell.onboarding is .None { ask_for_permissions() }
     let shown = Shown { pill: look(settings, app.pill(0)), app: move app }
     defer shown.app.driver.stop()
     let start = std.sys.Clock.now()
@@ -127,20 +118,20 @@ pub fn run(
         } else {
             let running = r.next(
                 mut shown,
-                { s, mut sh => declare(s.pill, s.origin, s.app.main_open, mut sh) },
+                { s, mut sh => declare(s, mut sh) },
                 { w, s, mut v => match w {
                     .Pill => {
                         crastu.shortcuts.bind(mut v)
                         crastu.pill.draw(s.pill, mut v)
                     }
                     .Main => v.scope(
-                        "main",
+                        MAIN,
                         { move m => crastu.state.Msg.Shell { msg: move m } },
-                        { mut child => crastu.main_window.draw(s.app.shell, mut child) },
+                        { mut child => views.draw(s.app.shell, mut child) },
                     )
                 } },
                 { mut s, move msg, mut cmds =>
-                    if s.app.update(move msg) is .Some(to) { crastu.main_window.focus(to, mut cmds) }
+                    if s.app.update(move msg) is .Some(to) { cmds.focus(views.focus_id(to, ui.key(MAIN))) }
                 },
             )
             if !running { break }
