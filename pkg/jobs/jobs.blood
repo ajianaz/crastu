@@ -5,7 +5,12 @@ namespace jobs
 
 /// Which slots a job waits for.
 @derive(Copy, Eq, Show)
-pub enum Gate { Cpu, Gpu }
+pub enum Gate {
+    Cpu
+    Gpu
+    /// Copies of long films: they take minutes, so they wait for each other and not in a CPU slot.
+    Copy
+}
 
 @derive(Eq)
 pub enum Status {
@@ -77,19 +82,22 @@ pub shareable service Queue {
 /// How many finished jobs the queue remembers; the one that finished first goes first.
 pub const KEPT_FINISHED: u64 = 200
 
-/// The most jobs that run at once behind one gate. Both gates together stay within the 64 workers
-/// that one task loop can have, so neither can starve the other.
-pub const MAX_SLOTS: u64 = 32
+/// The most jobs that run at once behind the CPU or the GPU gate. All gates together stay within
+/// the 64 workers that one task loop can have, so none can starve another.
+pub const MAX_SLOTS: u64 = 31
 
-/// How many jobs run at once behind each gate, from 1 to `MAX_SLOTS`.
+/// How many jobs run at once behind a gate, from 1 to `MAX_SLOTS`. Behind `.Copy` it is always one.
 @derive(Copy)
 pub struct Slots { pub cpu: u64 = 2, pub gpu: u64 = 1 }
 
 /// Runs jobs until the queue is closed. Fork it next to the interface.
 pub fn run_jobs(slots: Slots) needs { Queue, Worker, std.tasks.Tasks } {
     let cpu = std.num.clamp(slots.cpu, 1, MAX_SLOTS)
-    let total = cpu + std.num.clamp(slots.gpu, 1, MAX_SLOTS)
-    std.tasks.for_n_unordered(total, total) { i => serve(if i < cpu { .Cpu } else { .Gpu }) }
+    let short = cpu + std.num.clamp(slots.gpu, 1, MAX_SLOTS)
+    let total = short + 1
+    std.tasks.for_n_unordered(total, total) { i =>
+        serve(if i < cpu { .Cpu } else if i < short { .Gpu } else { .Copy })
+    }
 }
 
 priv fn serve(gate: Gate) needs { Queue, Worker } {

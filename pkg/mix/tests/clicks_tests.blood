@@ -1,0 +1,51 @@
+namespace mix
+
+/// A chord with a slow swell, as music without attacks.
+fn clean() -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..48000 {
+        let t = std.f64.TAU * i.to_f64() / 48000.0
+        let chord = std.f64.sin(t * 220.0) + std.f64.sin(t * 1100.3) + 0.4 * std.f64.sin(t * 4000.0)
+        let left = (0.25 * chord * (0.6 + 0.4 * std.f64.sin(t * 2.0))).to_f32()
+        out.push(left)
+        out.push(left * 0.7)
+    }
+    out
+}
+
+test "a clean signal has no clicks" {
+    assert find_clicks(clean(), 2) == []
+    assert find_clicks(flat(0.0, 5000), 1) == []
+    assert find_clicks([], 2) == []
+    let rng = Noise { state: 1 }
+    let noise: Vec<f32> = []
+    for _ in 0..48000 { noise.push(rng.next()) }
+    assert find_clicks(noise, 1) == []
+}
+
+/// The same clicks, each at most four frames late.
+fn near_frames(got: [u64], want: [u64]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() { if got[i] < want[i] || got[i] > want[i] + 4 { return false } }
+    true
+}
+
+test "planted clicks are found where they are, once each" {
+    // A jump on one side that stays.
+    let x = clean()
+    for i in 20000..48000 { x[2 * i + 1] = x[2 * i + 1] + 0.1 }
+    // A single wrong sample, and a lost block.
+    x[2 * 30000] = x[2 * 30000] + 0.1
+    for i in 40000..40480 { x[2 * i] = 0.0 }
+    assert near_frames(find_clicks(x, 2), [20000, 30000, 40000, 40480])
+}
+
+test "a cut without a fade clicks, with the mixer's shortest fade it does not" {
+    let wave = sine(300.0, 0.5, 4000, RATE)
+    let hard = wave.clone()
+    for i in 0..1000 { hard[i] = 0.0 }
+    for i in 3000..4000 { hard[i] = 0.0 }
+    assert near_frames(find_clicks(hard, 1), [1000, 3000])
+    let clip = Clip { track: .Music, source: 0, start: 1000, length: 2000, source_offset: 1000 }
+    assert find_clicks(bounced(solo(clip, mono(move wave))?, 0, 4000), 2) == []
+}

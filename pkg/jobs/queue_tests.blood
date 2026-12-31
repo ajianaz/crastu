@@ -103,6 +103,24 @@ test "a full gate does not hold up the other one" {
     }
 }
 
+test "copies run one at a time and hold up nothing else" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, Queue.Live, Gauge.Live, TestWorker } {
+        scope {
+            let running = fork { run_jobs(.{ cpu: 1, gpu: 1 }) }
+            defer std.tasks.Task.join_ok(move running)
+            defer Queue.close()
+            let first = send("hold", .Copy)?
+            let _ = wait_for(first) { s => s is .Running { .. } }
+            let second = send("echo", .Copy)?
+            assert finished(send("echo", .Cpu)?) is .Done { .. }
+            assert finished(send("echo", .Gpu)?) is .Done { .. }
+            assert wait_for(second) { _ => true } == .Queued
+            assert Queue.cancel(first)
+            assert finished(second) is .Done { .. }
+        }
+    }
+}
+
 test "a queued job is cancelled at once and never runs, a running one stops" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, Queue.Live, Gauge.Live, TestWorker } {
         scope {
