@@ -1,0 +1,57 @@
+#!/bin/sh
+# The merge gate. Checks out HEAD into a temporary worktree and runs every check there, so a file
+# that was never committed fails here. Ends with "LOCAL GATES PASSED <sha8>" or a non-zero exit.
+# Usage: sh scripts/ci/local-gates.sh [--in-place]   (--in-place: CI, which has a clean checkout)
+set -eu
+root=$(git rev-parse --show-toplevel)
+sha=$(git -C "$root" rev-parse --short=8 HEAD)
+if [ "${1:-}" = --in-place ]; then
+    cd "$root"
+    logs=$(mktemp -d)
+    trap 'rm -rf "$logs"' EXIT
+else
+    if [ -n "$(git -C "$root" status --porcelain)" ]; then
+        echo "local-gates: commit or stash first; the gate tests HEAD only" >&2
+        exit 1
+    fi
+    logs=$(mktemp -d)
+    trap 'git -C "$root" worktree remove --force "$logs/tree" 2>/dev/null || true; rm -rf "$logs"' EXIT
+    git -C "$root" worktree add -q --detach "$logs/tree" HEAD
+    cd "$logs/tree"
+fi
+export NO_COLOR=1
+
+# Native libraries are pinned and cached outside the checkout, so this is quick after the first run.
+if [ -f scripts/fetch-native.sh ]; then
+    sh scripts/fetch-native.sh
+fi
+
+steps=""
+run() { # run NAME COMMAND...: in the background, output kept for a failure
+    name=$1; shift
+    steps="$steps $name"
+    ( if "$@" > "$logs/$name.log" 2>&1; then echo ok; else echo fail; fi > "$logs/$name.result" ) &
+}
+blood check > "$logs/check.log" 2>&1 || { cat "$logs/check.log"; echo "FAILED: check"; exit 1; }
+echo "ok: check"
+run lint blood lint
+run test blood test
+run rules sh scripts/ci/rules.sh
+run messages sh scripts/ci/check-messages.sh
+if [ "$(uname -s)" = Darwin ] && [ -f scripts/bundle-mac.sh ]; then
+    run bundle sh scripts/bundle-mac.sh --smoke
+fi
+wait
+bad=0
+for name in $steps; do
+    if [ "$(cat "$logs/$name.result")" = ok ]; then
+        echo "ok: $name"
+    else
+        cat "$logs/$name.log"
+        echo "FAILED: $name"
+        bad=1
+    fi
+done
+[ "$bad" = 0 ] || exit 1
+[ "$(uname -s)" = Darwin ] || echo "not run here: macOS shims and app bundle (the macos job runs them)"
+echo "LOCAL GATES PASSED $sha"

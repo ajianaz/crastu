@@ -1,0 +1,29 @@
+#!/bin/sh
+# Repository rules for the Blood workspace: file size, layers, colour literals.
+set -u
+bad=0
+fail() { echo "rules: $1"; bad=1; }
+files=$(git ls-files 'pkg/*' 'native/*' 'apps/crastu/*' | grep -E '\.(blood|c|h|m)$' || true)
+for f in $files; do
+    lines=$(wc -l < "$f")
+    [ "$lines" -le 500 ] || fail "$f has $lines lines (limit 500): split it"
+done
+# deps_of MANIFEST: the names in its deps, without its own name.
+deps_of() { grep -oE 'Dep \{ *name: "[^"]+"' "$1" | sed 's/.*"\([^"]*\)"/\1/'; }
+features="dictation voice clipper timeline"
+for m in $(git ls-files 'pkg/*package.blood' 'native/*package.blood'); do
+    dir=$(dirname "$m"); own=$(basename "$dir")
+    for d in $(deps_of "$m"); do
+        case "$d" in ui|ui.*) [ "$own" = design ] || fail "$m: only pkg/design and apps may depend on $d" ;; esac
+        for a in $features; do for b in $features; do
+            if [ "$own" = "$a" ] && [ "$d" = "$b" ] && [ "$a/$b" != clipper/timeline ]; then
+                fail "$m: feature $a must not depend on feature $b"
+            fi
+        done; done
+    done
+    grep -qE '^ *caps:' "$m" || fail "$m: declare caps"
+done
+literals=$(git ls-files 'apps/crastu/*.blood' | grep -v _tests.blood | xargs -r grep -nE 'Color\.(rgb|rgba|hex)|0x[0-9A-Fa-f]{6,8}' || true)
+[ -z "$literals" ] || fail "colours belong in pkg/design:
+$literals"
+exit "$bad"

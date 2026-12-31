@@ -1,5 +1,7 @@
 # Reviewing a change with Cora before the pull request
 
+> Since 2026-12-31 the local review is the gate: one round per change with an agent as the reviewer, through `scripts/cora-review.py`. The Cora check in CI is paused. Where the text below says otherwise, this note wins.
+
 Every pull request is reviewed by [Cora](https://github.com/codecoradev/cora-code) in CI. It is cheaper to find what Cora (or a human) would block on *before* opening the pull request, so run the review below first. It works the same for people and for coding agents, and it needs no API key: the AI that does the work, or a second AI, acts as the judge.
 
 ## When

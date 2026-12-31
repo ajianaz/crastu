@@ -2,6 +2,22 @@
 
 Read `docs/ARCHITECTURE.md` and `docs/DESIGN.md` before changing code. `docs/ROADMAP.md` has the current phase and `docs/DECISIONS.md` the decisions behind it.
 
+**Crastu is moving to [Blood](https://github.com/anomalyco/blood).** The plan is [docs/BLOOD-PLAN.md](docs/BLOOD-PLAN.md) and the running lanes are in [docs/LANES.md](docs/LANES.md). New work is Blood only: `workspace.blood`, `pkg/`, `native/`, `apps/crastu/`. The Rust code (`Cargo.toml`, `crates/`, `xtask/`, the other `apps/`) is frozen: read it as the specification, do not change it.
+
+## Blood: how we work
+
+- **Tools.** `sh scripts/ci/install-blood.sh <dir>` installs the pinned compiler. Read `blood guide language`, `blood guide traps` and the topic you need before writing; `blood pkg search` before writing a helper.
+- **Worktree, always.** `git worktree add ../crastu-wt/<slug> -b <type>/<slug> <base>`. Commit there, never in the main checkout.
+- **Gate.** `sh scripts/ci/local-gates.sh` must end with `LOCAL GATES PASSED <sha8>`. It tests the committed `HEAD` in a clean worktree. CI runs the same script on Linux for pull requests, and on macOS for pushes.
+- **Cora, agent as the reviewer, once per change.** `python3 -I scripts/cora-review.py prepare --base <base> --out <dir>`; a fresh agent that did not write the change judges the prompt against the real files; `finalize` gives the verdict. Fix major and critical, note the rest. Documentation-only changes skip it.
+- **Contracts.** `pkg/ports` holds the services between the parts. Lanes build on it in parallel, so a change to it goes through the integrator.
+- **Rules** (`scripts/ci/rules.sh`): files up to 500 lines; every package declares `caps`; features never depend on each other (the clipper may use the timeline); only `pkg/design` and apps depend on `ui`; colours come from `pkg/design`.
+- **C and Objective-C** only in `native/`: flat functions, no product decisions, handles instead of globals, no Blood callback on an audio or event thread (queue it, let Blood poll).
+- **Commits**: Conventional Commits, English, message standard in `scripts/hooks/message-patterns.sh`.
+- **Not now** (paused, bring back when needed): iOS and Android builds, the Rust CI (`rust.yml`), Cora in CI, Dependabot for Cargo.
+
+Everything below describes the frozen Rust version, except the product rules (commercial licences, no telemetry, English files, GitHub as the primary repository), which still apply.
+
 ## Session start (continuity ritual, optional for contributors)
 
 This is an internal convention of the maintainers' own tooling. Outside contributors can skip it; the rules in the rest of this file apply to everyone.

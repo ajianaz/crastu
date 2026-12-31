@@ -1,6 +1,6 @@
 # Crastu in Blood: execution plan
 
-Status: **draft for the owner's review** (2026-12-31). The owner decided that Crastu is rewritten entirely in [Blood](https://github.com/anomalyco/blood), and that a solo project does not need a strict pull request process. Until this plan is accepted, [ROADMAP.md](ROADMAP.md), [ARCHITECTURE.md](ARCHITECTURE.md) and [AGENTS.md](../AGENTS.md) describe the Rust version and stay as they are.
+Status: **accepted** (2026-12-31). The owner decided that Crastu is rewritten entirely in [Blood](https://github.com/anomalyco/blood), and that a solo project does not need a strict pull request process. [ROADMAP.md](ROADMAP.md) and [ARCHITECTURE.md](ARCHITECTURE.md) still describe the Rust version; B2 rewrites them.
 
 The product does not change: scope, licence rules, no telemetry, bring-your-own-key and the approval policy are the same. What changes is the language, the order of work and the gate.
 
@@ -208,7 +208,8 @@ Nothing is closed until the owner agrees.
 | #22, #28, #29, #31, #32, #33, #35 | Keep: product requirements that do not depend on the language |
 | #39, #40 | Keep, reworded for the B4 spike |
 
-## 8. Decisions for the owner
+## 8. Decisions
 
-1. **Workflow exception:** is a local Cora review enough for this public repository, with `Cora Review` no longer required? Recommended: yes. The alternative is to make the repository private and copy Meldframe's model exactly.
-2. **Mobile:** drop the rule that core code compiles for iOS and Android until mobile is scheduled? Recommended: yes.
+1. **Cora runs locally only**, with an agent as the reviewer; `Cora Review` is no longer a required check (owner, 2026-12-31). An exception to the CodeCora standard for public repositories.
+2. **iOS and Android builds are dropped** until mobile is scheduled (owner, 2026-12-31).
+3. **Speed first, in parallel**: only what the current phase needs is built, the rest is paused (owner, 2026-12-31). [LANES.md](LANES.md) has the lanes.

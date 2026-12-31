@@ -1,0 +1,112 @@
+/// The contracts between Crastu's parts. Features ask for these services; `native/*` and `pkg/*`
+/// provide layers for them, and tests provide fakes. A change here needs the integrator, because
+/// every lane builds on it.
+namespace ports
+
+/// Speech is mono `f32` at this rate everywhere between the microphone and the recogniser.
+pub const SPEECH_RATE: u32 = 16000
+
+/// A part of the system that failed, with a message that is safe to show and to log. It never
+/// holds dictated text, a key or a path in the user's home.
+@derive(Eq, Show)
+pub struct Failure { pub kind: FailureKind, pub message: str }
+
+@derive(Copy, Eq, Show)
+pub enum FailureKind { Permission, Device, Model, Timeout, Offline, Unsupported, Internal }
+
+// Hotkey
+
+@derive(Copy, Eq, Show)
+pub enum HotkeyKey { RightOption, RightCommand, Fn, F13 }
+
+/// `at_ms` is the event's own time on a monotonic clock, not the time it was polled.
+@derive(Copy, Eq, Show)
+pub enum HotkeyEvent {
+    Down { at_ms: u64 }
+    Up { at_ms: u64 }
+    /// The key turned out to be part of a shortcut: drop the recording.
+    Cancelled { at_ms: u64 }
+}
+
+/// A system-wide hold-to-talk key. Events queue in the layer; `poll` never blocks.
+pub service Hotkey {
+    fn start(key: HotkeyKey) fails { Failure };
+    fn poll() -> Option<HotkeyEvent>;
+    fn stop();
+}
+
+// Microphone
+
+/// Captures mono speech at `SPEECH_RATE`. The layer owns the audio thread and its ring buffer.
+pub service Mic {
+    fn start() fails { Failure };
+    /// Moves the captured samples into `out` (appended) and returns how many there were.
+    fn drain(mut out: Vec<f32>) -> u64;
+    /// Peak of the most recent samples, 0.0 to 1.0, for the level meter.
+    fn level() -> f32;
+    /// Samples lost because nobody drained in time. Anything but 0 is a bug worth logging.
+    fn dropped() -> u64;
+    fn stop();
+}
+
+// Insertion
+
+/// The app that had focus when the key went down.
+@derive(Eq, Show)
+pub struct FocusTarget { pub pid: i32, pub bundle_id: str, pub name: str }
+
+@derive(Copy, Eq, Show)
+pub enum InsertMethod { Paste, Type }
+
+@derive(Copy, Eq, Show)
+pub struct InsertReport { pub how: InsertMethod, pub clipboard_restored: bool, pub took_ms: u32 }
+
+pub service Inserter {
+    fn focused() -> Option<FocusTarget>;
+    /// Puts `text` into `target`, bringing it back to the front if focus moved.
+    fn insert(text: str, target: FocusTarget) -> InsertReport fails { Failure };
+}
+
+// Permissions
+
+@derive(Copy, Eq, Show)
+pub enum Permission { Microphone, Accessibility, InputMonitoring }
+
+@derive(Copy, Eq, Show)
+pub enum PermissionStatus { Granted, Denied, NotAsked, Unknown }
+
+pub service Permissions {
+    /// Never shows a prompt.
+    fn status(p: Permission) -> PermissionStatus;
+    /// May show the system prompt. The answer arrives later, through `status`.
+    fn request(p: Permission);
+    fn open_settings(p: Permission);
+}
+
+// Speech to text
+
+/// A BCP 47 language code such as `id` or `en`, or `.None` to let the model detect it.
+@derive(Eq, Show)
+pub struct SpeechOptions { pub language: Option<str> }
+
+@derive(Eq, Show)
+pub struct Transcript { pub text: str, pub language: Option<str>, pub took_ms: u32 }
+
+/// The model stays loaded between calls, so `warm_up` pays the loading time once.
+pub service Transcriber {
+    fn warm_up() fails { Failure };
+    fn transcribe(samples: [f32], options: SpeechOptions) -> Transcript fails { Failure };
+}
+
+// Dictation, as the interface sees it
+
+/// What the pill shows. Drawing code reads this and nothing else.
+@derive(Eq, Show)
+pub enum DictationPhase {
+    Idle
+    Listening { level: f32, elapsed_ms: u32 }
+    Transcribing
+    Inserting
+    Done { characters: u32 }
+    Failed { reason: Failure }
+}
