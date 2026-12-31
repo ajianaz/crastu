@@ -30,9 +30,10 @@ priv fn find_facts(r: Run, stage: ports.FactStage, path: str, known: Option<port
     match stage {
         .Probe => .None,
         // Nothing to see or to hear is an answer too: none found.
-        .Cuts | .Faces | .Texts if f.info.video is .None => .Some("[]"),
+        .Cuts if f.info.video is .None => .Some(std.json.encode(CutsFound {})),
+        .Faces | .Texts if f.info.video is .None => .Some("[]"),
         .Words | .Sounds if f.info.audio is .None => .Some("[]"),
-        .Cuts => as_json<Vec<u64>>(find_cuts(r, path, f.info.duration_us)?),
+        .Cuts => as_json<CutsFound>(find_cuts(r, path, f.info.duration_us)?),
         .Words => as_json<Vec<ports.Word>>(find_words(r, path, f.info.duration_us, language)?),
         .Sounds => as_json<Vec<ports.SoundSpan>>(find_sounds(r, path, f.info.duration_us)?),
         .Faces => as_json<Vec<ports.FaceSpan>>(match find_boxes(r, path, f, true)? {
@@ -48,18 +49,40 @@ priv fn as_json<T: std.Json>(found: Option<T>) -> Option<str> {
     .Some(std.json.encode(f))
 }
 
-priv fn find_cuts(r: Run, path: str, duration_us: u64) -> Option<Vec<u64>> needs { jobs.Queue, ports.Media } fails { ports.Failure } {
+priv fn find_cuts(r: Run, path: str, duration_us: u64) -> Option<CutsFound> needs { jobs.Queue, ports.Media } fails { ports.Failure } {
     let reader = ports.Media.open_video(path, ports.VideoWant { format: .Luma, width: CUT_WIDTH })?
     defer ports.Media.close(reader)
     let finder = CutFinder.new()
+    let bars = BarFinder {}
     let pixels: Vec<u8> = []
     let n: u64 = 0
     while ports.Media.next_frame(reader, mut pixels)? is .Some(frame) {
         finder.push(frame.at_us, pixels)
+        watch_bars(mut bars, frame.width, frame.height, pixels)
         n += 1
         if n % 16 == 0 && !go_on(r, frame.at_us, duration_us) { return .None }
     }
-    .Some(finder.finish())
+    let picture = find_picture(path, duration_us, bars)?
+    .Some(CutsFound { cuts_us: finder.finish(), picture })
+}
+
+/// The width of the pictures that show exactly where a bar ends, and how many are enough.
+priv const BAR_WIDTH: u32 = 960
+priv const BAR_LOOKS: u64 = 12
+
+/// The part of the frame between the bars that the small pictures have.
+priv fn find_picture(path: str, duration_us: u64, small: BarFinder) -> Option<ports.Area> needs { ports.Media } fails { ports.Failure } {
+    let bars = bars_of(small)
+    if bars == NO_BARS { return .None }
+    let large = BarFinder {}
+    let pixels: Vec<u8> = []
+    for i in 0..BAR_LOOKS {
+        let start_us = duration_us * (2 * i + 1) / (2 * BAR_LOOKS)
+        let reader = ports.Media.open_video(path, ports.VideoWant { format: .Luma, width: BAR_WIDTH, start_us })?
+        defer ports.Media.close(reader)
+        if ports.Media.next_frame(reader, mut pixels)? is .Some(frame) { watch_bars(mut large, frame.width, frame.height, pixels) }
+    }
+    picture_in(bars, small.width, small.height, exact_bars(large), large.width, large.height)
 }
 
 /// Reads until the piece is full. False when nothing new came: the file has ended.
@@ -85,7 +108,9 @@ priv fn find_words(r: Run, path: str, duration_us: u64, language: Option<str>) -
         heard_us = piece_end(piece)
         advance_piece(mut piece)
     }
-    if go_on(r, duration_us, duration_us) { .Some(all) } else { .None }
+    if !go_on(r, duration_us, duration_us) { return .None }
+    give_length(mut all)
+    .Some(all)
 }
 
 priv fn find_sounds(r: Run, path: str, duration_us: u64) -> Option<Vec<ports.SoundSpan>>

@@ -56,9 +56,13 @@ These are drawn pictures. **Real footage was not tried**: hand-held cameras, cha
 
 In a release build on the 4-core Linux machine of the CI sandbox, comparing costs 0.13 ms a frame, which is 14 s for an hour at 30 fps without the decoding, and the full hash reads 1.4 GiB a second from memory.
 
+## Black bars
+
+`Facts.picture` is the part of the frame without black bars. A row or column is a bar when no more than 3 % of its pixels are lit in more than 1 % of the pictures of the whole file, and when the picture next to it is lit along at least 80 % of the edge. The small pictures find it, twelve larger ones say where exactly it ends. A bar of less than one row of the small pictures (about 20 of 1080) is not found.
+
 ## Long files
 
-Sound is read in pieces of 60 s that share 6 s with the next, 4 MB at a time. Words are joined at a word that both pieces heard; the test reads an hour with a word every half second and finds all 7,200 once and in order. Faces are looked for every 2 s and texts every second, at least once in every shot, with a seek when the next picture is more than half a second away.
+Sound is read in pieces of 60 s that share 6 s with the next, 4 MB at a time. Words are joined at a word that both pieces heard, and one without a length gets up to 200 ms before the next; the test reads an hour with a word every half second and finds all 7,200 once and in order. Faces are looked for every 2 s and texts every second, at least once in every shot, with a seek when the next picture is more than half a second away.
 
 ## Limits
 

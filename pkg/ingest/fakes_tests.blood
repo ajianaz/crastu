@@ -1,4 +1,4 @@
-/// Films that exist only as a line of text in their file: `film SECONDS [silent] [blind] [unreadable]`.
+/// Films that exist only as a line of text in their file: `film SECONDS [silent] [blind] [unreadable] [boxed]`.
 /// The picture changes every 10 seconds, and somebody says a word every half second.
 namespace ingest
 
@@ -14,6 +14,8 @@ priv struct Reel {
     seconds: u64
     at: u64
     luma: bool
+    width: u32
+    boxed: bool
 }
 
 priv struct Projector {
@@ -55,7 +57,7 @@ priv layer Cinema: ports.Media, Booth needs { std.sys.Fs, std.sys.Clock } {
         }
     }
     fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } {
-        load(state, Reel { seconds: seconds_of(script_of(path)?), at: want.start_us / PICTURE_US, luma: want.format is .Luma })
+        load(state, Reel { seconds: seconds_of(script_of(path)?), at: want.start_us / PICTURE_US, luma: want.format is .Luma, width: want.width, boxed: script_of(path)?.contains("boxed") })
     }
     fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
         let r = turn(state, reader, 1)?
@@ -64,15 +66,19 @@ priv layer Cinema: ports.Media, Booth needs { std.sys.Fs, std.sys.Clock } {
         wait_at(state, at_us / SECOND_US)
         let shot = at_us / SHOT_US
         if r.luma {
-            pixels = scene(shot)
-            return .Some(ports.FrameInfo { at_us, width: 96, height: 54 })
+            if r.width == 96 {
+                pixels = if r.boxed { boxed(scene(shot), 96, 54, 7.5) } else { scene(shot) }
+                return .Some(ports.FrameInfo { at_us, width: 96, height: 54 })
+            }
+            pixels = boxed(Vec.filled<u8>(960 * 540, 120), 960, 540, 75.0)
+            return .Some(ports.FrameInfo { at_us, width: 960, height: 540 })
         }
         pixels = Vec.filled(4 * 4, (shot % 250).to_u8())
         .Some(ports.FrameInfo { at_us, width: 2, height: 2 })
     }
     fn open_audio(path: str, rate: u32, channels: u32, start_us: u64) -> u64 fails { ports.Failure } {
         assert rate == ports.SPEECH_RATE && channels == 1 && start_us == 0
-        load(state, Reel { seconds: seconds_of(script_of(path)?), at: 0, luma: false })
+        load(state, Reel { seconds: seconds_of(script_of(path)?), at: 0, luma: false, width: 0, boxed: false })
     }
     fn read_audio(reader: u64, mut out: Vec<f32>, most: u64) -> u64 fails { ports.Failure } {
         let r = turn(state, reader, most)?
@@ -126,7 +132,7 @@ priv fn wait_at(state: std.sync.Mutex<Projector>, second: u64) needs { std.sys.C
 }
 
 /// Hears whole words as `w0`, `w1`, and rubbish where a piece cuts one in two. Its times are off by a
-/// little, differently in every piece.
+/// little, differently in every piece, and every tenth has no length.
 priv layer Ears: ports.WordFinder needs { Booth } {
     fn words(samples: [f32], options: ports.SpeechOptions) -> Vec<ports.Word> fails { ports.Failure } {
         if options.language == .Some("none") { fail ports.Failure { kind: .Unsupported, message: "No word finder" } }
@@ -140,7 +146,7 @@ priv layer Ears: ports.WordFinder needs { Booth } {
             while at < samples.len() && samples[at] == level { at += 1 }
             if level == 0.0 { continue }
             let n = std.f64.round(level.to_f64() * 100_000.0).to_u64() - 1
-            out.push(ports.Word { text: if at - from == WORD_LONG { "w$n" } else { "krk" }, start_us: sample_us(from) + off, end_us: sample_us(at) + off })
+            out.push(ports.Word { text: if at - from == WORD_LONG { "w$n" } else { "krk" }, start_us: sample_us(from) + off, end_us: (if n % 10 == 0 { sample_us(from) } else { sample_us(at) }) + off })
         }
         out
     }

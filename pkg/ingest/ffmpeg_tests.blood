@@ -63,3 +63,31 @@ test "scores and cuts agree with FFmpeg" {
         for i in 0..found.len() { assert found[i] + 400_000 > expected[i] && found[i] < expected[i] + 400_000 }
     }
 }
+
+test "bars survive the encoder and are found to the pixel" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if !ffmpeg(["-version"]) { return }
+        let tmp = std.r#test.TempDir.with_prefix("crastu-bars")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let film = tmp.join("film.mp4")?
+        // 45 of 360 rows are black at the top and at the bottom.
+        assert ffmpeg([
+            "-f", "lavfi", "-i", "mandelbrot=s=640x270:r=30:end_scale=0.05,trim=duration=2,noise=alls=10:allf=t,pad=640:360:0:45:black,format=yuv420p",
+            "-c:v", "libx264", "-crf", "26", film.clone(),
+        ])
+        let small = seen(tmp.join("small")?, film, 96, 54)?
+        let large = seen(tmp.join("large")?, film, 640, 360)?
+        let .Some(picture) = picture_in(bars_of(small), 96, 54, exact_bars(large), 640, 360) else { assert false; return }
+        assert picture.x == 0.0 && picture.width == 1.0
+        assert std.f32.abs(picture.y - 0.125) < 0.003 && std.f32.abs(picture.height - 0.75) < 0.004
+    }
+}
+
+priv fn seen(raw: str, film: str, width: u32, height: u32) -> BarFinder needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    assert ffmpeg(["-i", film.clone(), "-vf", "scale=$width:$height:flags=area,format=gray", "-f", "rawvideo", raw.clone()])
+    let bytes = std.sys.Fs.read(raw)?
+    let size = width.to_u64() * height.to_u64()
+    let b = BarFinder {}
+    for i in 0..bytes.len() / size { watch_bars(mut b, width, height, bytes.view_of()[i * size..(i + 1) * size]) }
+    b
+}
