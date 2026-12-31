@@ -83,4 +83,7 @@ int32_t crastu_media_copy_step(void *copy, float *share);
  * or may stay in part. */
 void crastu_media_close(void *handle);
 
+/* Whether the calling thread leaves the processor to work that somebody waits for. */
+void crastu_media_give_way(uint32_t on);
+
 #endif

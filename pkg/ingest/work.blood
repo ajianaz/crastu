@@ -67,6 +67,9 @@ pub shareable service Desk {
     priv fn ask(job: jobs.Job) -> str fails { ports.Failure };
     /// Waits for a job. `.None` when closed.
     priv fn take() -> Option<jobs.Job>;
+    /// As `take`, and `.None` too when none came in time.
+    priv fn take_within(limit_ns: u64) -> Option<jobs.Job>;
+    priv fn is_closed() -> bool;
     priv fn answer(id: core.Id<core.Job>, result: Result<str, ports.Failure>);
     /// Takes the right to find one thing about one content. False while another thread has it: two
     /// files with the same content need it found only once.
@@ -96,18 +99,26 @@ pub layer Desk.Live: Desk needs { jobs.Queue, std.sys.Clock } {
     }
     fn take() -> Option<jobs.Job> {
         let job = line.recv() catch { std.sync.ChannelClosed {} => return .None }
-        // A job that nobody will do is not taken: `ask` waits for an answer to a taken one.
-        let mine = trays.with { mut t =>
-            if !t.closed { let _ = t.taken.insert(job.id) }
-            !t.closed
-        }
-        if mine { .Some(job) } else { .None }
+        note_taken(trays, job)
     }
+    fn take_within(limit_ns: u64) -> Option<jobs.Job> {
+        match line.recv_timeout(limit_ns) { .Ok(job) => note_taken(trays, job), .Err(_) => .None }
+    }
+    fn is_closed() -> bool { trays.with { mut t => t.closed } }
     fn answer(id: core.Id<core.Job>, result: Result<str, ports.Failure>) {
         trays.with { mut t => let _ = t.taken.remove(id); t.answers.insert(id, result.clone()) }
     }
     fn claim(what: str) -> bool { trays.with { mut t => t.claims.insert(what.clone()) } }
     fn give_back(what: str) { trays.with { mut t => let _ = t.claims.remove(what) } }
+}
+
+/// A job that nobody will do is not taken: `ask` waits for an answer to a taken one.
+priv fn note_taken(trays: std.sync.Mutex<Trays>, job: jobs.Job) -> Option<jobs.Job> {
+    let mine = trays.with { mut t =>
+        if !t.closed { let _ = t.taken.insert(job.id) }
+        !t.closed
+    }
+    if mine { .Some(job.clone()) } else { .None }
 }
 
 priv fn empty_trays() -> std.sync.Mutex<Trays> { std.sync.Mutex.new(Trays {}) }
@@ -134,6 +145,17 @@ priv fn wait_for_answer(trays: std.sync.Mutex<Trays>, id: core.Id<core.Job>) -> 
 pub layer Ingester: jobs.Worker needs { jobs.Worker, Desk } {
     fn run(job: jobs.Job) -> str fails { ports.Failure } {
         if job.kind.starts_with(KIND_PREFIX) { Desk.ask(job)? } else { jobs.Worker.run(job)? }
+    }
+}
+
+/// Answers every job with `why` for so long. For a thread that cannot `serve` now: a job that nobody
+/// answers would keep its place in the queue, and downloads and searches would wait behind it.
+pub fn turn_away(why: ports.Failure, for_ms: u64) needs { Desk, std.sys.Clock } {
+    let until = std.sys.Clock.now() + for_ms * 1_000_000
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= until { return }
+        if Desk.take_within(until - now) is .Some(job) { Desk.answer(job.id, .Err(why.clone())) } else if Desk.is_closed() { return }
     }
 }
 
@@ -193,6 +215,8 @@ priv fn run_stage(r: Run, stage: ports.FactStage, order: Order) -> str needs {
     }
     let found: Option<str> = try { find_facts(r, stage, order.path, known, order.language)? } catch {
         ports.Failure { kind, message } => {
+            // The recogniser fails when it is told to stop in the middle.
+            if jobs.Queue.is_cancelled(r.job) { return DONE }
             // Without a format there is nothing to go on with, so that is a failure to show.
             if !(kind is .Unsupported) || stage == .Probe { fail ports.Failure { kind, message } }
             submit_missing(r, order, after(stage))?
