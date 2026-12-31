@@ -374,13 +374,22 @@ test "a host that does not answer counts as absent after a while" {
     }
 }
 
+/// Linux waits when the host's queue is full, macOS refuses at once.
+priv fn connect_patiently(path: str) -> std.os.Fd needs { std.sys.Unix, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..200 {
+        if (try std.sys.Unix.connect(path)) is .Ok(fd) { return move fd }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.sys.Unix.connect(path)?
+}
+
 /// The answer to a ping while `n` connections are open that each sent `line`, or nothing at all.
 priv fn answer_among(path: str, n: u64, line: str) -> str
     needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let open = Vec.new_linear<std.os.Fd>()
     defer open.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
     for _ in 0..n {
-        open.push_linear(std.sys.Unix.connect(path)?)
+        open.push_linear(connect_patiently(path)?)
         if !line.is_empty() { send_line(open.view_linear()[open.len_linear() - 1], line.clone())? }
     }
     std.sys.Clock.sleep(std.time.millis(500))
@@ -400,7 +409,8 @@ test "many connections do not stop the host: idle ones make room, and busy ones 
         scope {
             let server = fork { host_at(host, path) }
             assert wait_for_host(path)
-            let idle = (try answer_among(path, 300, "")).ok()
+            // More than the host keeps. Both ends are in this process, and macOS gives it 256 files.
+            let idle = (try answer_among(path, MAX_CLIENTS + 16, "")).ok()
             let busy = (try answer_among(path, MAX_CLIENTS, REJECT_LINE)).ok()
             let after = wait_for_host(path)
             let _ = raw_exchange(path, STOP_LINE)
