@@ -28,7 +28,7 @@ fn clip_twice() -> (Vec<f32>, [u64; 2]) needs { std.sys.Fs } fails { std.sys.IoE
 
 @tag("model") @timeout(ms: 300000)
 test "words come when they were said" {
-    provide { std.sys.SystemFs, std.sys.SystemStdio, Stt, SharedEngines, Words(tiny()) } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, Stt, SharedEngines, Between.Always, Words(tiny()) } {
         if !model_is_here() { return }
         let (samples, begins) = clip_twice()?
         let words = ports.WordFinder.words(samples, ports.SpeechOptions { language: .Some("en") })?
@@ -90,7 +90,7 @@ test "no cut of real speech is left out, down to a peak of -45 dBFS" {
 
 @tag("model") @timeout(ms: 300000)
 test "words that are said quietly are found" {
-    provide { std.sys.SystemFs, std.sys.SystemStdio, Stt, SharedEngines, Words(tiny()) } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, Stt, SharedEngines, Between.Always, Words(tiny()) } {
         if !model_is_here() { return }
         let words = ports.WordFinder.words(far_away(clip("0")?, 0.0056, 0.0003), ports.SpeechOptions { language: .None })?
         let said = [plain(w.text) for w in words]
@@ -112,12 +112,12 @@ fn dictate(samples: [f32], pieces: std.sync.Atomic<u64>) -> Option<u64> needs { 
     }
 }
 
-/// A long job: hears `samples` again and again until `over` is set.
-fn work(samples: [f32], pieces: std.sync.Atomic<u64>, over: std.sync.Atomic<bool>) needs { Stt, Engines } {
+/// A long job: hears `samples` again and again until `over` is set, for word times or as a file for its text.
+fn work(as_file: bool, samples: [f32], pieces: std.sync.Atomic<u64>, over: std.sync.Atomic<bool>) needs { Stt, Engines } {
     let h = Engines.take(tiny())
     defer Engines.give_back(h)
     while !over.load(.Acquire) {
-        try { run_words(h, samples, "en")?; pieces.fetch_add(1, .AcqRel) } catch { ports.Failure { .. } => return }
+        try { if as_file { run(h, samples, "en", true)?; } else { run_words(h, samples, "en")?; }; pieces.fetch_add(1, .AcqRel) } catch { ports.Failure { .. } => return }
     }
 }
 
@@ -133,7 +133,7 @@ test "a dictation goes before the long jobs on the same model" {
         assert Stt.load_words(h) == 0
         // Five jobs wait in a row, so a dictation that queued behind them would let four or five pieces by.
         let passed: Vec<Option<u64>> = std.tasks.run_workers(6) { i =>
-            if i > 0 { work(short, pieces, over); return .None }
+            if i > 0 { work(i % 2 == 0, short, pieces, over); return .None }
             // Until the jobs are there.
             while pieces.load(.Acquire) < 2 {}
             let count = dictate(short, pieces)
@@ -169,7 +169,7 @@ test "a damaged copy of the decoder is not used and made again" {
         let copy = dir.join("tiny-decoder.int8.onnx.words")?
         let speech = clip("0")?
         let options = ports.SpeechOptions { language: .Some("en") }
-        provide { Words(config) } { assert ports.WordFinder.words(speech, options)?.len() > 10 }
+        provide { Between.Always, Words(config) } { assert ports.WordFinder.words(speech, options)?.len() > 10 }
         let good = std.sys.Fs.read(copy)?
         // The size and the end stay the same.
         let bad = good.clone()
@@ -179,7 +179,7 @@ test "a damaged copy of the decoder is not used and made again" {
         std.sys.Fs.write("$copy.1.0x1.part", [1u8])?
         std.sys.Fs.write(copy, bad)?
         assert dictated(config, speech)?.contains("yellow lamps")
-        provide { Words(config) } { assert ports.WordFinder.words(speech, options)?.len() > 10 }
+        provide { Between.Always, Words(config) } { assert ports.WordFinder.words(speech, options)?.len() > 10 }
         assert std.sys.Fs.read(copy)? == good
         assert !std.sys.Fs.exists("$copy.2000000000.0x1.part")?
         assert std.sys.Fs.exists("$copy.1.0x1.part")?

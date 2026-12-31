@@ -1,0 +1,34 @@
+/// FFmpeg for work that nobody waits for.
+namespace media
+
+test "the background gives few threads to reading and to writing" {
+    let args = few_threads(["-i", "file:a", "-c:v", "libx264", "file:b"])
+    let line = std.text.join(args, " ")
+    assert line == "-filter_threads 1 -filter_complex_threads 1 -threads 2 -i file:a -c:v libx264 -threads 2 file:b"
+}
+
+/// What a program sees that is started as FFmpeg is.
+fn told(programs: Programs) -> str needs { std.sys.Process } fails { ports.Failure } {
+    let child = Running.new(start(programs, ["out"], .Null, .Null)?)
+    let said = std.bytes.Bytes.new()
+    let read = try { while child.read(mut said)? > 0 {} }
+    let well = child.finish()
+    child.stop()
+    assert read.is_ok() && well
+    said.into_vec().to_str() ?? ""
+}
+
+test "the background has a low priority, and the export keeps its own" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("media-quiet")?
+        defer folder.close() ?? ()
+        let script = "${folder.path()}/ffmpeg"
+        std.sys.Fs.write(script, std.bytes.of_str("#!/bin/sh\nnice\necho \"$$@\"\n"))?
+        assert output("/bin/chmod", ["755", script.clone()], 100)?.is_some()
+        let programs = Programs { ffmpeg: script, ffprobe: "" }
+        let own = told(programs)?
+        assert own.ends_with("\nout\n") && !own.starts_with("19\n")
+        let quiet = told(Programs { gives_way: true, ..programs })?
+        assert quiet.starts_with("19\n") && quiet.contains("-threads 2")
+    }
+}

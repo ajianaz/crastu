@@ -1,0 +1,162 @@
+/// The work on files: jobs, the reading of films, and speech in files. It runs on threads of its own
+/// from `run` to `stop`, next to dictation, which has the speech model first.
+namespace crastu.engines
+
+/// The recogniser for files, with the model that dictation uses. The model of the settings is looked
+/// up for each piece, so a new choice counts at once. The speech thread holds the same engine, so
+/// nothing is loaded twice.
+pub shareable service FileEars {
+    fn transcribe(samples: [f32], options: ports.SpeechOptions) -> ports.Transcript fails { ports.Failure };
+    fn words(samples: [f32], options: ports.SpeechOptions) -> Vec<ports.Word> fails { ports.Failure };
+}
+
+/// The job in which the words of a film are heard.
+pub const WORDS: str = "ingest-words"
+
+pub layer Whisper(catalogue: models.Catalogue, folder: Option<str>): FileEars needs {
+    sherpa.Stt, sherpa.Engines, crastu.prefs.Prefs, core.NetSwitch, crastu.quiet.Floor, Ending, jobs.Queue, std.sys.Fs, std.sys.Clock
+} {
+    fn transcribe(samples: [f32], options: ports.SpeechOptions) -> ports.Transcript fails { ports.Failure } {
+        let config = crastu.speech.installed_model(catalogue, folder) ?? fail crastu.speech.no_model()
+        provide { crastu.quiet.Pieces(tools.TRANSCRIBE_JOB), sherpa.PatientWhisper(config) } { ports.Transcriber.transcribe(samples, options)? }
+    }
+    fn words(samples: [f32], options: ports.SpeechOptions) -> Vec<ports.Word> fails { ports.Failure } {
+        let config = crastu.speech.installed_model(catalogue, folder) ?? fail crastu.speech.no_model()
+        provide { crastu.quiet.Pieces(WORDS), sherpa.Words(config) } { ports.WordFinder.words(samples, options)? }
+    }
+}
+
+/// For one thread: the services that belong to it, from the shared ears.
+layer Listener: ports.Transcriber, ports.WordFinder needs { FileEars, mac_media.MediaSys } {
+    fn warm_up() fails { ports.Failure } {}
+    fn transcribe(samples: [f32], options: ports.SpeechOptions) -> ports.Transcript fails { ports.Failure } { FileEars.transcribe(samples, options)? }
+    fn words(samples: [f32], options: ports.SpeechOptions) -> Vec<ports.Word> fails { ports.Failure } {
+        // The model is shared, and a dictation may be waiting for the piece that is heard now.
+        mac_media.MediaSys.give_way(0)
+        defer mac_media.MediaSys.give_way(1)
+        FileEars.words(samples, options)?
+    }
+}
+
+/// Whether the threads here are to end. The readers ask while they have no database.
+pub shareable service Ending {
+    fn set();
+    fn is_set() -> bool;
+}
+
+pub layer NotYet: Ending {
+    let now: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn set() { now.store(true, .Release) }
+    fn is_set() -> bool { now.load(.Acquire) }
+}
+
+/// What the threads share. Provide it once, outside of them.
+pub layer Shared = { tools.SpeechLine, ingest.Desk.Live }
+
+/// How many films are read at once. Each has its own connection to the database.
+const READERS: u64 = 2
+
+/// Between two tries to open a database that does not work. What is asked meanwhile is refused.
+const RETRY_MS: u64 = 1_000
+
+/// The last worker: nobody knows this kind of job.
+pub layer NoWorker: jobs.Worker {
+    fn run(_job: jobs.Job) -> str fails { ports.Failure } { fail ports.Failure { kind: .Internal, message: "There is nobody for this job" } }
+}
+
+/// Makes the proxies. The limit of the settings counts from the next one on.
+pub layer ProxyMaker: jobs.Worker needs {
+    jobs.Worker, jobs.Queue, proxy.Proxies, ports.Media, mac_media.MediaSys, crastu.prefs.Prefs, std.sys.Fs, std.sys.Clock
+} {
+    fn run(job: jobs.Job) -> str fails { ports.Failure } {
+        if job.kind != proxy.KIND { return jobs.Worker.run(job)? }
+        let wanted = proxy_settings(crastu.prefs.text(crastu.prefs.PROXY_LIMIT_KEY))
+        if wanted != proxy.Proxies.settings() { proxy.Proxies.change(wanted) }
+        mac_media.MediaSys.give_way(1)
+        defer mac_media.MediaSys.give_way(0)
+        proxy.make(job)?
+    }
+}
+
+/// `limit_gb` as the settings have it. Without one that makes sense, the package's own limit.
+pub fn proxy_settings(limit_gb: Option<str>) -> proxy.Settings {
+    let own = proxy.Settings {}
+    let gb = std.num.parse_u64(limit_gb ?? "") ?? return own
+    if gb == 0 || gb > 100_000 { return own }
+    proxy.Settings { folder_bytes: gb * 1_000_000_000, ..own }
+}
+
+/// Runs every job until `stop`. Without a data folder there are none.
+pub fn run(catalogue: models.Catalogue, dir: Option<str>) needs {
+    FileEars, Ending, ingest.Desk, tools.FileSpeech, crastu.quiet.Floor, mac_media.MediaSys, mac_vision.SenseSys, proxy.Proxies, jobs.Queue,
+    crastu.prefs.Prefs, crastu.keys.Keys, crastu.text_model.Addresses, http.Client, ports.NetGate, core.NetSwitch, tls.Tls, std.Log,
+    std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots
+} {
+    let .Some(data) = dir else { return }
+    // Files as `main` has them, but this work leaves the machine to a dictation.
+    let ffmpeg = media.Programs { gives_way: true, ..crastu.media_programs.find() }
+    if std.os.target() is .MacOs {
+        provide { mac_media.MacMedia, media.WithFfmpeg(ffmpeg), crastu.quiet.Reading } { work(catalogue, data) }
+    } else {
+        provide { media.Ffmpeg(ffmpeg), crastu.quiet.Reading } { work(catalogue, data) }
+    }
+}
+
+fn work(catalogue: models.Catalogue, data: str) needs {
+    FileEars, Ending, ingest.Desk, tools.FileSpeech, ports.Media, mac_media.MediaSys, mac_vision.SenseSys, proxy.Proxies, jobs.Queue,
+    crastu.prefs.Prefs, crastu.keys.Keys, crastu.text_model.Addresses, http.Client, ports.NetGate, core.NetSwitch, tls.Tls, std.Log,
+    std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots
+} {
+    scope {
+        let texts = fork { provide { Listener } { tools.serve_speech() } }
+        let readers = [fork {
+            mac_media.MediaSys.give_way(1)
+            read_films(data)
+        } for _ in 0..READERS]
+        // The clips ask the user's model through the client of the app. The downloads have one of their
+        // own, below, because they may wait for a name lookup.
+        provide {
+            NoWorker, crastu.downloads.Downloading(catalogue, std.path.join(data, crastu.downloads.FOLDER)),
+            ProxyMaker, crastu.clip_desk.Searches(data), tools.Transcribing, ingest.Ingester,
+        } { jobs.run_jobs(jobs.Slots { cpu: 3 }) }
+        ingest.Desk.close()
+        tools.FileSpeech.close()
+        texts.join_ok()
+        for r in move readers { r.join_ok() }
+    }
+}
+
+/// Asks everything to stop. What a film's reading has found so far stays, and the next import goes on
+/// from there.
+pub fn stop() needs { Ending, ingest.Desk, tools.FileSpeech, jobs.Queue } {
+    Ending.set()
+    crastu.downloads.stop()
+    ingest.Desk.close()
+    tools.FileSpeech.close()
+}
+
+/// Reads films with a connection of its own until `stop`.
+fn read_films(dir: str) needs {
+    FileEars, Ending, ingest.Desk, ports.Media, mac_media.MediaSys, mac_vision.SenseSys, jobs.Queue, std.Log,
+    std.sys.Fs, std.sys.Clock, std.sys.Random
+} {
+    let told = false
+    while !Ending.is_set() {
+        let why = try {
+            let path = crastu.database.ready(dir)?
+            provide { sql.sqlite.Open(path, .{}), Listener, mac_vision.Eyes } {
+                crastu.database.check([.Films])?
+                // The classifier of macOS tells music and laughter too.
+                if std.os.target() is .MacOs { provide { mac_vision.Ears } { ingest.serve() } } else { provide { sherpa.Levels } { ingest.serve() } }
+            }
+            return
+        } catch {
+            std.sys.IoError { kind, .. } => kind.message()
+            store.NewerSchema { part, .. } => "$part is from a newer version of Crastu"
+            e => if e is sql.Error.Busy { "it is busy" } else { "a statement failed" }
+        }
+        if !told { std.Log.log(.Warn, "films", "no film can be read: the database does not work", [.Str("why", why)]) }
+        told = true
+        ingest.turn_away(ports.Failure { kind: .Internal, message: "The database cannot be used: $why" }, RETRY_MS)
+    }
+}

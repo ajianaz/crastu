@@ -34,19 +34,23 @@ layer GateRefusals: agents.Refusals needs { core.NetSwitch } {
 }
 
 /// Every tool that agents get, in the app and without it.
-layer Tools = { agents.CoreTools, tools.HistorySearch, tools.TranscribeFile }
+layer Tools = {
+    agents.CoreTools, tools.HistorySearch, tools.TranscribeFile, ingest.FactTools,
+    crastu.clip_desk.ForAgents, clipper.ClipTools,
+}
 
 /// Answers agents until the switch goes off. Runs on a thread of its own with its own connection to
 /// the database. Returns why it could not, or `.None` when it was told to end.
 pub fn run(dir: str, socket: str, version: str) -> Option<str> needs {
-    crastu.host_switch.Switch, crastu.approvals.Board, jobs.Queue, core.NetSwitch, std.Log, std.sys.Fs, std.sys.Unix, std.sys.Net,
+    crastu.host_switch.Switch, crastu.approvals.Board, crastu.prefs.Prefs, jobs.Queue, core.NetSwitch, std.Log, std.sys.Fs, std.sys.Unix, std.sys.Net,
     std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks
 } {
     try {
         let path = crastu.database.ready(dir)?
         provide {
-            sql.sqlite.Open(path, .{}), agents.SqlStore, QueueJobs, Tools, crastu.approvals.Asked, GateRefusals,
+            sql.sqlite.Open(path, .{}), agents.SqlStore, QueueJobs, Tools, crastu.clip_desk.NamedFiles, crastu.approvals.Asked, GateRefusals,
         } {
+            crastu.database.check([.History])?
             let host = agents.Host.new()?
             end_other(dir, socket)
             let listener = agents.listen(socket)?
@@ -69,6 +73,7 @@ pub fn run(dir: str, socket: str, version: str) -> Option<str> needs {
         agents.IpcError.Io { message } => .Some(message)
         agents.RegistryError { problems } => .Some("The tools cannot be registered: ${std.text.join(problems, "; ")}")
         std.sys.IoError { kind, .. } => .Some("The database cannot be opened: ${kind.message()}")
+        store.NewerSchema { .. } => .Some("The data is from a newer version of Crastu")
         _ => {
             std.Log.log(.Warn, "agents", "the socket or the database failed", [])
             .Some("The socket or the database cannot be used")
@@ -130,6 +135,7 @@ pub fn command(args: [str], version: str) -> u8 needs {
         std.sys.IoError { path, kind } => .Err("$path: ${kind.message()}")
         agents.IpcError.InUse { .. } => .Err("a host is already running")
         agents.IpcError.Io { message } | agents.IpcError.Protocol { message } | agents.IpcError.Remote { message } => .Err(message)
+        store.NewerSchema { .. } => .Err("the data is from a newer version of Crastu")
         sql.Error.Busy => .Err("the database is busy")
         _ => .Err("the database cannot be opened")
     }
@@ -143,7 +149,7 @@ pub fn command(args: [str], version: str) -> u8 needs {
 fn carry_out(args: [str], version: str) needs {
     std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random,
     std.sys.Stdio, std.os.Libc, std.tasks.Tasks
-} fails { agents.CommandError, agents.StoreError, agents.IpcError, store.NoDataDir, sql.Error, std.sys.IoError } {
+} fails { agents.CommandError, agents.StoreError, agents.IpcError, store.NoDataDir, store.NewerSchema, sql.Error, std.sys.IoError } {
     match args[0] {
         "host" => {
             let dir = store.data_dir()?
@@ -153,9 +159,10 @@ fn carry_out(args: [str], version: str) needs {
             let (settings, readable) = crastu.prefs.load(.Some(dir.clone()))
             // Nobody can be asked here, so a tool that asks is refused and no job ever starts.
             provide {
-                sql.sqlite.Open(path, .{}), agents.SqlStore, jobs.Queue.Live, agents.NoJobs, Tools, agents.DenyAsk,
-                core.NetGate(crastu.prefs.starts_offline(settings, readable)), GateRefusals,
+                crastu.prefs.Stored(settings, readable), core.NetGate(crastu.prefs.starts_offline(settings, readable)), GateRefusals,
+                sql.sqlite.Open(path, .{}), agents.SqlStore, jobs.Queue.Live, agents.NoJobs, Tools, crastu.clip_desk.NamedFiles, agents.DenyAsk,
             } {
+                crastu.database.check([.History])?
                 agents.run_host(agents.default_socket_path()?, version)?
             }
         }

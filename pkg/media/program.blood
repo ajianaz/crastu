@@ -3,7 +3,18 @@ namespace media
 
 /// Where the programs are.
 @derive(Eq)
-pub struct Programs { pub ffmpeg: str, pub ffprobe: str }
+pub struct Programs {
+    pub ffmpeg: str
+    pub ffprobe: str
+    /// For work that nobody waits for: FFmpeg runs at a low priority and with few threads, so it leaves
+    /// the processor to everybody else.
+    pub gives_way: bool = false
+}
+
+priv const NICE: str = "/usr/bin/nice"
+priv const NICENESS: str = "19"
+/// Enough to be done in good time, and not a thread for each core.
+priv const THREADS: str = "2"
 
 /// Containers a video or a sound comes in. Playlists are not among them: one could name other
 /// files of the user.
@@ -34,13 +45,30 @@ priv const TEE_SIGNS: [u8; 8] = [92, 39, 124, 91, 93, 32, 58, 59]
 /// What every call of FFmpeg starts with.
 fn quiet() -> Vec<str> { ["-nostdin", "-hide_banner", "-loglevel", "quiet"] }
 
-fn start(program: str, move args: Vec<str>, stdin: std.sys.StdinMode, stderr: std.sys.Stream) -> std.sys.IoChild
+fn start(programs: Programs, move args: Vec<str>, stdin: std.sys.StdinMode, stderr: std.sys.Stream) -> std.sys.IoChild
     needs { std.sys.Process } fails { ports.Failure } {
-    let command = std.sys.command(program)
-    command.args = move args
-    std.sys.spawn_io(command, std.sys.SpawnOptions {
-        stdin, stdout: .Capture, stderr: stderr.clone(), own_group: true, reset_sigpipe: true,
-    }) catch { std.sys.IoError { kind, .. } => fail start_failure(kind) }
+    let options = std.sys.SpawnOptions { stdin, stdout: .Capture, stderr: stderr.clone(), own_group: true, reset_sigpipe: true }
+    if programs.gives_way {
+        let command = std.sys.command(NICE)
+        command.args = ["-n", NICENESS.clone(), programs.ffmpeg.clone()]
+        command.args.append_move(few_threads(args))
+        // `nice` becomes FFmpeg, so the process is the same. Without a `nice` it goes on as usual.
+        if (try std.sys.spawn_io(command, options)) is .Ok(child) { return child }
+    }
+    let command = std.sys.command(programs.ffmpeg)
+    command.args = if programs.gives_way { few_threads(args) } else { move args }
+    std.sys.spawn_io(command, options) catch { std.sys.IoError { kind, .. } => fail start_failure(kind) }
+}
+
+/// `args` with at most `THREADS` for reading, for filters and for writing. What comes before the input
+/// counts for it, and what comes before the last argument, the output, for that.
+fn few_threads(args: [str]) -> Vec<str> {
+    let all: Vec<str> = ["-filter_threads", "1", "-filter_complex_threads", "1", "-threads", THREADS.clone()]
+    for i in 0..args.len() {
+        if i + 1 == args.len() { all.append_move(["-threads", THREADS.clone()]) }
+        all.push(args[i].clone())
+    }
+    all
 }
 
 /// Runs `program` to its end and gives what it printed, at most `limit` bytes. `.None` when it

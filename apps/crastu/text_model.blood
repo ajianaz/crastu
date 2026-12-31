@@ -9,6 +9,10 @@ const FRESH_NS: u64 = 600_000_000_000
 /// What the offline gate calls these requests.
 const PURPOSE: str = "text cleanup"
 
+/// The same for the scores of clips. A model may read a whole transcript there, and nobody waits.
+pub const SCORING: str = "clip scoring"
+pub const SCORING_MS: u64 = 60_000
+
 @derive(Copy)
 enum Kind { Anthropic, OpenAi }
 
@@ -28,11 +32,41 @@ fn kind_of(word: Option<str>) -> Option<Kind> {
     match word { .Some("anthropic") => .Some(.Anthropic), .Some("openai") => .Some(.OpenAi), _ => .None }
 }
 
-/// The server that dictations go to: `.None` while the model is off, and while the rules are.
+/// The server that dictations go to and that scores clips: `.None` while the model is off, and while
+/// "Clean up dictations" is. Settings promises that nothing is sent then.
 fn active() -> Option<Server> needs { crastu.prefs.Prefs } {
     if !crastu.prefs.uses_rules() { return .None }
     let .Some(kind) = kind_of(crastu.prefs.text(crastu.prefs.CLEANUP_PROVIDER_KEY)) else { return .None }
     server(kind)
+}
+
+/// What a question about clips needs first. Returns the key. May wait for a name lookup.
+pub fn prepare_active() -> str needs { crastu.prefs.Prefs, crastu.keys.Keys, Addresses, ports.NetGate } fails { ports.Failure } {
+    let s = active() ?? fail ports.Failure { kind: .Model, message: "There is no text model" }
+    let key = match crastu.keys.Keys.key_for(s.origin) {
+        .Key { key } => key
+        .None => ""
+        .OtherServer => fail ports.Failure { kind: .Permission, message: "The saved key is for another server" }
+        .Unknown => fail ports.Failure { kind: .Permission, message: "The saved key could not be read" }
+    }
+    // A lookup is a request too.
+    ports.NetGate.check(SCORING, s.base_url)?
+    if !Addresses.is_known(s.host) && !Addresses.look_up(s.host) { fail ports.Failure { kind: .Device, message: "The server of the text model was not found" } }
+    key
+}
+
+/// Asks that model, as `provider.TextModel.reply`.
+pub fn score(instructions: str, input: str) -> str
+    needs { crastu.prefs.Prefs, crastu.keys.Keys, Addresses, http.Client, ports.NetGate } fails { ports.Failure } {
+    let key = prepare_active()?
+    let s = active() ?? fail ports.Failure { kind: .Model, message: "There is no text model" }
+    let to = provider.Endpoint {
+        base_url: s.base_url.clone(), model: s.model.clone(), key: provider.Key.new(key), purpose: SCORING, timeout_ms: SCORING_MS
+    }
+    match s.kind {
+        .Anthropic => provide { provider.TextModel.Anthropic(move to) } { provider.TextModel.reply(instructions, input)? }
+        .OpenAi => provide { provider.TextModel.OpenAiCompatible(move to) } { provider.TextModel.reply(instructions, input)? }
+    }
 }
 
 fn ask(s: Server, key: str, raw: str, options: cleanup.Options) -> cleanup.Cleaned needs { http.Client, ports.NetGate } {
