@@ -1,13 +1,13 @@
-/// More controls of the design board: a button that works, a disabled field, checkbox, select,
-/// slider, tabs and tooltip. They follow `controls.blood`, and the first screen that needs one of
+/// More controls of the design board: a button that works, an icon button, a disabled field,
+/// checkbox, select, tabs and tooltip; `sliders.blood` has the sliders. They follow `controls.blood`, and the first screen that needs one of
 /// them can use it as it is; until then the gallery in `demo` shows them.
 namespace views
 
 priv const FIELD_DISABLED: f32 = 0.55
 priv const TICK: f32 = 12.0
 priv const SPINNER: f32 = 13.0
-priv const RAIL_HEIGHT: f32 = 4.0
-priv const PAGE_STEPS: i64 = 10
+/// The height of a line of text, in sizes of its font.
+priv const ONE_LINE: f32 = 1.3
 
 /// A button while its work runs. It takes no input.
 pub fn button_busy(mut v: ui.View<shell.Msg>, key: str, kind: shell.ButtonKind, label: str, w: ui.Sizing, l: Look) {
@@ -20,6 +20,16 @@ pub fn button_busy(mut v: ui.View<shell.Msg>, key: str, kind: shell.ButtonKind, 
         let ink = v.style(ui.Style { font: look.font, color: look.color })
         v.text("label", label, ink)
         v.decorative()
+    }
+}
+
+/// A square button with an icon. Its label is only for screen readers, so it needs a tooltip too.
+pub fn icon_button(mut v: ui.View<shell.Msg>, key: str, name: str, b: shell.Button, l: Look) {
+    let msg: Option<shell.Msg> = if b.enabled { .Some(b.msg.clone()) } else { .None }
+    let size = l.hit + design.SPACE_4
+    let look = ui.Style { pad: ui.Insets.all(0.0), ..button_style(b.kind, l) }
+    pressed_face(mut v, key, b.label, .Fixed(size), size, look, msg, l) { mut v, style =>
+        icon(mut v, "icon", name, SMALL_ICON, style.color ?? l.t.text)
     }
 }
 
@@ -70,54 +80,77 @@ pub enum SelectStep {
 }
 
 /// The focus stays on the closed part: Down opens, the arrows, Home and End mark a row, Enter and
-/// Space take it, Escape and Tab close.
+/// Space take it, Escape closes, and so does everything that takes the focus elsewhere. Without options it is disabled.
 pub fn select(mut v: ui.View<shell.Msg>, key: str, s: Select, l: Look, send: |SelectStep| -> shell.Msg) {
+    let enabled = s.enabled && !s.options.is_empty()
+    let open = s.open && enabled
+    let at = std.num.min(s.at, std.num.max(s.options.len(), 1) - 1)
     v.stack(key, ui.Box { h: .Fixed(l.hit) }) { mut v =>
         let owner = v.scope_id().child("value")
+        if open {
+            // Also when something else has the focus, for example after a screen reader opened it.
+            v.key(.Escape, ui.Mods {}, .By { from: owner.bits, to: .Some(owner.bits), msg: send(.Close) })
+            // Before the closed part, so that Tab goes from there to the next control and not to a row.
+            select_rows(mut v, s, at, owner, l, send)
+        }
         let st = v.style(ui.Style {
             bg: .Some(l.t.surface)
             hover_bg: .Some(l.t.raised)
             pressed_bg: .Some(l.t.surface)
             border_w: LINE
-            border: .Some(if s.open { l.t.accent } else { l.t.edge() })
+            border: .Some(if open { l.t.accent } else { l.t.edge() })
             radius: design.RADIUS_CONTROL
             pad: ui.Insets.xy(design.SPACE_12, 0.0)
-            opacity: if s.enabled { 1.0 } else { DISABLED }
+            opacity: if enabled { 1.0 } else { DISABLED }
             focus_for: owner
         })
         v.row("value", ui.Box { h: .Fill, gap: design.SPACE_8, align: .Center, style: st }) { mut v =>
-            let chosen = s.options[s.selected]
-            if s.enabled { clickable(mut v, send(if s.open { .Close } else { .Open })) }
-            v.describe((if s.open { ui.EXPANDED } else { 0 }) | (if s.enabled { 0 } else { ui.DISABLED }), chosen)
+            let chosen = if s.selected < s.options.len() { s.options[s.selected].clone() } else { "" }
+            if enabled {
+                clickable(mut v, send(if open { .Close } else { .Open }))
+                select_keys(mut v, s.options.len(), at, open, send)
+            }
+            // The focus is here and not on the rows, so this tells a screen reader which one is marked.
+            v.describe((if open { ui.EXPANDED } else { 0 }) | (if enabled { 0 } else { ui.DISABLED }), if open { s.options[at] } else { chosen })
             v.describe_label(s.label)
-            if s.enabled { select_keys(mut v, s, send) }
             words(mut v, "label", s.label, l.f.body(), l.t.text_2)
-            prose(mut v, "chosen", chosen, l.f.body(), l.t.text)
-            icon(mut v, "arrow", if s.open { "up" } else { "down" }, TICK, l.t.text)
+            one_line(mut v, "chosen", chosen, l.f.body(), l.t.text)
+            icon(mut v, "arrow", if open { "up" } else { "down" }, TICK, l.t.text)
         }
-        if s.open { select_rows(mut v, s, owner, l, send) }
+        // Tab and a press anywhere else take the focus away, and it stays where it went. This is always
+        // here, because `ui` tells only a node that had it when it got the focus.
+        if enabled {
+            v.on_input_masked(ui.InputMask.of(.Blur)) { move _e =>
+                if open { .Send(.By { from: owner.bits, to: .None, msg: send(.Close) }) } else { .Pass }
+            }
+        }
     }
 }
 
-priv fn select_keys(mut v: ui.View<shell.Msg>, s: Select, send: |SelectStep| -> shell.Msg) {
+/// Text that fills the width of one line and ends in dots when it is too long.
+priv fn one_line<Msg>(mut v: ui.View<Msg>, key: str, text: str, font: ui.Font, ink: ui.Color) {
+    let st = v.style(ui.Style { font, color: .Some(ink) })
+    v.text_box(key, text, .Fill, .Fixed(font.size_pt * ONE_LINE), st)
+}
+
+priv fn select_keys(mut v: ui.View<shell.Msg>, count: u64, at: u64, open: bool, send: |SelectStep| -> shell.Msg) {
     let none = ui.Mods {}
-    if !s.open {
+    if !open {
         v.on_key(.Down, none, send(.Open))
         return
     }
-    let last = s.options.len() - 1
-    v.on_key(.Up, none, send(.At(if s.at == 0 { 0 } else { s.at - 1 })))
-    v.on_key(.Down, none, send(.At(std.num.min(s.at + 1, last))))
+    let last = count - 1
+    v.on_key(.Up, none, send(.At(if at == 0 { 0 } else { at - 1 })))
+    v.on_key(.Down, none, send(.At(std.num.min(at + 1, last))))
     v.on_key(.Home, none, send(.At(0)))
     v.on_key(.End, none, send(.At(last)))
-    v.on_key(.Enter, none, send(.Pick(s.at)))
-    v.on_key(.Space, none, send(.Pick(s.at)))
-    v.on_key(.Escape, none, send(.Close))
-    v.on_key(.Tab, none, send(.Close))
+    v.on_key(.Enter, none, send(.Pick(at)))
+    v.on_key(.Space, none, send(.Pick(at)))
+    // Back would go to the rows, which are gone then: the first press only closes.
     v.on_key(.Tab, ui.Mods { shift: true }, send(.Close))
 }
 
-priv fn select_rows(mut v: ui.View<shell.Msg>, s: Select, owner: ui.Id, l: Look, send: |SelectStep| -> shell.Msg) {
+priv fn select_rows(mut v: ui.View<shell.Msg>, s: Select, at: u64, owner: ui.Id, l: Look, send: |SelectStep| -> shell.Msg) {
     let below = v.style(ui.Style { overlay: true, blocks_input: false })
     v.col("below", ui.Box { style: below, pad: ui.Insets { left: 0.0, top: l.hit + design.SPACE_8, right: 0.0, bottom: 0.0 } }) { mut v =>
         let panel = v.style(ui.Style {
@@ -135,7 +168,7 @@ priv fn select_rows(mut v: ui.View<shell.Msg>, s: Select, owner: ui.Id, l: Look,
             for i in 0..s.options.len() {
                 let on = i == s.selected
                 let row = v.style(ui.Style {
-                    bg: .Some(if i == s.at { l.t.border } else { ui.Color.clear() })
+                    bg: .Some(if i == at { l.t.border } else { ui.Color.clear() })
                     hover_bg: .Some(l.t.border)
                     radius: design.RADIUS_CONTROL
                     pad: ui.Insets.xy(design.SPACE_8, 0.0)
@@ -145,79 +178,12 @@ priv fn select_rows(mut v: ui.View<shell.Msg>, s: Select, owner: ui.Id, l: Look,
                     v.on_click(.By { from: owner.bits, to: .Some(owner.bits), msg: send(.Pick(i)) })
                     v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
                     v.describe_label(s.options[i])
-                    prose(mut v, "option", s.options[i], l.f.body(), if on && i != s.at { l.t.accent } else { l.t.text })
+                    one_line(mut v, "option", s.options[i], l.f.body(), if on && i != at { l.t.accent } else { l.t.text })
                     if on { icon(mut v, "tick", "check", SMALL_ICON, l.t.accent) }
                 }
+                // The press takes the focus from the closed part, which closes the list before the click.
+                v.on_input_masked(ui.InputMask.of(.Down)) { move _e => .Send(.By { from: owner.bits, to: .Some(owner.bits), msg: send(.Pick(i)) }) }
             }
-        }
-    }
-}
-
-/// A value between two ends. `shown` is the value as the user reads it.
-@derive(Eq, Show)
-pub struct Slider { pub label: str, pub shown: str, pub value: f32, pub min: f32, pub max: f32, pub step: f32, pub enabled: bool = true }
-
-/// The pointer sets the value directly. Arrows move it by a step, Page Up and Page Down by ten,
-/// Home and End to the ends.
-pub fn slider(mut v: ui.View<shell.Msg>, key: str, s: Slider, l: Look, send: |f32| -> shell.Msg) {
-    let spec = ui.kit.SliderSpec { min: s.min, max: s.max, step: s.step }
-    let part = ui.kit.slider_ratio(s.value, spec)
-    v.col(key, ui.Box { gap: design.SPACE_4 }) { mut v =>
-        v.row("text", ui.Box { gap: design.SPACE_8 }) { mut v =>
-            prose(mut v, "label", s.label, l.f.body(), if s.enabled { l.t.text } else { l.t.text_3 })
-            words(mut v, "shown", s.shown, l.f.code(), if s.enabled { l.t.text_2 } else { l.t.text_3 })
-        }
-        let owner = v.scope_id().child("bar")
-        let bar = v.style(ui.Style { opacity: if s.enabled { 1.0 } else { DISABLED } })
-        v.row("bar", ui.Box { h: .Fixed(l.hit), align: .Center, style: bar }) { mut v =>
-            if s.enabled {
-                // Space and Enter keep the value.
-                clickable(mut v, send(s.value))
-                v.on_drag { e: ui.DragEvent => dragged(e, s, spec, send) }
-                for (k, steps) in [(ui.KeyIn.Left, -1i64), (.Down, -1), (.Right, 1), (.Up, 1), (.PageDown, -PAGE_STEPS), (.PageUp, PAGE_STEPS)] {
-                    v.on_key(k, ui.Mods {}, send(ui.kit.slider_step_by(s.value, steps, spec)))
-                }
-                v.on_key(.Home, ui.Mods {}, send(s.min))
-                v.on_key(.End, ui.Mods {}, send(s.max))
-            } else { v.describe(ui.DISABLED, "") }
-            v.describe_label(s.label)
-            v.describe(if s.enabled { 0 } else { ui.DISABLED }, s.shown)
-            v.describe_range(s.value, s.min, s.max, s.enabled, true)
-            slider_parts(mut v, part, owner, l)
-        }
-    }
-}
-
-priv fn dragged(e: ui.DragEvent, s: Slider, spec: ui.kit.SliderSpec, send: |f32| -> shell.Msg) -> Option<shell.Msg> {
-    let room = e.rect.w - SMALL_ICON
-    if e.kind is .Cancel || room <= 0.0 { return .None }
-    let next = ui.kit.slider_from_ratio((e.x - e.rect.x - SMALL_ICON * 0.5) / room, spec)
-    if next == s.value { .None } else { .Some(send(next)) }
-}
-
-/// The line lies behind the thumb and changes its colour in the middle of it.
-priv fn slider_parts(mut v: ui.View<shell.Msg>, part: f32, owner: ui.Id, l: Look) {
-    let tracks = [ui.GridTrack.Fr(part), ui.GridTrack.Fixed(SMALL_ICON), ui.GridTrack.Fr(1.0 - part)]
-    let done = v.style(ui.Style { bg: .Some(l.t.accent) })
-    let rest = v.style(ui.Style { bg: .Some(l.t.border) })
-    v.stack("parts", ui.Box { h: .Fixed(SMALL_ICON) }) { mut v =>
-        v.decorative()
-        v.col("line", ui.Box { h: .Fill, justify: .Center }) { mut v =>
-            let round = v.style(ui.Style { corners: .Capsule, clip_children: true })
-            v.grid("line", ui.Box { h: .Fixed(RAIL_HEIGHT), style: round }, tracks) { mut v =>
-                v.rect("done", ui.Box { h: .Fixed(RAIL_HEIGHT), style: done })
-                v.row("middle", ui.Box { h: .Fixed(RAIL_HEIGHT) }) { mut v =>
-                    v.rect("done", ui.Box { h: .Fill, style: done })
-                    v.rect("rest", ui.Box { h: .Fill, style: rest })
-                }
-                v.rect("rest", ui.Box { h: .Fixed(RAIL_HEIGHT), style: rest })
-            }
-        }
-        v.grid("place", ui.Box { h: .Fixed(SMALL_ICON) }, tracks) { mut v =>
-            v.spacer("before", .Fill, .Fill)
-            let thumb = v.style(ui.Style { corners: .Circle, bg: .Some(l.t.bg), border_w: 2.0, border: .Some(l.t.accent), focus_for: owner })
-            v.col("thumb", ui.Box { h: .Fixed(SMALL_ICON), style: thumb }) { mut _v => }
-            v.spacer("after", .Fill, .Fill)
         }
     }
 }
