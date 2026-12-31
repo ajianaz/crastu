@@ -15,7 +15,7 @@ Built in [Blood](https://github.com/anomalyco/blood). Runs locally, sends no tel
 
 ## Status
 
-Not released. Crastu moved from Rust and GPUI to Blood, a young language that is still pre-alpha, so the compiler version is pinned. The dictation app is assembled: it builds on macOS and its tests run there. Nobody has used it by hand yet; that test is described in [docs/MAC-TEST.md](docs/MAC-TEST.md). The plan is in [docs/BLOOD-PLAN.md](docs/BLOOD-PLAN.md) and what is being worked on is in [docs/LANES.md](docs/LANES.md).
+Not released. Crastu moved from Rust and GPUI to Blood, a young language that is still pre-alpha, so the compiler version is pinned. The app is assembled with dictation and the auto-clipper. On Linux it was tried by hand in its real window, from a video to a finished clip, without sound and without finding faces, which need a Mac. Nobody has used it on a Mac yet; that test is described in [docs/MAC-TEST.md](docs/MAC-TEST.md). The plan is in [docs/BLOOD-PLAN.md](docs/BLOOD-PLAN.md) and what is being worked on is in [docs/LANES.md](docs/LANES.md).
 
 | Part | State in Blood |
 |---|---|
@@ -23,8 +23,8 @@ Not released. Crastu moved from Rust and GPUI to Blood, a young language that is
 | Dictation: hotkey, microphone, Whisper, cleanup, paste, history, pill | Built, not tried by hand |
 | Main window, menu bar item, settings, model downloads | Built, not tried by hand |
 | Agents: MCP server, permissions, approval window | Built, not tried by hand |
-| Logs, audio mixer, renderer | Ported as libraries |
-| Voice, auto-clipper, editor | Not started |
+| Auto-clipper: reading a video, suggestions, preview, captions, export, check | Built, tried by hand on Linux only |
+| Voice, editor | Not started |
 
 Finding faces, reading text in pictures and naming sounds use what macOS has built in (Vision and SoundAnalysis). There are no portable models for them, because the app is for the Mac.
 

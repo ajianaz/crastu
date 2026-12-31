@@ -13,7 +13,7 @@ With every new build macOS may ask for the permissions and the Keychain again, f
 ## Dictation
 
 1. The setup page explains each permission, and opens the right page of System Settings.
-2. Download the speech model from the setup page. Progress is shown, and it works after that without a restart.
+2. Download the speech model (376 MB) from the setup page. Progress is shown, and it works after that without a restart.
 3. Hold Right Option in Notes, speak, let go. The pill shows that it listens, and the text appears at the cursor.
 4. What was on the clipboard before is still there.
 5. Do the same in Safari, VS Code and Terminal.
@@ -51,6 +51,20 @@ Apple split the old Accessibility permission in two and did not document which o
 3. History shows the texts. Delete one, then all.
 4. The three font choices and the light and dark themes look right.
 5. Quit from the menu. The app is gone from Activity Monitor within about ten seconds.
+
+## Clips
+
+Use a talk or a podcast of ten minutes or more, with one or two people in the picture.
+
+1. Clip, Add a video: the file dialog of macOS opens. Cancel it once, then choose two files at once. Dictation stands still while the dialog is open; that is known.
+2. The stages Shots, Words, Sounds, Faces and Text in the picture all end without "Failed". Note how long it took and how long the video is.
+3. Dictate into Notes while the video is read. The text comes about as fast as before.
+4. Find clips. Do the first three make sense on their own? Every card has a picture, and the face is in it.
+5. Choose a clip. Cut it by its words, change the layout to Two faces and Whole, and play it.
+6. Dictate while the clip plays. The clip pauses, and the text has none of its words, also not at the beginning. The clip does not go on by itself.
+7. Accept two clips and export them. Show the file opens Finder with the file selected.
+8. Send one file to your phone and look at it there: sound, captions, and the face in the picture.
+9. Quit while a clip is exported. Crastu is gone within a few seconds, and there is no half file in Movies, Crastu.
 
 ## Preview of a clip
 
