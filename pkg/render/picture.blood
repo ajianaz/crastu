@@ -56,6 +56,28 @@ priv fn crop_at(keys: [CropKey], t: f64) -> Rect {
     }
 }
 
+/// The part of a photo or video of `width` by `height` pixels that layer `l` shows at `t`, as fractions
+/// of the picture: the middle of its crop, in the shape of its area. It lands on the whole area.
+/// `.None` for other layers.
+pub fn Composition.part_shown(c: Composition, l: Layer, t: f64, width: u32, height: u32) -> Option<Rect> {
+    let (part, area) = match l.kind {
+        .Image { crop, area, .. } | .Video { crop, area, .. } => (inside(crop_at(crop, t - l.start)), area),
+        _ => return .None,
+    }
+    let shape = area.w * c.width.to_f64() / (area.h * c.height.to_f64())
+    if width == 0 || height == 0 || !(shape > 0.0) || !shape.is_finite() { return .Some(part) }
+    let m = middle(part, width.to_f64(), height.to_f64(), shape)
+    .Some(Rect { x: m.x / width.to_f64(), y: m.y / height.to_f64(), w: m.w / width.to_f64(), h: m.h / height.to_f64() })
+}
+
+/// The largest box of a `shape` (width over height) in the middle of `part`, in pixels of a picture of
+/// `w` by `h`.
+priv fn middle(part: Rect, w: f64, h: f64, shape: f64) -> Rect {
+    let wide = std.f64.min(part.w * w, part.h * h * shape)
+    let high = wide / shape
+    Rect { x: part.x * w + (part.w * w - wide) / 2.0, y: part.y * h + (part.h * h - high) / 2.0, w: wide, h: high }
+}
+
 /// Places `picture` in `rect` of the frame: the middle of the crop, as much of it as has the shape of
 /// `rect`, so nothing is ever stretched. `.None` when nothing of it is visible.
 priv fn place(picture: Picture, crop: Rect, rect: Rect, frame: PixelBox) -> Option<Placement> {
@@ -65,16 +87,13 @@ priv fn place(picture: Picture, crop: Rect, rect: Rect, frame: PixelBox) -> Opti
     if is_empty(area) || w == 0.0 || h == 0.0 { return .None }
     let part = inside(crop)
     let shape = (box.x1 - box.x0).to_f64() / (box.y1 - box.y0).to_f64()
-    let wide = std.f64.min(part.w * w, part.h * h * shape)
-    let high = wide / shape
-    let left = part.x * w + (part.w * w - wide) / 2.0
-    let top = part.y * h + (part.h * h - high) / 2.0
+    let m = middle(part, w, h, shape)
     let (x0, x1) = pixels_of(part.x, part.w, picture.width)
     let (y0, y1) = pixels_of(part.y, part.h, picture.height)
     .Some(Placement {
         area,
-        across: taps_for(picture.width.to_u64(), x0, x1, left, wide, box.x1 - box.x0, area.x0 - box.x0, area.x1 - box.x0),
-        down: taps_for(picture.height.to_u64(), y0, y1, top, high, box.y1 - box.y0, area.y0 - box.y0, area.y1 - box.y0),
+        across: taps_for(picture.width.to_u64(), x0, x1, m.x, m.w, box.x1 - box.x0, area.x0 - box.x0, area.x1 - box.x0),
+        down: taps_for(picture.height.to_u64(), y0, y1, m.y, m.h, box.y1 - box.y0, area.y0 - box.y0, area.y1 - box.y0),
     })
 }
 

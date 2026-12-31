@@ -22,7 +22,7 @@ The app provides `Assets` (asset id to path) and `Sound` (the mix); `FileFrames(
 
 A video rate can be a fraction (`fps` over `fps_den`). A caption page ends at a sentence, before a pause and when it is full, and goes away a moment after its last word. `CaptionStyle.for_frame` puts captions where apps do not cover them.
 
-An asset fills its area with the middle of its crop and is never stretched. Crop keys count from the start of the layer; two keys at one time make a jump.
+An asset fills its area with the middle of its crop and is never stretched. Crop keys count from the start of the layer; two keys at one time make a jump. `comp.part_shown(layer, t, width, height)` says which part of the picture is in sight, and `style.pages(words)` where the pages of a caption begin; `check` uses both.
 
 ## Speed
 
