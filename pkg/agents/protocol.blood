@@ -1,0 +1,76 @@
+/// The messages between the host and its clients on the local socket: one JSON object per line. A
+/// request carries an id, a method and params; the response with the same id a result or an error.
+/// A connection stays open for many requests. The wire format is the one of the Rust version.
+namespace agents
+
+/// No params. Answers `{"version": "..."}`.
+pub const PING: str = "host.ping"
+/// No params. Answers `[ToolInfo]`.
+pub const TOOLS_LIST: str = "tools.list"
+/// Params: `CallParams`. Answers the tool's result.
+pub const TOOLS_CALL: str = "tools.call"
+/// No params. The host answers, then ends.
+pub const SHUTDOWN: str = "host.shutdown"
+
+/// The longest line either side accepts, the limit MCP messages have.
+pub const MAX_MESSAGE_BYTES: u64 = mcp.DEFAULT_MAX_MESSAGE_BYTES
+
+@derive(std.Json)
+priv struct Request {
+    id: u64
+    method: str
+    params: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+priv struct Response {
+    id: u64
+    result: Option<std.json.Value> = .None
+    error: Option<str> = .None
+}
+
+/// A tool as listed to agents. `risk` is `read`, `change` or `delete`.
+@derive(std.Json)
+pub struct ToolInfo {
+    pub name: str
+    pub description: str
+    pub risk: str
+    pub input_schema: std.json.Value
+}
+
+/// One tool call. It has no `Show`, so neither the token nor the arguments can reach a log.
+pub struct CallParams {
+    /// The name the client declares, a label for the activity log. Identity is the `token`.
+    pub agent: str
+    /// With a valid token the host resolves the agent and ignores `agent`; an invalid one is an
+    /// error. Without one the caller is unpaired and gets the defaults.
+    pub token: Option<std.Redacted<str>> = .None
+    pub name: str
+    pub args: std.json.Value = .Null
+}
+
+/// `CallParams` with the token in the clear, for the socket only. An absent token is `null` on the
+/// wire and an empty one is `""`, which the host refuses.
+@derive(std.Json)
+priv struct WireCall {
+    agent: str
+    token: Option<str> = .None
+    name: str
+    args: Option<std.json.Value> = .None
+}
+
+priv fn call_to_wire(p: CallParams) -> std.json.Value {
+    let token: Option<str> = match p.token { .Some(t) => .Some(t.expose().to_owned()), .None => .None }
+    let wire = WireCall { agent: p.agent.clone(), token, name: p.name.clone(), args: .Some(p.args.clone()) }
+    json_of(std.json.encode(wire))
+}
+
+/// Names the field that is wrong, never its value.
+priv fn call_from_wire(params: std.json.Value) -> CallParams fails { std.json.Bad } {
+    let WireCall { agent, token, name, args } = std.json.decode<WireCall>(std.json.encode(params))?
+    let token: Option<std.Redacted<str>> = match move token {
+        .Some(t) => .Some(std.Redacted.new(t)),
+        .None => .None,
+    }
+    CallParams { agent, token, name, args: args ?? .Null }
+}

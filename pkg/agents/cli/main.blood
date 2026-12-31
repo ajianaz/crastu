@@ -1,0 +1,96 @@
+/// A headless `crastu` with the agent commands, to try an MCP client end to end:
+///
+///   crastu-agents host | stop | mcp [--agent NAME] | agents add|list|revoke|rotate [NAME]
+///
+/// `CRASTU_SOCKET` and `CRASTU_DATA` override the socket and the data folder.
+namespace agents.cli
+
+priv const PROGRAM: str = "crastu-agents"
+priv const VERSION: str = "0.1.0"
+
+/// The lookup the desktop app uses for its data folder.
+priv fn data_dir() -> str needs { std.sys.Env } fails { agents.CommandError } {
+    if std.sys.Env.var("CRASTU_DATA") is .Some(dir) && !dir.is_empty() { return dir }
+    let home = std.sys.Env.var("HOME")
+    if std.os.target() is .MacOs {
+        if home is .Some(h) { return std.path.join(h, "Library/Application Support/Crastu") }
+    } else if std.sys.Env.var("XDG_DATA_HOME") is .Some(data) && !data.is_empty() {
+        return std.path.join(data, "crastu")
+    } else if home is .Some(h) {
+        return std.path.join(h, ".local/share/crastu")
+    }
+    fail agents.CommandError { message: "there is no data folder; set CRASTU_DATA" }
+}
+
+/// The database in a private folder, private itself.
+priv fn database() -> str
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { agents.CommandError } {
+    let dir = data_dir()?
+    let path = std.path.join(dir, "crastu.db")
+    try {
+        agents.ensure_owned_dir(dir)?
+        agents.ensure_private_file(path)?
+    } catch {
+        e => fail agents.CommandError { message: "cannot use $dir: ${e.text()}" },
+    }
+    path
+}
+
+priv fn socket_path() -> str needs { std.sys.Env } fails { agents.CommandError } {
+    agents.default_socket_path() catch { e => fail agents.CommandError { message: e.text() } }
+}
+
+priv fn agent_label(args: [str]) -> str {
+    for i in 1..args.len() {
+        if args[i - 1] == "--agent" { return args[i].clone() }
+    }
+    "mcp-client"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let command: str = if args.is_empty() { "" } else { args[0].clone() }
+        try {
+            match command {
+                "host" => {
+                    let path = database()?
+                    provide {
+                        sql.sqlite.Open(path, .{}), agents.SqlStore, agents.NoJobs, agents.CoreTools,
+                        agents.DenyAsk, agents.NoRefusals,
+                    } {
+                        agents.run_host(socket_path()?, VERSION)?
+                    }
+                }
+                "stop" => agents.stop_host(socket_path()?)?,
+                "mcp" => {
+                    let socket = socket_path()?
+                    agents.ensure_host(std.sys.Process.self_path()?, socket)?
+                    provide { agents.SocketBackend(socket) } { agents.run_mcp(agent_label(args), VERSION)? }
+                }
+                "agents" => {
+                    let path = database()?
+                    provide { sql.sqlite.Open(path, .{}), agents.SqlStore } {
+                        std.sys.Stdio.write_out(agents.agents_command(PROGRAM, args[1..args.len()])?)?
+                    }
+                }
+                _ => {
+                    std.sys.Stdio.eprintln("usage: $PROGRAM <host | stop | mcp [--agent NAME] | agents>")
+                    return 2
+                }
+            }
+            0
+        } catch {
+            agents.CommandError { message } => failed(message),
+            agents.StoreError { message } => failed(message),
+            std.sys.IoError { path, kind } => failed("$path: ${kind.message()}"),
+            sql.Error.Busy => failed("the database is busy"),
+            _ => failed("the database or the host cannot be opened"),
+        }
+    }
+}
+
+priv fn failed(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$PROGRAM: $message")
+    1
+}
