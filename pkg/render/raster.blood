@@ -1,0 +1,112 @@
+/// The reference renderer: draws a frame with real text on the CPU. Golden tests, export and the
+/// first preview use it, and a faster renderer is checked against it.
+///
+/// Outlines come from `text.font` and their anti-aliased coverage from `svg`, both plain Blood with
+/// fixed-point accumulation; blending is integer arithmetic.
+namespace render
+
+/// Keeps its buffers between frames.
+pub struct Rasterizer {
+    pub surface: Surface
+    priv coverage: svg.Canvas
+    priv edges: svg.RasterScratch
+    priv outline: Outline
+    priv points: text.font.Scratch
+    priv placed: Vec<Placed>
+}
+
+pub fn Rasterizer.new() -> Rasterizer {
+    Rasterizer {
+        surface: Surface.new(0, 0),
+        coverage: svg.Canvas { width: 0, height: 0, pixels: [] },
+        edges: svg.raster_scratch_new(0, 0),
+        outline: Outline { path: svg.path_buf_new(0), x: 0.0 },
+        points: text.font.Scratch.new(),
+        placed: [],
+    }
+}
+
+/// Draws `frame` into `surface`. `font` must be the layout the frame was made with.
+pub fn Rasterizer.draw(mut r: Rasterizer, frame: Frame, font: Font) {
+    if r.surface.width != frame.width || r.surface.height != frame.height {
+        r.surface = Surface.new(frame.width, frame.height)
+    } else {
+        r.surface.clear()
+    }
+    for op in frame.ops {
+        if op is .Text { run } { r.draw_text(run, font) } else { fill_op(mut r.surface, op) }
+    }
+}
+
+/// Collects the glyphs of a run as one path in font units, y up.
+priv struct Outline { path: svg.PathBuf, x: f64 }
+
+impl text.font.OutlineSink for Outline {
+    fn move_to(mut o: Outline, x: f32, y: f32) { o.path.move_to(o.x + x.to_f64(), y.to_f64()) }
+    fn line_to(mut o: Outline, x: f32, y: f32) { o.path.line_to(o.x + x.to_f64(), y.to_f64()) }
+    fn quad_to(mut o: Outline, cx: f32, cy: f32, x: f32, y: f32) {
+        o.path.quad_to(o.x + cx.to_f64(), cy.to_f64(), o.x + x.to_f64(), y.to_f64())
+    }
+    fn cubic_to(mut o: Outline, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        o.path.cubic_to(o.x + c1x.to_f64(), c1y.to_f64(), o.x + c2x.to_f64(), c2y.to_f64(), o.x + x.to_f64(), y.to_f64())
+    }
+    fn close(mut o: Outline) { o.path.close() }
+}
+
+priv fn Rasterizer.draw_text(mut r: Rasterizer, run: TextRun, font: Font) {
+    let alpha = alpha_of(run.color, run.opacity)
+    let .Some(face) = font.store.face(font.face) else { return }
+    r.outline.path.clear()
+    let _ = place_glyphs(font, run.text, mut r.placed)
+    for p in r.placed {
+        r.outline.x = p.x.to_f64()
+        // A glyph whose outline is broken is left out; the rest of the word still shows.
+        let _ = try face.outline_into(p.glyph, mut r.points, mut r.outline)
+    }
+    let ink = svg.path_bbox(r.outline.path)
+    if alpha == 0 || !ink.valid { return }
+
+    let box = run.rect.scaled(finite(run.scale))
+    let scale = run.font_size * finite(run.scale) / font.units
+    let baseline = box.y + (font.ascent + font.line_gap / 2.0) * scale
+    // Whole pixels that hold every bit of ink, whichever way the scale flips it.
+    let (xa, xb) = (box.x + ink.min_x * scale, box.x + ink.max_x * scale)
+    let (ya, yb) = (baseline - ink.max_y * scale, baseline - ink.min_y * scale)
+    let ink_box = PixelBox {
+        x0: edge(std.f64.floor(std.f64.min(xa, xb))), y0: edge(std.f64.floor(std.f64.min(ya, yb))),
+        x1: edge(std.f64.ceil(std.f64.max(xa, xb))), y1: edge(std.f64.ceil(std.f64.max(ya, yb))),
+    }
+    let area = meet(ink_box, bounds(r.surface))
+    if run.clip is .Some(c) { area = meet(area, to_box(c)) }
+    if is_empty(area) { return }
+
+    r.cover(area, svg.Transform { a: scale, b: 0.0, c: 0.0, d: -scale, e: box.x, f: baseline })
+    r.tint(area, run.color, alpha)
+}
+
+/// Fills the coverage canvas with the outline as it falls on `area` of the frame.
+priv fn Rasterizer.cover(mut r: Rasterizer, area: PixelBox, at: svg.Transform) {
+    r.coverage.width = (area.x1 - area.x0).to_u64()
+    r.coverage.height = (area.y1 - area.y0).to_u64()
+    r.coverage.pixels.clear()
+    r.coverage.pixels.resize_u8(r.coverage.width * r.coverage.height * 4, 0)
+    let shifted = svg.Transform { e: at.e - area.x0.to_f64(), f: at.f - area.y0.to_f64(), ..at }
+    svg.raster_fill_solid(mut r.coverage, r.outline.path, shifted, .NonZero, 0xFFFF_FFFF, mut r.edges)
+}
+
+/// Lays `color` over `area` of the surface through the coverage.
+priv fn Rasterizer.tint(mut r: Rasterizer, area: PixelBox, color: Rgba, alpha: u32) {
+    let stride = r.surface.width.to_u64() * 4
+    let width = r.coverage.width * 4
+    for y in 0..r.coverage.height {
+        let from = (area.y0.to_u64() + y) * stride + area.x0.to_u64() * 4
+        let row = r.surface.pixels.slice_mut(from, from + width)
+        let covered = r.coverage.pixels.view_of()[y * width..(y + 1) * width]
+        let i: u64 = 0
+        while i < width {
+            let a = (covered[i + 3].to_u32() * alpha + 127) / 255
+            if a > 0 { blend(mut row, i, color, a) }
+            i += 4
+        }
+    }
+}

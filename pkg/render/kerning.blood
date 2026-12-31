@@ -1,0 +1,164 @@
+/// Pair kerning from a font's `GPOS` table. `text.font` reads the older `kern` table only, which Inter
+/// and most current fonts no longer have.
+///
+/// Covers the `kern` feature of the Latin script (or the default one) through pair adjustment, the
+/// part that spaces Latin text. Contextual kerning, marks and ligatures are not here.
+///
+/// Every read is bounds checked and gives 0 past the end, so a broken font gives odd spacing, not a
+/// trap.
+namespace render
+
+/// Where the pair tables start in the `GPOS` bytes, one list per lookup.
+priv struct Kerning { lookups: Vec<Vec<u64>> }
+
+priv fn u16_at(b: [u8], at: u64) -> u64 {
+    if at + 2 <= b.len() { std.bytes.load_u16_be(b, at).to_u64() } else { 0 }
+}
+
+priv fn tag_at(b: [u8], at: u64) -> u64 { (u16_at(b, at) << 16) | u16_at(b, at + 2) }
+
+priv const LATN: u64 = 0x6C61_746E
+priv const DFLT: u64 = 0x4446_4C54
+priv const KERN: u64 = 0x6B65_726E
+
+priv fn read_kerning(gpos: [u8]) -> Kerning {
+    let kerning = Kerning { lookups: [] }
+    let scripts = u16_at(gpos, 4)
+    let features = u16_at(gpos, 6)
+    let lookups = u16_at(gpos, 8)
+    let script = find_script(gpos, scripts, LATN) ?? find_script(gpos, scripts, DFLT) ?? 0
+    if script == 0 { return kerning }
+    let language = script + u16_at(gpos, script)
+    let wanted: Vec<u64> = []
+    for i in 0..u16_at(gpos, language + 4) {
+        let record = features + 2 + 6 * u16_at(gpos, language + 6 + 2 * i)
+        if tag_at(gpos, record) != KERN { continue }
+        let feature = features + u16_at(gpos, record + 4)
+        for j in 0..u16_at(gpos, feature + 2) { wanted.push(u16_at(gpos, feature + 4 + 2 * j)) }
+    }
+    wanted.sort()
+    for i in 0..wanted.len() {
+        if i > 0 && wanted[i] == wanted[i - 1] { continue }
+        let pairs = pair_tables(gpos, lookups + u16_at(gpos, lookups + 2 + 2 * wanted[i]))
+        if pairs.len() > 0 { kerning.lookups.push(move pairs) }
+    }
+    kerning
+}
+
+/// The offset of a script's table.
+priv fn find_script(gpos: [u8], scripts: u64, tag: u64) -> Option<u64> {
+    for i in 0..u16_at(gpos, scripts) {
+        let record = scripts + 2 + 6 * i
+        if tag_at(gpos, record) == tag { return .Some(scripts + u16_at(gpos, record + 4)) }
+    }
+    .None
+}
+
+/// The pair adjustment subtables of a lookup (type 2, or type 9 wrapping type 2).
+priv fn pair_tables(gpos: [u8], lookup: u64) -> Vec<u64> {
+    let tables: Vec<u64> = []
+    let kind = u16_at(gpos, lookup)
+    for i in 0..u16_at(gpos, lookup + 4) {
+        let table = lookup + u16_at(gpos, lookup + 6 + 2 * i)
+        if kind == 2 {
+            tables.push(table)
+        } else if kind == 9 && u16_at(gpos, table + 2) == 2 {
+            tables.push(table + tag_at(gpos, table + 4))
+        }
+    }
+    tables
+}
+
+/// What to add to the advance of `left` before `right`, in font units. In each lookup the first table
+/// that knows the pair decides.
+priv fn pair_kerning(k: Kerning, gpos: [u8], left: u64, right: u64) -> i64 {
+    let total: i64 = 0
+    for tables in k.lookups {
+        for table in tables {
+            if pair_value(gpos, table, left, right) is .Some(v) {
+                total += v
+                break
+            }
+        }
+    }
+    total
+}
+
+priv fn pair_value(gpos: [u8], table: u64, left: u64, right: u64) -> Option<i64> {
+    let .Some(covered) = coverage(gpos, table + u16_at(gpos, table + 2), left) else { return .None }
+    let first = u16_at(gpos, table + 4)
+    let first_len = 2 * first.popcount()
+    let record_len = first_len + 2 * u16_at(gpos, table + 6).popcount()
+    if u16_at(gpos, table) == 1 {
+        // A sorted list of right glyphs for every covered left glyph.
+        let set = table + u16_at(gpos, table + 10 + 2 * covered)
+        let lo: u64 = 0
+        let hi = u16_at(gpos, set)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let record = set + 2 + mid * (2 + record_len)
+            let glyph = u16_at(gpos, record)
+            if glyph == right { return .Some(x_advance(gpos, record + 2, first)) }
+            if glyph < right { lo = mid + 1 } else { hi = mid }
+        }
+        return .None
+    }
+    // A matrix of glyph classes.
+    let row = class_of(gpos, table + u16_at(gpos, table + 8), left)
+    let column = class_of(gpos, table + u16_at(gpos, table + 10), right)
+    let columns = u16_at(gpos, table + 14)
+    if row >= u16_at(gpos, table + 12) || column >= columns { return .None }
+    .Some(x_advance(gpos, table + 16 + (row * columns + column) * record_len, first))
+}
+
+/// The advance in a value record; `format` says which fields it has.
+priv fn x_advance(gpos: [u8], record: u64, format: u64) -> i64 {
+    if format & 4 == 0 { return 0 }
+    let v = u16_at(gpos, record + 2 * (format & 3).popcount()).to_i64()
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+/// The index of a glyph in a coverage table.
+priv fn coverage(gpos: [u8], at: u64, glyph: u64) -> Option<u64> {
+    if u16_at(gpos, at) == 1 {
+        let lo: u64 = 0
+        let hi = u16_at(gpos, at + 2)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let g = u16_at(gpos, at + 4 + 2 * mid)
+            if g == glyph { return .Some(mid) }
+            if g < glyph { lo = mid + 1 } else { hi = mid }
+        }
+        return .None
+    }
+    let .Some(range) = find_range(gpos, at + 2, glyph) else { return .None }
+    .Some(u16_at(gpos, range + 4) + glyph - u16_at(gpos, range))
+}
+
+/// The class of a glyph; 0 when the table does not list it.
+priv fn class_of(gpos: [u8], at: u64, glyph: u64) -> u64 {
+    if u16_at(gpos, at) == 1 {
+        let first = u16_at(gpos, at + 2)
+        if glyph < first || glyph - first >= u16_at(gpos, at + 4) { return 0 }
+        return u16_at(gpos, at + 6 + 2 * (glyph - first))
+    }
+    match find_range(gpos, at + 2, glyph) { .Some(range) => u16_at(gpos, range + 4), .None => 0 }
+}
+
+/// The record that holds `glyph` in a sorted list of (first, last, value); `at` is the list's count.
+priv fn find_range(gpos: [u8], at: u64, glyph: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = u16_at(gpos, at)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let record = at + 2 + 6 * mid
+        if glyph < u16_at(gpos, record) {
+            hi = mid
+        } else if glyph > u16_at(gpos, record + 2) {
+            lo = mid + 1
+        } else {
+            return .Some(record)
+        }
+    }
+    .None
+}
