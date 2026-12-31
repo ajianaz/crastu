@@ -10,10 +10,17 @@ priv fn bare(text: str) -> str {
     let out = ""
     for c in std.text.lower(text).chars() {
         let u: u32 = c
-        let mark = if u < 128 { !std.text.is_ascii_alnum(u.to_u8()) } else { is_full_stop(u) || closes_quote(u) || (u >= 0x2010 && u <= 0x2027) }
+        let mark = if u < 128 { !std.text.is_ascii_alnum(u.to_u8()) } else { is_full_stop(u) || closes_quote(u) || is_symbol(u) || (u >= 0x2010 && u <= 0x2027) }
         if !mark { out.push_char(c) }
     }
     out
+}
+
+/// Arrows, notes and emoji, with the invisible characters that join and colour them. None is part of a
+/// word or ends a sentence.
+priv fn is_symbol(u: u32) -> bool {
+    (u >= 0x200B && u <= 0x200F) || (u >= 0x2190 && u <= 0x2BFF) || u == 0x20E3 || (u >= 0xFE00 && u <= 0xFE0F)
+        || (u >= 0x1F000 && u <= 0x1FAFF) || (u >= 0xE0020 && u <= 0xE007F)
 }
 
 /// A caption and its word are at most this far apart, beside what the whole caption is off by.
@@ -126,6 +133,11 @@ priv fn check_words(comp: render.Composition, words: [ports.Word], p: Preset, mu
 }
 
 priv fn check_caption(captions: [render.WordTiming], style: render.CaptionStyle, layer: u64, words: [ports.Word], p: Preset, mut report: Report) {
+    // One or two words match by chance.
+    if captions.len() < 3 {
+        skip(mut report, .TextOffWord, "captions of three words or more")
+        return
+    }
     let pairs = matched(captions, words)
     // A translation, or another clip's captions: there is nothing to compare. A caption with a third of
     // its words corrected still passes.
@@ -133,13 +145,13 @@ priv fn check_caption(captions: [render.WordTiming], style: render.CaptionStyle,
         skip(mut report, .TextOffWord, "captions with the words that are spoken")
         return
     }
-    // Fewer words off than this are doubtful matches, unless the caption has hardly more.
-    let enough: u64 = if pairs.len() <= 2 { 1 } else if pairs.len() < 6 { 2 } else { 3 }
+    // Fewer words off than this are doubtful matches.
+    let enough: u64 = if pairs.len() < 6 { 2 } else { 3 }
     let run: Vec<Pair> = []
     let chance: u64 = 0
     for q in pairs {
         let bad = q.late.abs() > p.caption_offset
-        let goes_on = !run.is_empty() && (q.late - run[run.len() - 1].late).abs() <= 0.5
+        let goes_on = !run.is_empty() && (q.late > 0.0) == (run[run.len() - 1].late > 0.0)
         if bad && (run.is_empty() || goes_on) {
             run.push(q)
             chance = 0

@@ -34,7 +34,8 @@ test "a sentence that ends with its line joins nothing" {
 
 test "a caption that stands through a pause" {
     let clip = clean()
-    let assert .Caption { words, style } = clip.comp.layers[2].kind.clone()
+    let assert .Caption { words, style: usual } = clip.comp.layers[2].kind.clone()
+    let style = render.CaptionStyle { max_pause: 60.0, ..usual.clone() }
     // "one small [pause] clip": two seconds inside a page. The spoken words agree.
     for i in 2..words.len() {
         words[i].start = words[i].start + 1.7
@@ -53,6 +54,9 @@ test "a caption that stands through a pause" {
     let r = check_moving(clip)
     assert rules(r) == "CaptionInPause"
     assert r.findings[0].severity is .P2 && r.findings[0].start_us == 1_200_000 && r.findings[0].end_us == 3_000_000
+    // The usual style starts a page after the pause.
+    clip.comp.layers[2].kind = .Caption { words: words.clone(), style: move usual }
+    assert rules(check_moving(clip)) == ""
     // The page ends before the pause: nothing stands.
     let two = render.CaptionStyle { words_per_page: 2, ..style.clone() }
     clip.comp.layers[2].kind = .Caption { words: words.clone(), style: move two }
@@ -60,4 +64,21 @@ test "a caption that stands through a pause" {
     // Unless captions linger that long.
     clip.comp.layers[2].kind = .Caption { words, style: render.CaptionStyle { words_per_page: 2, linger: 5.0, ..style } }
     assert rules(check_moving(clip)) == "CaptionInPause"
+}
+
+test "pages are those of the renderer, which end where a sentence does" {
+    let clip = saying("we save now. You can too. Try it out", 4)
+    let assert .Caption { words, style } = clip.comp.layers[2].kind.clone()
+    // With its marks the caption breaks after three words and not after four.
+    for i in 0..words.len() { words[i].text = clip.words[i].text.clone() }
+    clip.comp.layers[2].kind = .Caption { words: words.clone(), style: style.clone() }
+    assert rules(check_moving(clip)) == ""
+    clip.comp.layers[2].kind = .Caption { words, style: render.CaptionStyle { break_at_sentences: false, ..style } }
+    let r = check_moving(clip)
+    assert rules(r) == "CaptionJoins" && r.findings[0].message.contains("in 2 places")
+}
+
+test "an emoji after the end of a sentence joins nothing" {
+    let words = [render.WordTiming.new(w, 0.0, 1.0) for w in ["we", "save", "now.", "\u{1F600}", "you", "too"]]
+    assert sentence_ends(words, .None) == [false, false, false, true, false, false]
 }

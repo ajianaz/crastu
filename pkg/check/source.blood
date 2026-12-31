@@ -5,7 +5,6 @@ namespace check
 /// The facts of one video asset of the composition, in the source's own time.
 pub struct Source { pub asset: str, pub facts: ports.Facts }
 
-
 priv fn has(facts: ports.Facts, stage: ports.FactStage) -> bool { facts.done.contains(stage) }
 
 /// Whether every video of the clip has facts with this stage.
@@ -29,12 +28,25 @@ priv fn facts_of(s: Subject, asset: str) -> Option<u64> {
 /// Clip time of a source time in layer `l`.
 priv fn clip_time(l: render.Layer, source_start: f64, us: u64) -> f64 { to_seconds(us) - source_start + l.start }
 
-/// A box of the source where the clip shows it, whole even where it leaves the picture.
-priv fn placed(a: ports.Area, on: render.Rect) -> ports.Area {
+/// A box of the source where layer `l` puts it at `t`, whole even where the crop or the frame cuts it off.
+priv fn placed(a: ports.Area, s: Subject, l: render.Layer, facts: ports.Facts, t: f64) -> ports.Area {
+    let .Video { area: on, .. } = l.kind else { return a }
+    // Without its size the crop is all that is known.
+    let (width, height): (u32, u32) = if facts.info.video is .Some(v) { (v.width, v.height) } else { (0, 0) }
+    let .Some(part) = s.composition.part_shown(l, t, width, height) else { return a }
+    let (wide, high) = (on.w / part.w, on.h / part.h)
     ports.Area {
-        x: (on.x + a.x.to_f64() * on.w).to_f32(), y: (on.y + a.y.to_f64() * on.h).to_f32(),
-        width: (a.width.to_f64() * on.w).to_f32(), height: (a.height.to_f64() * on.h).to_f32(),
+        x: (on.x + (a.x.to_f64() - part.x) * wide).to_f32(), y: (on.y + (a.y.to_f64() - part.y) * high).to_f32(),
+        width: (a.width.to_f64() * wide).to_f32(), height: (a.height.to_f64() * high).to_f32(),
     }
+}
+
+/// What the layer shows of a box: nothing outside its own area. `.None` when hardly anything is left.
+priv fn cut_to(a: ports.Area, on: ports.Area) -> Option<ports.Area> {
+    if shared(a, on) <= 0.1 * a.width.to_f64() * a.height.to_f64() { return .None }
+    let x = std.f32.max(a.x, on.x)
+    let y = std.f32.max(a.y, on.y)
+    .Some(ports.Area { x, y, width: std.f32.min(a.x + a.width, on.x + on.width) - x, height: std.f32.min(a.y + a.height, on.y + on.height) - y })
 }
 
 priv fn time_finding(severity: Severity, rule: Rule, start: f64, end: f64, move message: str, fix: str) -> Finding {
@@ -60,14 +72,14 @@ priv fn check_source(s: Subject, p: Preset, mut report: Report) {
 priv fn check_stray_shots(s: Subject, p: Preset, mut report: Report) {
     let end = s.composition.duration
     // Less than half a frame cannot be seen.
-    let least = 0.5 / std.num.max(s.composition.fps, 1).to_f64()
+    let least = 0.5 * s.composition.frame_time(1)
     let at_start = 0.0
     let unsure = false
     let at_end = end
     for i in 0..s.composition.layers.len() {
         let l = s.composition.layers[i]
         if !is_visible(l) { continue }
-        let .Video { asset, source_start, area } = l.kind else { continue }
+        let .Video { asset, source_start, area, .. } = l.kind else { continue }
         let .Some(k) = facts_of(s, asset) else { continue }
         for us in s.sources[k].facts.cuts_us {
             let t = clip_time(l, source_start, us)
@@ -110,13 +122,13 @@ priv fn check_bars(s: Subject, mut report: Report) {
         let .Some(k) = facts_of(s, asset) else { continue }
         let .Some(picture) = s.sources[k].facts.picture else { continue }
         let bars: Option<ports.Area> = .None
-        // In the middle of the layer: a layer over its edge alone does not hide the bars.
-        let middle = layers[i].start + layers[i].duration / 2.0
-        for bar in bars_of(placed(picture, area), area) {
-            let h = hidden(layers, i, bar, middle)
-            if h is .Maybe { unsure = true }
-            if !(h is .No) { continue }
-            bars = .Some(match bars { .Some(b) => union(b, bar), .None => bar })
+        for t in crop_times(layers[i], s.composition.frame_time(1)) {
+            for bar in bars_of(placed(picture, s, layers[i], s.sources[k].facts, t), area) {
+                let h = hidden(layers, i, bar, t)
+                if h is .Maybe { unsure = true }
+                if !(h is .No) { continue }
+                bars = .Some(match bars { .Some(b) => union(b, bar), .None => bar })
+            }
         }
         let .Some(place) = bars else { continue }
         places += 1
@@ -134,6 +146,17 @@ priv fn check_bars(s: Subject, mut report: Report) {
             ..time_finding(.P2, .BlackBars, b.start, b.end, "The black bars of the source are in the picture${if places > 1 { ", in $places shots" } else { "" }}.", "Zoom in until the picture fills the frame.")
         })
     }
+}
+
+/// When to look at a layer to see all of its crops: in its middle, because a layer over its edge alone
+/// does not hide the bars, and wherever the crop stops or turns.
+priv fn crop_times(l: render.Layer, frame: f64) -> Vec<f64> {
+    let out: Vec<f64> = [l.start + l.duration / 2.0]
+    let .Video { crop, .. } = l.kind else { return out }
+    if crop.len() < 2 { return out }
+    for t in [l.start, l.start + l.duration - frame / 2.0] { out.push(t) }
+    for key in crop { if key.at > 0.0 && key.at < l.duration { out.push(l.start + key.at) } }
+    out
 }
 
 /// The parts of the frame, over 1% wide or high, that show the video `on` outside its `picture`.
@@ -163,11 +186,11 @@ priv fn source_texts(s: Subject, t: f64) -> (Vec<ports.Area>, Vec<ports.Area>) {
     for i in 0..s.composition.layers.len() {
         let l = s.composition.layers[i]
         if !l.is_active(t) || !is_visible(l) { continue }
-        let .Video { asset, area, source_start } = l.kind else { continue }
+        let .Video { asset, area, source_start, .. } = l.kind else { continue }
         let .Some(k) = facts_of(s, asset) else { continue }
         for x in s.sources[k].facts.texts {
             if t >= clip_time(l, source_start, x.start_us) && t < clip_time(l, source_start, x.end_us) {
-                let place = placed(x.area, area)
+                let .Some(place) = cut_to(placed(x.area, s, l, s.sources[k].facts, t), area_of(area)) else { continue }
                 match hidden(s.composition.layers, i, place, t) { .No => out.push(place), .Maybe => behind.push(place), .Yes => () }
             }
         }
@@ -211,7 +234,7 @@ priv fn check_edges(s: Subject, spoken: [ports.Word], p: Preset, mut report: Rep
     let first: Option<u64> = .None
     let last: Option<u64> = .None
     for i in 0..spoken.len() {
-        if to_seconds(spoken[i].end_us) <= 0.05 || to_seconds(spoken[i].start_us) >= end - 0.02 { continue }
+        if to_seconds(spoken[i].end_us) <= 0.05 || to_seconds(spoken[i].start_us) >= end - 0.02 || bare(spoken[i].text).is_empty() { continue }
         if first is .None { first = .Some(i) }
         last = .Some(i)
     }
