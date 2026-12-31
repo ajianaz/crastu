@@ -9,6 +9,10 @@ pub struct Limits {
     pub done_ms: u64 = 1_500
     pub failed_ms: u64 = 4_000
     pub max_waiting: u64 = 3
+    /// A key whose key up got lost stops holding back insertions after this time.
+    pub max_held_ms: u64 = 330_000
+    /// Texts kept after a failed insertion. One more pushes out the oldest.
+    pub max_kept: u64 = 5
 }
 
 /// What happened. The types that can hold dictated text (`Event`, `Command`) have no `Show` on
@@ -25,6 +29,8 @@ pub enum Event {
     Captured { id: u64, samples: u64 }
     Transcribed { id: u64, result: Result<ports.Transcript, ports.Failure> }
     Inserted { id: u64, result: Result<ports.InsertReport, ports.Failure> }
+    /// The user asks for the newest kept text. `target` is the app that has focus now.
+    PasteLast { target: Option<ports.FocusTarget> }
     /// Something outside a recording failed, such as the hotkey or loading the model.
     Trouble { reason: ports.Failure }
     Tick { level: f32 }
@@ -56,7 +62,8 @@ priv enum Stage {
     Waiting
     Transcribing { since_ms: u64 }
     Ready { text: str, since_ms: u64 }
-    Inserting { characters: u32 }
+    /// Holds the text until the insertion is known to have worked.
+    Inserting { text: str }
 }
 
 priv struct Utterance { id: u64, target: ports.FocusTarget, stage: Stage }
@@ -73,15 +80,33 @@ pub struct Machine {
     priv notice_until_ms: u64
     /// The meter of the recording in progress.
     priv level: f32
+    /// When the key went down, while it is down.
+    priv held_since_ms: Option<u64>
+    /// The recording the worker is on, also after it took too long: a transcription cannot be
+    /// interrupted, and nothing else is sent before its answer.
+    priv at_worker: Option<u64>
+    /// Texts that no app took, oldest first. In memory only.
+    priv kept: Vec<str>
 }
 
 pub fn Machine.new(limits: Limits) -> Machine {
-    Machine { limits, next_id: 1, recording: .None, waiting: [], notice: .None, notice_until_ms: 0, level: 0.0 }
+    Machine { limits, next_id: 1, recording: .None, waiting: [], notice: .None, notice_until_ms: 0, level: 0.0, held_since_ms: .None, at_worker: .None, kept: [] }
 }
 
 pub fn Machine.is_recording(m: Machine) -> bool { m.recording is .Some(_) }
 
-/// True when nothing is in progress and nothing is shown.
+/// How many texts were not inserted and are kept.
+pub fn Machine.kept_count(m: Machine) -> u64 { m.kept.len() }
+
+/// The newest kept text.
+pub fn Machine.last_kept(m: Machine) -> Option<str> {
+    if m.kept.is_empty() { .None } else { .Some(m.kept[m.kept.len() - 1].clone()) }
+}
+
+/// Lets go of the newest kept text, once the user has it another way.
+pub fn Machine.release_last(mut m: Machine) { let _ = m.kept.pop() ?? return }
+
+/// True when nothing is in progress and nothing is shown. Kept texts do not count.
 pub fn Machine.is_idle(m: Machine) -> bool {
     m.recording is .None && m.notice is .None && m.waiting.is_empty()
 }
@@ -102,10 +127,16 @@ pub fn Machine.phase(m: Machine, now_ms: u64) -> ports.DictationPhase {
 pub fn Machine.step(mut m: Machine, now_ms: u64, move event: Event, mut out: Vec<Command>) {
     match move event {
         .Down { at_ms, target } => m.key_down(now_ms, at_ms, move target, mut out)
-        .Up { at_ms } => m.key_up(at_ms, mut out)
-        .Cancelled => if m.recording is .Some(_) {
-            m.recording = .None
-            out.push(.DropMic)
+        .Up { at_ms } => {
+            m.held_since_ms = .None
+            m.key_up(at_ms, mut out)
+        }
+        .Cancelled => {
+            m.held_since_ms = .None
+            if m.recording is .Some(_) {
+                m.recording = .None
+                out.push(.DropMic)
+            }
         }
         .MicFailed { reason } => {
             m.recording = .None
@@ -114,13 +145,19 @@ pub fn Machine.step(mut m: Machine, now_ms: u64, move event: Event, mut out: Vec
         .Captured { id, samples } => m.captured(now_ms, id, samples, mut out)
         .Transcribed { id, result } => m.transcribed(now_ms, id, move result, mut out)
         .Inserted { id, result } => m.inserted(now_ms, id, move result)
+        .PasteLast { target } => m.paste_last(now_ms, move target)
         .Trouble { reason } => m.fail_with(now_ms, move reason)
         .Tick { level } => m.tick(now_ms, level, mut out)
     }
 }
 
 priv fn Machine.key_down(mut m: Machine, now_ms: u64, at_ms: u64, move target: Option<ports.FocusTarget>, mut out: Vec<Command>) {
+    m.held_since_ms = .Some(now_ms)
     if m.recording is .Some(_) { return }
+    if m.is_worker_stuck() {
+        m.fail_with(now_ms, ports.Failure { kind: .Timeout, message: "Still stuck on an earlier recording. Try again later" })
+        return
+    }
     if m.waiting.len() >= m.limits.max_waiting {
         m.fail_with(now_ms, ports.Failure { kind: .Internal, message: "Still working on earlier recordings" })
         return
@@ -168,10 +205,11 @@ priv fn Machine.captured(mut m: Machine, now_ms: u64, id: u64, samples: u64, mut
 
 /// One recording at a time goes to the recogniser, so a timeout measures that recording only.
 priv fn Machine.transcribe_next(mut m: Machine, now_ms: u64, mut out: Vec<Command>) {
+    if m.at_worker is .Some(_) { return }
     for i in 0..m.waiting.len() {
-        if m.waiting[i].stage is .Transcribing { .. } { return }
         if m.waiting[i].stage is .Waiting {
             m.waiting[i].stage = .Transcribing { since_ms: now_ms }
+            m.at_worker = .Some(m.waiting[i].id)
             out.push(.Transcribe { id: m.waiting[i].id })
             return
         }
@@ -179,8 +217,12 @@ priv fn Machine.transcribe_next(mut m: Machine, now_ms: u64, mut out: Vec<Comman
 }
 
 priv fn Machine.transcribed(mut m: Machine, now_ms: u64, id: u64, move result: Result<ports.Transcript, ports.Failure>, mut out: Vec<Command>) {
+    if m.at_worker == .Some(id) { m.at_worker = .None }
     // An answer after the timeout, or a second answer, finds nothing here and is dropped.
-    let .Some(i) = m.find(id) else { return }
+    let .Some(i) = m.find(id) else {
+        m.transcribe_next(now_ms, mut out)
+        return
+    }
     if !(m.waiting[i].stage is .Transcribing { .. }) { return }
     match move result {
         .Ok(t) => {
@@ -197,12 +239,39 @@ priv fn Machine.transcribed(mut m: Machine, now_ms: u64, id: u64, move result: R
 
 priv fn Machine.inserted(mut m: Machine, now_ms: u64, id: u64, move result: Result<ports.InsertReport, ports.Failure>) {
     let .Some(i) = m.find(id) else { return }
-    let characters = if m.waiting[i].stage is .Inserting { characters } { characters } else { return }
-    m.drop_at(i)
+    if !(m.waiting[i].stage is .Inserting { .. }) { return }
+    let u = m.waiting.remove(i) ?? return
+    let .Inserting { text } = move u.stage else { return }
     match move result {
-        .Ok(_) => m.show(now_ms, .Done { characters }, m.limits.done_ms)
-        .Err(reason) => m.fail_with(now_ms, move reason)
+        .Ok(_) => m.show(now_ms, .Done { characters: std.text.char_count(text).to_u32() }, m.limits.done_ms)
+        .Err(reason) => {
+            m.keep(move text)
+            m.fail_with(now_ms, move reason)
+        }
     }
+}
+
+priv fn Machine.keep(mut m: Machine, move text: str) {
+    m.kept.push(move text)
+    if m.kept.len() > m.limits.max_kept { let _ = m.kept.remove(0) ?? return }
+}
+
+/// Puts the newest kept text first in line. It is inserted once no key is held, like any other, and
+/// kept again if that fails.
+priv fn Machine.paste_last(mut m: Machine, now_ms: u64, move target: Option<ports.FocusTarget>) {
+    if m.kept.is_empty() { return }
+    let .Some(app) = move target else {
+        m.fail_with(now_ms, ports.Failure { kind: .Unsupported, message: "Click into an app first" })
+        return
+    }
+    let text = m.kept.pop() ?? return
+    let id = m.next_id
+    m.next_id += 1
+    m.notice = .None
+    let line: Vec<Utterance> = [Utterance { id, target: move app, stage: .Ready { text: move text, since_ms: now_ms } }]
+    let behind = std.mem.take(mut m.waiting)
+    for u in move behind { line.push(move u) }
+    m.waiting = move line
 }
 
 priv fn Machine.tick(mut m: Machine, now_ms: u64, level: f32, mut out: Vec<Command>) {
@@ -214,7 +283,7 @@ priv fn Machine.tick(mut m: Machine, now_ms: u64, level: f32, mut out: Vec<Comma
     if full { m.finish_recording(mut out) }
     m.expire_notice(now_ms)
     m.expire_transcription(now_ms, mut out)
-    if m.recording is .Some(_) || m.waiting.is_empty() { return }
+    if m.recording is .Some(_) || m.is_key_held(now_ms) || m.waiting.is_empty() { return }
     // The pill shows "inserting" for a frame first: inserting holds the interface thread.
     let ready = if m.waiting[0].stage is .Ready { since_ms, .. } { now_ms > since_ms } else { false }
     if !ready { return }
@@ -222,7 +291,7 @@ priv fn Machine.tick(mut m: Machine, now_ms: u64, level: f32, mut out: Vec<Comma
     let target = m.waiting[0].target.clone()
     let was = std.mem.replace(mut m.waiting[0].stage, .Waiting)
     if move was is .Ready { text, .. } {
-        m.waiting[0].stage = .Inserting { characters: std.text.char_count(text).to_u32() }
+        m.waiting[0].stage = .Inserting { text: text.clone() }
         out.push(.Insert { id, text: move text, target: move target })
     }
 }
@@ -244,10 +313,18 @@ priv fn Machine.expire_transcription(mut m: Machine, now_ms: u64, mut out: Vec<C
             out.push(.Forget { id: m.waiting[i].id })
             m.drop_at(i)
             m.fail_with(now_ms, ports.Failure { kind: .Timeout, message: "Transcribing took too long" })
-            m.transcribe_next(now_ms, mut out)
             return
         }
     }
+}
+
+priv fn Machine.is_key_held(m: Machine, now_ms: u64) -> bool {
+    if m.held_since_ms is .Some(at) { since(now_ms, at) < m.limits.max_held_ms } else { false }
+}
+
+/// The recording at the worker took too long and was given up.
+priv fn Machine.is_worker_stuck(m: Machine) -> bool {
+    if m.at_worker is .Some(id) { m.find(id) is .None } else { false }
 }
 
 priv fn Machine.fail_with(mut m: Machine, now_ms: u64, move reason: ports.Failure) {

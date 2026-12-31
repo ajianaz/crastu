@@ -30,11 +30,12 @@ priv const ROUND_MS: u64 = 30
 @derive(Copy, Eq)
 priv enum Win { Pill }
 
-/// The pill takes no input, so nothing is ever sent.
-@derive(Copy, Eq)
-priv enum Msg { None }
-
-priv struct Shown { pill: crastu.pill.Pill, origin: Option<ui.app.Point> }
+priv struct Shown {
+    pill: crastu.pill.Pill
+    origin: Option<ui.app.Point> = .None
+    /// Asked for since the last turn of the driver.
+    asked: Vec<crastu.shortcuts.Action> = []
+}
 
 /// The window that never takes focus: a click-through overlay above every app and full-screen space.
 priv fn window_spec(s: Shown) -> ui.app.WindowSpec {
@@ -49,6 +50,13 @@ priv fn window_spec(s: Shown) -> ui.app.WindowSpec {
         motion: if s.pill.calm { .Reduced } else { .Full }
         capacity: 64
     }
+}
+
+/// The pill window, and what a quit from outside means. "Quit" from the system, logging out and
+/// shutting down all wait for the answer.
+priv fn declare(s: Shown, mut sh: ui.app.Shell<Win, crastu.shortcuts.Action>) {
+    sh.window_with(.Pill, "Crastu", window_spec(s))
+    sh.on_quit(.Quit)
 }
 
 /// Bottom centre of the usable part of a display `(x, y, w, h)`. The window's own margin is the gap
@@ -71,7 +79,7 @@ pub fn ask_for_permissions() needs { ports.Permissions } {
 pub fn run(settings: Settings, jobs: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>) -> u8
     needs { ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, std.sys.Clock, std.sys.Stdio }
 {
-    let r = if settings.headless { ui.app.Runner.open_headless<Win, Msg>() } else { ui.app.Runner.open<Win, Msg>() }
+    let r = if settings.headless { ui.app.Runner.open_headless<Win, crastu.shortcuts.Action>() } else { ui.app.Runner.open<Win, crastu.shortcuts.Action>() }
     defer r.close()
     r.set_quit_policy(.Explicit)
     r.set_idle_wait_ms(ROUND_MS)
@@ -83,6 +91,7 @@ pub fn run(settings: Settings, jobs: std.sync.Channel<dictation.Job>, replies: s
     }
     let start = std.sys.Clock.now()
     let lost: u64 = 0
+    let shortcuts_on = false
     while true {
         let no_window = r.has_open_error(.Pill)
         if no_window {
@@ -95,19 +104,39 @@ pub fn run(settings: Settings, jobs: std.sync.Channel<dictation.Job>, replies: s
         } else {
             let running = r.next(
                 mut shown,
-                { s, mut sh => sh.window_with(.Pill, "Crastu", window_spec(s)) },
-                { _w, s, mut v => crastu.pill.draw(s.pill, mut v) },
-                { mut _s, move _msg, mut _cmds => },
+                { s, mut sh => declare(s, mut sh) },
+                { _w, s, mut v =>
+                    crastu.shortcuts.bind(mut v)
+                    crastu.pill.draw(s.pill, mut v)
+                },
+                { mut s, move action, mut _cmds => s.asked.push(action) },
             )
             if !running { break }
+            if !shortcuts_on {
+                shortcuts_on = true
+                r.with_window(.Pill, { mut sh => crastu.shortcuts.register(mut sh) })
+            }
+        }
+        let asked = std.mem.take(mut shown.asked)
+        for action in asked {
+            match action {
+                .Quit => return EXIT_OK
+                .PasteLast => d.paste_last()
+                .CopyLast => copy_last(mut d, { text =>
+                    let copied = false
+                    let _ = r.with_window(.Pill, { mut sh => copied = crastu.shortcuts.copy(mut sh, text) })
+                    copied
+                })
+            }
         }
         let now = (std.sys.Clock.now() - start) / 1_000_000
         d.turn_with(now, jobs, replies)
-        let phase = d.phase(now)
+        let pill = crastu.pill.Pill { phase: d.phase(now), key_failure: d.key_failure(), kept: d.kept_count(), ..shown.pill.clone() }
+        let phase = pill.phase.clone()
         let landed = phase is .Done { .. }
         if !(phase is .Listening { .. }) { follow_pointer(mut r, mut shown) }
-        if phase != shown.pill.phase {
-            shown.pill.phase = move phase
+        if pill != shown.pill {
+            shown.pill = move pill
             r.invalidate(.Pill)
         }
         if d.lost_samples() > lost {
@@ -126,8 +155,32 @@ pub fn run(settings: Settings, jobs: std.sync.Channel<dictation.Job>, replies: s
     if settings.until is .FirstText { .. } { EXIT_NO_TEXT } else { EXIT_OK }
 }
 
+/// Puts the newest kept text on the clipboard. It stays kept when the clipboard refuses it.
+@inline
+priv fn copy_last(mut d: dictation.Driver, copy: |str| -> bool) {
+    let .Some(text) = d.last_kept() else { return }
+    if copy(text) { d.release_last() }
+}
+
+/// How long quitting waits for the recogniser. A transcription cannot be interrupted.
+pub const QUIT_GRACE_MS: u64 = 1_500
+
+/// Tells the worker to end and waits at most `grace_ms`. When this is false the worker is stuck,
+/// joining it would hang, and only ending the process helps.
+pub fn wind_down<T: ?Discard, E>(jobs: std.sync.Channel<dictation.Job>, worker: std.tasks.Task<T, E>, grace_ms: u64) -> bool
+    needs { std.sys.Clock }
+{
+    dictation.hang_up(jobs)
+    let start = std.sys.Clock.now()
+    while !std.tasks.Task.is_finished(worker) {
+        if (std.sys.Clock.now() - start) / 1_000_000 >= grace_ms { return false }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    true
+}
+
 /// Puts the pill on the display the pointer is on, but never moves it while the user speaks.
-priv fn follow_pointer(mut r: ui.app.Runner<Win, Msg>, mut shown: Shown) needs { ui.WindowHost } {
+priv fn follow_pointer(mut r: ui.app.Runner<Win, crastu.shortcuts.Action>, mut shown: Shown) needs { ui.WindowHost } {
     let place: Option<ui.app.Point> = .None
     let _ = r.with_window(.Pill, { mut sh =>
         if sh.display_at_pointer() is .Some(m) {

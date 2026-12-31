@@ -176,9 +176,88 @@ test "a refused hotkey is said once and tried until the permission is there" {
 test "lost samples are counted for the log" {
     provide { dictation.fakes.Fakes, dictation.fakes.FakeTranscriber([], .None) } {
         let r = rig()
-        change(.DropSamples { count: 12 })
+        // The microphone counts per recording: 12, then 5.
+        for count in [12u64, 5] {
+            key(.Down { at_ms: r.now })
+            r.turn(16)
+            change(.DropSamples { count })
+            r.turn(500)
+            key(.Up { at_ms: r.now })
+            r.turn(16)
+        }
+        assert r.d.lost_samples() == 17
+    }
+}
+
+test "a text that no app took is pasted when asked, into the app in front, and the next one goes on" {
+    let script: Vec<Result<ports.Transcript, ports.Failure>> = [.Ok(dictation.fakes.transcript("one")), .Ok(dictation.fakes.transcript("two"))]
+    provide { dictation.fakes.Fakes, dictation.fakes.FakeTranscriber(move script, .None) } {
+        let r = rig()
+        change(.BreakInsert { reason: .Some(ports.Failure { kind: .Timeout, message: "The app is busy" }) })
         r.speak()
-        assert r.d.lost_samples() == 12
+        r.turn(16)
+        r.turn(16)
+        assert r.d.kept_count() == 1
+        change(.BreakInsert { reason: .None })
+        r.speak()
+        r.turn(16)
+        r.turn(16)
+        assert dictation.fakes.Control.inserted() == [landed("two")] && r.d.kept_count() == 1
+        change(.Focus { app: .Some(ports.FocusTarget { pid: 7, bundle_id: "com.example.mail", name: "Mail" }) })
+        r.d.paste_last()
+        r.turn(16)
+        r.turn(16)
+        assert dictation.fakes.Control.inserted() == [landed("two"), dictation.fakes.Inserted { text: "one", into: "Mail" }]
+        assert r.d.kept_count() == 0
+    }
+}
+
+test "a key down during an insertion counts only when the focus stayed the same" {
+    for (after, records) in [(Option.Some(dictation.fakes.notes_app()), true), (.None, false)] {
+        provide { dictation.fakes.Fakes, dictation.fakes.FakeTranscriber(one("one"), .None) } {
+            let r = rig()
+            r.speak()
+            change(.DuringInsert { event: .Down { at_ms: 900 }, app: after.clone() })
+            r.turn(16)
+            r.turn(16)
+            assert dictation.fakes.Control.inserted() == [landed("one")]
+            assert dictation.fakes.Control.seen().mic_running == records
+            assert (r.phase() is .Listening { .. }) == records
+            assert "${r.phase()}".contains("Press the key again") != records
+        }
+    }
+}
+
+test "stopping in any phase releases the key and the microphone and inserts nothing later" {
+    for rounds in 0..5 {
+        provide { dictation.fakes.Fakes, dictation.fakes.FakeTranscriber(one("one"), .None) } {
+            let r = rig()
+            r.turn(0)
+            // Idle, listening, transcribing, inserting, failed with a kept text.
+            if rounds == 1 {
+                key(.Down { at_ms: 0 })
+                r.turn(300)
+                assert r.phase() is .Listening { .. }
+            }
+            if rounds >= 2 { r.speak() }
+            if rounds == 2 { assert r.phase() == .Transcribing }
+            if rounds >= 3 { r.turn(16) }
+            if rounds == 3 { assert r.phase() == .Inserting }
+            if rounds == 4 {
+                change(.BreakInsert { reason: .Some(failure("No")) })
+                r.turn(16)
+                assert r.phase() is .Failed { .. } && r.d.kept_count() == 1
+                change(.BreakInsert { reason: .None })
+            }
+            r.d.stop()
+            let seen = dictation.fakes.Control.seen()
+            assert !seen.key_running && !seen.mic_running
+            assert r.d.is_idle() && r.d.kept_count() == 0
+            key(.Down { at_ms: 2_000 })
+            for _ in 0..4 { r.turn(1_000) }
+            assert dictation.fakes.Control.inserted().is_empty() && r.phase() == .Idle
+            assert dictation.fakes.Control.seen().key_starts == 1
+        }
     }
 }
 
