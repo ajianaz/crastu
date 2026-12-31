@@ -1,0 +1,216 @@
+/// The job, from the request to the file, with the real queue and folder.
+namespace proxy
+
+test "a request makes the proxy once, and everything reads the source until it is complete" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { jobs.Queue.Live, Proxies.Folder(folder, Settings {}), ProxyWorker } {
+            scope {
+                let running = fork { jobs.run_jobs(.{ cpu: 2 }) }
+                defer std.tasks.Task.join_ok(move running)
+                defer jobs.Queue.close()
+                Bench.hold(true)
+                let .Some(id) = request(source)? else { assert false; return }
+                wait_copies(1)
+                assert !Proxies.place_for(source, .Scrub).is_proxy()
+                // Asking again gives the job that runs.
+                assert request(source)? == .Some(id)
+                Bench.hold(false)
+                assert wait_for(id) is .Done
+                assert Proxies.place_for(source, .Scrub).is_proxy()
+                assert listed(folder) == ["${key_of(source.fingerprint)}-v1.mov"]
+                assert request(source)? is .None
+                assert Bench.copies() == [1080u32] && Bench.open() == 0
+                // The source itself is never touched, so an export reads the same bytes as before.
+                assert Proxies.place_for(source, .Export).path == source.path
+                assert ports.Media.probe(source.path)? == source.info
+            }
+        }
+    }
+}
+
+test "a small or intra-only video gets no job" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { jobs.Queue.Live, Proxies.Folder(folder, Settings {}), ProxyWorker } {
+            scope {
+                let running = fork { jobs.run_jobs(.{ cpu: 2 }) }
+                defer std.tasks.Task.join_ok(move running)
+                defer jobs.Queue.close()
+                assert request(Source { info: phone(1920, 1080), ..source.clone() })? is .None
+                assert jobs.Queue.active().is_empty()
+            }
+        }
+    }
+}
+
+test "two jobs for one source make one file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { jobs.Queue.Live, Proxies.Folder(folder, Settings {}), ProxyWorker } {
+            scope {
+                let running = fork { jobs.run_jobs(.{ cpu: 2 }) }
+                defer std.tasks.Task.join_ok(move running)
+                defer jobs.Queue.close()
+                let input = std.json.encode(source)
+                let first = jobs.Queue.submit(KIND, .Cpu, input)?
+                let second = jobs.Queue.submit(KIND, .Cpu, input)?
+                assert wait_for(first) is .Done && wait_for(second) is .Done
+                assert Bench.copies().len() == 1 && Proxies.usage().files == 1
+            }
+        }
+    }
+}
+
+test "cancelling leaves nothing, and a job that waited for it takes over" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { jobs.Queue.Live, Proxies.Folder(folder, Settings {}), ProxyWorker } {
+            scope {
+                let running = fork { jobs.run_jobs(.{ cpu: 2 }) }
+                defer std.tasks.Task.join_ok(move running)
+                defer jobs.Queue.close()
+                Bench.hold(true)
+                let input = std.json.encode(source)
+                let first = jobs.Queue.submit(KIND, .Cpu, input)?
+                wait_copies(1)
+                let second = jobs.Queue.submit(KIND, .Cpu, input)?
+                assert jobs.Queue.cancel(first)
+                Bench.hold(false)
+                assert wait_for(first) is .Cancelled && wait_for(second) is .Done
+                assert Bench.copies().len() == 2 && Bench.open() == 0
+                assert Proxies.usage().files == 1
+
+                Proxies.clear()
+                Bench.hold(true)
+                let third = jobs.Queue.submit(KIND, .Cpu, input)?
+                wait_copies(3)
+                assert jobs.Queue.cancel(third)
+                Bench.hold(false)
+                assert wait_for(third) is .Cancelled
+                assert listed(folder).is_empty()
+            }
+        }
+    }
+}
+
+test "a full disk, a bad copy and a missing source leave nothing and say why" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { jobs.Queue.Live, Proxies.Folder(folder, Settings {}), ProxyWorker } {
+            scope {
+                let running = fork { jobs.run_jobs(.{ cpu: 2 }) }
+                defer std.tasks.Task.join_ok(move running)
+                defer jobs.Queue.close()
+                for fault in [Fault.Breaks, .LosesTheEnd, .NotIntra, .Silent] {
+                    Bench.set_fault(fault)
+                    let .Some(id) = request(source)? else { assert false; return }
+                    let reason = if fault is .Breaks { "the disk is full" } else { "the proxy came out incomplete" }
+                    assert wait_for(id) == .Failed { reason }
+                    assert listed(folder).is_empty() && Bench.open() == 0
+                    assert !Proxies.place_for(source, .Scrub).is_proxy()
+                }
+                Bench.set_fault(.Sound)
+                std.sys.Fs.remove(source.path)?
+                let .Some(id) = request(source)? else { assert false; return }
+                assert wait_for(id) is .Failed
+                assert listed(folder).is_empty()
+            }
+        }
+    }
+}
+
+test "a copy that has no room is not started" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { jobs.Queue.Live, Proxies.Folder(folder, Settings { folder_bytes: 1_000_000 }), ProxyWorker } {
+            scope {
+                let running = fork { jobs.run_jobs(.{ cpu: 2 }) }
+                defer std.tasks.Task.join_ok(move running)
+                defer jobs.Queue.close()
+                let .Some(id) = request(source)? else { assert false; return }
+                assert wait_for(id) == .Failed { reason: "there is no room for the proxy; see Settings, Storage" }
+                assert Bench.copies().is_empty()
+            }
+        }
+    }
+}
+
+test "a disk that fills up while copying ends the copy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchLive, SkipClock, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { jobs.Queue.Live, Proxies.Folder(folder, Settings {}), ProxyWorker } {
+            scope {
+                let running = fork { jobs.run_jobs(.{}) }
+                defer std.tasks.Task.join_ok(move running)
+                defer jobs.Queue.close()
+                // The next step would break, so only the look at the free space gives this reason.
+                Bench.set_fault(.Breaks)
+                Bench.hold(true)
+                let .Some(id) = request(source)? else { assert false; return }
+                wait_copies(1)
+                Bench.set_free(.Some(1000))
+                Bench.skip(ROOM_EVERY_NS)
+                Bench.hold(false)
+                assert wait_for(id) == .Failed { reason: "there is no room for the proxy; see Settings, Storage" }
+                assert listed(folder).is_empty() && Bench.open() == 0
+            }
+        }
+    }
+}
+
+test "a part left by a crash does not get in the way" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        std.sys.Fs.make_dir_all(folder)?
+        let part = "$folder/${key_of(source.fingerprint)}-v1.partial.mov"
+        std.sys.Fs.write(part, b"half".to_vec())?
+        provide { jobs.Queue.Live, Proxies.Folder(folder, Settings {}), ProxyWorker } {
+            scope {
+                let running = fork { jobs.run_jobs(.{ cpu: 2 }) }
+                defer std.tasks.Task.join_ok(move running)
+                defer jobs.Queue.close()
+                assert listed(folder).is_empty()
+                // And one that appears later is replaced: the fake refuses a target that exists.
+                std.sys.Fs.write(part, b"half".to_vec())?
+                let .Some(id) = request(source)? else { assert false; return }
+                assert wait_for(id) is .Done
+                assert listed(folder) == ["${key_of(source.fingerprint)}-v1.mov"]
+            }
+        }
+    }
+}
+
+test "seeks are timed and every reader is closed" {
+    provide { std.sys.Host, BenchLive, FakeMedia } {
+        let times = measure_seeks("a.mov", 10_000_000, 960, 20)?
+        assert times.p50_us <= times.p99_us
+        assert Bench.open() == 0
+    }
+    assert percentile([1u64, 2, 3, 4], 50) == 2 && percentile([1u64, 2, 3, 4], 99) == 4
+    assert percentile([7u64], 50) == 7 && percentile([], 99) == 0
+}

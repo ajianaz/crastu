@@ -1,0 +1,91 @@
+/// The rules, without any I/O: who gets a proxy, how large it is, and when a copy is good.
+namespace proxy
+
+/// Part of the file name. Raise it when copies are made differently: older ones are then removed at
+/// the next start and made again.
+pub const VERSION: u32 = 1
+
+/// The short side of a proxy's picture, so an upright video keeps the same detail as a wide one.
+priv const SHORT_SIDE: u32 = 1080
+
+/// What the user can change, as one value to store in the settings.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Settings {
+    /// Videos whose short side is above this many pixels get a proxy: 1080 means "over 1080p",
+    /// upright ones included.
+    pub above: u32 = 1080
+    /// The most the folder may take.
+    pub folder_bytes: u64 = 50_000_000_000
+    /// How much of the disk proxies always leave free.
+    pub keep_free_bytes: u64 = 20_000_000_000
+}
+
+/// A file the editor works with. `fingerprint` names its content, as in `ports.Facts`, so a copied
+/// or moved file shares its proxy.
+@derive(Eq, Show, std.Json)
+pub struct Source { pub path: str, pub fingerprint: str, pub info: ports.MediaInfo }
+
+pub fn needs_proxy(info: ports.MediaInfo, settings: Settings) -> bool {
+    let .Some(v) = info.video else { return false }
+    !v.intra_only && std.num.min(v.width, v.height) > settings.above
+}
+
+/// The height to ask `Media.open_copy` for. Even, as video encoders want it.
+priv fn copy_height(v: ports.VideoInfo) -> u32 {
+    let short = std.num.min(v.width, v.height)
+    if short <= SHORT_SIDE { return v.height }
+    (v.height.to_u64() * SHORT_SIDE.to_u64() / short.to_u64()).to_u32() / 2 * 2
+}
+
+/// About how large the copy will be, to make room before it starts: ProRes 422 Proxy takes 45 Mbit/s
+/// for 1080p at 30 frames per second.
+priv fn copy_bytes(info: ports.MediaInfo) -> u64 {
+    let .Some(v) = info.video else { return 0 }
+    let height = copy_height(v).to_f64()
+    let width = v.width.to_f64() * height / std.num.max(v.height, 1).to_f64()
+    let pictures = info.duration_us.to_f64() / 1_000_000.0 * v.fps_num.to_f64() / std.num.max(v.fps_den, 1).to_f64()
+    (pictures * width * height * (45_000_000.0 / 8.0 / 30.0 / (1920.0 * 1080.0))).to_u64()
+}
+
+/// Whether `copy` stands in for `source`: every frame stands alone, sound is there when the source
+/// has it, and it is as long. Files count their last frame and their sound differently, so 100 ms or
+/// three frames may be missing.
+priv fn is_good_copy(source: ports.MediaInfo, copy: ports.MediaInfo) -> bool {
+    let .Some(from) = source.video else { return false }
+    let .Some(to) = copy.video else { return false }
+    let frame_us = 1_000_000 * from.fps_den.to_u64() / std.num.max(from.fps_num, 1).to_u64()
+    let off = if copy.duration_us > source.duration_us { copy.duration_us - source.duration_us } else { source.duration_us - copy.duration_us }
+    to.intra_only && copy.audio.is_some() == source.audio.is_some() && off <= std.num.max(100_000, 3 * frame_us)
+}
+
+// File names: `<SHA-256 of the fingerprint>-v<VERSION>.mov`. The hash keeps any fingerprint a plain
+// name. The ending stays `.mov` for an unfinished file too, because encoders read it.
+
+priv const DONE: str = "-v$VERSION.mov"
+priv const PARTIAL: str = "-v$VERSION.partial.mov"
+
+priv fn key_of(fingerprint: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(fingerprint))) }
+
+@derive(Copy, Eq, Show)
+priv enum FileState {
+    Done
+    /// Unfinished.
+    Partial
+    /// Made by another version.
+    Stale
+}
+
+/// What a file in the folder is; `.None` for one that is not a proxy, which is never touched.
+priv fn state_of(name: str) -> Option<FileState> {
+    if name.len() < 66 || !name.ends_with(".mov") || !name.is_char_boundary(64) { return .None }
+    for i in 0..64 {
+        let b = name.byte(i)
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return .None }
+    }
+    match name[64..name.len()] {
+        rest if rest == DONE => .Some(.Done)
+        rest if rest == PARTIAL => .Some(.Partial)
+        rest if rest.starts_with("-v") => .Some(.Stale)
+        _ => .None
+    }
+}

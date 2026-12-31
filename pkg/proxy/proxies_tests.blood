@@ -1,0 +1,137 @@
+/// The folder: which file is read, and what is removed when it is full.
+namespace proxy
+
+test "previewing and scrubbing read the proxy once it is there, export never does" {
+    provide { std.sys.Host, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { Proxies.Folder(folder, Settings {}) } {
+            assert Proxies.place_for(source, .Preview) == Place { path: source.path.clone(), hold: 0 }
+            put_proxy(folder, source, 1000, 1)?
+            for purpose in [Purpose.Preview, .Scrub] {
+                let place = Proxies.place_for(source, purpose)
+                assert place.is_proxy() && place.path == "$folder/${key_of(source.fingerprint)}-v1.mov"
+                Proxies.let_go(place.hold)
+                Proxies.let_go(place.hold)
+            }
+            assert Proxies.place_for(source, .Export) == Place { path: source.path.clone(), hold: 0 }
+            // A copy of the film elsewhere has the same content, so it shares the proxy.
+            assert Proxies.place_for(Source { path: "/elsewhere.mov", ..source.clone() }, .Scrub).is_proxy()
+        }
+    }
+}
+
+test "a proxy that is deleted, damaged or rejected falls back to the source" {
+    provide { std.sys.Host, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        let path = "$folder/${key_of(source.fingerprint)}-v1.mov"
+        provide { Proxies.Folder(folder, Settings {}) } {
+            put_proxy(folder, source, 1000, 1)?
+            assert Proxies.place_for(source, .Scrub).is_proxy()
+            std.sys.Fs.remove(path)?
+            assert !Proxies.place_for(source, .Scrub).is_proxy()
+
+            put_proxy(folder, source, 1000, 1)?
+            assert Proxies.place_for(source, .Scrub).is_proxy()
+            // Damaged after it was checked, with the same size.
+            std.sys.Fs.write(path, Vec.filled(1000, 'x'))?
+            assert !Proxies.place_for(source, .Scrub).is_proxy()
+            assert listed(folder).is_empty()
+
+            put_proxy(folder, source, 1000, 1)?
+            Proxies.reject(Proxies.place_for(source, .Scrub).hold)
+            assert !Proxies.place_for(source, .Scrub).is_proxy()
+        }
+    }
+}
+
+test "the start removes unfinished and outdated proxies and nothing else" {
+    provide { std.sys.Host, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        put_proxy(folder, source, 1000, 1)?
+        let key = key_of(source.fingerprint)
+        for name in ["$key-v1.partial.mov", "$key-v0.mov", "notes.txt"] { std.sys.Fs.write("$folder/$name", b"x".to_vec())? }
+        provide { Proxies.Folder(folder, Settings {}) } {
+            assert listed(folder) == ["$key-v1.mov", "notes.txt"]
+            assert Proxies.usage() == Usage { files: 1, bytes: 1000 }
+        }
+    }
+}
+
+test "a full folder loses the least recently used proxies, never an open one" {
+    provide { std.sys.Host, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let folder = tmp.join("proxies")?
+        let films = [film(tmp.path(), "a")?, film(tmp.path(), "b")?, film(tmp.path(), "c")?]
+        for i in 0..3u64 { put_proxy(folder, films[i], 1000, i.to_i64() + 1)? }
+        provide { Proxies.Folder(folder, Settings { folder_bytes: 3000 }) } {
+            // `a` is the oldest, but used last; `b` is open.
+            Proxies.let_go(Proxies.place_for(films[0], .Scrub).hold)
+            let open = Proxies.place_for(films[1], .Scrub)
+            std.sys.Fs.set_times(open.path, .Omit, .At { value: std.time.Timestamp { ns: 1 } })?
+            assert !Proxies.make_room(2500)
+            assert Proxies.usage().files == 3
+            assert Proxies.make_room(500)
+            assert Proxies.usage().files == 2
+            assert !Proxies.place_for(films[2], .Scrub).is_proxy()
+
+            // A smaller limit takes effect at once, as far as it can.
+            Proxies.change(Settings { folder_bytes: 100 })
+            assert Proxies.settings().folder_bytes == 100
+            assert std.sys.Fs.exists(open.path)?
+            assert Proxies.usage() == Usage { files: 1, bytes: 1000 }
+        }
+    }
+}
+
+test "proxies leave the reserve of the disk free" {
+    provide { std.sys.Host, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let folder = tmp.join("proxies")?
+        let films = [film(tmp.path(), "a")?, film(tmp.path(), "b")?]
+        for i in 0..2u64 { put_proxy(folder, films[i], 1000, i.to_i64() + 1)? }
+        provide { Proxies.Folder(folder, Settings { keep_free_bytes: 10_000 }) } {
+            Bench.set_free(.Some(10_500))
+            assert Proxies.make_room(500)
+            assert Proxies.usage().files == 2
+            assert Proxies.make_room(600)
+            assert Proxies.usage().files == 1
+            assert !Proxies.make_room(5000)
+            // The size of a disk that cannot be told is no reason to refuse.
+            Bench.set_free(.None)
+            assert Proxies.make_room(5000)
+        }
+    }
+}
+
+test "clearing removes everything but what is open or being made" {
+    provide { std.sys.Host, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let folder = tmp.join("proxies")?
+        let films = [film(tmp.path(), "a")?, film(tmp.path(), "b")?]
+        for f in films { put_proxy(folder, f, 1000, 1)? }
+        provide { Proxies.Folder(folder, Settings {}) } {
+            let open = Proxies.place_for(films[0], .Scrub)
+            let making = "$folder/${key_of("a third film")}-v1.partial.mov"
+            assert Proxies.claim(key_of("a third film"))
+            std.sys.Fs.write(making, b"half".to_vec())?
+            assert Proxies.clear() == 1000
+            assert std.sys.Fs.exists(making)? && std.sys.Fs.exists(open.path)?
+            Proxies.let_go(open.hold)
+            Proxies.unclaim(key_of("a third film"))
+            assert Proxies.clear() == 1004
+            assert Proxies.usage() == Usage { files: 0, bytes: 0 }
+        }
+    }
+}

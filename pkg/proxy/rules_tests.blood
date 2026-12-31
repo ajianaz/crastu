@@ -1,0 +1,66 @@
+namespace proxy
+
+test "only long-GOP videos above the limit need a proxy, however they are held" {
+    let s = Settings {}
+    assert needs_proxy(phone(3840, 2160), s)
+    assert needs_proxy(phone(2160, 3840), s)
+    assert needs_proxy(phone(2560, 1440), s)
+    assert !needs_proxy(phone(1920, 1080), s)
+    // Upright 1080p is taller than 1080 pixels, and still 1080p.
+    assert !needs_proxy(phone(1080, 1920), s)
+    assert needs_proxy(phone(1920, 1080), Settings { above: 720, ..s })
+    let intra = phone(3840, 2160)
+    if intra.video is .Some(v) { intra.video = .Some(ports.VideoInfo { intra_only: true, ..v.clone() }) }
+    assert !needs_proxy(intra, s)
+    assert !needs_proxy(ports.MediaInfo { video: .None, ..phone(1, 1) }, s)
+}
+
+priv fn height(w: u32, h: u32) -> u32 {
+    let .Some(v) = phone(w, h).video else { return 0 }
+    copy_height(v)
+}
+
+test "a copy keeps 1080 pixels on its short side" {
+    assert height(3840, 2160) == 1080
+    assert height(2160, 3840) == 1920
+    assert height(1280, 720) == 720
+    assert height(1440, 2561) == 1920
+}
+
+test "ten seconds of 1080p are about 56 MB" {
+    assert copy_bytes(phone(3840, 2160)) / 1_000_000 == 56
+}
+
+test "a copy counts only when it is intra-only, whole and has the sound" {
+    let source = phone(3840, 2160)
+    let good = phone(1920, 1080)
+    if good.video is .Some(v) { good.video = .Some(ports.VideoInfo { intra_only: true, ..v.clone() }) }
+    assert is_good_copy(source, good)
+    assert is_good_copy(source, ports.MediaInfo { duration_us: 9_950_000, ..good.clone() })
+    assert !is_good_copy(source, ports.MediaInfo { duration_us: 9_800_000, ..good.clone() })
+    assert !is_good_copy(source, ports.MediaInfo { audio: .None, ..good.clone() })
+    assert !is_good_copy(source, phone(1920, 1080))
+}
+
+test "any fingerprint becomes a plain name, and other files are not ours" {
+    let key = key_of("../../etc/passwd:é")
+    assert key.len() == 64
+    assert state_of("$key-v1.mov") == .Some(.Done)
+    assert state_of("$key-v1.partial.mov") == .Some(.Partial)
+    assert state_of("$key-v0.mov") == .Some(.Stale)
+    for other in ["", "holiday.mov", "$key.mov", "$key-v1.mp4", "${key.replace("a", "A").replace("b", "B")}-v1.mov"] {
+        assert state_of(other) is .None
+    }
+}
+
+test "df is read on Linux and macOS, also when the disk's name has spaces" {
+    let linux = "Filesystem     1024-blocks     Used Available Capacity Mounted on\n/dev/vda         263174212 10171176  62914560      14% /\n"
+    assert parse_df(linux) == .Some(62_914_560 * 1024)
+    let mac = "Filesystem 1024-blocks      Used Available Capacity  Mounted on\nmap auto home  971350180 612345678 340000000    65%    /System/Volumes/Data\n"
+    assert parse_df(mac) == .Some(340_000_000 * 1024)
+    assert parse_df("") is .None
+    provide { std.sys.Host, Disk.Df } {
+        assert Disk.free_bytes("/") is .Some(_)
+        assert Disk.free_bytes("/no such folder") is .None
+    }
+}

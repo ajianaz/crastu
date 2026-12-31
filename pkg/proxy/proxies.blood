@@ -1,0 +1,228 @@
+/// Which file to read, and the folder of the proxies.
+namespace proxy
+
+@derive(Copy, Eq, Show)
+pub enum Purpose {
+    Preview
+    Scrub
+    /// Always reads the original, so an export is the same with and without proxies.
+    Export
+}
+
+/// The file to read. Pass `hold` to `let_go` when the file is closed; until then the proxy is not
+/// removed. 0 stands for the original.
+@derive(Eq, Show)
+pub struct Place { pub path: str, pub hold: u64 }
+
+pub fn Place.is_proxy(p: Place) -> bool { p.hold != 0 }
+
+@derive(Copy, Eq, Show)
+pub struct Usage { pub files: u64, pub bytes: u64 }
+
+/// The free space of the disk.
+pub shareable service Disk {
+    /// For the disk that holds the folder `dir`; `.None` when it cannot be told.
+    fn free_bytes(dir: str) -> Option<u64>;
+}
+
+/// The proxies on this machine. Calls touch the disk and may read a file's header, so none belongs
+/// on the interface's thread.
+pub shareable service Proxies {
+    /// The proxy for previewing and scrubbing once it is complete, else the original.
+    fn place_for(source: Source, purpose: Purpose) -> Place;
+    /// Twice is fine, and so is 0.
+    fn let_go(hold: u64);
+    /// The proxy turned out to be broken while it was read: removes it. Ask `place_for` again, which
+    /// then gives the original.
+    fn reject(hold: u64);
+
+    fn usage() -> Usage;
+    /// Removes every proxy that is neither open nor being made, and returns the bytes freed.
+    fn clear() -> u64;
+    fn settings() -> Settings;
+    /// Takes effect at once: a smaller folder is trimmed.
+    fn change(settings: Settings);
+
+    /// For `make`: the right to write the proxy of `key`. False while another job has it.
+    priv fn claim(key: str) -> bool;
+    priv fn unclaim(key: str);
+    /// Whether the proxy of `source` is there and good.
+    priv fn has(source: Source) -> bool;
+    /// Makes sure that `more` bytes fit into the folder and on the disk, removing the proxies that
+    /// were not used for the longest time. False, with nothing removed, when that is not enough.
+    priv fn make_room(more: u64) -> bool;
+    /// The path of the proxy of `key`, complete and unfinished.
+    priv fn paths(key: str) -> (str, str);
+}
+
+/// Proxies in the folder `dir`, which belongs to them. Only the process that owns the jobs may
+/// provide it (`jobs.own_jobs`): at the start it removes what an earlier run left unfinished.
+pub layer Proxies.Folder(dir: str, settings: Settings): Proxies
+    needs { std.sys.Fs, std.sys.Clock, ports.Media, Disk } {
+    let shelf: std.sync.Mutex<Shelf> = open_shelf(dir, settings)
+
+    fn place_for(source: Source, purpose: Purpose) -> Place { place(shelf, dir, source, purpose) }
+    fn let_go(hold: u64) {
+        let now = std.sys.Clock.wall()
+        shelf.with { mut s => if s.holds.remove(hold) is .Some(key) { s.touch(dir, key, now) } }
+    }
+    fn reject(hold: u64) {
+        shelf.with { mut s => if s.holds.remove(hold) is .Some(key) { s.drop_file(dir, key) } }
+    }
+    fn usage() -> Usage {
+        let all = files_in(dir)
+        Usage { files: all.filter({ f => f.state is .Done }).len(), bytes: sum(all) }
+    }
+    fn clear() -> u64 { shelf.with { mut s => s.clear(dir) } }
+    fn settings() -> Settings { shelf.with { mut s => s.settings } }
+    fn change(settings: Settings) {
+        shelf.with { mut s => s.settings = settings }
+        let _ = trim(shelf, dir, 0, .AsMuchAsPossible)
+    }
+    fn claim(key: str) -> bool { shelf.with { mut s => s.making.insert(key.clone()) } }
+    fn unclaim(key: str) { shelf.with { mut s => let _ = s.making.remove(key) } }
+    fn has(source: Source) -> bool {
+        let p = place(shelf, dir, source, .Preview)
+        shelf.with { mut s => let _ = s.holds.remove(p.hold) }
+        p.is_proxy()
+    }
+    fn make_room(more: u64) -> bool { trim(shelf, dir, more, .AllOrNothing) }
+    fn paths(key: str) -> (str, str) { (std.path.join(dir, "$key$DONE"), std.path.join(dir, "$key$PARTIAL")) }
+}
+
+priv struct Shelf {
+    settings: Settings
+    /// Open proxies by hold. Keys are the names from `key_of`.
+    holds: Map<u64, str> = Map.new()
+    last_hold: u64 = 0
+    making: Set<str> = Set.new()
+    /// Proxies whose header was read, with the file as it was then.
+    checked: Map<str, Seen> = Map.new()
+}
+
+@derive(Copy, Eq)
+priv struct Seen { bytes: u64, modified: std.time.Timestamp }
+
+priv struct File { name: str, state: FileState, bytes: u64, used: std.time.Timestamp }
+
+priv fn open_shelf(dir: str, settings: Settings) -> std.sync.Mutex<Shelf> needs { std.sys.Fs } {
+    // The free space is asked for by folder, so it has to be there from the start.
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    for f in files_in(dir) {
+        if !(f.state is .Done) { remove_file(dir, f.name) }
+    }
+    std.sync.Mutex.new(Shelf { settings })
+}
+
+priv fn place(shelf: std.sync.Mutex<Shelf>, dir: str, source: Source, purpose: Purpose) -> Place
+    needs { std.sys.Fs, std.sys.Clock, ports.Media } {
+    let original = Place { path: source.path.clone(), hold: 0 }
+    if purpose is .Export { return original }
+    let key = key_of(source.fingerprint)
+    let now = std.sys.Clock.wall()
+    let (hold, known) = shelf.with { mut s => s.take(dir, key, now) }
+    if hold == 0 { return original }
+    let path = std.path.join(dir, "$key$DONE")
+    // Reading the header takes a while, so it happens outside the lock; the hold keeps the file.
+    if !known {
+        let good = try { is_good_copy(source.info, ports.Media.probe(path)?) } catch { ports.Failure { .. } => false }
+        if !good {
+            shelf.with { mut s =>
+                let _ = s.holds.remove(hold)
+                s.drop_file(dir, key)
+            }
+            return original
+        }
+        shelf.with { mut s => s.touch(dir, key, now) }
+    }
+    Place { path, hold }
+}
+
+/// Opens the proxy of `key`: its hold, or 0 when there is none, and whether it is as it was when it
+/// was last checked.
+priv fn Shelf.take(mut s: Shelf, dir: str, key: str, now: std.time.Timestamp) -> (u64, bool) needs { std.sys.Fs } {
+    let .Some(seen) = look(dir, key) else { return (0, false) }
+    let known = s.checked.lookup(key) == .Some(seen)
+    if known { s.touch(dir, key, now) }
+    s.last_hold += 1
+    s.holds.insert(s.last_hold, key.clone())
+    (s.last_hold, known)
+}
+
+/// Marks a checked proxy as used now. The file's own time carries that over a restart.
+priv fn Shelf.touch(mut s: Shelf, dir: str, key: str, now: std.time.Timestamp) needs { std.sys.Fs } {
+    std.sys.Fs.set_times(std.path.join(dir, "$key$DONE"), .Omit, .At { value: now }) ?? ()
+    if look(dir, key) is .Some(seen) { s.checked.insert(key.clone(), seen) }
+}
+
+priv fn Shelf.drop_file(mut s: Shelf, dir: str, key: str) needs { std.sys.Fs } {
+    let _ = s.checked.remove(key)
+    remove_file(dir, "$key$DONE")
+}
+
+priv fn Shelf.is_busy(s: Shelf, f: File) -> bool {
+    let key = f.name[0..64]
+    s.making.contains(key) || s.holds.values_view().any({ held => held == key })
+}
+
+priv fn Shelf.clear(mut s: Shelf, dir: str) -> u64 needs { std.sys.Fs } {
+    let freed: u64 = 0
+    for f in files_in(dir) {
+        if s.is_busy(f) { continue }
+        remove_file(dir, f.name)
+        freed += f.bytes
+    }
+    freed
+}
+
+@derive(Copy)
+priv enum Effort { AllOrNothing, AsMuchAsPossible }
+
+/// Removes the least recently used proxies until `more` bytes fit. True when they do.
+priv fn trim(shelf: std.sync.Mutex<Shelf>, dir: str, more: u64, effort: Effort) -> bool needs { std.sys.Fs, Disk } {
+    let free = Disk.free_bytes(dir)
+    shelf.with { mut s =>
+        let all = files_in(dir)
+        let over_folder = std.u64.saturating_sub(sum(all) + more, s.settings.folder_bytes)
+        let over_disk = match free {
+            .Some(n) => std.u64.saturating_sub(s.settings.keep_free_bytes + more, n)
+            .None => 0
+        }
+        let too_much = std.num.max(over_folder, over_disk)
+        let idle = all.filter({ f => f.state is .Done && !s.is_busy(f) })
+        if effort is .AllOrNothing && sum(idle) < too_much { return false }
+        idle.sort_by({ (a: File, b: File) -> Ordering => a.used.ns.cmp(b.used.ns) })
+        let freed: u64 = 0
+        for f in idle {
+            if freed >= too_much { break }
+            s.drop_file(dir, f.name[0..64])
+            freed += f.bytes
+        }
+        freed >= too_much
+    }
+}
+
+priv fn sum(files: [File]) -> u64 {
+    let bytes: u64 = 0
+    for f in files { bytes += f.bytes }
+    bytes
+}
+
+/// The proxies in the folder, in every state.
+priv fn files_in(dir: str) -> Vec<File> needs { std.sys.Fs } {
+    let files: Vec<File> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let .Some(state) = state_of(e.name) else { continue }
+        let stat = std.sys.Fs.stat(std.path.join(dir, e.name)) ?? continue
+        files.push(File { name: e.name.clone(), state, bytes: stat.len, used: stat.modified })
+    }
+    files
+}
+
+priv fn look(dir: str, key: str) -> Option<Seen> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(std.path.join(dir, "$key$DONE")) ?? return .None
+    .Some(Seen { bytes: stat.len, modified: stat.modified })
+}
+
+/// A file that cannot be removed is found again at the next start.
+priv fn remove_file(dir: str, name: str) needs { std.sys.Fs } { std.sys.Fs.remove(std.path.join(dir, name)) ?? () }
