@@ -46,7 +46,5 @@ On Linux the pictures need clang 19, wgpu-native v29 in `/usr/local` and a Vulka
 ## Good to know
 
 - `ui.kit` draws only in its own two palettes, so `controls.blood` builds the controls from the same parts of `ui` with our colours.
-- The font pairing setting has no effect yet: the fonts are the platform's until they are bundled.
-- "Follow system" for motion means full motion, because `ui` cannot read the system's setting.
 - The toolkit draws the focus ring in its own colour, not in the accent.
 - Toasts are in the middle of the bottom edge, so that they never cover the buttons of the inspector.

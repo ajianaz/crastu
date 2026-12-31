@@ -18,6 +18,7 @@ r.next(mut s,
 - **Views decide nothing.** Every `Button`, `Switch`, `Choices` and `NavItem` has its label, its state and the message it sends. Text fields send the whole new text.
 - **Services** are in `services.blood`, plus `ports.Permissions`. The app provides them over the real packages; `shell.Fake` provides them in memory, with `shell.FakeControl` to set the scene.
 - **`update` returns the focus** when it has to move: the palette field, a dialog or the token box.
+- **`Desktop.about()` tells the window about the app**: `executable`, the full path for the command that adds Crastu to an agent, and `has_fonts`, true once the font pairings are bundled. Until then no font choice is shown.
 - **A finished dictation** is announced with `.History(.Refresh)`.
 - **Never log `State` text**: it holds dictations. The types that hold one have no `Show` for that reason, and `Secret` shows a placeholder.
 
@@ -32,6 +33,7 @@ Keys the views bind: ⌘K `.Palette(.Open)`, ⌘B `.Do(.ToggleSidebar)`, ⌥⌘B
 - **Confirmed first**: everything that ends in Auto, also for one agent's Changes or by going back to a default that is Auto, and Rotate. DESIGN.md asks for fewer of these.
 - **Agents that could not be read** give a notice with Try again instead of a toast; until a first read works, the page shows no counts and its policy is disabled.
 - **Setup** offers Whisper only, since the recogniser needs no Silero VAD, and its last step lists what is not ready yet.
+- **Motion** is Reduce or Full; an old "follow the system" counts as Full until `ui` can read that setting.
 - **Offline** stops running downloads at once instead of at the next tick.
 - **Sizes** in the setup use the same units as Settings (639.4 MB, was 609 MB), and an unknown size is TBD, as in DESIGN.md.
 - **A name over 64 characters** shows the error under the field; it is no longer cut while typing.

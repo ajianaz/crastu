@@ -19,9 +19,9 @@ Surface mode: **Operate** (app UI). Precision and consistency outrank expression
 | Setting | Options | Default | Changes |
 |---|---|---|---|
 | Colour theme | Graphite, Paper, Signal | Graphite | Colour tokens only |
-| Font pairing | Inter + JetBrains Mono, Space Grotesk + JetBrains Mono, IBM Plex Sans + IBM Plex Mono | Inter | `font-ui`, `font-mono` |
+| Font pairing | Inter + JetBrains Mono, Space Grotesk + JetBrains Mono, IBM Plex Sans + IBM Plex Mono | Inter | `font-ui`, `font-mono`; shown only when the fonts are bundled |
 | Density | Compact, Comfortable | Compact | Hit targets 28 / 36, paddings |
-| Reduce motion | on, off | follows macOS | Disables transitions |
+| Motion | Full, Reduce | Full | Reduce disables transitions; following macOS comes back when the toolkit can read that setting |
 
 Structure, radius and spacing never change with theme.
 
