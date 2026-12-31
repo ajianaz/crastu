@@ -32,6 +32,11 @@ pub struct HistoryState {
     pub show_raw: bool = false
     pub selected: Option<str> = .None
     pub unread: Option<str> = .None
+    /// How many are kept in all; `.None` until that is known.
+    pub kept: Option<u64> = .None
+    pub wipe: WipeStatus = .Idle
+    /// The run on its way is a deletion, not another try to clear the files.
+    priv wiping: bool = false
 }
 
 /// Send `Refresh` when a dictation has been stored.
@@ -43,6 +48,9 @@ pub enum HistoryMsg {
     Select { id: str }
     Copy { id: str }
     AskDelete { id: str }
+    AskDeleteAll
+    /// Another try to get deleted words out of the files.
+    ScrubWords
     Refresh
 }
 
@@ -86,7 +94,11 @@ pub struct DictationPage {
     /// The key to talk with, for example `Right ⌥, hold to talk`.
     pub shortcut: str
     pub versions: Choices
+    /// `.None` while there is nothing to delete.
+    pub delete_all: Option<Button>
     pub notice: Option<Notice>
+    /// Deleted words may still be in the files.
+    pub words_left: Option<Notice>
     pub days: Vec<HistoryDay>
     pub empty: Option<Empty>
     pub inspector: Option<Inspector>
@@ -112,6 +124,16 @@ pub fn State.dictation_page(s: State) -> DictationPage {
             selected: if h.show_raw { 1 } else { 0 }
             msgs: [.History(.ShowRaw(false)), .History(.ShowRaw(true))]
         }
+        delete_all: if h.wipe is .Running { .Some(Button { label: if h.wiping { "Deleting" } else { "Clearing" }, kind: .QuietDanger, enabled: false, msg: .History(.AskDeleteAll) }) }
+            else if (h.kept ?? 0) > 0 { .Some(button(.QuietDanger, "Delete all", .History(.AskDeleteAll))) } else { .None }
+        words_left: if h.wipe is .WordsLeft {
+            .Some(Notice {
+                tone: .Warn
+                title: "Deleted words may still be on this disk."
+                text: "The entries are gone from Crastu, but its files could not be cleared yet, for example because another program reads them. Crastu tries again by itself."
+                action: .Some(button(.Secondary, "Try now", .History(.ScrubWords)))
+            })
+        } else { .None }
         notice: match h.unread {
             .Some(why) => .Some(Notice {
                 tone: .Danger
@@ -249,6 +271,8 @@ priv fn update_history(mut s: State, move msg: HistoryMsg) needs { History, Desk
             copy_text(mut s, text, "Copied.")
         }
         .AskDelete { id } => if s.history.entries.any({ e => e.id == id }) { ask(mut s, .DeleteEntry(move id)) }
+        .AskDeleteAll => if (s.history.kept ?? 0) > 0 && !(s.history.wipe is .Running) { ask(mut s, .DeleteAll) }
+        .ScrubWords => if s.history.wipe is .WordsLeft { s.history.wipe = .Running; s.wishes.push(.ScrubWords) }
         .Refresh => refresh_history(mut s)
     }
 }
@@ -269,4 +293,30 @@ priv fn delete_entry(mut s: State, id: str) needs { History } {
     s.history.entries.retain { e => e.id != id }
     if s.history.selected == Option.Some(id.clone()) { s.history.selected = .None }
     refresh_history(mut s)
+}
+
+/// The answer to the question about all of them.
+priv fn delete_all(mut s: State) {
+    if s.history.wipe is .Running { return }
+    s.history.wipe = .Running
+    s.history.wiping = true
+    s.wishes.push(.DeleteAll)
+}
+
+/// Says how a deletion ended. The list goes only once the entries are really gone.
+priv fn follow_wipe(mut s: State, move now: WipeStatus) {
+    let ended = s.history.wiping && !(now is .Running)
+    if ended {
+        s.history.wiping = false
+        match now {
+            .Idle | .WordsLeft => {
+                s.history.entries = []
+                s.history.selected = .None
+                if now is .Idle { succeed(mut s, "All dictations were deleted.") }
+            }
+            .Failed { reason } => complain(mut s, "Could not delete the dictations: $reason")
+            .Running => ()
+        }
+    }
+    s.history.wipe = move now
 }

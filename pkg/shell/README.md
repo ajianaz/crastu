@@ -24,7 +24,7 @@ r.next(mut s,
 
 ## Services that answer later
 
-`update` calls only the services of `services.blood`. The key store, the test of the language model, the agent host and the requests of agents are in `outside.blood`, and one function talks to them:
+`update` calls only the services of `services.blood`. The key store, the test of the language model, the agent host, the requests of agents and the deletion of the whole history are in `outside.blood`, and one function talks to them:
 
 ```blood
 // Once per turn of the loop, also while the main window is closed.
@@ -45,6 +45,12 @@ Until the first `exchange`, the pages do not show the parts that need it, so an 
 | `Approvals.waiting()` | every `exchange` | The ids that still wait, oldest first. Leave one out as soon as its call was cancelled or the host stopped |
 | `Approvals.details(id)` | once per id | The request. `about` is the tool's own description, never text from the caller |
 | `Approvals.answer(id, allow)` | once per id | Wakes the thread that waits. Ignored for an id that is gone |
+| `Wipe.kept_count()` | every `exchange` | The number of all kept dictations as last read; the question names it |
+| `Wipe.delete_all()` | Delete all, confirmed | Is `.Running` at once, then deletes every entry on the desk's thread, also texts that wait in a file |
+| `Wipe.scrub_words()` | Try now | Is `.Running` at once, then only tries to clear the files again; no entry is deleted |
+| `Wipe.wipe_status()` | every `exchange` | `.Failed` when nothing was deleted; `.WordsLeft` while the files still have to be cleared, also after one deleted entry and after a restart; then `.Idle` |
+
+Send `.History(.Refresh)` after a deletion too: a text may have come in meanwhile.
 
 Settings these pages write, through `Settings.put`:
 

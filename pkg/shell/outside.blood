@@ -1,5 +1,5 @@
-/// The services that answer later: the cleanup by a language model, the agent host and the requests
-/// that need a yes. `update` never calls them. It notes what the user asked for, and `exchange`
+/// The services that answer later: the cleanup by a language model, the agent host, the requests that
+/// need a yes and the deletion of the whole history. `update` never calls them. It notes what the user asked for, and `exchange`
 /// passes that on and reads the news.
 ///
 /// The app calls `exchange` once per turn of its loop, also while the main window is closed. Until
@@ -41,6 +41,29 @@ pub service Approvals {
     fn details(id: u64) -> Option<ApprovalRequest>;
     /// Sent once per id. The app ignores it for a request that is gone.
     fn answer(id: u64, allow: bool);
+}
+
+/// Deleting every dictation.
+pub service Wipe {
+    /// How many dictations are kept, whatever the page searches or filters. `.None` when unknown.
+    fn kept_count() -> Option<u64>;
+    /// Starts to delete every dictation, also the ones that still wait to be stored. `wipe_status` is
+    /// `.Running` until that is done.
+    fn delete_all();
+    /// Starts to try again to get deleted words out of the files. It deletes no entry.
+    fn scrub_words();
+    fn wipe_status() -> WipeStatus;
+}
+
+@derive(Eq, Show)
+pub enum WipeStatus {
+    /// Nothing to do, or done.
+    Idle
+    Running
+    /// The entries are gone, but their words may still be in the files. Also after deleting one entry.
+    WordsLeft
+    /// Nothing was deleted.
+    Failed { reason: str }
 }
 
 @derive(Copy, Eq, Show)
@@ -98,11 +121,13 @@ priv enum Wish {
     Test { run: u64 }
     Host { on: bool }
     Answer { id: u64, allow: bool }
+    DeleteAll
+    ScrubWords
 }
 
 /// Passes on what the user asked for and reads the news. True when a window has something new to
 /// show. `elapsed_ms` is the time since the last call.
-pub fn exchange(mut s: State, elapsed_ms: u32) -> bool needs { Cleanup, AgentHost, Approvals } {
+pub fn exchange(mut s: State, elapsed_ms: u32) -> bool needs { Cleanup, AgentHost, Approvals, Wipe } {
     let moved = !s.connected
     s.connected = true
     for wish in std.mem.take(mut s.wishes) {
@@ -112,6 +137,8 @@ pub fn exchange(mut s: State, elapsed_ms: u32) -> bool needs { Cleanup, AgentHos
             .Test { run } => Cleanup.test_cleanup(run, TEST_TEXT)
             .Host { on } => AgentHost.set_host(on)
             .Answer { id, allow } => Approvals.answer(id, allow)
+            .DeleteAll => Wipe.delete_all()
+            .ScrubWords => Wipe.scrub_words()
         }
     }
     let key = Cleanup.key_status()
@@ -119,6 +146,10 @@ pub fn exchange(mut s: State, elapsed_ms: u32) -> bool needs { Cleanup, AgentHos
     while Cleanup.take_test() is .Some(result) { if finish_test(mut s.cleanup, result) { moved = true } }
     let host = AgentHost.host_status()
     if host != s.agents.host { s.agents.host = move host; moved = true }
+    let kept = Wipe.kept_count()
+    if kept != s.history.kept { s.history.kept = kept; moved = true }
+    let wipe = Wipe.wipe_status()
+    if wipe != s.history.wipe { follow_wipe(mut s, move wipe); moved = true }
     if follow_requests(mut s.approvals, elapsed_ms) { moved = true }
     moved
 }
