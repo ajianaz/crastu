@@ -2,12 +2,12 @@
 /// same file.
 namespace render
 
-priv fn inter() -> Font needs { std.sys.Fs } fails { std.sys.IoError, FontError } {
-    Font.from_bytes(std.sys.Fs.read("pkg/render/fonts/Inter-SemiBold.ttf")?)?
+priv fn inter() -> Fonts needs { std.sys.Fs } fails { std.sys.IoError, FontError } {
+    Fonts.new("Inter", std.sys.Fs.read("pkg/render/fonts/Inter-SemiBold.ttf")?)?
 }
 
 /// Width in font units: Inter has 2048 to the em.
-priv fn units(f: Font, text: str) -> f64 { f.width(text, 2048.0) }
+priv fn units(f: Fonts, text: str) -> f64 { f.width(.None, text, 2048.0) }
 
 test "text is as wide as HarfBuzz makes it" {
     provide { std.sys.Host } {
@@ -29,12 +29,69 @@ test "text is as wide as HarfBuzz makes it" {
     }
 }
 
+test "a character the font lacks comes from another, and none at all still draws" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stripes } {
+        let f = inter()?
+        // JetBrains Mono has box drawing and Inter has not; its characters are 600 of 1000 units wide.
+        let alone = f.width(.None, "a\u{2554}b", 100.0)
+        f.add("Mono", std.sys.Fs.read("apps/crastu/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf")?)?
+        assert f.names() == ["Inter", "Mono"]
+        let both = f.width(.None, "a\u{2554}b", 100.0)
+        assert both != alone
+        assert (both - f.width(.None, "a", 100.0) - f.width(.None, "b", 100.0) - 60.0).abs() < 1.0e-9
+        assert (f.width(.Some("Mono"), "abc", 100.0) - 180.0).abs() < 1.0e-9
+        assert f.width(.Some("Nobody"), "abc", 100.0) == f.width(.None, "abc", 100.0)
+        // A bad file leaves the fonts as they are.
+        assert (try f.add("Mono", [1, 2, 3])) is .Err(FontError.Unreadable)
+        assert (f.width(.Some("Mono"), "abc", 100.0) - 180.0).abs() < 1.0e-9
+        let r = Rasterizer.new()
+        let c = caption_page()
+        c.layers[1].kind = .Title {
+            text: "\u{1F600} \u{E123}\u{2554}", font: .Some("Nobody"), font_size: 40.0, color: Rgba.rgb(255, 255, 255), area: WHOLE, enter: .None,
+        }
+        r.draw(render_at(c, 0.0, f), f)?
+    }
+}
+
+test "any number of threads gives the same bytes" {
+    provide { std.sys.Host, Stripes } {
+        let f = inter()?
+        let c = caption_page()
+        let crop: Vec<CropKey> = [crop_key(0.0, 0.0), crop_key(3.0, 0.5)]
+        c.layers[0].kind = .Video { asset: "192x108", area: WHOLE, source_start: 0.0, crop }
+        c.layers.push(Layer { opacity: 0.4, ..Layer.new(0.0, 3.0, .Image { asset: "40x30", area: Rect.new(0.2, 0.31, 0.33, 0.17), crop: [] }) })
+        let one = Rasterizer.new()
+        let many = Rasterizer.new()
+        for t in [0.0f64, 1.4, 2.9] {
+            provide { std.tasks.Tasks.Deterministic } {
+                assert std.tasks.Tasks.width() == 1
+                one.draw(render_at(c, t, f), f)?
+            }
+            provide { std.tasks.PoolTasks } { many.draw(render_at(c, t, f), f)? }
+            assert one.surface.pixels == many.surface.pixels
+        }
+    }
+}
+
+test "a picture that cannot be had is a failure, and the frame before stays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stripes } {
+        let f = inter()?
+        let c = caption_page()
+        let r = Rasterizer.new()
+        r.draw(render_at(c, 1.0, f), f)?
+        let before = r.surface.pixels.clone()
+        c.layers[0].kind = .Image { asset: "gone", area: WHOLE, crop: [] }
+        assert (try r.draw(render_at(c, 1.0, f), f)) is .Err(ports.Failure { kind: .Unsupported, .. })
+        assert r.surface.pixels == before
+    }
+}
+
 test "bytes that are not a font are refused, and a cut one never traps" {
     provide { std.sys.Host } {
-        assert (try Font.from_bytes([1, 2, 3])) is .Err(FontError.Unreadable)
+        assert (try Fonts.new("x", [1, 2, 3])) is .Err(FontError.Unreadable)
         let bytes = std.sys.Fs.read("pkg/render/fonts/Inter-SemiBold.ttf")?
         let cut = bytes[0..bytes.len() / 2].to_vec()
-        assert (try Font.from_bytes(move cut)) is .Err(FontError.Unreadable)
+        assert (try Fonts.new("x", move cut)) is .Err(FontError.Unreadable)
     }
 }
 
@@ -66,12 +123,12 @@ priv fn caption_page() -> Composition {
         WordTiming.new("Yogyakarta", 1.0, 1.8), WordTiming.new("menunggu", 1.8, 2.3), WordTiming.new("Anda!", 2.3, 2.8),
     ]
     let style = CaptionStyle {
-        font_size: 104.0, unspoken_opacity: 0.55, karaoke: .Some(Karaoke { fill: Rgba.rgb(255, 208, 40) }),
+        font_size: 104.0, area: Rect.new(0.1, 0.65, 0.8, 0.2), unspoken_opacity: 0.55, karaoke: .Some(Karaoke { fill: Rgba.rgb(255, 208, 40) }),
         pop_in: .Some(PopIn { from_scale: 0.8, curve: .Spring { spring: Spring { duration: 0.35, bounce: 0.4 } } }),
         ..CaptionStyle.new()
     }
     let title = LayerKind.Title {
-        text: "Perjalanan ke Jawa", font_size: 72.0, color: Rgba.rgb(255, 255, 255),
+        text: "Perjalanan ke Jawa", font: .None, font_size: 72.0, color: Rgba.rgb(255, 255, 255),
         area: Rect.new(0.1, 0.08, 0.8, 0.1), enter: .None,
     }
     Composition {
@@ -103,11 +160,11 @@ priv fn ink(s: Surface, top: u32, bottom: u32) -> PixelBox {
 /// Set `CAPTION_PNG` to a path to get the picture:
 /// `CAPTION_PNG=frame.png blood test pkg/render -k 'golden caption frame'`
 test "the golden caption frame" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stripes } {
         let f = inter()?
         let comp = caption_page()
         let r = Rasterizer.new()
-        r.draw(render_at(comp, 1.4, f), f)
+        r.draw(render_at(comp, 1.4, f), f)?
         let pixels = r.surface.pixels.clone()
         if std.sys.Env.var("CAPTION_PNG") is .Some(path) {
             std.sys.Fs.write(path, image.png_encode(image.Image { w: 1080, h: 1920, pixels: pixels.clone() })?)?
@@ -116,27 +173,27 @@ test "the golden caption frame" {
         let box = ink(r.surface, 960, 1920)
         assert box.x0 >= 108 && box.x1 <= 972 && box.y0 >= 1248 && box.y1 <= 1632
         // The same after other frames, with warm buffers.
-        r.draw(render_at(comp, 2.5, f), f)
+        r.draw(render_at(comp, 2.5, f), f)?
         assert r.surface.pixels != pixels
-        r.draw(render_at(comp, 1.4, f), f)
+        r.draw(render_at(comp, 1.4, f), f)?
         assert r.surface.pixels == pixels
         assert std.enc.hex_str(std.crypto.sha256(pixels)) == "086d668edd4807e2b4cd4de27ff8132450e6a343cd04c86581b5c7a4e6c62cc2"
-        assert frame_key(comp, 1.4, f) == "a09bf30a46c0f571695d9495db5aa99196b9ce14a71df1023346eb5bd7ef48d1"
+        assert frame_key(comp, 1.4, f) == "e265c742d8a52ec3f31099566937eced992757a0585e1b88467e08d54d488958"
     }
 }
 
 test "a clip cuts text at its edge and nothing else" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stripes } {
         let f = inter()?
         let run = TextRun {
-            text: "HH", rect: Rect.new(20.0, 10.0, f.width("HH", 60.0), f.line_height(60.0)), font_size: 60.0,
+            text: "HH", font: .None, rect: Rect.new(20.0, 10.0, f.width(.None, "HH", 60.0), f.line_height(.None, 60.0)), font_size: 60.0,
             color: Rgba.rgb(255, 255, 255), scale: 1.0, opacity: 1.0, clip: .None,
         }
         let whole = Rasterizer.new()
-        whole.draw(Frame { t: 0.0, width: 160, height: 100, ops: [Op.Text { run: run.clone() }] }, f)
+        whole.draw(Frame { t: 0.0, width: 160, height: 100, ops: [Op.Text { run: run.clone() }] }, f)?
         let cut = Rasterizer.new()
         run.clip = .Some(Rect.new(0.0, 0.0, 50.0, 100.0))
-        cut.draw(Frame { t: 0.0, width: 160, height: 100, ops: [Op.Text { run }] }, f)
+        cut.draw(Frame { t: 0.0, width: 160, height: 100, ops: [Op.Text { run }] }, f)?
         for y in 0u32..100 {
             for x in 0u32..160 {
                 assert cut.surface.pixel(x, y) == if x < 50 { whole.surface.pixel(x, y) } else { Rgba.rgb(0, 0, 0) }
@@ -146,15 +203,15 @@ test "a clip cuts text at its edge and nothing else" {
 }
 
 test "text outside the frame, of no size or of impossible size is safe" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Stripes } {
         let f = inter()?
         let r = Rasterizer.new()
         for (x, size, scale) in [(-500.0f64, 60.0f64, 1.0f64), (900.0, 60.0, 1.0), (0.0, 0.0, 1.0), (0.0, 60.0, 0.0), (0.0, 60.0, std.f64.NAN), (0.0, 1.0e9, 1.0), (0.0, 60.0, -1.0)] {
             let run = TextRun {
-                text: "Ag", rect: Rect.new(x, 0.0, 60.0, 60.0), font_size: size, color: Rgba.rgb(255, 0, 0),
+                text: "Ag", font: .None, rect: Rect.new(x, 0.0, 60.0, 60.0), font_size: size, color: Rgba.rgb(255, 0, 0),
                 scale, opacity: 1.0, clip: .None,
             }
-            r.draw(Frame { t: 0.0, width: 64, height: 64, ops: [Op.Text { run }] }, f)
+            r.draw(Frame { t: 0.0, width: 64, height: 64, ops: [Op.Text { run }] }, f)?
         }
     }
 }

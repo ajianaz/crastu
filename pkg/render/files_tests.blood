@@ -1,0 +1,168 @@
+namespace render
+
+/// The number of the film's frame shown at `t`.
+priv fn film_at(t: f64, film: str = "film.mp4") -> u8 needs { Frames } fails { ports.Failure } {
+    let p = Picture {}
+    Frames.load(.Video, film, t, mut p)?
+    p.pixels[0]
+}
+
+test "a video read forward stays open and shows every frame at its time" {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+        for i in 0u64..FILM { assert film_at(i.to_f64() / 30.0)?.to_u64() == i }
+        assert MediaControl.world().0 == 2
+        // Moments between two frames.
+        assert film_at(0.05)? == 1
+        assert film_at(0.0645)? == 1
+        assert film_at(0.0667)? == 2
+    }
+}
+
+test "the same time gives the same frame in any order" {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+        for i in 0u64..200 {
+            let n = i * 37 % 100
+            assert film_at(n.to_f64() / 30.0)?.to_u64() == std.num.min(n, FILM - 1)
+        }
+    }
+}
+
+test "the last frame stays after the end, however it is reached" {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+        assert film_at(400.0)? == 89
+        assert film_at(3.0)? == 89
+        assert film_at(2.9)? == 87
+        assert film_at(2.99)? == 89
+        assert film_at(-1.0)? == 0
+        assert film_at(std.f64.NAN)? == 0
+    }
+}
+
+test "two places in one film each keep their reader" {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+        for i in 0u64..20 {
+            assert film_at(i.to_f64() / 30.0)?.to_u64() == i
+            assert film_at((i + 66).to_f64() / 30.0)?.to_u64() == i + 66
+        }
+        assert MediaControl.world().0 == 3
+    }
+}
+
+test "memory stays near the limit, and closing gives everything back" {
+    // Room for one reader: two frames of 576 bytes.
+    provide { std.sys.MemFs, Direct, FakeMedia } {
+        provide { FileFrames(1200) } {
+            for i in 0u64..20 {
+                let _ = film_at((i * 29 % 90).to_f64() / 30.0)?
+                assert MediaControl.world().1 <= 1
+            }
+        }
+        assert MediaControl.world().1 == 0
+    }
+}
+
+test "an image is decoded once and premultiplied" {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+        let png = image.png_encode(image.Image { w: 2, h: 1, pixels: [200, 100, 0, 128, 10, 20, 30, 255] })?
+        std.sys.Fs.write("a.png", png)?
+        let p = Picture {}
+        Frames.load(.Image, "a.png", 0.0, mut p)?
+        assert !p.opaque
+        assert p.pixels == [100, 50, 0, 128, 10, 20, 30, 255]
+        std.sys.Fs.remove("a.png")?
+        let again = Picture {}
+        Frames.load(.Image, "a.png", 5.0, mut again)?
+        assert again.pixels == p.pixels
+    }
+}
+
+test "a file that is missing or no picture is a failure with a kind" {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+        std.sys.write_text("text.png", "hello")?
+        let p = Picture {}
+        for asset in ["none.png", "text.png"] {
+            assert (try Frames.load(.Image, asset, 0.0, mut p)) is .Err(ports.Failure { kind: .Unsupported, .. })
+        }
+        assert (try Frames.load(.Video, "film.txt", 0.0, mut p)) is .Err(ports.Failure { kind: .Unsupported, .. })
+    }
+}
+
+test "times rounded to milliseconds neither hide nor repeat a frame" {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+        for i in 0u64..FILM {
+            assert film_at(i.to_f64() / 30.0, "30-1-1000.mp4")?.to_u64() == i
+            assert film_at(i.to_f64() / 120.0, "120-1-1000.mp4")?.to_u64() == i
+            assert film_at(i.to_f64() * 1001.0 / 30000.0, "30000-1001-1000000.mp4")?.to_u64() == i
+        }
+        assert MediaControl.world().0 == 6
+        // And in any order.
+        for i in 0u64..FILM {
+            let n = i * 37 % FILM
+            assert film_at(n.to_f64() / 30.0, "30-1-1000.mp4")?.to_u64() == n
+        }
+    }
+}
+
+test "a picture that stands still for long keeps its reader" {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+        for i in 0u64..1800 { assert film_at(i.to_f64() / 30.0, "held.mp4")?.to_u64() == i / 150 }
+        assert MediaControl.world().0 == 2
+    }
+}
+
+test "a clip that starts anywhere goes on by one frame at a time" {
+    let films = [
+        "24000-1001-1000", "24-1-1000", "25-1-1000", "30000-1001-1000", "30-1-1000", "50-1-1000", "60000-1001-1000", "60-1-1000", "120-1-1000",
+        "24000-1001-600", "30000-1001-600", "60000-1001-600", "30000-1001-1000-21000", "30000-1001-90000",
+    ]
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+        for film in films {
+            let k = film_kind(film)
+            let step = k.den.to_f64() / k.num.to_f64()
+            for i in 0u64..150 {
+                // From the first frame on, in steps that meet every part of a frame.
+                let start = k.first_us.to_f64() / 1.0e6 + 0.0043 + i.to_f64() * step * 0.0617
+                let first = film_at(start, "$film.mp4")?.to_u64()
+                for n in 1u64..60 { assert film_at(start + n.to_f64() * step, "$film.mp4")?.to_u64() == first + n }
+            }
+        }
+    }
+}
+
+test "a clip that starts at a frame's own time starts with that frame" {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+        for film in ["30-1-1000", "24000-1001-600", "60000-1001-600", "30000-1001-600-21000", "120-1-1000", "jitter"] {
+            let k = film_kind("$film.mp4")
+            for i in 0..FILM { assert film_at(film_us(k, i).to_f64() / 1.0e6, "$film.mp4")?.to_u64() == i }
+        }
+    }
+}
+
+test "of two frames close together both show" {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+        // Frames 2 j and 2 j + 1 lie one millisecond before and after j tenths of a second.
+        for i in 1u64..FILM / 2 {
+            let j = i * 7 % 44 + 1
+            assert film_at(j.to_f64() / 10.0 - 0.0012, "pairs.mp4")?.to_u64() == 2 * j
+            assert film_at(j.to_f64() / 10.0, "pairs.mp4")?.to_u64() == 2 * j + 1
+        }
+    }
+}
+
+test "a time moves only by what rounding explains" {
+    let slow = Clock { asset: "", num: 10.0, den: 1.0, origin: 0.0 }
+    assert even_time(slow, 101_700) == 100_000
+    assert even_time(slow, 98_300) == 100_000
+    assert even_time(slow, 101_701) == 101_701
+    // At 240 a second a quarter of a frame is less.
+    let fast = Clock { asset: "", num: 240.0, den: 1.0, origin: 0.0 }
+    assert even_time(fast, 101_000) == 100_000
+    assert even_time(fast, 101_100) == 101_100
+}
+
+test "a film without an even rate keeps its own times" {
+    let c = Clock { asset: "", num: 30.0, den: 1.0, origin: 0.0 }
+    assert even_time(c, 67_000) == 66_667
+    assert even_time(c, 80_000) == 80_000
+    assert even_time(Clock { num: 0.0, ..c }, 67_000) == 67_000
+}

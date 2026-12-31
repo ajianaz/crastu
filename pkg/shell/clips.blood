@@ -1,0 +1,457 @@
+/// The Clipper: which source and clip are shown, what the user decided and what is on its way.
+///
+/// Scores sort and explain. They hide a candidate only when the engine says that the scorer agrees
+/// with the user, the user turned that on, and there is no decision about the candidate yet.
+namespace shell
+
+priv const FORMAT_SETTING: str = "clipper.format"
+priv const CAPTIONS_SETTING: str = "clipper.captions"
+priv const HIDE_SETTING: str = "clipper.hide_low"
+priv const LIMIT_SETTING: str = "storage.proxy_limit_gb"
+/// How many decisions can be undone.
+priv const UNDO_MAX: u64 = 100
+priv const TRANSCRIPT_MAX: u64 = 20_000
+
+/// It holds the user's material: no `Show`.
+pub struct ClipsState {
+    /// The app calls `exchange_clips`. Until then the Clipper and its settings are not offered.
+    priv connected: bool = false
+    priv revision: u64 = 0
+    pub known: ClipsSnapshot = ClipsSnapshot { text_model: .NotKnown, orders_seen: 0 }
+    pub playback: Playback = Playback {}
+    pub storage: StorageUse = StorageUse {}
+    /// The source and the clip on screen.
+    pub source: Option<str> = .None
+    pub clip: Option<str> = .None
+    pub format: ClipFormat = .Tall
+    pub captions: CaptionLook = .Bold
+    pub hide_low: bool = false
+    /// The user looks at the hidden ones for now.
+    pub show_low: bool = false
+    pub sort: SortBy = .Score
+    pub show: ShowOnly = .All
+    /// What to look for, as typed.
+    pub brief: str = ""
+    pub length: ClipLength = .Auto
+    /// The user opened the field although there are candidates.
+    priv brief_open: bool = false
+    priv hand: Option<HandForm> = .None
+    /// The word under the cursor, and what is typed for it.
+    priv cursor: Option<u64> = .None
+    priv typed_word: Option<TypedWord> = .None
+    priv limit_gb: Option<u64> = .None
+    priv undo: Vec<Undoable> = []
+    /// A clip was marked by hand and is not in the snapshot yet.
+    priv shows_new: bool = false
+    /// What `exchange_clips` still has to pass on, and what no snapshot has yet.
+    priv orders: Vec<Numbered> = []
+    priv unseen: Vec<Numbered> = []
+    priv last_order: u64 = 0
+    priv clear: bool = false
+}
+
+@derive(Eq)
+priv struct Numbered { number: u64, order: ClipOrder }
+
+/// What was done to a clip and can be undone.
+priv struct Undoable { clip: str, change: Change }
+
+priv enum Change {
+    Decided { before: Decision, after: Decision }
+    Cut { before: (u64, u64), after: (u64, u64) }
+    Word { word: u64, before: str, after: str }
+}
+
+/// What can be done from the page and from the palette, always to the source and the clip on screen.
+@derive(Copy, Eq, Show)
+pub enum ClipAction {
+    AddVideo
+    Find
+    CancelFinding
+    CancelReading
+    ReadAgain
+    Accept
+    Reject
+    /// Back to no decision.
+    TakeBack
+    Undo
+    PlayPause
+    /// Opens the form.
+    MarkByHand
+    Export
+    CancelExport
+}
+
+priv const CLIP_ACTIONS: [ClipAction; 13] = [
+    .AddVideo, .Find, .CancelFinding, .CancelReading, .ReadAgain, .Accept, .Reject, .TakeBack, .Undo, .PlayPause, .MarkByHand, .Export, .CancelExport
+]
+
+@derive(Eq, Show)
+pub enum ClipsMsg {
+    SelectSource { id: str }
+    SelectClip { id: str }
+    SetFormat { format: ClipFormat }
+    SetCaptions { look: CaptionLook }
+    /// For this clip only, although the check stopped it.
+    ExportAnyway { clip: str }
+    ShowFile { clip: str }
+    SetHideLow { on: bool }
+    ShowLow { on: bool }
+    SetLimit { gb: u64 }
+    AskClearProxies
+    BriefTyped { text: Private }
+    ToggleBrief
+    SetLength { length: ClipLength }
+    SetSort { by: SortBy }
+    SetShow { only: ShowOnly }
+    Words { msg: WordMsg }
+    /// For the clip on screen.
+    SetLayout { layout: ClipLayout }
+    HandTyped { is_end: bool, text: str }
+    AddByHand
+    CloseByHand
+}
+
+priv fn load_clips() -> ClipsState needs { Settings } {
+    let c = ClipsState {}
+    for f in FORMATS { if Settings.get(FORMAT_SETTING) == Option.Some(f.label()) { c.format = f } }
+    for l in CAPTIONS { if Settings.get(CAPTIONS_SETTING) == Option.Some(caption_word(l)) { c.captions = l } }
+    for l in LENGTHS { if Settings.get(LENGTH_SETTING) == Option.Some(length_word(l)) { c.length = l } }
+    c.hide_low = Settings.get(HIDE_SETTING) == Option.Some("true")
+    if Settings.get(LIMIT_SETTING) is .Some(text) {
+        let n: Option<u64> = try std.num.parse_u64(text)
+        if n is .Some(gb) && LIMITS.any({ x => x == gb }) { c.limit_gb = .Some(gb) }
+    }
+    c
+}
+
+/// Passes on what the user asked for and reads the news, like `exchange`. Once per turn of the loop.
+/// True when the window has something new to show.
+pub fn exchange_clips(mut s: State) -> bool needs { Clips, Storage } {
+    let moved = !s.clips.connected
+    for o in std.mem.take(mut s.clips.orders) { Clips.order(o.number, o.order) }
+    if std.mem.replace(mut s.clips.clear, false) { Storage.clear_proxies() }
+    let revision = Clips.revision()
+    if !s.clips.connected || revision != s.clips.revision {
+        s.clips.revision = revision
+        take_snapshot(mut s.clips, Clips.snapshot())
+        moved = true
+    }
+    s.clips.connected = true
+    let now = Clips.playback()
+    if now != s.clips.playback { s.clips.playback = move now; moved = true }
+    let use = Storage.usage()
+    if use != s.clips.storage { s.clips.storage = move use; moved = true }
+    while Clips.take_problem() is .Some(why) { complain(mut s, clean(why, DETAIL_MAX)); moved = true }
+    moved
+}
+
+/// Cleans what a model or a file wrote, sorts the clips by score and keeps the choices that still exist.
+priv fn take_snapshot(mut c: ClipsState, move new: ClipsSnapshot) {
+    for source in mut new.sources {
+        source.name = clean(source.name, DETAIL_MAX)
+        for clip in mut source.clips { clean_clip(mut clip) }
+        source.clips.sort_by({ (a: Clip, b: Clip) -> Ordering => score_or_zero(b).cmp(score_or_zero(a)) })
+    }
+    new.calibration.rubric = clean(new.calibration.rubric, LABEL_MAX)
+    if new.calibration.model is .Some(name) { new.calibration.model = .Some(clean(name, LABEL_MAX)) }
+    let had: Vec<str> = []
+    for x in c.known.sources { for k in x.clips { if k.by_hand { had.push(k.id.clone()) } } }
+    // A new source comes on screen: it is the one that was just added.
+    let added = !new.sources.is_empty() && !c.known.sources.any({ x => x.id == new.sources[0].id })
+    c.known = move new
+    add_unseen(mut c)
+    let gone = match c.source { .Some(id) => !c.known.sources.any({ x => x.id == id }), .None => true }
+    if gone || added {
+        let first: Option<str> = if c.known.sources.is_empty() { .None } else { .Some(c.known.sources[0].id.clone()) }
+        show_source(mut c, first, .None)
+    }
+    if c.clip is .Some(id) && find_clip(c, id) is .None { let here = c.source.clone(); show_source(mut c, here, .None) }
+    if c.shows_new { show_marked(mut c, had) }
+}
+
+/// The clip that was just marked by hand comes on screen.
+priv fn show_marked(mut c: ClipsState, had: Vec<str>) {
+    for x in c.known.sources {
+        for k in x.clips {
+            if k.by_hand && !had.contains(k.id) {
+                c.shows_new = false
+                show_source(mut c, .Some(x.id.clone()), .Some(k.id.clone()))
+                return
+            }
+        }
+    }
+}
+
+/// The user's own clips come first, one that is not scored yet last.
+priv fn score_or_zero(c: Clip) -> u32 {
+    if c.by_hand { return std.u32.MAX }
+    match c.score { .Some(n) => std.num.min(n, 100) + 1, .None => 0 }
+}
+
+priv fn clean_clip(mut c: Clip) {
+    c.title = clean(c.title, 120)
+    c.reason = clean(c.reason, 200)
+    c.rubric = clean(c.rubric, LABEL_MAX)
+    let lines = std.text.join([x.clone() for x in c.transcript.split("\n")], " ")
+    c.transcript = clean(lines, TRANSCRIPT_MAX)
+    if c.model is .Some(name) { c.model = .Some(clean(name, LABEL_MAX)) }
+    for x in mut c.criteria { x.name = clean(x.name, LABEL_MAX); x.reason = clean(x.reason, 200) }
+    if c.words is .Some(w) {
+        // The rest of what a word says is cleaned where it is drawn, because corrections compare it.
+        if !is_usable(w) { c.words = .None }
+    }
+    if c.export is .Some(e) {
+        let run = e.clone()
+        for p in mut run.findings { p.text = clean(p.text, 200); p.fix = clean(p.fix, 200) }
+        c.export = .Some(move run)
+    }
+}
+
+// What is on screen
+
+priv fn source_index(c: ClipsState) -> Option<u64> {
+    let .Some(id) = c.source else { return .None }
+    c.known.sources.find_index({ x => x.id == id })
+}
+
+/// Where a clip is: its source and its place there.
+priv fn find_clip(c: ClipsState, id: str) -> Option<(u64, u64)> {
+    for i in 0..c.known.sources.len() {
+        if c.known.sources[i].clips.find_index({ x => x.id == id }) is .Some(j) { return .Some((i, j)) }
+    }
+    .None
+}
+
+priv fn clip_of(c: ClipsState, id: str) -> Option<Clip> {
+    match find_clip(c, id) { .Some((i, j)) => .Some(c.known.sources[i].clips[j].clone()), .None => .None }
+}
+
+priv fn selected_clip(c: ClipsState) -> Option<Clip> {
+    let .Some(id) = c.clip else { return .None }
+    clip_of(c, id)
+}
+
+/// Whether its score is a low one of the scorer that the calibration is about. Another model or rubric
+/// has not earned that, and a clip that was changed is not the one that was scored.
+priv fn is_low(c: ClipsState, clip: Clip) -> bool {
+    let k = c.known.calibration
+    if clip.decision != Decision.Open || clip.changed || clip.by_hand || clip.rubric != k.rubric || clip.model != k.model { return false }
+    match clip.score { .Some(n) => n < k.low_below, .None => false }
+}
+
+/// Whether low scores are hidden now. Never without the engine's word, whatever the setting says.
+priv fn hides_low(c: ClipsState) -> bool { c.hide_low && c.known.calibration.may_hide && !c.show_low }
+
+/// How many clips `keep` is true for.
+priv fn count_clips(list: [Clip], keep: |Clip| -> bool) -> u64 {
+    let n: u64 = 0
+    for x in list { if keep(x) { n += 1 } }
+    n
+}
+
+priv fn is_reading(x: Source) -> bool { x.stages.any { t => t.state is .Waiting | .Running { .. } } }
+
+priv fn has_gaps(x: Source) -> bool { x.stages.any { t => t.state is .Failed { .. } | .Cancelled } }
+
+priv fn is_done(x: Source, kind: ports.FactStage) -> bool { x.stages.any { t => t.kind == kind && t.state is .Done } }
+
+priv fn is_exporting(clip: Clip) -> bool {
+    let .Some(e) = clip.export else { return false }
+    e.state is .Waiting | .Running { .. } | .Checking
+}
+
+/// The accepted clips of every source.
+priv fn accepted(c: ClipsState) -> Vec<Clip> {
+    let out: Vec<Clip> = []
+    for x in c.known.sources { for clip in x.clips { if clip.decision == Decision.Accepted { out.push(clip.clone()) } } }
+    out
+}
+
+/// Whether "export all" takes this clip: there is no file in the chosen format and look, and the check
+/// did not stop it in them.
+priv fn is_due(c: ClipsState, clip: Clip) -> bool {
+    let .Some(e) = clip.export else { return true }
+    if e.format != c.format || e.captions != c.captions { return !is_exporting(clip) }
+    e.state is .Failed { .. } | .Cancelled
+}
+
+priv fn due(c: ClipsState) -> Vec<str> { [x.id.clone() for x in accepted(c) if is_due(c, x)] }
+
+priv fn any_exporting(c: ClipsState) -> bool { c.known.sources.any { x => x.clips.any { clip => is_exporting(clip) } } }
+
+/// Whether an action does something now. The page and the palette both ask here.
+priv fn can_do(s: State, action: ClipAction) -> bool {
+    let c = s.clips
+    if !c.connected { return false }
+    // One file dialog at a time.
+    if action is .AddVideo { return !c.known.choosing }
+    if action is .Undo { return next_undo(c) is .Some(_) }
+    if action is .Export { return !any_exporting(c) && !due(c).is_empty() }
+    if action is .CancelExport { return any_exporting(c) }
+    if action is .Accept | .Reject | .TakeBack | .PlayPause {
+        let .Some(clip) = selected_clip(c) else { return false }
+        return match action {
+            .Accept => clip.decision != Decision.Accepted && !is_exporting(clip)
+            .Reject => clip.decision != Decision.Rejected && !is_exporting(clip)
+            .TakeBack => clip.decision != Decision.Open && !is_exporting(clip)
+            _ => true
+        }
+    }
+    let .Some(i) = source_index(c) else { return false }
+    let x = c.known.sources[i]
+    match action {
+        .Find => !is_reading(x) && is_done(x, .Words) && !(x.finding is .Running { .. }) && brief_length(c) <= BRIEF_MAX
+        .MarkByHand => x.duration_ms > 0 && c.hand is .None
+        .CancelFinding => x.finding is .Running { .. }
+        .CancelReading => is_reading(x)
+        .ReadAgain => !is_reading(x) && has_gaps(x)
+        _ => false
+    }
+}
+
+/// Whether what a change made is still there.
+priv fn still_stands(x: Clip, change: Change) -> bool {
+    match change {
+        .Decided { after, .. } => x.decision == after
+        .Cut { after: (from, to), .. } => match x.words { .Some(w) => w.from == from && w.to == to, .None => false }
+        .Word { word, after, .. } => match x.words {
+            .Some(w) => word >= w.first && word < w.first + w.list.len() && w.list[word - w.first].text == after
+            .None => false
+        }
+    }
+}
+
+priv fn remember(mut c: ClipsState, clip: str, move change: Change) {
+    if c.undo.len() == UNDO_MAX { let _ = c.undo.try_remove(0) }
+    c.undo.push(Undoable { clip: clip.clone(), change: move change })
+}
+
+/// The newest change that still stands. Nothing while its clip is being exported: an older one is not
+/// what the user means.
+priv fn next_undo(c: ClipsState) -> Option<u64> {
+    let i = c.undo.len()
+    while i > 0 {
+        i -= 1
+        if clip_of(c, c.undo[i].clip) is .Some(clip) && still_stands(clip, c.undo[i].change) { return if is_exporting(clip) { .None } else { .Some(i) } }
+    }
+    .None
+}
+
+// What the messages do
+
+priv fn do_clip_action(mut s: State, action: ClipAction) {
+    if !can_do(s, action) { return }
+    let source = s.clips.source.clone() ?? ""
+    match action {
+        .AddVideo => order(mut s.clips, .ChooseFiles)
+        .Find => {
+            s.clips.brief_open = false
+            order(mut s.clips, .FindClips { source, brief: Private { text: s.clips.brief.trim() }, length: s.clips.length })
+        }
+        .MarkByHand => open_by_hand(mut s.clips)
+        .CancelFinding => order(mut s.clips, .CancelFinding { source })
+        .CancelReading => order(mut s.clips, .CancelReading { source })
+        .ReadAgain => order(mut s.clips, .ReadAgain { source })
+        .Accept => decide(mut s, .Accepted)
+        .Reject => decide(mut s, .Rejected)
+        .TakeBack => decide(mut s, .Open)
+        .Undo => undo(mut s)
+        .PlayPause => play_pause(mut s)
+        .Export => { let clips = due(s.clips); export(mut s, move clips, false) }
+        .CancelExport => order(mut s.clips, .CancelExport)
+    }
+}
+
+priv fn decide(mut s: State, after: Decision) {
+    let .Some(clip) = selected_clip(s.clips) else { return }
+    remember(mut s.clips, clip.id, .Decided { before: clip.decision, after })
+    order(mut s.clips, .Decide { clip: clip.id.clone(), decision: after })
+}
+
+/// Shows the clip too, because it may be on another source or hidden behind another one.
+priv fn undo(mut s: State) {
+    let .Some(i) = next_undo(s.clips) else { return }
+    let step = s.clips.undo.try_remove(i)
+    s.clips.undo.truncate(i)
+    let .Some(x) = step else { return }
+    if find_clip(s.clips, x.clip) is .Some((at, _)) { let source = s.clips.known.sources[at].id.clone(); show_source(mut s.clips, .Some(source), .Some(x.clip.clone())) }
+    s.clips.typed_word = .None
+    order(mut s.clips, match x.change {
+        .Decided { before, .. } => .Decide { clip: x.clip.clone(), decision: before }
+        .Cut { before: (from, to), .. } => .Cut { clip: x.clip.clone(), from, to }
+        .Word { word, before, .. } => .Correct { clip: x.clip.clone(), word, text: Private { text: before.clone() } }
+    })
+}
+
+priv fn play_pause(mut s: State) {
+    let .Some(id) = s.clips.clip.clone() else { return }
+    let now = s.clips.playback
+    if now.playing && now.clip == Option.Some(id.clone()) { order(mut s.clips, .Pause); return }
+    order(mut s.clips, .Play { clip: id, format: s.clips.format, captions: s.clips.captions })
+}
+
+priv fn export(mut s: State, move clips: Vec<str>, anyway: bool) {
+    order(mut s.clips, .Export { clips, format: s.clips.format, captions: s.clips.captions, anyway })
+}
+
+/// The player shows one format and look, so a change of them starts it again or stops it.
+priv fn restyle(mut s: State) {
+    if s.clips.playback.playing && s.clips.playback.clip is .Some(clip) {
+        order(mut s.clips, .Play { clip: clip.clone(), format: s.clips.format, captions: s.clips.captions })
+    }
+}
+
+priv fn update_clips(mut s: State, move msg: ClipsMsg) needs { Settings } {
+    match move msg {
+        .SelectSource { id } => if s.clips.known.sources.any({ x => x.id == id }) && s.clips.source != Option.Some(id.clone()) { show_source(mut s.clips, .Some(id), .None) }
+        .SelectClip { id } => if find_clip(s.clips, id) is .Some((at, _)) {
+            let source = s.clips.known.sources[at].id.clone()
+            show_source(mut s.clips, .Some(source), .Some(id))
+        }
+        .SetFormat { format } => if format != s.clips.format {
+            s.clips.format = format
+            save(mut s, FORMAT_SETTING, .Some(format.label()))
+            restyle(mut s)
+        }
+        .SetCaptions { look } => if look != s.clips.captions {
+            s.clips.captions = look
+            save(mut s, CAPTIONS_SETTING, .Some(caption_word(look)))
+            restyle(mut s)
+        }
+        .ExportAnyway { clip } => if clip_of(s.clips, clip) is .Some(x) && is_stopped(s.clips, x) && !any_exporting(s.clips) { export(mut s, [move clip], true) }
+        .ShowFile { clip } => order(mut s.clips, .ShowFile { clip })
+        .SetHideLow { on } => {
+            if on && !s.clips.known.calibration.may_hide { return }
+            s.clips.hide_low = on
+            s.clips.show_low = false
+            save(mut s, HIDE_SETTING, .Some("$on"))
+        }
+        .ShowLow { on } => s.clips.show_low = on
+        .SetLimit { gb } => if LIMITS.any({ x => x == gb }) {
+            s.clips.limit_gb = .Some(gb)
+            save(mut s, LIMIT_SETTING, .Some("$gb"))
+        }
+        .BriefTyped { text } => s.clips.brief = text.text.clone()
+        .ToggleBrief => s.clips.brief_open = !s.clips.brief_open
+        .SetLength { length } => { s.clips.length = length; save(mut s, LENGTH_SETTING, .Some(length_word(length))) }
+        .SetSort { by } => s.clips.sort = by
+        .SetShow { only } => s.clips.show = only
+        .Words { msg: m } => update_words(mut s, move m)
+        .SetLayout { layout } => if selected_clip(s.clips) is .Some(x) && x.layout != layout && !is_exporting(x) {
+            order(mut s.clips, .SetLayout { clip: x.id.clone(), layout })
+        }
+        .HandTyped { is_end, text } => if s.clips.hand.clone() is .Some(f) {
+            s.clips.hand = .Some(if is_end { HandForm { start: f.start.clone(), end: move text } } else { HandForm { start: move text, end: f.end.clone() } })
+        }
+        .AddByHand => add_by_hand(mut s)
+        .CloseByHand => s.clips.hand = .None
+        .AskClearProxies => if can_clear(s.clips.storage) { ask(mut s, .ClearProxies) }
+    }
+}
+
+/// The check stopped it in the chosen format and look, and it is still accepted.
+priv fn is_stopped(c: ClipsState, clip: Clip) -> bool {
+    let .Some(e) = clip.export else { return false }
+    clip.decision == Decision.Accepted && e.state is .Stopped && e.format == c.format && e.captions == c.captions
+}

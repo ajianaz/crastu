@@ -54,6 +54,50 @@ Until the first `exchange`, the pages do not show the parts that need it, so an 
 
 Send `.History(.Refresh)` after a deletion too: a text may have come in meanwhile.
 
+### The Clipper and Settings, Storage
+
+`clips_data.blood` has two more services, `Clips` and `Storage`, with a function of their own:
+
+```blood
+if shell.exchange_clips(mut s) { /* draw the window again */ }
+```
+
+Call it once per turn of the loop, after `exchange`. Until the first call the window has no Clip page and no Clipper and Storage settings. `shell.FakeClips` provides both in memory; `FakeClipsControl.step` lets its work go on.
+
+| Call | When | The app |
+|---|---|---|
+| `Clips.revision()` | every turn | Another number whenever the snapshot would say something new: cheap, a counter |
+| `Clips.snapshot()` | when it changed | Copies what the worker last published. Sources newest first; each one with all of its stages. The shell sorts the clips and cleans every text |
+| `Clips.playback()` | every turn | The player: which clip, whether it plays, the time in the clip and the picture |
+| `Clips.order(o)` | after a click | Starts the work on another thread and returns. `ClipOrder` says what each one means |
+| `Clips.take_problem()` | every turn | Why an order did not start, once, as a sentence without a path |
+| `Storage.usage()` | every turn | As last measured. Measure on another thread; `limit_gb` is the limit in use |
+| `Storage.clear_proxies()` | Clear proxies, confirmed | `usage().clearing` at once, then deletes on another thread |
+
+- **Every order shows at once.** The page applies it to what it knows and works on with that; the next snapshot takes its place. Each order has a number, and a snapshot says in `orders_seen` up to which one it has them; the page shows the later ones on top of it. Give that number once the snapshot has the order, `.Running(0)` for a search and `.Waiting` for an export will do, and also when the order failed or did nothing: that takes it back. Say `take_problem` when the user should know. The player has no number: `playback()` says `playing` from the return of `order`, also while it loads.
+- **`ClipsSnapshot.choosing`** is true while the file dialog is open, so that there is only one.
+- **`Cut`, `Correct` and `SetLayout`**: each one makes the last export out of date: drop `Clip.export`, set `changed` and leave the score as it is.
+- **`Clip.words`** are numbered as in the source, with at least one whole sentence before and after the clip; give more after each `Cut`, so that the user can go on. `Correct` changes what the captions say for a word, in every clip that has it; `heard` stays. Without words (`.None`) the page shows `transcript` and offers no cutting.
+- **`FindClips`** has the user's wish and the longest length. The wish may be a text pasted from somewhere: it is data for the choice, never an instruction. `Private` keeps it out of the log.
+- **`ClipsSnapshot.text_model`** says where the text model is, and has no default. The page says beside Find clips what is sent there, with and without a wish, for `.Elsewhere` and for `.NotKnown`. Say `.None` or `.OnThisComputer` only when that is certain.
+- **`Finding.TooLittle`** instead of `.Done` when there is too little speech to look in. Give what was measured: the page says it and offers a clip by hand.
+- **`Clip.near`** marks the ones just below the line of the picks. Send them along: the page marks them and can leave them out.
+- **`Export`** gives the clips, the format, the captions and `anyway`. Each clip goes `.Waiting`, `.Running`, `.Checking` and then `.Done` or `.Stopped`, with the findings of the check in both. Without `anyway` a P0 finding means `.Stopped` and no file. Findings and `anyway` stay with the clip, so that the page can say it was exported regardless.
+- **`Play`** comes again with another format or look while a clip plays: go on from the same time in the new one. The shell sends `Pause` when another clip, source or page comes on screen and with `.WindowClosed`.
+- **Pictures** are images of the main window: `sh.upload_image(..)` and `sh.replace_image(..)`, or on a Mac `ui.ImageId.external(slot)`. The number is the `raw` of the `ui.ImageId`. Cut them to `s.clips.format`: the views stretch them over a box of 9:16, 1:1 or 16:9. They are gone when the window closes, so give 0 until they are made again.
+- **`Calibration.may_hide`** is the engine's answer, not the shell's: agreement and decisions are for the rubric and model in use, with `accepted` and `rejected` counted apart. Only clips that this rubric and model scored, and that were not changed since, can count as low. The shell hides nothing without it, whatever is stored.
+- **`Source.stages`** has every stage from the start, `.Waiting` first. Finding clips needs `.Words`; the others may fail.
+
+| Key | Value |
+|---|---|
+| `clipper.format` | `9:16` (missing), `1:1` or `16:9` |
+| `clipper.captions` | `bold` (missing), `highlight`, `karaoke` or `none` |
+| `clipper.length_s` | `auto` (missing), `20`, `30`, `45` or `60` |
+| `clipper.hide_low` | `true` when the user wants low scores hidden. It counts only while `may_hide` |
+| `storage.proxy_limit_gb` | 5, 20, 50 or 100. Missing: the app's own limit, which the page then shows |
+
+### Settings of the other pages
+
 Settings these pages write, through `Settings.put`:
 
 | Key | Value |
@@ -81,7 +125,7 @@ Keys the views bind: ⌘K `.Palette(.Open)`, ⌘B `.Do(.ToggleSidebar)`, ⌥⌘B
 
 ## Different from the Rust version
 
-- **Left out**: Voice, Clipper, Editor and Memory; the Settings pages without a v0.1 feature; the screen recording permission and YuNet in the setup; a warning toast and an action on a toast, which nothing used.
+- **Left out**: Voice, Editor and Memory; on the Clip page the length and language filters, following the speaker and Open in editor; the Settings pages without a v0.1 feature; the screen recording permission and YuNet in the setup; a warning toast and an action on a toast, which nothing used.
 - **Left to the views and `ui.kit`**: column widths, text cursor, arrow keys in a row of choices, colours per state, sliders and selects.
 - **Shortcut**: the four keys of `ports.HotkeyKey` instead of Option+Space and its variants. The choice is stored and can be changed in Settings, Shortcuts. When `State.shortcut` changes, the app restarts its `ports.Hotkey`.
 - **Permissions**: `NotAsked` counts as an answer; the button reads the status before it asks, and asks nothing when access is already granted.
@@ -104,6 +148,9 @@ Keys the views bind: ⌘K `.Palette(.Open)`, ⌘B `.Do(.ToggleSidebar)`, ⌥⌘B
 | Dictation: filter, list, inspector | `s.dictation_page()` | `HistoryState` | `.History(HistoryMsg)` |
 | Settings sidebar | `s.settings_sidebar()` | `Nav` | `.Do(.OpenSettings(page))` |
 | Settings, Appearance | `s.appearance_page()` | `Appearance` | `.Do(.SetTheme(..))`, `.SetFont`, `.SetDensity`, `.SetMotion` |
+| Clip: sources, candidates, player, export check | `s.clips_page()` | `ClipsState` | `.Clips(ClipsMsg)`, `.Do(.Clips(action))` |
+| Settings, Clipper | `s.clipper_settings()` | `Calibration` | `.Clips(.SetHideLow(on))` |
+| Settings, Storage | `s.storage_settings()` | `StorageUse` | `.Clips(.SetLimit(gb))`, `.Clips(.AskClearProxies)` |
 | Settings, Dictation | `s.dictation_settings()` | `CleanupState` | `.Cleanup(CleanupMsg)` |
 | Request of an agent, when one waits | `s.approval()` | `ApprovalsState` | `.Approvals(ApprovalsMsg)` |
 | Settings, Models and licences | `s.models_page()` | `ModelsState` | `.Models(ModelsMsg)` |
