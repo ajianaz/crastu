@@ -200,6 +200,41 @@ test "a client that never stops sending is closed like any other" {
     }
 }
 
+/// Connects and pours. False when it could not connect.
+priv fn flood(path: str, started: std.sync.Atomic<u64>) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let .Ok(fd) = try connect_patiently(path) else { return false }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = started.fetch_add(1, .AcqRel)
+    pour(fd)
+    true
+}
+
+@timeout(ms: 60000)
+test "clients that never stop sending hold up neither a new client nor the end of the host" {
+    provide {
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools,
+        DenyAsk, NoRefusals,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("ag")?
+        defer dir.close()?
+        let path = dir.join("s.sock")?
+        let host = Host.new()?
+        let started = std.sync.Atomic.new<u64>(0)
+        scope {
+            let server = fork { host_at(host, path) }
+            assert wait_for_host(path)
+            let floods = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for _ in 0..MAX_CLIENTS { floods.push_linear(fork { flood(path, started) }) }
+            while started.load(.Acquire) < MAX_CLIENTS { let_it_read() }
+            let told = newcomer(path)
+            let stopping = raw_exchange(path, STOP_LINE)
+            let ended = server.join_ok()
+            floods.drain_with { move f => let _ = f.join_ok() }
+            assert told == r#"{"version":"1.2.3"}"# && stopping.contains("stopping") && ended
+        }
+    }
+}
+
 test "half a request is answered as well when its connection is closed" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools, Says(true), NoRefusals,
