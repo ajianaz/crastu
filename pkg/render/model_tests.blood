@@ -56,9 +56,15 @@ test "a rate can be a fraction, and an hour of it stays in step" {
         // A file with that rate has the same frame at that time, to the microsecond.
         assert (t * 1.0e6 - (n * 1_001_000 / 30).to_f64()).abs() <= 1.0
     }
-    for (fps, fps_den) in [(0u32, 1u32), (30, 0), (1, 2), (5000, 1), (2_000_000, 2000)] {
+    for (fps, fps_den) in [(0u32, 1u32), (30, 0), (1, 2), (5000, 1), (2_999_999, 100_000)] {
         assert refusal(Composition { fps, fps_den, ..comp([]) }) == .Some(Invalid.BadFps)
     }
+}
+
+test "a rate counts by its value, not by how it is written" {
+    let c = Composition { fps: 2_997_000, fps_den: 100_000, ..comp([]) }
+    assert refusal(c) is .None
+    assert c.rate() == (2997, 100)
 }
 
 test "the end of a composition shows its last frame" {
@@ -79,6 +85,19 @@ test "what no video needs is refused" {
     let wild = Curve.Ease { easing: .BackOut { overshoot: 1.0e9 }, duration: 1.0 }
     assert refusal(comp([title_layer("a", 1.0, .Some(PopIn { from_scale: 1.0, curve: wild }))])) == .Some(Invalid.BadNumber { at: "layer 0 pop-in" })
     assert refusal(captions([], CaptionStyle { words_per_page: 51, ..CaptionStyle.new() })) == .Some(Invalid.TooMuch { at: "layer 0 words per page" })
+    assert refusal(comp([title_layer("a", 1.0, .Some(PopIn { from_scale: 1.0, curve: ease }))])) is .None
+    let pop = PopIn { from_scale: -1.0, curve: ease }
+    assert refusal(captions([], CaptionStyle { pop_in: .Some(pop), ..CaptionStyle.new() })) == .Some(Invalid.BadNumber { at: "layer 0 pop-in" })
+    assert refusal(captions([], CaptionStyle { font_size: 20_000.0, ..CaptionStyle.new() })) == .Some(Invalid.BadNumber { at: "layer 0 font size" })
+    assert refusal(captions([], CaptionStyle { area: Rect.new(-5.0, 0.0, 1.0, 1.0), ..CaptionStyle.new() })) == .Some(Invalid.BadNumber { at: "layer 0 area" })
+    assert refusal(captions([], CaptionStyle { area: Rect.new(0.0, 0.0, 1.0, 5.0), ..CaptionStyle.new() })) == .Some(Invalid.BadNumber { at: "layer 0 area" })
+    let solid = Layer.new(0.0, 1.0, .Solid { color: Rgba.rgb(0, 0, 0) })
+    assert refusal(comp(Vec.filled(MAX_LAYERS, solid.clone()))) is .None
+    assert refusal(comp(Vec.filled(MAX_LAYERS + 1, solid))) == .Some(Invalid.TooMuch { at: "the list of layers" })
+    assert refusal(Composition { duration: 86_401.0, ..comp([]) }) == .Some(Invalid.TooMuch { at: "composition duration" })
+    let phrase = ""
+    for _ in 0u64..100 { phrase.push("日本語") }
+    assert refusal(captions([WordTiming.new(phrase, 0.0, 1.0)])) is .None
     assert refusal(captions([WordTiming.new(long.replace(" ", ""), 0.0, 1.0)])) == .Some(Invalid.TooMuch { at: "layer 0 word 0" })
 }
 
@@ -113,6 +132,7 @@ test "sizes, places and crops are checked" {
     assert refusal(captions([], CaptionStyle { area: Rect.new(0.0, 0.0, std.f64.NAN, 1.0), ..CaptionStyle.new() })) == .Some(Invalid.BadNumber { at: "layer 0 area" })
     let key = CropKey { at: 1.0, rect: Rect.new(0.2, 0.0, 0.5, 1.0), ease: .Linear }
     assert refusal(video([key, key])) is .None
+    assert refusal(video([CropKey { rect: Rect.new(-1.0e-17, 0.0, 0.5, 1.0), ..key }])) is .None
     assert refusal(video([key, CropKey { at: 0.5, ..key }])) == .Some(Invalid.BadCrop { at: "layer 0 crop 1" })
     assert refusal(video([CropKey { rect: Rect.new(0.6, 0.0, 0.5, 1.0), ..key }])) == .Some(Invalid.BadCrop { at: "layer 0 crop 0" })
     assert refusal(video([CropKey { rect: Rect.new(0.0, 0.0, 0.0, 1.0), ..key }])) is .Some(Invalid.BadCrop { .. })

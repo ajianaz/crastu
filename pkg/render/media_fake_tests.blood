@@ -5,19 +5,9 @@ namespace render
 @derive(Copy)
 priv struct FakeFile { id: u64, next: u64, kind: FilmKind }
 
-@derive(Copy, Eq)
-priv enum FilmKind {
-    /// 30 a second, rounded down to microseconds.
-    Plain
-    /// 30 a second, rounded to milliseconds as Matroska has it.
-    Millis
-    /// 120 a second, in milliseconds.
-    Fast
-    /// 30000/1001 a second.
-    Ntsc
-    /// A new picture every five seconds, as in a recording of a still screen.
-    Held
-}
+/// Frame `n` starts at `first_us` and `n * den / num` seconds, rounded to `1 / scale` of a second.
+@derive(Copy)
+priv struct FilmKind { num: u64, den: u64, scale: u64, first_us: u64 = 0 }
 
 priv struct MediaWorld {
     last: u64 = 0
@@ -30,6 +20,7 @@ priv struct MediaWorld {
     broken_at: Option<u64> = .None
     finish_fails: bool = false
     pieces: Vec<u64> = []
+    spec: Option<ports.WriteSpec> = .None
 }
 
 priv service MediaControl {
@@ -40,24 +31,23 @@ priv service MediaControl {
     fn break_finish();
     /// Stereo samples in every `write_audio`.
     fn pieces() -> Vec<u64>;
+    fn spec() -> Option<ports.WriteSpec>;
 }
 
 priv const FILM: u64 = 90
 
 /// When frame `i` starts.
-priv fn film_us(kind: FilmKind, i: u64) -> u64 {
-    match kind {
-        .Plain => i * 1_000_000 / 30,
-        .Millis => (i * 1000 + 15) / 30 * 1000,
-        .Fast => (i * 1000 + 60) / 120 * 1000,
-        .Ntsc => i * 1_001_000 / 30,
-        .Held => i * 5_000_000,
-    }
+priv fn film_us(k: FilmKind, i: u64) -> u64 {
+    k.first_us + ((i * k.den * k.scale * 2 + k.num) / (k.num * 2)) * 1_000_000 / k.scale
 }
 
+/// "30-1-1000.mp4" is 30/1 a second in milliseconds, "30-1-1000-21000.mp4" starts at 21 ms. Any other
+/// name is 30 a second in microseconds, and "held.mp4" has a new picture every five seconds.
 priv fn film_kind(path: str) -> FilmKind {
-    if path == "millis.mp4" { .Millis } else if path == "fast.mp4" { .Fast } else if path == "ntsc.mp4" { .Ntsc }
-    else if path == "held.mp4" { .Held } else { .Plain }
+    if path == "held.mp4" { return FilmKind { num: 1, den: 5, scale: 1000 } }
+    let n: Vec<u64> = path.replace(".mp4", "").split("-").map { x => std.num.parse_u64(x) ?? 0 }
+    if n.len() < 3 { return FilmKind { num: 30, den: 1, scale: 1_000_000 } }
+    FilmKind { num: n[0], den: n[1], scale: n[2], first_us: if n.len() > 3 { n[3] } else { 0 } }
 }
 
 priv layer FakeMedia: ports.Media, MediaControl needs { std.sys.Fs } {
@@ -72,8 +62,17 @@ priv layer FakeMedia: ports.Media, MediaControl needs { std.sys.Fs } {
 
     fn break_finish() { state.with { mut w => w.finish_fails = true } }
     fn pieces() -> Vec<u64> { state.with { mut w => w.pieces.clone() } }
+    fn spec() -> Option<ports.WriteSpec> { state.with { mut w => w.spec } }
 
-    fn probe(_path: str) -> ports.MediaInfo fails { ports.Failure } { fail not_faked() }
+    fn probe(path: str) -> ports.MediaInfo fails { ports.Failure } {
+        if !path.ends_with(".mp4") { fail ports.Failure { kind: .Unsupported, message: "not a video" } }
+        let k = film_kind(path)
+        let video = ports.VideoInfo {
+            codec: "h264", width: 16, height: 9, rotation: 0, fps_num: k.num.to_u32(), fps_den: k.den.to_u32(),
+            matrix: .Bt709, full_range: false, intra_only: false,
+        }
+        ports.MediaInfo { duration_us: film_us(k, FILM), video: .Some(video), audio: .None }
+    }
     fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } {
         if !path.ends_with(".mp4") { fail ports.Failure { kind: .Unsupported, message: "not a video" } }
         state.with { mut w =>
@@ -101,13 +100,14 @@ priv layer FakeMedia: ports.Media, MediaControl needs { std.sys.Fs } {
     fn open_audio(_path: str, _rate: u32, _channels: u32, _start_us: u64) -> u64 fails { ports.Failure } { fail not_faked() }
     fn read_audio(_reader: u64, mut _out: Vec<f32>, _most: u64) -> u64 fails { ports.Failure } { fail not_faked() }
 
-    fn create(path: str, _spec: ports.WriteSpec) -> u64 fails { ports.Failure } {
+    fn create(path: str, spec: ports.WriteSpec) -> u64 fails { ports.Failure } {
         std.sys.write_text(path, "film") catch { _ => fail not_faked() }
         state.with { mut w =>
             w.writers += 1
             w.frames = []
             w.sound = []
             w.pieces = []
+            w.spec = .Some(spec)
         }
         1000
     }

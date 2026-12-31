@@ -21,48 +21,13 @@ priv fn page_at(words: [WordTiming], style: CaptionStyle, t: f64) -> [WordTiming
 priv fn page_end(words: [WordTiming], at: u64, style: CaptionStyle) -> u64 {
     let full = at + std.num.min(std.num.max(style.words_per_page, 1), words.len() - at)
     for i in at + 1..full {
-        if style.break_at_sentences && ends_sentence(words[i - 1].text, words[i].text) { return i }
+        if style.break_at_sentences {
+            let before: Option<str> = if i - 1 > at { .Some(words[i - 2].text.clone()) } else { .None }
+            if ends_sentence(before, words[i - 1].text, words[i].text) { return i }
+        }
         if finite(words[i].start) - finite(words[i - 1].end) > std.f64.max(finite(style.max_pause), 0.0) { return i }
     }
     full
-}
-
-/// Words that end in a full stop in the middle of a sentence: titles and the like, in English and
-/// Indonesian, in lower case.
-priv const SHORT_FORMS: [str; 22] = [
-    "dr", "drs", "dra", "mr", "mrs", "ms", "prof", "st", "jr", "sr", "vs", "ir", "bpk", "sdr", "tn", "ny", "hj",
-    "jl", "kh", "gen", "col", "capt",
-]
-
-priv fn is_short_form(word: str) -> bool {
-    for s in SHORT_FORMS { if s == word { return true } }
-    false
-}
-
-/// Whether a sentence ends between two words. `!` and `?` always end one. After a full stop or an
-/// ellipsis it goes on when the next word is in lower case, and after a short form or an initial.
-priv fn ends_sentence(word: str, next: str) -> bool {
-    let mark: u32 = 0
-    let stem = ""
-    for c in word.chars() {
-        let u: u32 = c
-        let closing = u == '"' || u == '\'' || u == ')' || u == ']' || u == 0x201D || u == 0x2019 || u == 0xBB || u == 0x300D || u == 0x300F
-        if !closing { mark = u }
-        if u >= 'A' && u <= 'Z' || u >= 'a' && u <= 'z' { stem.push_byte(u.to_u8()) }
-    }
-    if mark == '!' || mark == '?' || mark == 0x3002 || mark == 0xFF01 || mark == 0xFF1F { return true }
-    if mark != '.' && mark != 0x2026 { return false }
-    let short = std.text.lower(stem)
-    if mark == '.' && (is_short_form(short) || word.len() == 2 && stem.len() == 1) { return false }
-    let first: u32 = 0
-    for c in next.chars() {
-        let u: u32 = c
-        first = u
-        break
-    }
-    // "No. 5", but not the answer "No."
-    if short == "no" && first >= '0' && first <= '9' { return false }
-    !(first >= 'a' && first <= 'z')
 }
 
 priv fn draw_caption<L: TextLayout>(words: [WordTiming], style: CaptionStyle, t: f64, opacity: f64, frame: Rect, layout: L, mut ops: Vec<Op>) {
@@ -84,14 +49,19 @@ priv fn draw_caption<L: TextLayout>(words: [WordTiming], style: CaptionStyle, t:
     let font_size = std.f64.max(finite(style.font_size), 0.0)
     let lines = lay_out(layout, style.font, text, shown, font_size, to_pixels(style.area, frame))
     let line: u64 = 0
+    let from: u64 = 0
+    let x = 0.0
     for i in 0..page.len() {
         let word = page[i].text.trim()
         let at = pieces[i].start
         while line < lines.len() && lines[line].end <= at { line += 1 }
         if word.len() == 0 || line == lines.len() { continue }
         let row = lines[line]
+        // Measured from the word before, so a long page takes no longer for every word.
+        if at == row.start { x = row.rect.x } else { x += layout.width(style.font, text[from..at], font_size) }
+        from = at
         let rect = Rect {
-            x: row.rect.x + layout.width(style.font, text[row.start..at], font_size),
+            x,
             w: layout.width(style.font, word, font_size),
             ..row.rect
         }

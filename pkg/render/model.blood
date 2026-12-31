@@ -8,9 +8,13 @@ pub const COMPOSITION_VERSION: u32 = 1
 pub const MAX_SIDE: u32 = 16384
 
 // Limits far beyond what a video needs, so that a composition from outside cannot stall the renderer.
-priv const MAX_LAYERS: u64 = 1000
+/// Three hours in cuts of half a second.
+priv const MAX_LAYERS: u64 = 20_000
+/// A day, in seconds.
+priv const MAX_DURATION: f64 = 86_400.0
 priv const MAX_TITLE: u64 = 2000
-priv const MAX_WORD: u64 = 200
+/// In bytes; a Japanese character takes three, and a word may be a whole phrase.
+priv const MAX_WORD: u64 = 1000
 priv const MAX_PAGE: u64 = 50
 priv const MAX_SCALE: f64 = 10.0
 /// How far an area may reach from the frame's corner, in frames.
@@ -119,6 +123,18 @@ pub fn Composition.from_json(json: str) -> Composition fails { Invalid } {
 
 pub fn Composition.to_json(c: Composition) -> str { std.json.encode<Composition>(c) }
 
+/// Frames a second as a reduced fraction.
+pub fn Composition.rate(c: Composition) -> (u32, u32) {
+    let a = c.fps
+    let b = c.fps_den
+    while b != 0 {
+        let rest = a % b
+        a = b
+        b = rest
+    }
+    if a == 0 { (c.fps, c.fps_den) } else { (c.fps / a, c.fps_den / a) }
+}
+
 /// The time of frame `index`.
 pub fn Composition.frame_time(c: Composition, index: u64) -> f64 {
     if c.fps == 0 { 0.0 } else { index.to_f64() * c.fps_den.to_f64() / c.fps.to_f64() }
@@ -144,8 +160,10 @@ pub fn Composition.validate(c: Composition) fails { Invalid } {
     if c.width == 0 || c.height == 0 { fail Invalid.EmptyFrame }
     if c.width > MAX_SIDE || c.height > MAX_SIDE { fail Invalid.TooLarge }
     // The upper limit of the numbers keeps the count of sound samples within 64 bits.
-    if c.fps_den == 0 || c.fps < c.fps_den || c.fps > 1_000_000 || c.fps / c.fps_den > 1000 { fail Invalid.BadFps }
+    let (num, den) = c.rate()
+    if den == 0 || num < den || num > 1_000_000 || num / den > 1000 { fail Invalid.BadFps }
     if !is_time(c.duration) { fail Invalid.BadNumber { at: "composition duration" } }
+    if c.duration > MAX_DURATION { fail Invalid.TooMuch { at: "composition duration" } }
     if c.layers.len() > MAX_LAYERS { fail Invalid.TooMuch { at: "the list of layers" } }
     for i in 0..c.layers.len() {
         let layer = c.layers[i]
@@ -209,7 +227,7 @@ priv fn check_crop(keys: [CropKey], layer: u64) fails { Invalid } {
     let last = 0.0
     for i in 0..keys.len() {
         let r = keys[i].rect
-        let sound = is_time(keys[i].at) && keys[i].at >= last && is_time(r.x) && is_time(r.y) && r.w > 0.0 && r.h > 0.0
+        let sound = is_time(keys[i].at) && keys[i].at >= last && r.x >= -1.0e-6 && r.y >= -1.0e-6 && r.w > 0.0 && r.h > 0.0
             && r.x + r.w <= 1.000001 && r.y + r.h <= 1.000001
         if !sound { fail Invalid.BadCrop { at: "layer $layer crop $i" } }
         last = keys[i].at
