@@ -48,7 +48,7 @@ An AI agent reaches Crastu only while "Let agents connect to this app" is on. Mo
 - `asset_facts`: what Crastu found in a video or sound file you imported: every word with its time, texts and faces in the picture, cuts and sounds. Without a file it lists the names of the imported files.
 - `clip_list` and `clip_suggest`: the clips found in such a file, with what is said in them. `clip_suggest` starts a new search, and only a paired agent can use it. The window names the file.
 
-A search for clips asks the language model you set up for the text cleanup, so what is said in the video goes to that server. Without one, or with Offline on, rules on this computer choose the clips.
+A search for clips asks the language model you set up for the text cleanup, so what is said in the video goes to that server. Without one, with "Clean up dictations" off, or with Offline on, rules on this computer choose the clips.
 
 What you allow goes to the agent, and from there to the service the agent runs on. Crastu cannot take it back, and Offline does not cover it: it stops Crastu's own requests, not the agent's.
 
