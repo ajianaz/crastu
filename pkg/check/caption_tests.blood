@@ -1,0 +1,63 @@
+namespace check
+
+/// The clean clip with other words in it, each half a second from the one before.
+priv fn saying(text: str, per_page: u64) -> Clip {
+    let clip = clean()
+    let words: Vec<ports.Word> = []
+    for w in text.split(" ") {
+        let at = words.len() * 500_000 + 300_000
+        words.push(ports.Word { text: w.clone(), start_us: at, end_us: at + 400_000 })
+    }
+    clip.comp.layers[2].kind = .Caption {
+        words: [render.WordTiming.new(w.text.replace(".", ""), to_seconds(w.start_us), to_seconds(w.end_us)) for w in words],
+        style: render.CaptionStyle { words_per_page: per_page, area: render.Rect.new(0.2, 0.5, 0.6, 0.1), ..render.CaptionStyle.new() },
+    }
+    clip.words = words
+    clip
+}
+
+test "a caption line that joins two sentences, by the marks of the spoken words" {
+    let r = check_moving(saying("we save now. you can too. try it out", 4))
+    assert rules(r) == "CaptionJoins"
+    // "we save now you" and "can too try it".
+    assert r.findings[0].severity is .P2 && r.findings[0].message.contains("in 2 places")
+    assert r.findings[0].start_us == 300_000 && r.findings[0].layer == Option.Some(2u64)
+    // The same words with a caption for each sentence.
+    assert rules(check_moving(saying("we save now. you can too. try it out", 3))) == ""
+}
+
+test "a sentence that ends with its line joins nothing" {
+    // 20 characters a line: "next" goes below.
+    let clip = saying("abcdefghij klmnopqr. next", 3)
+    assert rules(check_moving(clip)) == ""
+}
+
+test "a caption that stands through a pause" {
+    let clip = clean()
+    let assert .Caption { words, style } = clip.comp.layers[2].kind.clone()
+    // "one small [pause] clip": two seconds inside a page. The spoken words agree.
+    for i in 2..words.len() {
+        words[i].start = words[i].start + 1.7
+        words[i].end = words[i].end + 1.7
+        clip.words[i].start_us += 1_700_000
+        clip.words[i].end_us += 1_700_000
+    }
+    // And so does the voice.
+    let shift = 17 * RATE / 5
+    for k in 12 * RATE / 5..clip.voice.len() {
+        let i = clip.voice.len() - 1 - (k - 12 * RATE / 5)
+        clip.voice[i] = if i >= 6 * RATE { clip.voice[i - shift] } else { 0.0 }
+    }
+    clip.comp.layers[2].kind = .Caption { words: words.clone(), style: style.clone() }
+    clip.words[9].end_us = 7_000_000
+    let r = check_moving(clip)
+    assert rules(r) == "CaptionInPause"
+    assert r.findings[0].severity is .P2 && r.findings[0].start_us == 1_200_000 && r.findings[0].end_us == 3_000_000
+    // The page ends before the pause: nothing stands.
+    let two = render.CaptionStyle { words_per_page: 2, ..style.clone() }
+    clip.comp.layers[2].kind = .Caption { words: words.clone(), style: move two }
+    assert rules(check_moving(clip)) == ""
+    // Unless captions linger that long.
+    clip.comp.layers[2].kind = .Caption { words, style: render.CaptionStyle { words_per_page: 2, linger: 5.0, ..style } }
+    assert rules(check_moving(clip)) == "CaptionInPause"
+}

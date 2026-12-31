@@ -1,0 +1,50 @@
+namespace check
+
+test "marks that end a sentence, whatever the script" {
+    for text in ["day.", "day!", "day?\"", "(day.)", "day.”", "5.", "3.5.", "日。」", "نعم؟", "ہے۔", "है।"] { assert stop_after(text, .Some("Then")) is .Yes }
+    // A transcript without capitals.
+    assert stop_after("day.", .Some("then")) is .Yes
+    for text in ["day", "3.5", "day,", "", "\""] { assert stop_after(text, .Some("Then")) is .No }
+}
+
+test "dots that do not end a sentence, and those nobody can tell" {
+    for (text, next) in [("Dr.", "Smith"), ("Bpk.", "Budi"), ("no.", "5"), ("a.m.", "we"), ("U.S.", "army"), ("etc.", "and"), ("dll.", "yang")] {
+        assert stop_after(text, .Some(next.clone())) is .No
+    }
+    for (text, next) in [("no.", "Then"), ("a.m.", "Then"), ("U.S.", "Then"), ("B.", "Then"), ("J.", "Smith"), ("dll.", "Lalu"), ("hmm...", "and"), ("wait…", "Then")] {
+        assert stop_after(text, .Some(next.clone())) is .Maybe
+    }
+    // Nothing follows.
+    for text in ["B.", "etc.", "hmm..."] { assert stop_after(text, .None) is .Yes }
+}
+
+priv fn pair(first: str, pause_us: u64, marked: bool) -> Stop {
+    let words: Vec<ports.Word> = [
+        ports.Word { text: if marked { "Yes." } else { "yes" }, start_us: 0, end_us: 100_000 },
+        ports.Word { text: first.clone(), start_us: 200_000, end_us: 500_000 }, ports.Word { text: "then", start_us: 500_000 + pause_us, end_us: 900_000 + pause_us },
+    ]
+    sentence_end(words, 1, Preset.new())
+}
+
+test "a pause ends a sentence, a longer one where there are marks" {
+    assert pair("day", 650_000, false) is .No && pair("day", 750_000, false) is .Yes
+    assert pair("day", 1_350_000, true) is .No && pair("day", 1_450_000, true) is .Yes
+    assert pair("day.", 0, true) is .Yes
+}
+
+test "an unclear dot fires no rule" {
+    let clip = clean()
+    clip.facts.words[10].text = "J."
+    clip.words[9].text = "J."
+    clip.facts.words[11].text = "Smith"
+    clip.facts.words[11].start_us = 104_900_000 + 400_000
+    let r = check_moving(clip)
+    assert rules(r) == ""
+}
+
+test "places, hours and other quotes" {
+    for (text, next, want) in [
+        (" a.m.", "we", Stop.No), ("NY.", "Then", .Maybe), ("St.", "Then", .Maybe), ("p.m.", "20", .Maybe), ("„gut.“", "Dann", .Yes), ("«bien.»", "Puis", .Yes),
+        ("Prof.", "Budi", .No), ("Jl.", "Sudirman", .No), ("vs.", "Then", .Maybe),
+    ] { assert stop_after(text, .Some(next.clone())) == want }
+}

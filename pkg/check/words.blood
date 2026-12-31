@@ -1,0 +1,189 @@
+/// Captions against the words as they are spoken, and the end of the clip.
+namespace check
+
+/// A caption word matched with the spoken one.
+@derive(Copy)
+priv struct Pair { caption: u64, spoken: u64, late: f64 }
+
+/// Letters and digits in lower case, so that "Halo," matches "halo".
+priv fn bare(text: str) -> str {
+    let out = ""
+    for c in std.text.lower(text).chars() {
+        let u: u32 = c
+        let mark = if u < 128 { !std.text.is_ascii_alnum(u.to_u8()) } else { is_full_stop(u) || closes_quote(u) || (u >= 0x2010 && u <= 0x2027) }
+        if !mark { out.push_char(c) }
+    }
+    out
+}
+
+/// A caption and its word are at most this far apart, beside what the whole caption is off by.
+priv const REACH: f64 = 3.0
+
+/// How far the captions are off as a whole, up to 30 seconds. Part of a caption may still be off by up
+/// to `REACH` more. It is 0 unless another shift brings at least half of the words together and more
+/// than 0 does: a phrase that comes again must not pull captions away that are on time.
+priv fn whole_offset(captions: [render.WordTiming], a: [str], spoken: [ports.Word], b: [str]) -> f64 {
+    // Quarter seconds from -30 to 30, and one more on each side.
+    let votes: Vec<u64> = Vec.filled(243, 0)
+    let from: u64 = 0
+    for i in 0..a.len() {
+        while from < b.len() && to_seconds(spoken[from].start_us) < captions[i].start - 30.0 { from += 1 }
+        for j in from..b.len() {
+            let late = captions[i].start - to_seconds(spoken[j].start_us)
+            if late < -30.0 { break }
+            if !a[i].is_empty() && a[i] == b[j] { votes[std.f64.round((late + 30.0) * 4.0).to_u64() + 1] += 1 }
+        }
+    }
+    let best = 0.0
+    let most = votes[120] + votes[121] + votes[122]
+    if most * 2 >= a.len() { return 0.0 }
+    for d in 1u64..=120 {
+        for k in [121 + d, 121 - d] {
+            let sum = votes[k - 1] + votes[k] + votes[k + 1]
+            if sum > most && sum * 2 >= a.len() {
+                most = sum
+                best = (k - 1).to_f64() / 4.0 - 30.0
+            }
+        }
+    }
+    best
+}
+
+/// A pair at the end of an alignment, and the pair before it.
+@derive(Copy)
+priv struct Step { pair: Pair, score: f64, back: Option<u64> }
+
+/// The alignment of both lists, in order, that brings the most words together. Words that follow each
+/// other count more, and of two equal words the one nearer in time wins. A corrected word, a filler
+/// left out or speech without captions costs its own words and nothing else.
+priv fn matched(captions: [render.WordTiming], spoken: [ports.Word]) -> Vec<Pair> {
+    let a = [bare(w.text) for w in captions]
+    let b = [bare(w.text) for w in spoken]
+    let shift = whole_offset(captions, a, spoken, b)
+    let steps: Vec<Step> = []
+    // The best step that ends with each spoken word, and the one that the caption word before made.
+    let best: Vec<Option<u64>> = [Option<u64>.None for _ in b]
+    let row: Vec<Option<u64>> = [Option<u64>.None for _ in b]
+    // The best step that ends before the words in reach.
+    let behind: Option<u64> = .None
+    let low: u64 = 0
+    let last_row: Vec<u64> = []
+    for i in 0..a.len() {
+        while low < b.len() && captions[i].start - to_seconds(spoken[low].start_us) - shift > REACH {
+            behind = better(steps, behind, best[low])
+            low += 1
+        }
+        let before = behind
+        let made: Vec<(u64, u64)> = []
+        for j in low..b.len() {
+            let late = captions[i].start - to_seconds(spoken[j].start_us)
+            if late - shift < -REACH { break }
+            if a[i] == b[j] && !a[i].is_empty() {
+                let score = 1.0 - (late - shift).abs() / (10.0 * REACH)
+                let back = before
+                let sum = if before is .Some(k) { steps[k].score } else { 0.0 }
+                if j > 0 && row[j - 1] is .Some(k) && steps[k].score + 0.5 > sum {
+                    sum = steps[k].score + 0.5
+                    back = .Some(k)
+                }
+                made.push((j, steps.len()))
+                steps.push(Step { pair: Pair { caption: i, spoken: j, late }, score: sum + score, back })
+            }
+            before = better(steps, before, best[j])
+        }
+        for j in last_row { row[j] = .None }
+        last_row.clear()
+        for (j, k) in made {
+            best[j] = better(steps, best[j], .Some(k))
+            row[j] = .Some(k)
+            last_row.push(j)
+        }
+    }
+    let end = behind
+    for k in best { end = better(steps, end, k) }
+    let out: Vec<Pair> = []
+    while end is .Some(k) {
+        out.push(steps[k].pair)
+        end = steps[k].back
+    }
+    out.reverse()
+    out
+}
+
+priv fn better(steps: [Step], a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    if steps[y].score > steps[x].score { b } else { a }
+}
+
+priv fn check_words(comp: render.Composition, words: [ports.Word], p: Preset, mut report: Report) {
+    for k in 0..comp.layers.len() {
+        if comp.layers[k].kind is .Caption { words: captions, style } && !captions.is_empty() {
+            check_caption(captions, style, k, words, p, mut report)
+        }
+    }
+    check_end(comp, words, mut report)
+}
+
+priv fn check_caption(captions: [render.WordTiming], style: render.CaptionStyle, layer: u64, words: [ports.Word], p: Preset, mut report: Report) {
+    let pairs = matched(captions, words)
+    // A translation, or another clip's captions: there is nothing to compare. A caption with a third of
+    // its words corrected still passes.
+    if pairs.len() * 5 < captions.len() * 2 {
+        skip(mut report, .TextOffWord, "captions with the words that are spoken")
+        return
+    }
+    // Fewer words off than this are doubtful matches, unless the caption has hardly more.
+    let enough: u64 = if pairs.len() <= 2 { 1 } else if pairs.len() < 6 { 2 } else { 3 }
+    let run: Vec<Pair> = []
+    let chance: u64 = 0
+    for q in pairs {
+        let bad = q.late.abs() > p.caption_offset
+        let goes_on = !run.is_empty() && (q.late - run[run.len() - 1].late).abs() <= 0.5
+        if bad && (run.is_empty() || goes_on) {
+            run.push(q)
+            chance = 0
+            continue
+        }
+        // One word that does not fit between others that do is chance.
+        chance += 1
+        if chance < 2 && !run.is_empty() { continue }
+        if run.len() >= enough { report.findings.push(offset_finding(captions, run, style, layer)) }
+        run.clear()
+        chance = 0
+        if bad { run.push(q) }
+    }
+    if run.len() >= enough { report.findings.push(offset_finding(captions, run, style, layer)) }
+}
+
+priv fn offset_finding(captions: [render.WordTiming], pairs: [Pair], style: render.CaptionStyle, layer: u64) -> Finding {
+    let late = [q.late for q in pairs]
+    sort_numbers(mut late)
+    let middle = late[late.len() / 2]
+    let (word, turn) = if middle > 0.0 { ("late", "earlier") } else { ("early", "later") }
+    let r = style.area
+    Finding {
+        severity: .P1, rule: .TextOffWord, layer: .Some(layer),
+        start_us: to_us(captions[pairs[0].caption].start), end_us: to_us(captions[pairs[pairs.len() - 1].caption].end),
+        place: .Some(ports.Area { x: r.x.to_f32(), y: r.y.to_f32(), width: r.w.to_f32(), height: r.h.to_f32() }),
+        message: "The captions are ${short(middle.abs())} s $word for the words they show.",
+        fix: "Move these captions ${short(middle.abs())} s $turn.",
+    }
+}
+
+priv fn check_end(comp: render.Composition, words: [ports.Word], mut report: Report) {
+    let end = comp.duration
+    for w in words {
+        let start = to_seconds(w.start_us)
+        let stop = to_seconds(w.end_us)
+        // Word times are good to a few hundredths of a second.
+        if start < end - 0.02 && stop > end + 0.05 {
+            report.findings.push(Finding {
+                severity: .P0, rule: .EndsInWord, start_us: w.start_us, end_us: to_us(end), place: .None, layer: .None,
+                message: "The clip ends in the middle of a word.",
+                fix: "End it ${short(stop - end + 0.1)} s later, or before this word.",
+            })
+            return
+        }
+    }
+}

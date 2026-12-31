@@ -1,0 +1,126 @@
+/// Every limit from both sides, so that none can move without a test noticing.
+namespace check
+
+test "the values the issue asks for" {
+    let p = Preset.new()
+    assert p.loudness == -14.0 && p.loudness_tolerance == 1.0 && p.true_peak == -1.0 && p.music_under_voice == 12.0 && p.flashes == 3
+}
+
+/// Whether a clip has a finding of this rule.
+priv fn finds(r: Report, rule: Rule) -> Option<Severity> {
+    for f in r.findings { if f.rule == rule { return .Some(f.severity) } }
+    .None
+}
+
+test "the share of a face" {
+    // The widest page, "about saving money", is 0.47 by 0.04 of the picture.
+    for (height, found) in [(0.12f32, true), (0.19, true), (0.25, false), (0.4, false)] {
+        let clip = clean()
+        clip.faces[0].area = ports.Area { x: 0.2, y: 0.5, width: 0.6, height }
+        assert finds(check_moving(clip), .TextOverFace).is_some() == found
+    }
+}
+
+test "the share of a text in the source" {
+    // The captions stand from 0.53 to 0.57. The text of the source ends inside them.
+    for (over, found) in [(0.06f32, false), (0.2, true), (0.5, true)] {
+        let clip = clean()
+        clip.facts.texts = [ports.TextSpan { text: "LIVE", start_us: 100_000_000, end_us: 107_000_000, area: ports.Area { x: 0.1, y: 0.4, width: 0.8, height: 0.13 + 0.04 * over } }]
+        assert finds(check_moving(clip), .TextOverText).is_some() == found
+    }
+}
+
+test "the length of a text problem" {
+    for (seconds, found) in [(0.2f64, false), (0.4, true)] {
+        let clip = clean()
+        clip.comp.layers.push(render.Layer.new(1.0, seconds, .Title { text: "out", font_size: 64.0, color: render.Rgba.rgb(255, 255, 255), area: render.Rect.new(0.2, 0.98, 0.6, 0.1), enter: .None }))
+        assert finds(check_moving(clip), .TextOffFrame).is_some() == found
+    }
+}
+
+test "the length of a pause under a caption" {
+    for (pause, found) in [(0.8f64, false), (1.2, true)] {
+        let words = [render.WordTiming.new("one", 1.0, 1.5), render.WordTiming.new("two", 1.5 + pause, 2.0 + pause)]
+        let r = Report { findings: [], skipped: [] }
+        check_pauses(words, render.CaptionStyle.new(), clean().comp.layers[2], 2, Preset.new(), mut r)
+        assert finds(r, .CaptionInPause).is_some() == found
+    }
+}
+
+test "one or two words off by themselves are doubtful matches" {
+    let words = said("one small clip about saving money for a rainy day")
+    let captions = timed("one small clip about saving money for a rainy day", 0.0)
+    captions[4].start = 4.4
+    assert offsets(captions, words).findings.is_empty()
+    captions[5].start = 5.4
+    assert offsets(captions, words).findings.is_empty()
+    captions[6].start = 6.4
+    assert offsets(captions, words).findings.len() == 1
+}
+
+test "the true peak, and when it is worse" {
+    for (amp, want) in [(0.88f64, Option<Severity>.None), (0.95, .Some(.P2)), (1.05, .Some(.P1))] {
+        let c = Checker.new(Subject { composition: clean().comp, words: .None, faces: .None }, Preset.new(), 48000)
+        c.mix(tone(300.0, amp, 48000, 48000))
+        assert finds(c.finish(), .TruePeak) == want
+    }
+}
+
+test "how far a sound falls when it stops" {
+    for (left, found) in [(20.0f64, false), (26.0, false), (35.0, true)] {
+        let clip = clean()
+        let quiet = std.f64.pow(10.0, -left / 20.0).to_f32()
+        for i in 6 * RATE..clip.music.len() { clip.music[i] = clip.music[i] * quiet }
+        assert finds(check_moving(clip), .HardStop).is_some() == found
+    }
+}
+
+/// The clean clip whose music, from 5.5 seconds on, is `over` decibels louder than the voice.
+priv fn outro(over: f64) -> Clip {
+    let clip = clean()
+    let meter = new_meter(48000)
+    push_sound(mut meter, clip.voice)
+    let music = new_meter(48000)
+    push_sound(mut music, clip.music)
+    let gain = std.f64.pow(10.0, (level(meter.slots, Stretch { from: 30, to: 520 }) + over - level(music.slots, Stretch { from: 30, to: 520 })) / 20.0)
+    for i in 0..clip.music.len() {
+        let t = i.to_f64() / (2.0 * RATE.to_f64())
+        if t > 5.5 { clip.music[i] = (clip.music[i].to_f64() * (1.0 + (gain - 1.0) * std.f64.min((t - 5.5) * 5.0, 1.0))).to_f32() }
+    }
+    clip
+}
+
+test "how loud a stretch without voice may be" {
+    for (over, found) in [(-1.0f64, false), (2.0, true)] { assert finds(check_moving(outro(over)), .LoudWithoutVoice).is_some() == found }
+}
+
+test "breath on the voice track is not speech" {
+    let clip = outro(4.0)
+    // 25 dB under the speech, until the end of the clip.
+    for i in 2 * 52 * RATE / 10..clip.voice.len() { clip.voice[i] = (0.01 * std.f64.sin(std.f64.TAU * 310.0 * (i / 2).to_f64() / 48000.0)).to_f32() }
+    let c = Checker.new(Subject { composition: clip.comp.clone(), words: .None, faces: .None }, Preset.new(), 48000)
+    let both: Vec<f32> = []
+    for i in 0..clip.voice.len() { both.push(clip.voice[i] + clip.music[i]) }
+    c.mix(both)
+    c.voice(clip.voice)
+    c.music(clip.music)
+    assert finds(c.finish(), .LoudWithoutVoice).is_some()
+}
+
+test "how little has to move" {
+    // Everything gets 5 of 255 brighter and darker again: a slow light, not a standstill.
+    let light = checked(clean(), Preset.new(), { n => let v = (40 + n % 2 * 5).to_u8(); flat(W, H, render.Rgba.rgb(v, v, v)) })
+    assert finds(light, .Frozen) is .None
+    // A mouth: one part in two hundred of the picture.
+    let mouth = checked(clean(), Preset.new(), { n =>
+        let p = flat(W, H, render.Rgba.rgb(40, 40, 40))
+        for y in 20u64..25 { for x in 24u64..29 { for c in 0u64..3 { p[(y * W + x) * 4 + c] = if n % 2 == 0 { 90 } else { 40 } } } }
+        p
+    })
+    assert finds(mouth, .Frozen) is .None
+}
+
+test "bright flashes between 0.80 and 1 are none, however fast" {
+    assert flashes_at({ n => blink(n, 1, 255, 236, H) }).is_empty()
+    assert flashes_at({ n => blink(n, 1, 255, 225, H) }).len() == 1
+}

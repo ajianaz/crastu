@@ -1,0 +1,199 @@
+namespace check
+
+priv fn with_captions(top: f64) -> Clip {
+    let clip = clean()
+    clip.comp.layers[2].kind = captions(0.0, top)
+    clip
+}
+
+priv fn title(text: str, area: render.Rect, size: f64 = 64.0) -> render.Layer {
+    render.Layer.new(1.0, 2.0, .Title { text: text.clone(), font_size: size, color: render.Rgba.rgb(255, 255, 255), area, enter: .None })
+}
+
+test "text off the picture is one finding, not also one of the interface" {
+    let clip = clean()
+    // 24 characters of 100 pixels each half as wide: 1200 of 1080.
+    clip.comp.layers.push(title("abcdefghijklmnopqrstuvwx", render.Rect.new(0.1, 0.42, 0.8, 0.05), 100.0))
+    let r = check_moving(clip)
+    assert rules(r) == "TextOffFrame"
+    assert r.findings[0].severity is .P0 && r.findings[0].layer == Option.Some(3u64)
+    assert r.findings[0].start_us == 1_000_000 && r.findings[0].end_us == 3_000_000
+    assert blocks(r.findings)
+}
+
+test "the interface of each platform covers its own part" {
+    for (platform, top) in [("Reels", 0.6f64), ("TikTok", 0.05), ("Shorts", 0.72)] {
+        let i = if platform == "Reels" { Interface.reels() } else if platform == "TikTok" { Interface.tiktok() } else { Interface.shorts() }
+        let r = checked(with_captions(top), Preset { interfaces: [i.clone()], ..Preset.new() }, { n => moving(W, H, n) })
+        assert rules(r) == "TextUnderInterface"
+        assert r.findings[0].message.contains(platform)
+        // An estimate is named as one, a measured zone is not.
+        assert r.findings[0].message.contains("estimate")
+        let sure = checked(with_captions(top), Preset { interfaces: [Interface { confirmed: true, ..i.clone() }], ..Preset.new() }, { n => moving(W, H, n) })
+        assert rules(sure) == "TextUnderInterface" && !sure.findings[0].message.contains("estimate")
+    }
+    // A wide clip has no such interface.
+    let wide = with_captions(0.8)
+    wide.comp.width = 1920
+    wide.comp.height = 1080
+    assert rules(check_moving(wide)) == ""
+}
+
+test "text over a face, by the share it covers" {
+    let clip = with_captions(0.22)
+    let r = check_moving(clip)
+    assert rules(r) == "TextOverFace"
+    assert r.findings[0].severity is .P2 && r.findings[0].place == Option.Some(clip.faces[0].area)
+    // The face is gone before the text comes.
+    clip.faces[0].end_us = 300_000
+    assert rules(check_moving(clip)) == ""
+}
+
+test "white text on a bright picture is hard to read, on a dark one it is not" {
+    let bright = checked(clean(), Preset.new(), { n =>
+        let p = moving(W, H, n)
+        for i in 0..p.len() { if i % 4 != 3 { p[i] = p[i] + 170 } }
+        p
+    })
+    assert rules(bright) == "TextContrast"
+    assert bright.findings[0].place is .Some(_) && bright.findings[0].message.contains("to 1")
+}
+
+test "contrast is WCAG's" {
+    let table = light_table()
+    let grey = flat(W, H, render.Rgba.rgb(118, 118, 118))
+    let view = View { width: W.to_u32(), height: H.to_u32(), rgba: grey, table }
+    let area = ports.Area { x: 0.3, y: 0.4, width: 0.4, height: 0.1 }
+    let shown = Shown { area, color: render.Rgba.rgb(255, 255, 255), opacity: 1.0 }
+    let got = contrast_around(shown, [area], view) ?? 0.0
+    assert (got - color.contrast_ratio(color.Rgb.from_srgb_u8(118, 118, 118), color.Rgb.from_srgb_u8(255, 255, 255))).abs() < 0.01
+    // Seen through, the text is fainter.
+    assert (contrast_around(Shown { opacity: 0.5, ..shown }, [area], view) ?? 9.0) < got - 1.0
+    // Nothing but other text around: nothing to say.
+    assert contrast_around(shown, [ports.Area { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }], view) is .None
+}
+
+// Words
+
+priv fn timed(text: str, late: f64) -> Vec<render.WordTiming> {
+    let out: Vec<render.WordTiming> = []
+    for w in text.split(" ") {
+        let at = out.len().to_f64()
+        out.push(render.WordTiming.new(w, at + late, at + late + 0.5))
+    }
+    out
+}
+
+priv fn said(text: str) -> Vec<ports.Word> {
+    [ports.Word { text: w.text.clone(), start_us: to_us(w.start), end_us: to_us(w.end) } for w in timed(text, 0.0)]
+}
+
+priv fn offsets(captions: [render.WordTiming], words: [ports.Word]) -> Report {
+    let r = Report { findings: [], skipped: [] }
+    check_caption(captions, render.CaptionStyle.new(), 0, words, Preset.new(), mut r)
+    r
+}
+
+test "captions match although fillers are cut and spelling is tidied" {
+    // "um" was cut and "Money," got a comma: every word after "um" keeps its own time.
+    let words = said("we save um money for a rainy day")
+    let captions: Vec<render.WordTiming> = []
+    for w in words { if w.text != "um" { captions.push(render.WordTiming.new(if w.text == "money" { "Money," } else { w.text }, to_seconds(w.start_us), to_seconds(w.end_us))) } }
+    assert offsets(captions, words) == Report { findings: [], skipped: [] }
+}
+
+test "early captions, a late part, and a caption in another language" {
+    let words = said("one small clip about saving money for a rainy day")
+    let early = offsets(timed("one small clip about saving money for a rainy day", -0.0), words)
+    assert early.findings.is_empty()
+    // Only the second half is off, and by a little under the limit it is fine.
+    let half = timed("one small clip about saving money for a rainy day", 0.0)
+    for i in 5u64..10 { half[i].start = half[i].start - 0.5 }
+    let r = offsets(half, words)
+    assert rules(r) == "TextOffWord" && r.findings[0].message.contains("0.5 s early") && r.findings[0].fix.contains("later")
+    assert r.findings[0].start_us == 4_500_000
+    assert offsets(timed("one small clip about saving money for a rainy day", 0.25), words).findings.is_empty()
+    assert offsets(timed("satu klip kecil tentang menabung uang", 0.0), words).skipped.len() == 1
+}
+
+test "a clip that ends in the middle of a word" {
+    let clip = clean()
+    clip.words.push(ports.Word { text: "tomorrow", start_us: 6_800_000, end_us: 7_400_000 })
+    let r = check_moving(clip)
+    assert rules(r) == "EndsInWord"
+    assert r.findings[0].severity is .P0 && r.findings[0].fix.contains("0.5 s later")
+    // A word that ends with the clip, give or take the accuracy of word times.
+    clip.words[10].end_us = 7_030_000
+    assert rules(check_moving(clip)) == ""
+}
+
+test "a pop-in that shoots over the edge for a moment is motion" {
+    // Every page swells for a tenth of a second and leaves the picture on both sides.
+    let bounce = render.PopIn { from_scale: 0.6, curve: .Ease { easing: .BackOut { overshoot: 8.0 }, duration: 0.2 } }
+    let clip = clean()
+    let words = [render.WordTiming.new("abcdefghijklmnopqrstuvwxyzabcd", i.to_f64() + 0.3, i.to_f64() + 0.7) for i in 0u64..6]
+    clip.comp.layers[2].kind = .Caption { words: words, style: render.CaptionStyle { words_per_page: 1, pop_in: .Some(bounce), area: render.Rect.new(0.0, 0.5, 1.0, 0.1), ..render.CaptionStyle.new() } }
+    clip.words = []
+    let r = checked(clip, Preset { interfaces: [], ..Preset.new() }, { n => moving(W, H, n) })
+    let over = false
+    for n in 0u64..70 { for s in shown_at(text_layers(clip.comp, .None, Preset.new())[0], n.to_f64() / 10.0, FONT) { if is_off(s.area) { over = true } } }
+    assert over
+    std.test.assert_eq("rules", rules(r).replace("TextOffWord", ""), "")
+}
+
+test "short runs are dropped before runs are joined" {
+    let hit = Option.Some(Hit { place: WHOLE, worst: 0.0 })
+    let tr = Tracker { least: 0.3, gap: 100.0 }
+    for at in [1.0f64, 3.0, 5.0, 7.0] { track(mut tr, at, at + 0.1, hit) }
+    assert stretches(mut tr).is_empty()
+    // Three frames in a row are long enough, and the next long run joins them.
+    for at in [1.0f64, 1.1, 1.2, 5.0, 8.0, 8.1, 8.2] { track(mut tr, at, at + 0.1, hit) }
+    let s = stretches(mut tr)
+    assert s.len() == 1 && s[0].start == 1.0 && (s[0].end - 8.3).abs() < 0.001
+    // Two frames are not.
+    for at in [1.0f64, 1.1] { track(mut tr, at, at + 0.1, hit) }
+    assert stretches(mut tr).is_empty()
+}
+
+/// The report for white captions on a flat grey.
+priv fn on_grey(v: u8) -> Report { checked(clean(), Preset.new(), { n => flat(W, H, render.Rgba.rgb(v, v, v + (n % 40).to_u8() / 4)) }) }
+
+test "the limits of contrast, from both sides" {
+    // White on 145 is 3.2 to 1, on 155 it is 2.8, on 208 it is 1.55 and on 216 it is 1.4.
+    for (v, want) in [(140u8, ""), (155, "P2"), (205, "P2"), (225, "P1")] {
+        let got = ""
+        for f in on_grey(v).findings { if f.rule is .TextContrast { got = "${f.severity}".replace("Severity.", "") } }
+        std.test.assert_eq("grey $v", got, want)
+    }
+}
+
+test "captions where the renderer puts them are clear of every interface" {
+    // `CaptionStyle.for_frame` on a tall video: y from 0.50 to 0.64.
+    let clip = clean()
+    if clip.comp.layers[2].kind is .Caption { words, style } {
+        let kind = render.LayerKind.Caption { words: words.clone(), style: render.CaptionStyle { area: render.Rect.new(0.1, 0.5, 0.8, 0.14), ..style.clone() } }
+        clip.comp.layers[2].kind = move kind
+    }
+    assert rules(check_moving(clip)) == ""
+}
+
+// Speech without captions
+
+test "captions are found again after speech that has none" {
+    let long = "a b c d e f g h i j k l m n o p q r one small clip about saving money for a rainy day"
+    let words = said(long)
+    for (late, want) in [(0.0f64, ""), (0.25, ""), (0.35, "TextOffWord"), (1.0, "TextOffWord"), (10.0, "TextOffWord")] {
+        let captions: Vec<render.WordTiming> = []
+        for i in 18..words.len() { captions.push(render.WordTiming.new(words[i].text, to_seconds(words[i].start_us) + late, to_seconds(words[i].end_us) + late)) }
+        let r = offsets(captions, words)
+        assert r.skipped.is_empty() && rules(r) == want
+        if late >= 1.0 { assert r.findings[0].message.contains("${short(late)} s late") }
+    }
+}
+
+test "words that come again are matched with the ones near them" {
+    let words = said("you can do it and you can do it and you can do it")
+    let captions: Vec<render.WordTiming> = []
+    for i in 10u64..14 { captions.push(render.WordTiming.new(words[i].text, to_seconds(words[i].start_us), to_seconds(words[i].end_us))) }
+    assert offsets(captions, words) == Report { findings: [], skipped: [] }
+}

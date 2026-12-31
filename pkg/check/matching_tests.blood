@@ -1,0 +1,109 @@
+/// Captions as people make them: any part of the speech, with words corrected.
+namespace check
+
+priv const GETTYSBURG: str = "four score and seven years ago our fathers brought forth on this continent a new nation conceived in liberty and dedicated to the proposition that all men are created equal now we are engaged in a great civil war testing whether that nation or any nation so conceived and so dedicated can long endure we are met on a great battle field of that war we have come to dedicate a portion of that field as a final resting place for those who here gave their lives that that nation might live it is altogether fitting and proper that we should do this but in a larger sense we can not dedicate we can not consecrate we can not hallow this ground"
+
+priv const MENABUNG: str = "jadi kalau kita mau menabung kita harus tahu dulu uang kita itu pergi ke mana karena kalau kita tidak tahu ya kita tidak bisa menabung nah yang pertama itu catat dulu semua yang kita beli setiap hari yang kedua itu bikin anggaran dan yang ketiga itu kita harus disiplin karena menabung itu bukan soal uang yang banyak tapi soal kebiasaan yang kita lakukan setiap hari jadi mulai dari yang kecil dulu mulai dari hari ini karena kalau tidak mulai hari ini kita tidak akan mulai"
+
+/// Seeded numbers. `std.Tape` would run these tests in the interpreter, which takes minutes.
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.pick(mut d: Dice, below: u64) -> u64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    (d.state >> 33) % below
+}
+
+/// The speech, about three words a second.
+priv fn speech(text: str) -> Vec<ports.Word> {
+    let out: Vec<ports.Word> = []
+    let at: u64 = 200_000
+    for w in text.split(" ") {
+        let long = 120_000 + 45_000 * w.len()
+        out.push(ports.Word { text: w.clone(), start_us: at, end_us: at + long })
+        at += long + 60_000
+    }
+    out
+}
+
+/// A caption for the words `from..to` that is `late`; so many words in ten were corrected.
+priv fn part(words: [ports.Word], from: u64, to: u64, late: f64, mut t: Dice, fixed_in_ten: u64) -> Vec<render.WordTiming> {
+    let out: Vec<render.WordTiming> = []
+    for i in from..to {
+        let text = if t.pick(10) < fixed_in_ten { "dibetulkan$i" } else { words[i].text.clone() }
+        out.push(render.WordTiming.new(text, to_seconds(words[i].start_us) + late, to_seconds(words[i].end_us) + late))
+    }
+    out
+}
+
+test "any part of a speech, corrected, on time or late" (seed: u64) {
+    let t = Dice { state: seed * 7919 + 3 }
+    for text in [GETTYSBURG, MENABUNG] {
+        let words = speech(text)
+        for _ in 0u64..12 {
+            let size = 8 + t.pick(25)
+            let from = t.pick(words.len() - size)
+            for fixed in [0u64, 1, 3] {
+                let good = offsets(part(words, from, from + size, 0.0, mut t, fixed), words)
+                assert good.findings.is_empty()
+                let late = offsets(part(words, from, from + size, 1.0, mut t, fixed), words)
+                // Of a few words with a third of them corrected too few may be left.
+                assert late.findings.len() == 1 || (fixed == 3 && size < 12 && !late.skipped.is_empty())
+                for f in late.findings { assert f.message.contains("1.0 s late") }
+            }
+        }
+    }
+}
+
+test "a slogan that comes again does not pull captions away" {
+    let words = speech("simpan uang kamu hari ini kata pak budi kepada kami semua di kantor waktu itu lalu dia bilang lagi simpan uang kamu hari ini dan kami tertawa")
+    // The first and the second slogan, each with none, one and two words corrected.
+    for start in [0u64, 19] {
+        for fixes in 0u64..3 {
+            let captions: Vec<render.WordTiming> = []
+            for i in start..start + 5 {
+                let text = if i - start < fixes { "betul$i" } else { words[i].text.clone() }
+                captions.push(render.WordTiming.new(text, to_seconds(words[i].start_us), to_seconds(words[i].end_us)))
+            }
+            assert offsets(captions, words) == Report { findings: [], skipped: [] }
+        }
+    }
+}
+
+test "a corrected slogan that is spoken like that later stays where it is" {
+    // Heard wrong the first time, in one word and in two; the caption says what the second one says.
+    for heard in ["simpen uang kamu hari ini", "simpen uwang kamu hari ini"] {
+        let words = speech("$heard kata pak budi kepada kami semua di kantor waktu itu lalu dia bilang lagi simpan uang kamu hari ini dan kami tertawa")
+        let captions: Vec<render.WordTiming> = []
+        let said = ["simpan", "uang", "kamu", "hari", "ini"]
+        for i in 0..said.len() {
+            captions.push(render.WordTiming.new(said[i], to_seconds(words[i].start_us), to_seconds(words[i].end_us)))
+        }
+        assert offsets(captions, words) == Report { findings: [], skipped: [] }
+    }
+}
+
+test "captions of another text are not late" (seed: u64) {
+    let t = Dice { state: seed * 104729 + 11 }
+    // Two parts of one speech have its small words in common, two languages hardly any.
+    for (text, other) in [(GETTYSBURG, GETTYSBURG), (MENABUNG, MENABUNG), (MENABUNG, GETTYSBURG)] {
+        let words = speech(text)
+        let wrong = speech(other)
+        for _ in 0u64..12 {
+            let from = t.pick(20)
+            let size = 8 + t.pick(25)
+            let shift = 35 + t.pick(15)
+            let captions: Vec<render.WordTiming> = []
+            for i in from..from + size {
+                let at = words[i]
+                captions.push(render.WordTiming.new(wrong[(i + shift) % wrong.len()].text, to_seconds(at.start_us), to_seconds(at.end_us)))
+            }
+            // The words shown are spoken over ten seconds away. That may be said, a small offset may not.
+            for f in offsets(captions, words).findings {
+                assert text == other
+                assert f.message.split(" ")[3].len() >= "10.0".len()
+            }
+        }
+    }
+}

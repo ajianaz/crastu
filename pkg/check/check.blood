@@ -1,0 +1,119 @@
+/// The export check: a rendered clip and what is known about it in, findings out.
+///
+/// A `Checker` takes the sound and the frames step by step and keeps only small sums, so an hour of
+/// video never sits in memory. All times are microseconds from the start of the clip, all places are
+/// fractions of the picture.
+///
+///     let c = check.Checker.new(subject, check.Preset.new(), 48000)
+///     c.mix(samples)                              // any number of times, and voice and music if known
+///     c.frame(at_us, width, height, rgba, font)   // every frame, in order
+///     let report = c.finish()
+///
+/// A rule that lacks what it needs is named in `Report.skipped`: no finding is not the same as fine.
+namespace check
+
+/// How bad it is. `P0` breaks the clip, `P3` is polish.
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub enum Severity { P0, P1, P2, P3 }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Rule {
+    Loudness
+    TruePeak
+    MusicOverVoice
+    LoudWithoutVoice
+    HardStop
+    Frozen
+    Flashing
+    TextOffFrame
+    TextUnderInterface
+    TextOverFace
+    TextOffWord
+    TextOverText
+    TextContrast
+    CaptionInPause
+    CaptionJoins
+    StrayShot
+    BlackBars
+    StartsInWord
+    StartsInSentence
+    EndsInWord
+    EndsInSentence
+    /// Only from `check_batch`.
+    RepeatsClip
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Finding {
+    pub severity: Severity
+    pub rule: Rule
+    pub start_us: u64
+    pub end_us: u64
+    /// Where in the picture, when it has a place.
+    pub place: Option<ports.Area>
+    /// The layer of the composition it is about.
+    pub layer: Option<u64>
+    /// What is wrong, for the user.
+    pub message: str
+    /// What would fix it.
+    pub fix: str
+}
+
+/// A rule that did not run, and what it was missing.
+@derive(Eq, Show, std.Json)
+pub struct Skipped { pub rule: Rule, pub missing: str }
+
+/// Worst first. Among equals loudness comes last, because viewers mind it least; then by time.
+@derive(Eq, Show, std.Json)
+pub struct Report { pub findings: Vec<Finding>, pub skipped: Vec<Skipped> }
+
+pub fn Report.to_json(r: Report) -> str { std.json.encode(r) }
+
+/// Whether the clip must not be exported unless the user overrides it for this clip.
+pub fn blocks(findings: [Finding]) -> bool {
+    for f in findings { if f.severity is .P0 { return true } }
+    false
+}
+
+/// What is known about the clip besides its picture and sound.
+pub struct Subject {
+    pub composition: render.Composition
+    /// When each word is really spoken, in clip time, or `.None` when nobody looked. A word that the
+    /// end of the clip cuts through keeps its whole length.
+    pub words: Option<Vec<ports.Word>>
+    /// Faces in the picture as rendered, or `.None` when nobody looked.
+    pub faces: Option<Vec<ports.FaceSpan>>
+    /// What is known about the files its video layers show, one for each asset.
+    pub sources: Vec<Source> = []
+}
+
+priv const US: f64 = 1_000_000.0
+
+priv fn to_us(seconds: f64) -> u64 { std.f64.round(std.f64.max(seconds, 0.0) * US).to_u64() }
+priv fn to_seconds(us: u64) -> f64 { us.to_f64() / US }
+
+/// One decimal, for messages.
+priv fn short(v: f64) -> str {
+    let tenths = std.f64.round(v * 10.0).to_i64()
+    let whole = tenths.abs()
+    "${if tenths < 0 { "-" } else { "" }}${whole / 10}.${whole % 10}"
+}
+
+priv fn sort_findings(mut all: Vec<Finding>) {
+    all.sort_by({ (a: Finding, b: Finding) -> Ordering =>
+        if a.severity != b.severity {
+            a.severity.cmp(b.severity)
+        } else if is_level(a.rule) != is_level(b.rule) {
+            if is_level(a.rule) { .Greater } else { .Less }
+        } else {
+            a.start_us.cmp(b.start_us)
+        }
+    })
+}
+
+priv fn is_level(r: Rule) -> bool { r is .Loudness | .TruePeak }
+
+priv fn sort_numbers(mut v: Vec<f64>) {
+    v.sort_by({ (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+}
