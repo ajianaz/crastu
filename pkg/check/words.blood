@@ -10,7 +10,7 @@ priv fn bare(text: str) -> str {
     let out = ""
     for c in std.text.lower(text).chars() {
         let u: u32 = c
-        let mark = u < 128 && !std.text.is_ascii_alnum(u.to_u8())
+        let mark = if u < 128 { !std.text.is_ascii_alnum(u.to_u8()) } else { is_full_stop(u) || closes_quote(u) || (u >= 0x2010 && u <= 0x2027) }
         if !mark { out.push_char(c) }
     }
     out
@@ -19,7 +19,40 @@ priv fn bare(text: str) -> str {
 /// How far to look for the next pair of words that agree again.
 priv const LOOK: u64 = 12
 
-/// Walks both lists in order. Where they differ (a filler word left out, a correction) it goes on at
+/// A caption and its word are at most this far apart, beside what the whole caption is off by.
+priv const REACH: f64 = 3.0
+
+/// How far the captions are off as a whole: the shift, up to 30 seconds, that brings most words
+/// together. Part of a caption may still be off by up to `REACH` more. Without it a caption that is
+/// ten seconds late would match nothing.
+priv fn whole_offset(captions: [render.WordTiming], a: [str], spoken: [ports.Word], b: [str]) -> f64 {
+    // Quarter seconds from -30 to 30.
+    let votes: Vec<u64> = Vec.filled(241, 0)
+    let from: u64 = 0
+    for i in 0..a.len() {
+        while from < b.len() && to_seconds(spoken[from].start_us) < captions[i].start - 30.0 { from += 1 }
+        for j in from..b.len() {
+            let late = captions[i].start - to_seconds(spoken[j].start_us)
+            if late < -30.0 { break }
+            if !a[i].is_empty() && a[i] == b[j] { votes[std.f64.round((late + 30.0) * 4.0).to_u64()] += 1 }
+        }
+    }
+    let best = 0.0
+    let most: u64 = 0
+    // From the middle outwards, so that of two equal shifts the smaller one counts.
+    for d in 0u64..=120 {
+        for k in [120 + d, 120 - d] {
+            if votes[k] > most {
+                most = votes[k]
+                best = k.to_f64() / 4.0 - 30.0
+            }
+        }
+    }
+    best
+}
+
+/// Walks both lists in order and passes over words that are too far away in time: speech may go on
+/// where nobody put captions. Where they differ (a filler word left out, a correction) it goes on at
 /// the nearest place where they agree for two words.
 priv fn matched(captions: [render.WordTiming], spoken: [ports.Word]) -> Vec<Pair> {
     let a = [bare(w.text) for w in captions]
@@ -27,7 +60,17 @@ priv fn matched(captions: [render.WordTiming], spoken: [ports.Word]) -> Vec<Pair
     let out: Vec<Pair> = []
     let i: u64 = 0
     let j: u64 = 0
+    let shift = whole_offset(captions, a, spoken, b)
     while i < a.len() && j < b.len() {
+        let late = captions[i].start - to_seconds(spoken[j].start_us) - shift
+        if late > REACH {
+            j += 1
+            continue
+        }
+        if late < -REACH {
+            i += 1
+            continue
+        }
         if a[i] == b[j] {
             if !a[i].is_empty() { out.push(Pair { caption: i, spoken: j, late: captions[i].start - to_seconds(spoken[j].start_us) }) }
             i += 1

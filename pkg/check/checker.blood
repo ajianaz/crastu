@@ -43,8 +43,10 @@ pub fn Checker.frame<L: render.TextLayout>(mut c: Checker, at_us: u64, width: u3
     let t = to_seconds(at_us)
     let until = t + 1.0 / std.num.max(comp.fps, 1).to_f64()
     let moving = false
-    for l in comp.layers { if l.kind is .Video && l.is_active(t) { moving = true } }
-    let shown = [shown_at(l, t, layout) for l in c.layers]
+    for i in 0..comp.layers.len() {
+        if comp.layers[i].kind is .Video { area, .. } && comp.layers[i].is_active(t) && !is_hidden(comp.layers, i, area_of(area), t) { moving = true }
+    }
+    let shown = [[x for x in shown_at(l, t, layout) if !is_hidden(comp.layers, l.index, x.area, t)] for l in c.layers]
     let boxes: Vec<ports.Area> = []
     for list in shown { for s in list { boxes.push(s.area) } }
     let no_faces: Vec<ports.FaceSpan> = []
@@ -67,11 +69,17 @@ pub fn Checker.finish(move c: Checker) -> Report {
             skip(mut report, rule, "the picture of the clip")
         }
     } else {
-        for s in stretches(mut c.still.tracker) { report.findings.push(picture_finding(.P1, .Frozen, s, .None, "The picture stands still for ${short(s.end - s.start)} s while a video plays.", "Cut this part out, or check the source: it may have dropped frames.")) }
+        for s in still_stretches(mut c.still) { report.findings.push(picture_finding(.P1, .Frozen, s, .None, "The picture stands still for ${short(s.end - s.start)} s while a video plays.", "Cut this part out, or check the source: it may have dropped frames.")) }
         for s in stretches(mut c.flashes.tracker) {
+            let together = s.worst >= TOGETHER
             report.findings.push(picture_finding(
-                .P0, .Flashing, s, .Some(s.place), "The picture flashes more than ${c.preset.flashes} times a second. That can cause seizures.",
-                "Slow the flashing down, make it weaker or cut it.",
+                if together { .P0 } else { .P1 }, .Flashing, s, .Some(s.place),
+                if together {
+                    "The picture flashes more than ${c.preset.flashes} times a second. That can cause seizures."
+                } else {
+                    "A fast pattern of light and dark, such as moving stripes, may count as flashing."
+                },
+                "Slow it down, make it weaker or cut it.",
             ))
         }
         for l in mut c.layers { text_findings(mut l, c.preset, mut report.findings) }

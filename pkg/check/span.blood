@@ -8,27 +8,51 @@ priv struct Hit { place: ports.Area, worst: f64 }
 @derive(Copy)
 priv struct Seen { start: f64, end: f64, place: ports.Area, worst: f64 }
 
-/// Hits at most `gap` seconds apart are one stretch. A stretch shorter than `least` is dropped.
-priv struct Tracker { gap: f64, least: f64, open: Option<Seen> = .None, done: Vec<Seen> = [] }
+/// Hits in frames that follow each other are a run. A run shorter than `least` is dropped, and only
+/// then are runs at most `gap` seconds apart joined: many short moments do not add up to a long one.
+priv struct Tracker {
+    least: f64
+    gap: f64
+    run: Option<Seen> = .None
+    kept: Option<Seen> = .None
+    done: Vec<Seen> = []
+}
 
 /// `t` to `until` is how long this frame shows.
 priv fn track(mut tr: Tracker, t: f64, until: f64, hit: Option<Hit>) {
     let .Some(h) = hit else { return }
-    if tr.open is .Some(s) && t - s.end <= tr.gap {
-        tr.open = .Some(Seen { start: s.start, end: until, place: union(s.place, h.place), worst: std.f64.max(s.worst, h.worst) })
+    let next = Seen { start: t, end: until, place: h.place, worst: h.worst }
+    // Half a frame of tolerance: times are rounded to microseconds.
+    if tr.run is .Some(s) && t - s.end <= (until - t) / 2.0 {
+        tr.run = .Some(both(s, next))
         return
     }
     close(mut tr)
-    tr.open = .Some(Seen { start: t, end: until, place: h.place, worst: h.worst })
+    tr.run = .Some(next)
+}
+
+priv fn both(a: Seen, b: Seen) -> Seen {
+    Seen { start: a.start, end: b.end, place: union(a.place, b.place), worst: std.f64.max(a.worst, b.worst) }
 }
 
 priv fn close(mut tr: Tracker) {
-    if tr.open is .Some(s) && s.end - s.start >= tr.least - 1.0e-9 { tr.done.push(s) }
-    tr.open = .None
+    let .Some(run) = tr.run else { return }
+    tr.run = .None
+    if run.end - run.start < tr.least - 1.0e-6 { return }
+    if tr.kept is .Some(k) {
+        if run.start - k.end <= tr.gap {
+            tr.kept = .Some(both(k, run))
+            return
+        }
+        tr.done.push(k)
+    }
+    tr.kept = .Some(run)
 }
 
 priv fn stretches(mut tr: Tracker) -> Vec<Seen> {
     close(mut tr)
+    if tr.kept is .Some(k) { tr.done.push(k) }
+    tr.kept = .None
     std.mem.take(mut tr.done)
 }
 
@@ -52,4 +76,29 @@ priv fn shared(a: ports.Area, b: ports.Area) -> f64 {
     let w = std.f32.min(a.x + a.width, b.x + b.width) - std.f32.max(a.x, b.x)
     let h = std.f32.min(a.y + a.height, b.y + b.height) - std.f32.max(a.y, b.y)
     if w > 0.0 && h > 0.0 { w.to_f64() * h.to_f64() } else { 0.0 }
+}
+
+priv const WHOLE: ports.Area = ports.Area { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
+
+priv fn area_of(r: render.Rect) -> ports.Area { ports.Area { x: r.x.to_f32(), y: r.y.to_f32(), width: r.w.to_f32(), height: r.h.to_f32() } }
+
+/// Whether an opaque layer above layer `i` hides all of `area` that is inside the picture at `t`. An
+/// image counts as opaque: whether it is cannot be known here.
+priv fn is_hidden(layers: [render.Layer], i: u64, area: ports.Area, t: f64) -> bool {
+    let visible = shared(area, WHOLE)
+    if visible <= 0.0 { return false }
+    for k in i + 1..layers.len() {
+        if !layers[k].is_active(t) || layers[k].opacity < 1.0 { continue }
+        let over = match layers[k].kind {
+            .Solid { color } => if color.a == 255 { WHOLE } else { continue },
+            .Video { area: a, .. } | .Image { area: a, .. } => area_of(a),
+            .Title { .. } | .Caption { .. } => continue,
+        }
+        // What is left of a box after the frame and the layer cut it.
+        let x = std.f32.max(area.x, 0.0)
+        let y = std.f32.max(area.y, 0.0)
+        let inside = ports.Area { x, y, width: std.f32.min(area.x + area.width, 1.0) - x, height: std.f32.min(area.y + area.height, 1.0) - y }
+        if shared(over, inside) >= visible * 0.99 { return true }
+    }
+    false
 }

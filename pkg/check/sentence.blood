@@ -1,0 +1,85 @@
+/// Where a sentence ends, from marks and pauses.
+namespace check
+
+/// How sure it is that a sentence ends. `Maybe` is a dot that can be part of a short form ("5 a.m.",
+/// "plan B.") or dots that trail off: no rule fires on it, whichever way it looks.
+@derive(Copy, Eq, Show)
+priv enum Stop { No, Maybe, Yes }
+
+priv const DOT: u32 = 0x2E
+
+/// Titles stand before a name.
+priv const TITLES: [str; 14] = ["dr", "mr", "mrs", "prof", "st", "drs", "ir", "bpk", "sdr", "sdri", "jl", "yth", "tn", "ny"]
+/// Short forms that can also end a sentence, or are a word of their own ("no").
+priv const SHORT_FORMS: [str; 14] = ["no", "vs", "etc", "eg", "ie", "inc", "ltd", "jr", "sr", "ms", "dll", "dsb", "pt", "dst"]
+
+/// What the marks say about a sentence that would end with `text`, before the word `next`.
+priv fn stop_after(text: str, next: Option<str>) -> Stop {
+    let last: u32 = 0
+    let before: u32 = 0
+    for c in text.chars() {
+        let u: u32 = c
+        if closes_quote(u) { continue }
+        before = last
+        last = u
+    }
+    // The ellipsis, as one character or as dots.
+    if last == 0x2026 || (last == DOT && before == DOT) { return if next is .None { .Yes } else { .Maybe } }
+    if is_full_stop(last) { return .Yes }
+    if last != DOT { return .No }
+    let .Some(following) = next else { return .Yes }
+    let word = bare(text)
+    let opens = opening(following)
+    for t in TITLES { if word == t { return .No } }
+    let letter = word.len() == 1 && !std.text.is_ascii_digit(word.byte(0))
+    // "a.m." and "U.S." have a dot inside, "J." is an initial or a name.
+    let dotted = text.trim().find(".") catch { NotFound => 0 }
+    let inner = dotted + 1 < text.len() && dotted > 0 && std.text.is_ascii_alpha(text.byte(dotted + 1))
+    let short = letter || inner || is_short_form(word)
+    if !short { return .Yes }
+    if opens is .Capital { .Maybe } else { .No }
+}
+
+priv fn is_short_form(word: str) -> bool {
+    for s in SHORT_FORMS { if word == s { return true } }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum Opening { Capital, Other }
+
+/// Whether the next word starts like a sentence.
+priv fn opening(word: str) -> Opening {
+    for c in word.chars() {
+        let u: u32 = c
+        if u == 0x22 || u == 0x27 || u == 0x28 || u == 0x201C || u == 0x2018 { continue }
+        return if u >= 0x41 && u <= 0x5A { .Capital } else { .Other }
+    }
+    .Other
+}
+
+/// Quotes and brackets that close: the straight and curly ones, », ) ] } and the East Asian ones.
+priv fn closes_quote(u: u32) -> bool {
+    u == 0x22 || u == 0x27 || u == 0x29 || u == 0x5D || u == 0x7D || u == 0xBB || u == 0x2019 || u == 0x201D || u == 0x300D
+        || u == 0x300F || u == 0xFF09
+}
+
+/// Marks that always end a sentence: ! ?, and the marks of Arabic and Urdu, Hindi, Chinese and Japanese.
+priv fn is_full_stop(u: u32) -> bool {
+    u == 0x21 || u == 0x3F || u == 0x061F || u == 0x06D4 || u == 0x0964 || u == 0x0965 || u == 0x3002 || u == 0xFF01
+        || u == 0xFF1F || u == 0xFF61
+}
+
+/// Whether a sentence ends with word `i`: a mark says so, or a pause, or nothing follows. In a
+/// transcript with marks a pause has to be twice as long, because people also pause inside sentences.
+priv fn sentence_end(words: [ports.Word], i: u64, p: Preset) -> Stop {
+    if i + 1 >= words.len() { return .Yes }
+    let mark = stop_after(words[i].text, .Some(words[i + 1].text.clone()))
+    if mark is .Yes { return .Yes }
+    let pause = to_seconds(words[i + 1].start_us) - to_seconds(words[i].end_us)
+    let marked = false
+    for k in std.u64.saturating_sub(i, 100)..std.num.min(i + 100, words.len() - 1) {
+        if stop_after(words[k].text, .Some(words[k + 1].text.clone())) is .Yes { marked = true }
+    }
+    if pause >= (if marked { 2.0 * p.sentence_pause } else { p.sentence_pause }) { .Yes } else { mark }
+}

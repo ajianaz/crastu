@@ -74,18 +74,20 @@ priv struct Stillness {
     reference: Vec<f32>
     /// Cells that text covered since then; captions change over a frozen picture.
     covered: Vec<bool>
-    tracker: Tracker
+    least: f64
+    /// The end of the last frame that looked like the reference.
+    until: f64
+    done: Vec<Seen>
 }
 
 priv fn new_stillness(least: f64) -> Stillness {
-    Stillness { since: 0.0, reference: [], covered: Vec.filled(CELLS, false), tracker: Tracker { gap: 0.0, least } }
+    Stillness { since: 0.0, reference: [], covered: Vec.filled(CELLS, false), least, until: 0.0, done: [] }
 }
 
 /// `moving` says whether a video plays now: a composition of stills is meant to stand still.
 priv fn see_stillness(mut s: Stillness, t: f64, until: f64, tone: [f32], text: [ports.Area], moving: bool) {
     if !moving {
-        s.reference = []
-        close(mut s.tracker)
+        s.end_run()
         return
     }
     for a in text { cover(mut s.covered, a) }
@@ -100,16 +102,26 @@ priv fn see_stillness(mut s: Stillness, t: f64, until: f64, tone: [f32], text: [
     }
     // Two cells are noise; under a quarter of the picture nothing can be said.
     if open >= CELLS / 4 && moved <= 2 {
-        let whole = ports.Area { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
-        if s.tracker.open is .None { track(mut s.tracker, s.since, until, .Some(Hit { place: whole, worst: 0.0 })) }
-        if s.tracker.open is .Some(seen) { s.tracker.open = .Some(Seen { end: until, ..seen }) }
+        s.until = until
         return
     }
-    close(mut s.tracker)
+    s.end_run()
     s.since = t
+    s.until = until
     s.reference = tone.to_vec()
     s.covered = Vec.filled(CELLS, false)
     for a in text { cover(mut s.covered, a) }
+}
+
+priv fn Stillness.end_run(mut s: Stillness) {
+    if !s.reference.is_empty() && s.until - s.since >= s.least - 1.0e-6 { s.done.push(Seen { start: s.since, end: s.until, place: WHOLE, worst: 0.0 }) }
+    s.reference = []
+}
+
+/// Every stretch that stood still for long enough.
+priv fn still_stretches(mut s: Stillness) -> Vec<Seen> {
+    s.end_run()
+    std.mem.take(mut s.done)
 }
 
 priv fn cover(mut cells: [bool], a: ports.Area) {
@@ -146,6 +158,11 @@ priv struct CellState {
 /// 0.2 in the CIE 1976 diagram. More than `limit` of them within one second fail when they cover
 /// more than a quarter of any 10 degree field at the same time. As in WCAG's own estimate the field is
 /// a third of the picture wide and a third of it high.
+///
+/// WCAG counts the area where flashes occur at the same time. Read by the letter that includes stripes
+/// that move past, where every point turns light and dark but the picture as a whole does not. So
+/// `Hit.worst` holds the share of the flashing cells that turned the same way: over `TOGETHER` it is a
+/// flash beyond doubt.
 priv struct Flashes {
     /// Changes that are one too many: a pair for each flash.
     enough: u64
@@ -156,11 +173,13 @@ priv struct Flashes {
     tracker: Tracker
 }
 
+priv const TOGETHER: f64 = 0.9
+
 priv fn new_flashes(limit: u64) -> Flashes {
     let enough = 2 * (std.num.min(limit, 100) + 1)
     Flashes {
         enough, cells: Vec.filled(CELLS, CellState {}), light_times: Vec.filled(CELLS * enough, 0.0),
-        red_times: Vec.filled(CELLS * enough, 0.0), tracker: Tracker { gap: 2.0, least: 0.0 },
+        red_times: Vec.filled(CELLS * enough, 0.0), tracker: Tracker { least: 0.0, gap: 2.0 },
     }
 }
 
@@ -169,6 +188,7 @@ priv fn see_flashes(mut f: Flashes, t: f64, until: f64, g: Grid) {
     let flashing: Vec<bool> = Vec.filled(CELLS, false)
     let count: u64 = 0
     let since = t
+    let up: u64 = 0
     for i in 0..CELLS {
         let c = f.cells[i]
         if light_turned(mut c, g.light[i]) {
@@ -186,13 +206,15 @@ priv fn see_flashes(mut f: Flashes, t: f64, until: f64, g: Grid) {
         if c.reds >= n { oldest = std.f64.max(oldest, f.red_times[i * n + c.reds % n]) }
         if t - oldest <= 1.0 {
             flashing[i] = true
+            // Which way the cell turned last; for red alone, whether it is red now.
+            if c.turn is .Up || (c.turn is .Unknown && c.red) { up += 1 }
             since = std.f64.min(since, oldest)
             count += 1
         }
     }
     let field = SIDE / 3
     if count <= field * field / 4 { return }
-    if fullest_field(flashing) is .Some(place) { track(mut f.tracker, since, until, .Some(Hit { place, worst: 0.0 })) }
+    if fullest_field(flashing) is .Some(place) { track(mut f.tracker, since, until, .Some(Hit { place, worst: std.num.max(up, count - up).to_f64() / count.to_f64() })) }
 }
 
 priv fn light_turned(mut c: CellState, y: f32) -> bool {

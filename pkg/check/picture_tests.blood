@@ -71,3 +71,38 @@ test "a flashing clip is P0 and blocks" {
     assert r.findings[0].rule is .Flashing && blocks(r.findings)
     assert r.findings[0].start_us >= 2_900_000 && r.findings[0].end_us <= 5_500_000
 }
+
+test "two seconds of standstill, from both sides" {
+    for (frames, found) in [(19u64, false), (21, true)] {
+        let r = checked(clean(), Preset.new(), { n => moving(W, H, if n >= 10 && n < 10 + frames { 10 } else { n }) })
+        assert (rules(r) == "Frozen") == found
+    }
+}
+
+/// Upright stripes, `wide` pixels each, that move `step` pixels a frame.
+priv fn stripes(n: u64, wide: u64, step: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(W * H * 4)
+    for _y in 0..H { for x in 0..W {
+        let v: u8 = if (x + n * step) / wide % 2 == 0 { 220 } else { 20 }
+        for c in [v, v, v, 255u8] { out.push(c) }
+    } }
+    out
+}
+
+test "stripes that move past are named, but only a true flash is beyond doubt" {
+    let pan = flashes_at({ n => stripes(n, 3, 1) })
+    assert pan.len() == 1 && pan[0].worst < TOGETHER
+    assert flashes_at({ n => blink(n, 3, 200, 20, H) })[0].worst >= TOGETHER
+    // Slow enough, stripes are nothing at all.
+    assert flashes_at({ n => stripes(n / 4, 3, 1) }).is_empty()
+    let r = checked(clean(), Preset.new(), { n => stripes(n, 1, 1) })
+    let found = false
+    for f in r.findings { if f.rule is .Flashing { found = true } }
+    assert found && !blocks(r.findings)
+}
+
+test "how fast is too fast, from both sides" {
+    // Of 30 frames a second: 15 / 4 = 3.75 flashes and 15 / 5 = 3.
+    assert flashes_at({ n => blink(n, 4, 200, 20, H) }).len() == 1
+    assert flashes_at({ n => blink(n, 5, 200, 20, H) }).is_empty()
+}

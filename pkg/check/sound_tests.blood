@@ -106,3 +106,83 @@ test "a sound that stops dead at a cut, and one that fades" {
     }
     assert rules(check_moving(faded)) == ""
 }
+
+/// The clean clip with a bed `under` decibels below the voice between two times.
+priv fn bed(from: f64, to: f64, under: f64) -> Report {
+    let clip = clean()
+    let voice = new_meter(48000)
+    push_sound(mut voice, clip.voice)
+    let music = new_meter(48000)
+    push_sound(mut music, clip.music)
+    let speech = Stretch { from: 30, to: 520 }
+    let gain = std.f64.pow(10.0, (level(voice.slots, speech) - under - level(music.slots, speech)) / 20.0).to_f32()
+    for i in 0..clip.music.len() {
+        let t = i.to_f64() / (2.0 * RATE.to_f64())
+        if t >= from && t < to { clip.music[i] = clip.music[i] * gain }
+    }
+    check_moving(clip)
+}
+
+test "the limit of the music, from both sides" {
+    assert rules(bed(0.0, LENGTH, 12.8)) == ""
+    let r = bed(0.0, LENGTH, 10.5)
+    assert rules(r) == "MusicOverVoice"
+    assert rules(bed(0.0, LENGTH, 11.2)) == "MusicOverVoice"
+}
+
+test "music that is loud for a moment of a long speech is found, and only there" {
+    let r = bed(2.0, 3.5, 0.0)
+    assert rules(r) == "MusicOverVoice"
+    let f = r.findings[0]
+    assert f.start_us >= 1_000_000 && f.start_us <= 2_000_000 && f.end_us >= 3_500_000 && f.end_us <= 4_600_000
+}
+
+test "music over a single short word" {
+    let clip = clean()
+    // One word of 0.4 s; the bed is as loud as it is.
+    clip.words = [clip.words[2].clone()]
+    for i in 0..clip.voice.len() {
+        let t = i.to_f64() / (2.0 * RATE.to_f64())
+        if t < 1.3 || t > 1.7 { clip.voice[i] = 0.0 }
+        clip.music[i] = if t < 1.2 || t > 1.8 { 0.0 } else { clip.music[i] * 8.0 }
+    }
+    assert rules(check_moving(clip)).contains("MusicOverVoice")
+}
+
+/// Music that ends `before` seconds before the cut, over the last `fade` seconds.
+priv fn ending(before: f64, fade: f64) -> str {
+    let clip = clean()
+    for i in 0..clip.music.len() {
+        let left = 3.0 - before - i.to_f64() / (2.0 * RATE.to_f64())
+        clip.music[i] = clip.music[i] * std.f64.clamp(left / std.f64.max(fade, 0.00001), 0.0, 1.0).to_f32()
+    }
+    rules(check_moving(clip))
+}
+
+test "a dead stop close to the cut, and fades that are none" {
+    for before in [0.0f64, 0.007, 0.015, 0.02] { assert ending(before, 0.0) == "HardStop" }
+    // Somewhere else it has nothing to do with the cut.
+    assert ending(0.1, 0.0) == ""
+    for fade in [0.02f64, 0.03, 0.05, 0.1] { assert ending(0.0, fade) == "" }
+}
+
+test "a silent clip whose words nobody looked for is named" {
+    let c = Checker.new(Subject { composition: clean().comp, words: .None, faces: .None }, Preset.new(), 48000)
+    let silence: Vec<f32> = Vec.filled(96000 * 2, 0.0)
+    c.mix(silence)
+    let r = c.finish()
+    assert r.findings.is_empty()
+    assert r.skipped.contains(Skipped { rule: .Loudness, missing: "any sound loud enough to measure" })
+}
+
+test "the limits of loudness and peak, from both sides" {
+    let clip = clean()
+    for (lufs, want) in [(-15.2f64, "Loudness"), (-14.8, ""), (-13.2, ""), (-12.8, "Loudness")] {
+        clip.lufs = lufs
+        assert rules(check_moving(clip)) == want
+    }
+    for (lufs, severity) in [(-19.8f64, Severity.P2), (-20.2, Severity.P1)] {
+        clip.lufs = lufs
+        assert check_moving(clip).findings[0].severity == severity
+    }
+}

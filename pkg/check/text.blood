@@ -7,9 +7,8 @@ priv struct TextLayer {
     /// The composition with this layer alone.
     alone: render.Composition
     off: Tracker
-    under: Tracker
-    /// The platforms that cover it.
-    covered_by: Vec<u64>
+    /// One for each platform of the preset.
+    under: Vec<Tracker>
     face: Tracker
     faint: Tracker
     over_text: Tracker
@@ -25,13 +24,13 @@ priv fn text_layers(comp: render.Composition, words: Option<Vec<ports.Word>>, p:
     for i in 0..comp.layers.len() {
         if !(comp.layers[i].kind is .Title | .Caption) { continue }
         // Where a layer stands does not change between its pages: one place is one problem.
-        let standing = Tracker { gap: 1.0e9, least: p.text_least }
-        let passing = Tracker { gap: 2.0, least: p.text_least }
+        let standing = Tracker { least: p.text_least, gap: 1.0e9 }
+        let passing = Tracker { least: p.text_least, gap: 2.0 }
         let ends: Vec<bool> = if comp.layers[i].kind is .Caption { words: captions, .. } { sentence_ends(captions, words) } else { [] }
         out.push(TextLayer {
             index: i, alone: render.Composition { layers: [comp.layers[i].clone()], ..comp.clone() },
-            off: standing.clone(), under: move standing, covered_by: [], face: passing.clone(), faint: passing.clone(),
-            over_text: move passing, ends, joins: Tracker { gap: 1.0e9, least: p.text_least }, joined_at: [],
+            off: standing.clone(), under: [standing.clone() for _ in p.interfaces], face: passing.clone(), faint: passing.clone(),
+            over_text: move passing, ends, joins: move standing, joined_at: [],
         })
     }
     out
@@ -90,7 +89,7 @@ priv fn is_under(a: ports.Area, i: Interface) -> bool {
 /// `other` is the text of all layers, which is not background; `below` the text the source shows.
 priv fn see_text(mut l: TextLayer, shown: [Shown], other: [ports.Area], p: Preset, faces: [ports.FaceSpan], below: [ports.Area], t: f64, until: f64, view: View) {
     let off: Option<Hit> = .None
-    let under: Option<Hit> = .None
+    let under: Vec<Option<Hit>> = [Option<Hit>.None for _ in p.interfaces]
     let faint: Option<Hit> = .None
     for s in shown {
         if is_off(s.area) {
@@ -99,8 +98,7 @@ priv fn see_text(mut l: TextLayer, shown: [Shown], other: [ports.Area], p: Prese
         } else if is_vertical(l.alone) {
             for k in 0..p.interfaces.len() {
                 if !is_under(s.area, p.interfaces[k]) { continue }
-                under = .Some(worse(under, Hit { place: s.area, worst: 0.0 }))
-                if !l.covered_by.contains(k) { l.covered_by.push(k) }
+                under[k] = .Some(worse(under[k], Hit { place: s.area, worst: 0.0 }))
             }
         }
         // Words not spoken yet and text fading in are faint on purpose.
@@ -109,7 +107,7 @@ priv fn see_text(mut l: TextLayer, shown: [Shown], other: [ports.Area], p: Prese
         }
     }
     track(mut l.off, t, until, off)
-    track(mut l.under, t, until, under)
+    for k in 0..under.len() { track(mut l.under[k], t, until, under[k]) }
     track(mut l.faint, t, until, faint)
     let face: Option<Hit> = .None
     for f in faces {
@@ -196,15 +194,18 @@ priv fn text_findings(mut l: TextLayer, p: Preset, mut out: Vec<Finding>) {
     for s in stretches(mut l.off) {
         out.push(text_finding(.P0, .TextOffFrame, s, l.index, "$what $be cut off at the edge of the picture.", "Move the text inside the picture, make it smaller or its lines shorter."))
     }
-    for s in stretches(mut l.under) {
-        let names: Vec<str> = []
-        let sure = true
-        for k in 0..p.interfaces.len() {
-            if !l.covered_by.contains(k) { continue }
+    let under: Option<Seen> = .None
+    let names: Vec<str> = []
+    let sure = true
+    for k in 0..p.interfaces.len() {
+        for s in stretches(mut l.under[k]) {
+            under = .Some(match under { .Some(u) => Seen { start: std.f64.min(u.start, s.start), end: std.f64.max(u.end, s.end), place: union(u.place, s.place), worst: 0.0 }, .None => s })
             names.push(p.interfaces[k].platform.clone())
             if !p.interfaces[k].confirmed { sure = false }
         }
-        let note = if sure { "" } else { " Not every platform publishes its measures; some of these are estimates." }
+    }
+    if under is .Some(s) {
+        let note = if sure { "" } else { " The size of that part is an estimate." }
         out.push(text_finding(
             .P1, .TextUnderInterface, s, l.index,
             "$what $be where ${std.text.join(names, ", ")} shows its own buttons and texts.$note", "Move the text towards the middle of the picture.",
