@@ -242,6 +242,25 @@ test "nothing heard keeps the sound, also after undo, and the next try leaves no
     }
 }
 
+test "a hold in silence does not take the place of a longer recording" {
+    provide { dictation.fakes.Fakes } {
+        let r = rig()
+        r.turn(0)
+        r.talk(200)
+        key(.Cancelled { at_ms: r.now })
+        r.turn(10)
+        r.talk(1)
+        key(.Up { at_ms: r.now })
+        r.turn(10)
+        r.turn(10, said(2, ""))
+        assert "${r.d.phase(r.now)}".contains("Nothing heard")
+        assert r.d.spare_ms() == .Some(200_000) && r.d.offers_undo()
+        r.d.undo()
+        r.turn(10)
+        assert r.jobs[r.jobs.len() - 1].samples.len() == 3_200_000
+    }
+}
+
 test "Delete all throws away what the recogniser still answers" {
     for broken in [false, true] {
         provide { dictation.fakes.Fakes } {
@@ -322,5 +341,27 @@ test "the tap that comes after a lost microphone starts nothing, the next one do
         key(.Down { at_ms: r.now })
         r.turn(10)
         assert r.d.is_recording()
+    }
+}
+
+test "a later dictation that landed ends the turn of the text asked for once more" {
+    provide { dictation.fakes.Fakes } {
+        let r = rig()
+        r.turn(0)
+        r.talk(1)
+        key(.Up { at_ms: r.now })
+        r.turn(10)
+        change(.BreakInsert { reason: .Some(ports.Failure { kind: .Internal, message: "x" }) })
+        r.turn(10, said(1, "kept"))
+        r.turn(10)
+        change(.BreakInsert { reason: .None })
+        r.retry()
+        r.turn(10, said(2, "again"))
+        r.talk(1)
+        key(.Up { at_ms: r.now })
+        r.turn(10)
+        r.turn(10, said(3, "landed"))
+        for _ in 0..3 { r.turn(10) }
+        assert landed() == ["landed"] && r.d.last_text() == .Some("kept")
     }
 }
