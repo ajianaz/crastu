@@ -14,6 +14,10 @@ pub enum Stage { Recording, Writing }
 /// a long recording needs the machine only at its end, which is the next stage.
 const LIMIT_NS: u64 = 120_000_000_000
 
+/// Someone may dictate without a gap, so after a minute of waiting the work goes on for a second.
+const LET_EVERY_NS: u64 = 60_000_000_000
+const LET_NS: u64 = 1_000_000_000
+
 /// What the user is dictating, told by the interface.
 pub shareable service Floor {
     /// `.None` when nobody dictates.
@@ -23,42 +27,63 @@ pub shareable service Floor {
 }
 
 @derive(Copy)
-struct Taken { stage: Option<Stage> = .None, since: u64 = 0 }
+struct Taken {
+    stage: Option<Stage> = .None
+    since: u64 = 0
+    /// Since when the work waits. A gap between two dictations shorter than `LET_NS` does not count.
+    waits_since: Option<u64> = .None
+}
+
+fn Taken.next(t: Taken, stage: Option<Stage>, now: u64) -> Taken {
+    let waits_since = if stage is .Some(_) && t.stage is .None && now - t.since >= LET_NS { now } else { t.waits_since ?? now }
+    Taken { stage, since: now, waits_since: .Some(waits_since) }
+}
+
+fn Taken.holds(t: Taken, now: u64) -> bool {
+    t.stage is .Some(_) && now - t.since < LIMIT_NS && (now - (t.waits_since ?? now)) % (LET_EVERY_NS + LET_NS) < LET_EVERY_NS
+}
 
 pub layer Live: Floor needs { std.sys.Clock } {
     let now: std.sync.Mutex<Taken> = nobody()
 
-    fn put(stage: Option<Stage>) { now.with { mut t => if t.stage != stage { t = Taken { stage, since: std.sys.Clock.now() } } } }
-    fn is_taken() -> bool { now.with { mut t => t.stage is .Some(_) && std.sys.Clock.now() - t.since < LIMIT_NS } }
+    fn put(stage: Option<Stage>) { now.with { mut t => if t.stage != stage { t = t.next(stage, std.sys.Clock.now()) } } }
+    fn is_taken() -> bool { now.with { mut t => t.holds(std.sys.Clock.now()) } }
 }
 
 fn nobody() -> std.sync.Mutex<Taken> { std.sync.Mutex.new(Taken {}) }
 
-/// Waits until nobody dictates, or the threads are to end.
-pub fn give_way() needs { Floor, crastu.engines.Ending, std.sys.Clock } {
-    while Floor.is_taken() && !crastu.engines.Ending.is_set() { std.sys.Clock.sleep(std.time.millis(5)) }
+/// Waits until nobody dictates, the threads are to end, or a running job that `counts` was cancelled.
+fn give_way(counts: str -> bool) needs { Floor, crastu.engines.Ending, jobs.Queue, std.sys.Clock } {
+    while Floor.is_taken() && !crastu.engines.Ending.is_set() && !is_cancelled(counts) { std.sys.Clock.sleep(std.time.millis(5)) }
 }
 
+fn is_cancelled(counts: str -> bool) -> bool needs { jobs.Queue } {
+    jobs.Queue.active().any({ j => counts(j.kind) && jobs.Queue.is_cancelled(j.id) })
+}
+
+/// The jobs that read files through `Reading`.
+fn reads_films(kind: str) -> bool { kind.starts_with("ingest-") || kind == proxy.KIND }
+
 /// Files for work in the background. A program that writes to a pipe stops too while nobody reads.
-pub layer Reading: ports.Media needs { ports.Media, Floor, crastu.engines.Ending, std.sys.Clock } {
-    fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } { give_way(); ports.Media.open_video(path, want)? }
+pub layer Reading: ports.Media needs { ports.Media, Floor, crastu.engines.Ending, jobs.Queue, std.sys.Clock } {
+    fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } { give_way(reads_films); ports.Media.open_video(path, want)? }
     fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
-        give_way()
+        give_way(reads_films)
         ports.Media.next_frame(reader, mut pixels)?
     }
     fn open_audio(path: str, rate: u32, channels: u32, start_us: u64) -> u64 fails { ports.Failure } {
-        give_way()
+        give_way(reads_films)
         ports.Media.open_audio(path, rate, channels, start_us)?
     }
     fn read_audio(reader: u64, mut out: Vec<f32>, most: u64) -> u64 fails { ports.Failure } {
-        give_way()
+        give_way(reads_films)
         ports.Media.read_audio(reader, mut out, most)?
     }
     fn open_copy(source: str, target: str, max_height: u32) -> u64 fails { ports.Failure } {
-        give_way()
+        give_way(reads_films)
         ports.Media.open_copy(source, target, max_height)?
     }
-    fn copy_step(copy: u64) -> Option<f32> fails { ports.Failure } { give_way(); ports.Media.copy_step(copy)? }
+    fn copy_step(copy: u64) -> Option<f32> fails { ports.Failure } { give_way(reads_films); ports.Media.copy_step(copy)? }
     ..
 }
 
@@ -66,7 +91,7 @@ pub layer Reading: ports.Media needs { ports.Media, Floor, crastu.engines.Ending
 /// cancelled. Jobs with speech run one at a time.
 pub layer Pieces(kind: str): sherpa.Between needs { Floor, crastu.engines.Ending, jobs.Queue, std.sys.Clock } {
     fn go_on() -> bool {
-        give_way()
-        !crastu.engines.Ending.is_set() && !jobs.Queue.active().any({ j => j.kind == kind && jobs.Queue.is_cancelled(j.id) })
+        give_way({ k => k == kind })
+        !crastu.engines.Ending.is_set() && !is_cancelled({ k => k == kind })
     }
 }

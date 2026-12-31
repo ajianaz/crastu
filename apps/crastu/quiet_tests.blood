@@ -12,9 +12,57 @@ test "the work on files waits for each stage of a dictation, and not for ever" {
         std.sys.Clock.Test.advance(std.time.millis(21_000))
         assert !crastu.quiet.Floor.is_taken()
         // The end of a long recording is when the machine is needed.
+        std.sys.Clock.Test.advance(std.time.millis(2_000))
         crastu.quiet.Floor.put(.Some(.Writing))
         assert crastu.quiet.Floor.is_taken()
         crastu.quiet.Floor.put(.None)
         assert !crastu.quiet.Floor.is_taken()
+    }
+}
+
+test "someone who dictates without a gap leaves the work a second in each minute" {
+    provide { std.sys.Clock.Test, crastu.quiet.Live } {
+        std.sys.Clock.Test.advance(std.time.millis(5_000))
+        let free: Vec<u64> = []
+        for s in 0..180u64 {
+            // Three seconds of speech, then the text, and at once the next one.
+            if s % 4 == 0 { crastu.quiet.Floor.put(.None); std.sys.Clock.Test.advance(std.time.millis(1)) }
+            crastu.quiet.Floor.put(.Some(if s % 4 == 3 { .Writing } else { .Recording }))
+            if !crastu.quiet.Floor.is_taken() { free.push(s) }
+            std.sys.Clock.Test.advance(std.time.millis(999))
+        }
+        assert free.len() >= 2 && free.len() <= 4 && free[0] <= 61
+    }
+}
+
+/// Reads until it is told to stop, as the reading of a film does.
+layer Reader: jobs.Worker needs { ports.Media, sherpa.Between, jobs.Queue } {
+    fn run(job: jobs.Job) -> str fails { ports.Failure } {
+        if job.kind == crastu.engines.WORDS { while sherpa.Between.go_on() {} } else {
+            while !jobs.Queue.is_cancelled(job.id) { let _ = try ports.Media.copy_step(1) }
+        }
+        ""
+    }
+}
+
+test "a cancelled film ends at once, also while someone dictates" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, jobs.Queue.Live, crastu.engines.NotYet, crastu.quiet.Live,
+        mix.fakes.World.Live([]), crastu.quiet.Reading, crastu.quiet.Pieces(crastu.engines.WORDS), Reader
+    } {
+        crastu.quiet.Floor.put(.Some(.Recording))
+        scope {
+            let queue = fork { jobs.run_jobs(.{ cpu: 1, gpu: 1 }) }
+            defer std.tasks.Task.join_ok(move queue)
+            defer jobs.Queue.close()
+            for kind in [crastu.engines.WORDS, proxy.KIND] {
+                let id = jobs.Queue.submit(kind, .Cpu, "")?
+                assert crastu.engines_tests.wait_until({ => jobs.Queue.job(id) is .Some(j) && j.status is .Running { .. } })
+                let _ = jobs.Queue.cancel(id)
+                let from = std.sys.Clock.now()
+                assert crastu.engines_tests.wait_until({ => jobs.Queue.active().is_empty() })
+                assert std.sys.Clock.now() - from < 2_000_000_000 && crastu.quiet.Floor.is_taken()
+            }
+        }
     }
 }
