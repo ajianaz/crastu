@@ -7,9 +7,11 @@ priv shareable service Reels {
     fn most() -> u64;
     /// The readers that are still open.
     fn open() -> i64;
+    /// How often a file was looked into.
+    fn probes() -> u64;
 }
 
-priv struct Tape { left: u64, at: u64, most: u64, open: i64 }
+priv struct Tape { left: u64, at: u64, most: u64, open: i64, probes: u64 }
 
 priv layer PlainReels: Reels, ports.Media needs { std.sys.Fs } {
     let tape: std.sync.Mutex<Tape> = blank()
@@ -17,7 +19,10 @@ priv layer PlainReels: Reels, ports.Media needs { std.sys.Fs } {
     fn most() -> u64 { tape.with { mut t => t.most } }
     fn open() -> i64 { tape.with { mut t => t.open } }
 
+    fn probes() -> u64 { tape.with { mut t => t.probes } }
+
     fn probe(path: str) -> ports.MediaInfo fails { ports.Failure } {
+        tape.with { mut t => t.probes += 1 }
         let seconds = length(path)?
         ports.MediaInfo {
             duration_us: (seconds ?? 5) * 1_000_000, video: .None,
@@ -27,6 +32,8 @@ priv layer PlainReels: Reels, ports.Media needs { std.sys.Fs } {
     fn open_audio(path: str, rate: u32, channels: u32, _start_us: u64) -> u64 fails { ports.Failure } {
         if rate != ports.SPEECH_RATE || channels != 1 { fail odd("the wrong format") }
         let seconds = length(path)? ?? fail odd("no sound")
+        // Somebody who is quick puts `PATH.new` in the place of the file.
+        let _ = try std.sys.Fs.rename("$path.new", path)
         tape.with { mut t => { t.left = seconds * 16_000; t.at = 0; t.open += 1 } }
         1
     }
@@ -52,7 +59,7 @@ priv layer PlainReels: Reels, ports.Media needs { std.sys.Fs } {
     fn copy_step(_copy: u64) -> Option<f32> fails { ports.Failure } { fail odd("copying") }
 }
 
-priv fn blank() -> std.sync.Mutex<Tape> { std.sync.Mutex.new(Tape { left: 0, at: 0, most: 0, open: 0 }) }
+priv fn blank() -> std.sync.Mutex<Tape> { std.sync.Mutex.new(Tape { left: 0, at: 0, most: 0, open: 0, probes: 0 }) }
 priv fn odd(what: str) -> ports.Failure { ports.Failure { kind: .Unsupported, message: "not expected: $what" } }
 
 /// The seconds of sound, `.None` for a picture.
@@ -227,7 +234,12 @@ test "a job that is cancelled or finds another file stops" {
         assert work("$home/a.m4a") == .Err("no speech model is ready for files")
         let .Ok(id) = send(at("$home/a.m4a")) else { assert false; return }
         std.sys.Fs.rename("$home/b.m4a", "$home/a.m4a")?
-        assert run(id) == .Err(UNUSABLE)
+        let before = Reels.probes()
+        assert run(id) == .Err(UNUSABLE) && Reels.probes() == before
+        // The same, but while the file is being opened.
+        write("$home/c.m4a", "sound 60")?
+        write("$home/c.m4a.new", "sound 60")?
+        assert work("$home/c.m4a") == .Err(UNUSABLE) && Reels.probes() == before + 1
         let .Ok(late) = send(at("$home/a.m4a")) else { assert false; return }
         assert jobs.Queue.cancel(late)
         assert run(late) == .Ok("")
