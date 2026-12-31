@@ -83,10 +83,47 @@ priv fn ask_for_permissions() needs { ports.Permissions } {
     }
 }
 
-/// Runs until `settings.until`. The recogniser listens on the other end of `jobs` and `replies`;
+/// How long quitting waits for the texts of recordings that are finished.
+pub const TEXTS_GRACE_MS: u64 = 10_000
+
+/// Puts the app away and waits at most `grace_ms` for the texts that are on their way to the history.
+pub fn finish(mut app: crastu.state.App, jobs: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, grace_ms: u64)
+    needs { std.sys.Clock, std.Log, ports.Hotkey, ports.Mic, ports.Inserter, crastu.desk.Desk } {
+    let start = std.sys.Clock.now()
+    while true {
+        let waited = (std.sys.Clock.now() - start) / 1_000_000
+        if app.put_away(waited, jobs, replies) { return }
+        if waited >= grace_ms { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    std.Log.log(.Warn, "app", "recordings got no text before the end", [.Uint("count", app.driver.pending())])
+}
+
+/// Runs until `settings.until`, and then until the texts of the last recordings are with the desk. The recogniser listens on the other end of `jobs` and `replies`;
 /// `starts` hears each beginning of a recording.
 pub fn run(
     settings: Settings,
+    jobs: std.sync.Channel<dictation.Job>,
+    replies: std.sync.Channel<dictation.Reply>,
+    starts: std.sync.Channel<u64>,
+) -> u8 needs {
+    ui.WindowHost, std.sys.Clock, std.Log, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions,
+    shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
+    crastu.desk.Desk, crastu.front.Front
+} {
+    let app = crastu.state.App.start()
+    // The setup asks for one permission at a time.
+    if app.shell.onboarding is .None { ask_for_permissions() }
+    let shown = Shown { pill: look(settings, app.pill(0)), app: move app }
+    let status = show(settings, mut shown, jobs, replies, starts)
+    finish(mut shown.app, jobs, replies, TEXTS_GRACE_MS)
+    status
+}
+
+/// The windows, until the user or `settings.until` ends it.
+priv fn show(
+    settings: Settings,
+    mut shown: Shown,
     jobs: std.sync.Channel<dictation.Job>,
     replies: std.sync.Channel<dictation.Reply>,
     starts: std.sync.Channel<u64>,
@@ -99,11 +136,6 @@ pub fn run(
     defer r.close()
     r.set_quit_policy(.Explicit)
     r.set_idle_wait_ms(ROUND_MS)
-    let app = crastu.state.App.start()
-    // The setup asks for one permission at a time.
-    if app.shell.onboarding is .None { ask_for_permissions() }
-    let shown = Shown { pill: look(settings, app.pill(0)), app: move app }
-    defer shown.app.driver.stop()
     let start = std.sys.Clock.now()
     let lost: u64 = 0
     let host: u64 = 0

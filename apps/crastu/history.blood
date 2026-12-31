@@ -15,6 +15,8 @@ pub struct Entry {
     pub app_name: str
     pub language: Option<str>
     pub duration_ms: u32
+    /// Its name in the database and in the side file, so that it is stored once. `.None` from an old side file.
+    pub key: Option<str> = .None
     /// `paste` or `type`, once it landed.
     pub how: Option<str> = .None
 }
@@ -26,10 +28,17 @@ pub struct Book {
     priv rows: Vec<(u64, i64)> = []
     /// Whether `waiting` is also in the side file.
     priv on_disk: bool = false
+    /// Whether the side file could not be written, so that it is said once.
+    pub refused: bool = false
 }
 
 /// Where the texts wait when the database does not work, so that quitting does not lose them.
 pub const WAITING_FILE: str = "unsaved-dictations.json"
+
+/// A side file that cannot be read, set aside for a person to look at. It holds what the user said, so
+/// it does not stay: see `forget_damaged`.
+pub const DAMAGED_FILE: str = "$WAITING_FILE.damaged"
+pub const DAMAGED_KEPT_DAYS: i64 = 7
 
 priv const ROWS_KEPT: u64 = 20
 
@@ -42,6 +51,9 @@ pub fn details_schema() -> store.Schema {
         END",
         // A row while a deleted text may still be in the files, so that a restart does not forget it.
         "CREATE TABLE scrub_owed (id INTEGER PRIMARY KEY CHECK (id = 1))",
+    ], [
+        "ALTER TABLE dictation_details ADD COLUMN key TEXT",
+        "CREATE UNIQUE INDEX dictation_details_key ON dictation_details (key)",
     ]] }
 }
 
@@ -55,7 +67,12 @@ pub fn Book.open(dir: str) -> Book needs { std.sys.Fs, std.Log } {
     let read: Option<Vec<Entry>> = (try { std.json.decode<Vec<Entry>>(std.sys.Fs.read_text(path)?)? }).ok()
     let .Some(waiting) = read else {
         // Out of the way, so that the next save does not overwrite texts that a person can still read.
-        std.sys.Fs.rename(path, "$path.damaged") catch {
+        try {
+            let aside = std.path.join(dir, DAMAGED_FILE)
+            std.sys.Fs.rename(path, aside)?
+            // Its days count from now.
+            std.sys.Fs.set_times(aside, .Omit, .Now)?
+        } catch {
             std.sys.IoError { kind, .. } => {
                 let why = kind.message()
                 std.Log.log(.Warn, "history", "the damaged side file could not be set aside", [.Str("why", why)])
@@ -67,7 +84,16 @@ pub fn Book.open(dir: str) -> Book needs { std.sys.Fs, std.Log } {
     Book { waiting, on_disk: true }
 }
 
-pub fn Book.hear(mut b: Book, news: dictation.News) {
+/// Removes a side file that was set aside some days ago.
+pub fn forget_damaged(dir: str) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    let path = std.path.join(dir, DAMAGED_FILE)
+    let .Ok(found) = try std.sys.Fs.stat(path) else { return }
+    let age_ns = std.sys.Clock.wall().ns - found.modified.ns
+    if age_ns < DAMAGED_KEPT_DAYS * 86_400 * 1_000_000_000 { return }
+    if (try std.sys.Fs.remove(path)).is_err() { std.Log.log(.Warn, "history", "the damaged side file could not be removed", []) }
+}
+
+pub fn Book.hear(mut b: Book, news: dictation.News) needs { std.sys.Clock, std.sys.Random } {
     if news is .Spoken { id, text, raw, target, language, duration_ms } {
         b.waiting.push(Entry {
             id
@@ -77,6 +103,7 @@ pub fn Book.hear(mut b: Book, news: dictation.News) {
             app_name: target.name.clone()
             language: language.clone()
             duration_ms
+            key: if (try std.Uuid.v7()) is .Ok(u) { .Some(u.text()) } else { .None }
         })
     }
 }
@@ -107,20 +134,13 @@ pub fn Book.store_all(mut b: Book, dir: str) -> u64
     let stored: u64 = 0
     while !b.waiting.is_empty() {
         let e = b.waiting[0].clone()
-        let row = store.history_add(store.NewDictation {
-            text: e.text.clone()
-            app_id: filled(e.app_id)
-            app_name: filled(e.app_name)
-            language: e.language.clone()
-            duration_ms: e.duration_ms
-        })?
+        let row = store_one(e)?
         let _ = b.waiting.try_remove(0)
         stored += 1
         if e.id != 0 {
             b.rows.push((e.id, row))
             if b.rows.len() > ROWS_KEPT { let _ = b.rows.try_remove(0) }
         }
-        let _ = sql"INSERT INTO dictation_details (id, raw, how) VALUES ($row, ${e.raw}, ${e.how})".exec()?
     }
     if b.on_disk {
         b.on_disk = !(try std.sys.Fs.remove(std.path.join(dir, WAITING_FILE))).is_ok()
@@ -128,16 +148,54 @@ pub fn Book.store_all(mut b: Book, dir: str) -> u64
     stored
 }
 
-/// Puts what waits in the side file, for this user only. True when it is there.
-pub fn Book.save_waiting(mut b: Book, dir: str) -> bool needs { std.sys.Fs } {
-    if b.waiting.is_empty() { return true }
-    let done: Result<(), std.sys.IoError> = try {
-        store.make_data_dir(dir)?
-        // `write` replaces the file in one step and gives a new one mode 0600.
-        std.sys.Fs.write(std.path.join(dir, WAITING_FILE), std.bytes.of_str(std.json.encode(b.waiting)))?
+/// Stores the text with what was heard, or nothing. Returns its row, also when an earlier run stored it
+/// and ended before it could remove the side file.
+priv fn store_one(e: Entry) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if e.key is .Some(key) {
+        let known = sql"SELECT id, '' AS raw, NULL AS how FROM dictation_details WHERE key = $key".query_opt<Detail>()?
+        if known is .Some(d) { return d.id }
     }
-    if done.is_ok() { b.on_disk = true }
-    done.is_ok()
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            let row = store.history_add(store.NewDictation {
+                text: e.text.clone()
+                app_id: filled(e.app_id)
+                app_name: filled(e.app_name)
+                language: e.language.clone()
+                duration_ms: e.duration_ms
+            })?
+            let _ = sql"INSERT INTO dictation_details (id, raw, how, key) VALUES ($row, ${e.raw}, ${e.how}, ${e.key})".exec()?
+            row
+        }
+    })?
+}
+
+/// Puts what waits in the side file, for this user only.
+pub fn Book.save_waiting(mut b: Book, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if b.waiting.is_empty() { return }
+    store.make_data_dir(dir)?
+    // `write` replaces the file in one step and gives a new one mode 0600.
+    std.sys.Fs.write(std.path.join(dir, WAITING_FILE), std.bytes.of_str(std.json.encode(b.waiting)))?
+    b.on_disk = true
+}
+
+/// Deletes everything that was dictated: the entries, what waits, and both side files. Returns how
+/// many entries there were. The words may stay in the database's files until `scrub_owed` succeeds.
+pub fn Book.clear(mut b: Book, dir: str) -> i64 needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    b.waiting.clear()
+    b.rows.clear()
+    for name in [WAITING_FILE, DAMAGED_FILE] {
+        let path = std.path.join(dir, name)
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    }
+    b.on_disk = false
+    let _ = sql"INSERT OR IGNORE INTO scrub_owed (id) VALUES (1)".exec()?
+    let count = sql"SELECT count(*) FROM dictations".scalar<i64>()?
+    match try store.history_clear() {
+        .Ok(gone) => gone
+        // As in `delete`: the entries may be gone all the same.
+        .Err(e) => if sql"SELECT count(*) FROM dictations".scalar<i64>()? > 0 { fail e } else { count }
+    }
 }
 
 /// Deletes an entry. False when there is none. The entry is gone when this returns; its words may
