@@ -1,0 +1,97 @@
+/// The FFmpeg programs and how they are started: argument lists, no shell, and files only.
+namespace media
+
+/// Where the programs are.
+@derive(Eq)
+pub struct Programs { pub ffmpeg: str, pub ffprobe: str }
+
+/// Containers a video or a sound comes in. Playlists are not among them: one could name other
+/// files of the user.
+priv const CONTAINERS: str = "mov,matroska,avi,mpegts,mpeg,flv,asf,ogg,wav,w64,aiff,caf,mp3,aac,ac3,eac3,flac,h264,hevc,ivf,dv,mxf,gif,rm,amr,wv,tta,ape,nut"
+
+/// The input arguments that keep `path` a file, whatever its name looks like.
+fn only_file(mut args: Vec<str>, path: str) {
+    args.append_move([
+        "-protocol_whitelist", "file,pipe", "-format_whitelist", CONTAINERS.clone(), "-i", file_name(path),
+    ])
+}
+
+fn file_name(path: str) -> str { "file:$path" }
+
+/// What every call of FFmpeg starts with.
+fn quiet() -> Vec<str> { ["-nostdin", "-hide_banner", "-loglevel", "quiet"] }
+
+fn start(program: str, move args: Vec<str>, stdin: std.sys.StdinMode, stderr: std.sys.Stream) -> std.sys.IoChild
+    needs { std.sys.Process } fails { ports.Failure } {
+    let command = std.sys.command(program)
+    command.args = move args
+    std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin, stdout: .Capture, stderr: stderr.clone(), own_group: true, reset_sigpipe: true,
+    }) catch { std.sys.IoError { kind, .. } => fail start_failure(kind) }
+}
+
+/// Runs `program` to its end and gives what it printed, at most `limit` bytes. `.None` when it
+/// failed.
+fn output(program: str, move args: Vec<str>, limit: u64) -> Option<Vec<u8>>
+    needs { std.sys.Process } fails { ports.Failure } {
+    let command = std.sys.command(program)
+    command.args = move args
+    command.stderr = .Null
+    let done = std.sys.run_bytes(command, limit) catch { std.sys.IoError { kind, .. } => fail start_failure(kind) }
+    if done.truncated || done.status != (.Code { code: 0 }) { return .None }
+    .Some(done.stdout)
+}
+
+priv fn start_failure(kind: std.sys.IoKind) -> ports.Failure {
+    match kind {
+        .NotFound | .Denied | .NotPermitted => media_base.unsupported("FFmpeg is not where the settings say"),
+        _ => media_base.broken("FFmpeg could not start"),
+    }
+}
+
+/// A program that runs, or nothing once it was reaped.
+struct Running { priv child: Vec<std.sys.IoChild> }
+
+fn Running.new(move child: std.sys.IoChild) -> Running { Running { child: [child] } }
+
+fn Running.is_over(r: Running) -> bool { r.child.len() == 0 }
+
+/// Reads what is there of the output, 0 at its end.
+fn Running.read(mut r: Running, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+    if r.child.len() == 0 { 0 } else { r.child[0].read_stdout_some(mut into)? }
+}
+
+/// As `read`, but fails with `TimedOut` after `limit_ns`.
+fn Running.read_within(mut r: Running, mut into: std.bytes.Bytes, limit_ns: u64) -> u64 fails { std.sys.IoError } {
+    if r.child.len() == 0 { 0 } else { r.child[0].read_stdout_within(mut into, limit_ns)? }
+}
+
+fn Running.read_notes(mut r: Running, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+    if r.child.len() == 0 { 0 } else { r.child[0].read_stderr_some(mut into)? }
+}
+
+fn Running.write(mut r: Running, bytes: [u8]) fails { std.sys.IoError } {
+    if r.child.len() == 0 { fail std.sys.IoError { path: "", kind: .BrokenPipe } }
+    r.child[0].write_all(bytes)?
+}
+
+/// Closes the input, waits for the end and reaps the program. True when it did what it was asked.
+fn Running.finish(mut r: Running) -> bool needs { std.sys.Process } {
+    let well = true
+    for child in move std.mem.take(mut r.child) {
+        let exit = child.close_exit() catch { std.sys.IoError { .. } => .Unknown }
+        well = exit == (.Code { code: 0 })
+    }
+    well
+}
+
+/// Ends the program now and reaps it.
+fn Running.kill(mut r: Running) needs { std.sys.Process } {
+    for child in move std.mem.take(mut r.child) { child.abort() }
+}
+
+/// Lets go of it, whatever it is doing.
+fn Running.stop(move r: Running) needs { std.sys.Process } {
+    let Running { child } = move r
+    for c in move child { c.abort() }
+}

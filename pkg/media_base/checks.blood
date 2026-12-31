@@ -1,0 +1,491 @@
+/// The tests that every layer of `ports.Media` has to pass. A layer's own tests call each of them
+/// with an empty folder; a check that does not hold traps. Every file they use, they make.
+namespace media_base
+
+const WIDTH: u32 = 320
+const HEIGHT: u32 = 240
+const BARS: u32 = 8
+
+/// Eight bars that spell `number`, dark for 0 and bright for 1, the highest first.
+fn numbered(number: u64, width: u32, height: u32) -> Vec<u8> {
+    let line = Vec.with_capacity<u8>(width.to_u64() * 4)
+    for x in 0..width {
+        let bit = (number >> (BARS - 1 - x * BARS / width)) & 1
+        let grey: u8 = if bit == 1 { 210 } else { 40 }
+        line.append_copy([grey, grey, grey, 255])
+    }
+    let rgba = Vec.with_capacity<u8>(line.len() * height.to_u64())
+    for _ in 0..height { rgba.append_copy(line) }
+    rgba
+}
+
+/// The number that `numbered` drew, from pixels of `step` bytes.
+fn number_in(pixels: [u8], frame: ports.FrameInfo, step: u64) -> u64 {
+    let number: u64 = 0
+    for bar in 0..BARS.to_u64() {
+        let x = (bar * 2 + 1) * frame.width.to_u64() / (BARS.to_u64() * 2)
+        let at = (frame.height.to_u64() / 2 * frame.width.to_u64() + x) * step
+        number = number * 2 + (if pixels[at] > 125 { 1 } else { 0 })
+    }
+    number
+}
+
+fn time_of(frame: u64, spec: ports.WriteSpec) -> u64 {
+    let num = spec.fps_num.to_u64()
+    (frame * 1_000_000 * spec.fps_den.to_u64() + num / 2) / num
+}
+
+/// A tone that rises all the time, so that it only fits at its own place. The right channel is half
+/// as loud.
+fn tone(sample: u64, rate: u32) -> f32 {
+    let t = sample.to_f64() / rate.to_f64()
+    (0.4 * std.f64.sin(2.0 * std.f64.PI * (200.0 * t + 300.0 * t * t))).to_f32()
+}
+
+fn film(codec: ports.VideoCodec, num: u32, den: u32, audio_rate: u32) -> ports.WriteSpec {
+    ports.WriteSpec { width: WIDTH, height: HEIGHT, fps_num: num, fps_den: den, codec, audio_rate }
+}
+
+priv const DELIVERY: ports.VideoCodec = .H264 { bits_per_second: 2_000_000 }
+
+/// `count` numbered frames, and sound for the same time where the spec has some. Both go in side by
+/// side, a frame at a time.
+fn write_film(path: str, spec: ports.WriteSpec, count: u64) needs { ports.Media } fails { ports.Failure } {
+    let writer = ports.Media.create(path, spec)?
+    let written: u64 = 0
+    for frame in 0..count {
+        ports.Media.write_frame(writer, numbered(frame % 256, spec.width, spec.height))?
+        let samples: Vec<f32> = []
+        let until = (frame + 1) * spec.audio_rate.to_u64() * spec.fps_den.to_u64() / spec.fps_num.to_u64()
+        for i in written..until {
+            let value = tone(i, spec.audio_rate)
+            samples.push(value)
+            samples.push(value * 0.5f32)
+        }
+        written = until
+        if spec.audio_rate > 0 { ports.Media.write_audio(writer, samples)? }
+    }
+    ports.Media.finish(writer)?
+}
+
+pub fn close_to(a: u64, b: u64, most: u64) -> bool { std.num.max(a, b) - std.num.min(a, b) <= most }
+
+/// How a call ended: `.None` when it worked.
+fn failure_of<T>(result: Result<T, ports.Failure>) -> Option<ports.FailureKind> {
+    match result { .Ok(_) => .None, .Err(failure) => .Some(failure.kind) }
+}
+
+/// What a file says that the layer has written itself: sizes, exact rates, tags and times, for the
+/// usual rates, for both codecs and with and without sound.
+pub fn check_probe(folder: str) needs { ports.Media } fails { ports.Failure } {
+    let rates: Vec<Rate> = [
+        Rate { num: 30000, den: 1001 }, Rate { num: 60, den: 1 }, Rate { num: 24000, den: 1001 }, Rate { num: 25, den: 1 },
+    ]
+    for i in 0..rates.len() {
+        let intra = i == 1
+        let sound: u32 = if i == 3 { 0 } else { 48000 }
+        let spec = film(if intra { .Intra } else { DELIVERY }, rates[i].num, rates[i].den, sound)
+        let path = "$folder/probe-$i.${if intra { "mov" } else { "mp4" }}"
+        write_film(path, spec, 45)?
+        let info = ports.Media.probe(path)?
+        let assert .Some(video) = info.video
+        assert video.width == WIDTH && video.height == HEIGHT && video.rotation == 0
+        assert video.fps_num == spec.fps_num && video.fps_den == spec.fps_den
+        assert video.matrix == .Bt709 && !video.full_range
+        assert video.intra_only == intra
+        assert intra || video.codec == "h264"
+        // Sound comes in whole packets, so it may end a little later.
+        assert close_to(info.duration_us, time_of(45, spec), if sound > 0 { 50_000 } else { 1000 })
+        assert info.audio.is_some() == (sound > 0)
+        if info.audio is .Some(audio) { assert audio.codec == "aac" && audio.rate == 48000 && audio.channels == 2 }
+    }
+}
+
+/// All frames of a file come in order, with the picture and the exact time they were written with.
+pub fn check_frames(folder: str) needs { ports.Media } fails { ports.Failure } {
+    for (num, den) in [(30000u32, 1001u32), (60u32, 1u32)] {
+        let path = "$folder/frames-$num.mp4"
+        let spec = film(DELIVERY, num, den, 48000)
+        write_film(path, spec, 130)?
+        let reader = ports.Media.open_video(path, ports.VideoWant { format: .Rgba })?
+        let pixels: Vec<u8> = [1, 2, 3]
+        for frame in 0..130 {
+            let assert .Some(info) = ports.Media.next_frame(reader, mut pixels)?
+            assert info == (ports.FrameInfo { at_us: time_of(frame, spec), width: WIDTH, height: HEIGHT })
+            assert pixels.len() == WIDTH.to_u64() * HEIGHT.to_u64() * 4
+            assert number_in(pixels, info, 4) == frame
+            assert pixels[3] == 255
+        }
+        for _ in 0..2 { assert ports.Media.next_frame(reader, mut pixels)?.is_none() }
+        ports.Media.close(reader)
+    }
+}
+
+/// The first frame is the one on screen at the start, wherever that lies between two key frames, and
+/// the ones after it follow without a gap.
+pub fn check_seek(folder: str) needs { ports.Media } fails { ports.Failure } {
+    let path = "$folder/seek.mp4"
+    let spec = film(DELIVERY, 30000, 1001, 0)
+    write_film(path, spec, 200)?
+    // A start, and the frame shown then.
+    let cases: Vec<(u64, u64)> = [
+        (0, 0), (1, 0), (time_of(1, spec), 1), (time_of(77, spec) - 1, 76), (time_of(77, spec), 77),
+        (time_of(77, spec) + 20_000, 77), (time_of(158, spec) + 1, 158), (time_of(199, spec), 199),
+        (60_000_000, 199),
+    ]
+    for (start_us, frame) in cases {
+        for format in [ports.PixelFormat.Luma, ports.PixelFormat.Rgba] {
+            let reader = ports.Media.open_video(path, ports.VideoWant { format, width: 160, start_us })?
+            let step: u64 = if format is .Luma { 1 } else { 4 }
+            let pixels: Vec<u8> = []
+            for next in frame..std.num.min(frame + 3, 200) {
+                let assert .Some(info) = ports.Media.next_frame(reader, mut pixels)?
+                assert info == (ports.FrameInfo { at_us: time_of(next, spec), width: 160, height: 120 })
+                assert pixels.len() == 160 * 120 * step
+                assert number_in(pixels, info, step) == next
+            }
+            if frame >= 197 { assert ports.Media.next_frame(reader, mut pixels)?.is_none() }
+            ports.Media.close(reader)
+        }
+    }
+}
+
+/// Sound starts at the exact sample, at the file's rate and another one, with one and two channels.
+pub fn check_sound_start(folder: str) needs { std.r#test.Asserts, ports.Media } fails { ports.Failure } {
+    let path = "$folder/sound.mp4"
+    write_film(path, film(DELIVERY, 30, 1, 48000), 150)?
+    for start_us in [0u64, 100_000u64, 700_001u64, 2_345_678u64, 4_000_000u64] {
+        for (rate, channels) in [(48000u32, 2u32), (48000u32, 1u32), (16000u32, 1u32), (44100u32, 2u32)] {
+            let reader = ports.Media.open_audio(path, rate, channels, start_us)?
+            let samples: Vec<f32> = []
+            read_sound(reader, mut samples, channels, rate.to_u64() / 2 * channels.to_u64())?
+            ports.Media.close(reader)
+            check_tone(samples, rate, channels, (start_us * rate.to_u64() + 500_000) / 1_000_000)
+        }
+    }
+    let after = ports.Media.open_audio(path, 48000, 2, 60_000_000)?
+    let none: Vec<f32> = []
+    for _ in 0..2 { assert ports.Media.read_audio(after, mut none, 1000)? == 0 }
+    ports.Media.close(after)
+}
+
+/// Reads up to `want` samples in uneven pieces.
+fn read_sound(reader: u64, mut samples: Vec<f32>, channels: u32, want: u64)
+    needs { ports.Media } fails { ports.Failure } {
+    let most: u64 = 2
+    while samples.len() < want {
+        let before = samples.len()
+        let got = ports.Media.read_audio(reader, mut samples, std.num.min(most, want - before))?
+        assert samples.len() == before + got && got <= most && got % channels.to_u64() == 0
+        if got == 0 { return }
+        most = most * 3 % 9000 / 2 * 2 + 2
+    }
+}
+
+/// `samples` are the tone from sample `first` on. After two seconds one sample off is an error of
+/// 0.06, and the encoder alone makes 0.005.
+fn check_tone(samples: [f32], rate: u32, channels: u32, first: u64) needs { std.r#test.Asserts } {
+    let count = samples.len() / channels.to_u64()
+    assert count >= rate.to_u64() / 4
+    // The encoder needs a moment at the start of the file.
+    let from: u64 = if first < 4096 { 4096 } else { 0 }
+    for channel in 0..channels.to_u64() {
+        let loud = if channels == 1 { 0.75 } else if channel == 0 { 1.0 } else { 0.5 }
+        let error = 0.0
+        for i in from..count {
+            let off = samples[i * channels.to_u64() + channel].to_f64() - tone(first + i, rate).to_f64() * loud
+            error += off * off
+        }
+        let mean = std.f64.sqrt(error / (count - from).to_f64())
+        if mean >= 0.02 * loud { std.r#test.fail_msg("rate $rate, channel $channel of $channels, from $first: $mean off") }
+    }
+}
+
+/// Colours of high definition survive being written and read, and each frame shows its own.
+pub fn check_written_colours(folder: str) needs { ports.Media } fails { ports.Failure } {
+    let path = "$folder/colours.mp4"
+    let chart: Vec<[u8; 3]> = [
+        [191, 191, 191], [191, 191, 0], [0, 191, 191], [0, 191, 0], [191, 0, 191], [191, 0, 0], [0, 0, 191],
+        [255, 255, 255], [0, 0, 0], [194, 150, 130], [98, 122, 157], [128, 128, 128],
+    ]
+    let spec = ports.WriteSpec {
+        width: 384, height: 128, fps_num: 25, fps_den: 1, codec: .H264 { bits_per_second: 6_000_000 }, audio_rate: 0,
+    }
+    let rgba: Vec<u8> = []
+    for y in 0..128u64 {
+        for x in 0..384u64 {
+            let colour = chart[y / 64 * 6 + x / 64]
+            rgba.append_copy([colour[0], colour[1], colour[2], 255])
+        }
+    }
+    let writer = ports.Media.create(path, spec)?
+    for _ in 0..10 { ports.Media.write_frame(writer, rgba)? }
+    ports.Media.finish(writer)?
+    let pixels = first_frame(path, 0)?
+    for i in 0..chart.len() {
+        let want: Vec<f64> = [chart[i][0].to_f64(), chart[i][1].to_f64(), chart[i][2].to_f64()]
+        check_area(pixels, 384, i % 6 * 64 + 16, i / 6 * 64 + 16, 32, want, 3.0)
+    }
+}
+
+fn first_frame(path: str, width: u32) -> Vec<u8> needs { ports.Media } fails { ports.Failure } {
+    let reader = ports.Media.open_video(path, ports.VideoWant { format: .Rgba, width })?
+    let pixels: Vec<u8> = []
+    assert ports.Media.next_frame(reader, mut pixels)?.is_some()
+    ports.Media.close(reader)
+    pixels
+}
+
+/// The mean of a square of RGBA pixels is `want`, give or take `most` in each channel.
+fn check_area(pixels: [u8], width: u64, left: u64, top: u64, side: u64, want: [f64], most: f64) {
+    for channel in 0..3u64 {
+        let sum: u64 = 0
+        for y in top..top + side {
+            for x in left..left + side { sum += pixels[(y * width + x) * 4 + channel].to_u64() }
+        }
+        assert (sum.to_f64() / (side * side).to_f64() - want[channel]).abs() <= most
+    }
+}
+
+/// sRGB for a video range Y, Cb, Cr by the definition of the matrix with these two weights.
+fn converted(area: [f64], kr: f64, kb: f64) -> Vec<f64> {
+    let y = (area[0] - 16.0) / 219.0
+    let r = y + 2.0 * (1.0 - kr) * (area[2] - 128.0) / 224.0
+    let b = y + 2.0 * (1.0 - kb) * (area[1] - 128.0) / 224.0
+    let g = (y - kr * r - kb * b) / (1.0 - kr - kb)
+    [r, g, b].to_vec().map { v => std.num.clamp(v, 0.0, 1.0) * 255.0 }
+}
+
+/// Files of others: BT.601 and BT.709 colours each by their own matrix, and a turned picture upright.
+pub fn check_foreign_files(folder: str) needs { ports.Media, std.sys.Fs } fails { ports.Failure, std.sys.IoError } {
+    let plain = "$folder/plain.mp4"
+    let turned = "$folder/turned.mp4"
+    write_sample(plain, PLAIN_709)?
+    write_sample(turned, TURNED_601)?
+    let assert .Some(upright) = ports.Media.probe(plain)?.video
+    assert upright.width == 64 && upright.height == 48 && upright.rotation == 0 && upright.matrix == .Bt709
+    let assert .Some(video) = ports.Media.probe(turned)?.video
+    assert video.width == 48 && video.height == 64 && video.rotation == 90 && video.matrix == .Bt601
+    assert video.fps_num == 25 && video.fps_den == 1 && !video.intra_only
+    for area in 0..4u64 {
+        let want = converted(AREAS[area], 0.2126, 0.0722)
+        check_area(first_frame(plain, 0)?, 64, area % 2 * 32 + 10, area / 2 * 24 + 6, 12, want, 3.0)
+    }
+    // After the turn the stored areas are, row by row, the third, the first, the fourth and the second.
+    let order: Vec<u64> = [2, 0, 3, 1]
+    for area in 0..4u64 {
+        let want = converted(AREAS[order[area]], 0.299, 0.114)
+        check_area(first_frame(turned, 0)?, 48, area % 2 * 24 + 6, area / 2 * 32 + 10, 12, want, 3.0)
+        check_area(first_frame(turned, 24)?, 24, area % 2 * 12 + 4, area / 2 * 16 + 6, 4, want, 4.0)
+    }
+}
+
+priv fn write_sample(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.enc.base64_decode_vec(text, .Standard) catch { std.Malformed { .. } => [] }
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// Copies `source` to its end, and the share done only grows.
+fn copy_all(source: str, target: str, max_height: u32) needs { ports.Media } fails { ports.Failure } {
+    let copy = ports.Media.open_copy(source, target, max_height)?
+    let before = 0.0f32
+    while true {
+        let .Some(share) = ports.Media.copy_step(copy)? else { break }
+        assert share >= before && share < 1.0f32
+        before = share
+    }
+    assert ports.Media.copy_step(copy)?.is_none()
+    ports.Media.close(copy)
+}
+
+/// A copy has the times, the pictures and the sound of its source, in frames that stand alone.
+pub fn check_copy(folder: str) needs { std.r#test.Asserts, ports.Media, std.sys.Fs } fails { ports.Failure, std.sys.IoError } {
+    let source = "$folder/long.mp4"
+    let target = "$folder/copy.mov"
+    let spec = film(DELIVERY, 30000, 1001, 48000)
+    write_film(source, spec, 150)?
+    copy_all(source, target, 121)?
+    let before = ports.Media.probe(source)?
+    let after = ports.Media.probe(target)?
+    let assert .Some(video) = after.video
+    assert video.intra_only && video.width == 160 && video.height == 120
+    assert video.fps_num == 30000 && video.fps_den == 1001 && video.matrix == .Bt709
+    assert close_to(before.duration_us, after.duration_us, 25_000)
+    let reader = ports.Media.open_video(target, ports.VideoWant { format: .Luma })?
+    let pixels: Vec<u8> = []
+    for frame in 0..150 {
+        let assert .Some(info) = ports.Media.next_frame(reader, mut pixels)?
+        assert info.at_us == time_of(frame, spec) && number_in(pixels, info, 1) == frame
+    }
+    assert ports.Media.next_frame(reader, mut pixels)?.is_none()
+    ports.Media.close(reader)
+    let sound = ports.Media.open_audio(target, 48000, 2, 1_000_000)?
+    let samples: Vec<f32> = []
+    read_sound(sound, mut samples, 2, 48000)?
+    ports.Media.close(sound)
+    check_tone(samples, 48000, 2, 48000)
+
+    // Another matrix, no sound and a turned picture.
+    let turned = "$folder/turned.mp4"
+    write_sample(turned, TURNED_601)?
+    copy_all(turned, "$folder/turned.mov", 1000)?
+    let info = ports.Media.probe("$folder/turned.mov")?
+    let assert .Some(upright) = info.video
+    assert upright.width == 48 && upright.height == 64
+    assert upright.matrix == .Bt601
+    assert info.audio.is_none()
+    let want = converted(AREAS[2], 0.299, 0.114)
+    check_area(first_frame("$folder/turned.mov", 0)?, 48, 6, 10, 12, want, 5.0)
+}
+
+/// What is no video or only part of one gives a failure or an early end, and never more than that.
+pub fn check_damaged_files(folder: str) needs { ports.Media, std.sys.Fs } fails { ports.Failure, std.sys.IoError } {
+    let whole = "$folder/whole.mp4"
+    let spec = film(DELIVERY, 30, 1, 48000)
+    write_film(whole, spec, 60)?
+    let bytes = std.sys.Fs.read(whole)?
+    std.sys.Fs.write("$folder/empty.mp4", [])?
+    std.sys.Fs.write("$folder/half.mp4", bytes.slice(0, bytes.len() / 2))?
+    std.sys.Fs.write("$folder/text.mp4", std.bytes.of_str("This is not a film. "))?
+    std.sys.Fs.write("$folder/list.mp4", std.bytes.of_str("ffconcat version 1.0\nfile whole.mp4\n"))?
+    for name in ["empty", "half", "text", "list"] {
+        let path = "$folder/$name.mp4"
+        assert failure_of(try ports.Media.probe(path)) == .Some(.Unsupported)
+        assert failure_of(try ports.Media.open_video(path, .{ format: .Luma })) == .Some(.Unsupported)
+        assert failure_of(try ports.Media.open_audio(path, 48000, 1, 0)) == .Some(.Unsupported)
+        assert failure_of(try ports.Media.open_copy(path, "$folder/never.mov", 100)) == .Some(.Unsupported)
+    }
+    // A file that is gone is not one that another layer could read.
+    let gone = "$folder/gone.mp4"
+    assert failure_of(try ports.Media.probe(gone)) == .Some(.Internal)
+    assert failure_of(try ports.Media.open_video(gone, .{ format: .Luma })) == .Some(.Internal)
+    check_cut_film(folder)?
+}
+
+/// A film whose list of frames is whole and whose frames are not.
+priv fn check_cut_film(folder: str) needs { ports.Media, std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$folder/cut.mp4"
+    write_sample(path, PLAIN_709)?
+    let bytes = std.sys.Fs.read(path)?
+    std.sys.Fs.write(path, bytes.slice(0, bytes.len() - 40))?
+    let reader = try ports.Media.open_video(path, .{ format: .Luma })
+    if reader is .Ok(id) {
+        let pixels: Vec<u8> = []
+        let frames: u64 = 0
+        while (try ports.Media.next_frame(id, mut pixels)) is .Ok(.Some(_)) { frames += 1 }
+        assert frames <= 12
+        ports.Media.close(id)
+    }
+}
+
+/// Handles end once, whatever they were doing, and a call on the wrong one is only a failure.
+pub fn check_handles(folder: str) needs { ports.Media, std.sys.Fs } fails { ports.Failure, std.sys.IoError } {
+    let path = "$folder/handles.mp4"
+    let spec = film(DELIVERY, 30, 1, 48000)
+    write_film(path, spec, 60)?
+    let pixels: Vec<u8> = []
+    let samples: Vec<f32> = []
+    ports.Media.close(0)
+    ports.Media.close(123_456)
+    let video = ports.Media.open_video(path, .{ format: .Rgba })?
+    let audio = ports.Media.open_audio(path, 48000, 2, 0)?
+    assert video != audio
+    // The wrong kind of handle, which stays usable.
+    assert failure_of(try ports.Media.read_audio(video, mut samples, 10)).is_some()
+    assert failure_of(try ports.Media.next_frame(audio, mut pixels)).is_some()
+    assert failure_of(try ports.Media.finish(video)).is_some()
+    assert failure_of(try ports.Media.copy_step(audio)).is_some()
+    assert ports.Media.next_frame(video, mut pixels)?.is_some()
+    assert ports.Media.read_audio(audio, mut samples, 10)? > 0
+    for id in [video, audio, video] { ports.Media.close(id) }
+    assert failure_of(try ports.Media.next_frame(video, mut pixels)).is_some()
+    assert failure_of(try ports.Media.read_audio(audio, mut samples, 10)).is_some()
+
+    // A writer that is given up, before anything and after a frame.
+    for frames in 0..2u64 {
+        let writer = ports.Media.create("$folder/given-up-$frames.mp4", spec)?
+        for _ in 0..frames { ports.Media.write_frame(writer, numbered(1, WIDTH, HEIGHT))? }
+        ports.Media.close(writer)
+        ports.Media.close(writer)
+        assert failure_of(try ports.Media.finish(writer)).is_some()
+    }
+    // What the writer cannot take does not end it.
+    let writer = ports.Media.create("$folder/strict.mp4", spec)?
+    assert failure_of(try ports.Media.write_frame(writer, [0, 0, 0, 0])).is_some()
+    assert failure_of(try ports.Media.write_audio(writer, [0.0f32])).is_some()
+    ports.Media.write_frame(writer, numbered(1, WIDTH, HEIGHT))?
+    ports.Media.write_audio(writer, Vec.filled(3200, 0.0f32))?
+    ports.Media.finish(writer)?
+    ports.Media.close(writer)
+    assert failure_of(try ports.Media.finish(writer)).is_some()
+
+    let bare = ports.Media.create("$folder/bare.mp4", spec)?
+    assert failure_of(try ports.Media.finish(bare)).is_some()
+
+    // Nothing that is there is written over.
+    let before = std.sys.Fs.read(path)?
+    assert failure_of(try ports.Media.create(path, spec)) == .Some(.Internal)
+    assert failure_of(try ports.Media.open_copy(path, path, 100)) == .Some(.Internal)
+    assert std.sys.Fs.read(path)? == before
+
+    // A copy that is given up, before and after its first step.
+    for steps in 0..2u64 {
+        let copy = ports.Media.open_copy(path, "$folder/given-up-$steps.mov", 100)?
+        for _ in 0..steps { let _ = ports.Media.copy_step(copy)? }
+        ports.Media.close(copy)
+        ports.Media.close(copy)
+        assert failure_of(try ports.Media.copy_step(copy)).is_some()
+    }
+
+    // A film without sound.
+    let silent = "$folder/silent.mp4"
+    write_film(silent, ports.WriteSpec { audio_rate: 0, ..spec }, 10)?
+    assert failure_of(try ports.Media.open_audio(silent, 48000, 2, 0)) == .Some(.Unsupported)
+}
+
+/// The container follows from what is written and never from the name, which may end in anything.
+pub fn check_names(folder: str) needs { ports.Media, std.sys.Fs } fails { ports.Failure, std.sys.IoError } {
+    // A name, whether it is for editing, and whether it has to become a QuickTime file.
+    let cases: Vec<(str, bool)> = [
+        ("clip.mp4.partial", false), ("clip.mov.partial", true), ("wrong.mov", false), ("wrong.mp4", true), ("bare", false),
+    ]
+    for (name, intra) in cases {
+        let path = "$folder/$name"
+        write_film(path, film(if intra { .Intra } else { DELIVERY }, 30, 1, 48000), 12)?
+        assert is_quicktime(path)? == intra
+        let assert .Some(video) = ports.Media.probe(path)?.video
+        assert video.intra_only == intra && video.fps_num == 30
+        assert first_frame(path, 0)?.len() == WIDTH.to_u64() * HEIGHT.to_u64() * 4
+        let copy = "$folder/copy-of-$name.partial"
+        copy_all(path, copy, 1000)?
+        assert is_quicktime(copy)?
+        let assert .Some(copied) = ports.Media.probe(copy)?.video
+        assert copied.intra_only && copied.height == HEIGHT
+    }
+}
+
+/// Whether the file says of itself that it is QuickTime; otherwise it has to be another MP4 kind.
+priv fn is_quicktime(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    assert bytes.slice(4, 8) == std.bytes.of_str("ftyp")
+    bytes.slice(8, 12) == std.bytes.of_str("qt  ")
+}
+
+/// Every check, each in a folder of its own.
+pub fn check_all(folder: str) needs { std.r#test.Asserts, ports.Media, std.sys.Fs } fails { ports.Failure, std.sys.IoError } {
+    let parts: Vec<str> = []
+    for i in 0..10 {
+        parts.push("$folder/$i")
+        std.sys.Fs.create_dir(parts[i])?
+    }
+    check_probe(parts[0])?
+    check_frames(parts[1])?
+    check_seek(parts[2])?
+    check_sound_start(parts[3])?
+    check_written_colours(parts[4])?
+    check_foreign_files(parts[5])?
+    check_copy(parts[6])?
+    check_damaged_files(parts[7])?
+    check_handles(parts[8])?
+    check_names(parts[9])?
+}

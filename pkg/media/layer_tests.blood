@@ -1,0 +1,215 @@
+/// What only this package does: names, processes, a missing program and the two layers together.
+namespace media
+
+priv const NOWHERE: Programs = Programs { ffmpeg: "/nowhere/ffmpeg", ffprobe: "/nowhere/ffprobe" }
+
+priv fn spec(audio_rate: u32) -> ports.WriteSpec {
+    ports.WriteSpec {
+        width: 64, height: 48, fps_num: 30, fps_den: 1, codec: .H264 { bits_per_second: 500_000 }, audio_rate,
+    }
+}
+
+priv fn kind_of<T>(result: Result<T, ports.Failure>) -> Option<ports.FailureKind> {
+    match result { .Ok(_) => .None, .Err(failure) => .Some(failure.kind) }
+}
+
+/// How many processes this one has started that are still there, ended ones not reaped included.
+priv fn children() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("/proc/thread-self/children")?
+    let count: u64 = 0
+    for id in text.trim().split(" ") { if id.len() > 0 { count += 1 } }
+    count
+}
+
+@tag("ffmpeg")
+@timeout(ms: 60000)
+test "a file name is never a protocol, a list or an option" {
+    provide { std.sys.Host } {
+        let assert .Some(programs) = installed()
+        let folder = std.r#test.TempDir.with_prefix("media-names")?
+        defer folder.close() ?? ()
+        let names = ["-i.mp4", "http:x.mp4", "concat:a|b.mp4", "a b;c $(d) 'e'.mp4", "%d.mp4", "[f=null]x.mp4"]
+        provide { Ffmpeg(programs) } {
+            for name in names {
+                let path = "${folder.path()}/$name"
+                let writer = ports.Media.create(path, spec(0))?
+                for _ in 0..3 { ports.Media.write_frame(writer, Vec.filled(64 * 48 * 4, 90u8))? }
+                ports.Media.finish(writer)?
+                assert std.sys.Fs.exists(path)?
+                assert ports.Media.probe(path)?.video.is_some()
+                let reader = ports.Media.open_video(path, .{ format: .Luma })?
+                let pixels: Vec<u8> = []
+                assert ports.Media.next_frame(reader, mut pixels)?.is_some()
+                ports.Media.close(reader)
+            }
+        }
+        // The same for a name with nothing before it, as argument lists show.
+        assert file_name("-i.mp4") == "file:-i.mp4"
+        assert file_name("http://x/y.mp4") == "file:http://x/y.mp4"
+    }
+}
+
+@tag("ffmpeg")
+@target(os: "linux")
+@timeout(ms: 60000)
+test "no process stays after its handle or the layer" {
+    provide { std.sys.Host } {
+        let assert .Some(programs) = installed()
+        let folder = std.r#test.TempDir.with_prefix("media-process")?
+        defer folder.close() ?? ()
+        let path = "${folder.path()}/film.mp4"
+        let before = children()?
+        provide { Ffmpeg(programs) } {
+            let writer = ports.Media.create(path, spec(48000))?
+            for _ in 0..90 {
+                ports.Media.write_frame(writer, Vec.filled(64 * 48 * 4, 90u8))?
+                ports.Media.write_audio(writer, Vec.filled(3200, 0.1f32))?
+            }
+            ports.Media.finish(writer)?
+            assert children()? == before
+            let video = ports.Media.open_video(path, .{ format: .Rgba })?
+            let sound = ports.Media.open_audio(path, 48000, 2, 0)?
+            let copy = ports.Media.open_copy(path, "${folder.path()}/copy.mov", 48)?
+            assert children()? > before
+            for id in [video, sound, copy] { ports.Media.close(id) }
+            assert children()? == before
+            // These two are left to the layer.
+            let _ = ports.Media.open_video(path, .{ format: .Rgba })?
+            let _ = ports.Media.create("${folder.path()}/left.mp4", spec(0))?
+            assert children()? == before + 2
+        }
+        assert children()? == before
+    }
+}
+
+@tag("ffmpeg")
+@timeout(ms: 60000)
+test "a film may have sound that never comes or comes late" {
+    provide { std.sys.Host } {
+        let assert .Some(programs) = installed()
+        let folder = std.r#test.TempDir.with_prefix("media-late")?
+        defer folder.close() ?? ()
+        provide { Ffmpeg(programs) } {
+            for late in [false, true] {
+                let path = "${folder.path()}/$late.mp4"
+                let writer = ports.Media.create(path, spec(48000))?
+                for _ in 0..150 { ports.Media.write_frame(writer, Vec.filled(64 * 48 * 4, 90u8))? }
+                if late { for _ in 0..150 { ports.Media.write_audio(writer, Vec.filled(3200, 0.1f32))? } }
+                ports.Media.finish(writer)?
+                let info = ports.Media.probe(path)?
+                assert info.video.is_some() && media_base.close_to(info.duration_us, 5_000_000, 50_000)
+            }
+        }
+    }
+}
+
+test "without the program every call says Unsupported" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("media-nowhere")?
+        defer folder.close() ?? ()
+        let path = "${folder.path()}/film.mp4"
+        std.sys.Fs.write(path, [1, 2, 3])?
+        provide { Ffmpeg(NOWHERE) } {
+            assert kind_of(try ports.Media.probe(path)) == .Some(.Unsupported)
+            assert kind_of(try ports.Media.open_video(path, .{ format: .Luma })) == .Some(.Unsupported)
+            assert kind_of(try ports.Media.open_audio(path, 48000, 2, 0)) == .Some(.Unsupported)
+            assert kind_of(try ports.Media.create("$path.new", spec(0))) == .Some(.Unsupported)
+            assert kind_of(try ports.Media.open_copy(path, "$path.new", 100)) == .Some(.Unsupported)
+        }
+    }
+}
+
+/// Stands for the system's layer: knows files ending in `.own`, says Unsupported to `.other` and
+/// Internal to the rest. Its only id is 1.
+priv layer Own(): ports.Media {
+    fn probe(path: str) -> ports.MediaInfo fails { ports.Failure } {
+        answer(path)?
+        ports.MediaInfo { duration_us: 7, video: .None, audio: .None }
+    }
+    fn open_video(path: str, _: ports.VideoWant) -> u64 fails { ports.Failure } { answer(path)? }
+    fn next_frame(reader: u64, mut _: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
+        assert reader == 1
+        .Some(ports.FrameInfo { at_us: 7, width: 1, height: 1 })
+    }
+    fn open_audio(path: str, _: u32, _: u32, _: u64) -> u64 fails { ports.Failure } { answer(path)? }
+    fn read_audio(reader: u64, mut _: Vec<f32>, _: u64) -> u64 fails { ports.Failure } { assert reader == 1; 7 }
+    fn create(path: str, _: ports.WriteSpec) -> u64 fails { ports.Failure } { answer(path)? }
+    fn write_frame(writer: u64, _: [u8]) fails { ports.Failure } { assert writer == 1 }
+    fn write_audio(writer: u64, _: [f32]) fails { ports.Failure } { assert writer == 1 }
+    fn finish(writer: u64) fails { ports.Failure } { assert writer == 1 }
+    fn open_copy(source: str, _: str, _: u32) -> u64 fails { ports.Failure } { answer(source)? }
+    fn copy_step(copy: u64) -> Option<f32> fails { ports.Failure } { assert copy == 1; .None }
+    fn close(id: u64) { assert id == 1 }
+}
+
+priv fn answer(path: str) -> u64 fails { ports.Failure } {
+    if path.ends_with(".own") { return 1 }
+    if path.ends_with(".other") { fail media_base.unsupported("not one of ours") }
+    fail media_base.damaged()
+}
+
+@tag("ffmpeg")
+@timeout(ms: 60000)
+test "the second layer gets only what the first cannot do" {
+    provide { std.sys.Host } {
+        let assert .Some(programs) = installed()
+        let folder = std.r#test.TempDir.with_prefix("media-both")?
+        defer folder.close() ?? ()
+        let own = "${folder.path()}/a.own"
+        let other = "${folder.path()}/b.other"
+        provide { Own() } { provide { WithFfmpeg(programs) } {
+            let first = ports.Media.create(own, spec(0))?
+            let second = ports.Media.create(other, spec(0))?
+            assert first != second
+            // Only the right size suits FFmpeg's writer, and the other one takes anything.
+            ports.Media.write_frame(first, [])?
+            assert kind_of(try ports.Media.write_frame(second, [])).is_some()
+            for _ in 0..3 { ports.Media.write_frame(second, Vec.filled(64 * 48 * 4, 90u8))? }
+            ports.Media.finish(first)?
+            ports.Media.finish(second)?
+            assert ports.Media.probe(own)?.duration_us == 7
+            assert ports.Media.probe(other)?.duration_us > 7
+            let pixels: Vec<u8> = []
+            let mine = ports.Media.open_video(own, .{ format: .Luma })?
+            let theirs = ports.Media.open_video(other, .{ format: .Luma })?
+            assert ports.Media.next_frame(mine, mut pixels)? == .Some(ports.FrameInfo { at_us: 7, width: 1, height: 1 })
+            assert ports.Media.next_frame(theirs, mut pixels)? == .Some(ports.FrameInfo { at_us: 0, width: 64, height: 48 })
+            for id in [mine, theirs, theirs] { ports.Media.close(id) }
+            assert kind_of(try ports.Media.probe("${folder.path()}/c.broken")) == .Some(.Internal)
+        } }
+        // When neither can, the first one's words count.
+        provide { Own() } { provide { WithFfmpeg(NOWHERE) } {
+            match try ports.Media.probe(other) {
+                .Ok(_) => assert false,
+                .Err(failure) => assert failure.kind == .Unsupported && failure.message == "not one of ours",
+            }
+        } }
+    }
+}
+
+/// Has no part in anything, as a system without Apple's frameworks.
+priv layer Never(): ports.Media {
+    fn probe(_: str) -> ports.MediaInfo fails { ports.Failure } { fail media_base.unsupported("never") }
+    fn open_video(_: str, _: ports.VideoWant) -> u64 fails { ports.Failure } { fail media_base.unsupported("never") }
+    fn next_frame(_: u64, mut _: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } { fail media_base.not_open() }
+    fn open_audio(_: str, _: u32, _: u32, _: u64) -> u64 fails { ports.Failure } { fail media_base.unsupported("never") }
+    fn read_audio(_: u64, mut _: Vec<f32>, _: u64) -> u64 fails { ports.Failure } { fail media_base.not_open() }
+    fn create(_: str, _: ports.WriteSpec) -> u64 fails { ports.Failure } { fail media_base.unsupported("never") }
+    fn write_frame(_: u64, _: [u8]) fails { ports.Failure } { fail media_base.not_open() }
+    fn write_audio(_: u64, _: [f32]) fails { ports.Failure } { fail media_base.not_open() }
+    fn finish(_: u64) fails { ports.Failure } { fail media_base.not_open() }
+    fn open_copy(_: str, _: str, _: u32) -> u64 fails { ports.Failure } { fail media_base.unsupported("never") }
+    fn copy_step(_: u64) -> Option<f32> fails { ports.Failure } { fail media_base.not_open() }
+    fn close(_: u64) {}
+}
+
+@tag("ffmpeg")
+@timeout(ms: 300000)
+test "contract: both layers together, all of it" {
+    provide { std.sys.Host } {
+        let assert .Some(programs) = installed()
+        let folder = std.r#test.TempDir.with_prefix("media-all")?
+        defer folder.close() ?? ()
+        provide { Never() } { provide { WithFfmpeg(programs) } { media_base.check_all(folder.path())? } }
+    }
+}

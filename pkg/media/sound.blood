@@ -1,0 +1,93 @@
+/// Sound from FFmpeg, as raw 32-bit floats.
+namespace media
+
+struct Sound {
+    child: Running
+    /// Bytes read and not given yet.
+    rest: std.bytes.Bytes
+    channels: u64
+    failed: bool
+}
+
+fn open_sound(programs: Programs, path: str, rate: u32, channels: u32, start_us: u64) -> Sound
+    needs { std.sys.Process, std.sys.Fs } fails { ports.Failure } {
+    media_base.check_sound(rate, channels)?
+    let facts = read_facts(programs, path)?
+    let .Some(track) = facts.track else { fail media_base.no_sound() }
+    let args = quiet()
+    args.append_move(["-noaccurate_seek", "-copyts", "-start_at_zero"])
+    // From a whole second, so that converted samples lie where they do when all is read, and early
+    // enough for decoders that need a moment. The filters drop what is too early.
+    let from = std.num.min(start_us, MAX_US)
+    let second: u64 = 0
+    if facts.seeks_well { second = std.num.max(std.num.min(from, facts.duration_us) / 1_000_000, 1) - 1 }
+    if second > 0 { args.append_move(["-ss", "$second"]) }
+    only_file(mut args, path)
+    let skip = (from * rate.to_u64() + 500_000) / 1_000_000 - second * rate.to_u64()
+    args.append_move([
+        "-map", "0:${track.index}", "-af", "${sound_chain(track.info, rate, channels, second)},atrim=start_sample=$skip",
+        "-c:a", "pcm_f32le", "-f", "f32le", "pipe:1",
+    ])
+    Sound {
+        child: Running.new(start(programs.ffmpeg, move args, .Null, .Null)?), rest: std.bytes.Bytes.new(),
+        channels: channels.to_u64(), failed: false,
+    }
+}
+
+/// A year, so that a time in samples fits.
+priv const MAX_US: u64 = 31_536_000_000_000
+
+/// Turns the sound into 1 or 2 channels at `rate` that begin exactly at `second`, with silence where
+/// the file has none. One channel of two is their mean.
+///
+/// The first resampler only moves the start, at the file's own rate. Asked for both at once it
+/// starts in the wrong place.
+fn sound_chain(info: ports.AudioInfo, rate: u32, channels: u32, second: u64) -> str {
+    let mix = match (info.channels, channels) {
+        (1, 1) | (2, 2) => "",
+        (1, _) => "pan=stereo|c0=c0|c1=c0,",
+        (2, _) => "pan=mono|c0=0.5*c0+0.5*c1,",
+        (_, 1) => "aformat=channel_layouts=stereo,pan=mono|c0=0.5*c0+0.5*c1,",
+        (_, _) => "aformat=channel_layouts=stereo,",
+    }
+    let first = second * info.rate.to_u64()
+    "aresample=${info.rate}:async=1:min_comp=0.00001:first_pts=$first,${mix}aresample=$rate"
+}
+
+fn Sound.stop(move s: Sound) needs { std.sys.Process } {
+    let Sound { child, .. } = move s
+    child.stop()
+}
+
+fn Sound.read(mut s: Sound, mut out: Vec<f32>, most: u64) -> u64 needs { std.sys.Process } fails { ports.Failure } {
+    if s.failed { fail media_base.damaged() }
+    let frame = 4 * s.channels
+    let want = most / s.channels * frame
+    if want == 0 { return 0 }
+    while s.rest.len() < frame {
+        let got = s.child.read(mut s.rest) catch { std.sys.IoError { .. } => {
+            s.child.kill()
+            s.failed = true
+            fail media_base.damaged()
+        } }
+        if got > 0 { continue }
+        if !s.child.finish() || s.rest.len() > 0 {
+            s.failed = true
+            fail media_base.damaged()
+        }
+        return 0
+    }
+    let bytes = std.num.min(want, s.rest.len() / frame * frame)
+    push_floats(s.rest.view_of()[0..bytes], mut out)
+    s.rest = std.bytes.Bytes.from_vec(s.rest.view_of()[bytes..s.rest.len()].to_vec())
+    bytes / 4
+}
+
+priv fn push_floats(bytes: [u8], mut out: Vec<f32>) {
+    for i in 0..bytes.len() / 4 {
+        let at = i * 4
+        out.push(std.f32.from_bits(
+            bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24),
+        ))
+    }
+}
