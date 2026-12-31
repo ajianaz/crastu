@@ -1,0 +1,65 @@
+/// Facts and models for the tests of this package.
+namespace clipper
+
+/// Speech at a steady pace: a word every 400 ms, 300 ms long, and a pause of 800 ms after a word
+/// that ends a sentence.
+priv fn spoken(text: str) -> ports.Facts { spoken_from(text, 0) }
+
+priv fn spoken_from(text: str, start_us: u64) -> ports.Facts {
+    let words: Vec<ports.Word> = []
+    let at = start_us
+    for w in text.split_whitespace() {
+        words.push(ports.Word { text: w.clone(), start_us: at, end_us: at + 300_000 })
+        at += if ends_sentence(w) { 1_100_000 } else { 400_000 }
+    }
+    facts_with(words, at)
+}
+
+priv fn facts_with(move words: Vec<ports.Word>, duration_us: u64) -> ports.Facts {
+    ports.Facts {
+        version: ports.FACTS_VERSION, fingerprint: "video-1", done: [.Probe, .Cuts, .Words, .Sounds],
+        info: ports.MediaInfo { duration_us, video: .None, audio: .None },
+        cuts_us: [], picture: .None, words, sounds: [], faces: [], texts: [],
+    }
+}
+
+/// `n` sentences of ten words, so about five seconds each. Every one is different.
+priv fn talk(n: u64) -> str {
+    std.text.join(["The team tells a small story about its work day $i." for i in 0..n], " ")
+}
+
+/// Short clips, for short test talks.
+priv fn short_clips() -> SuggestOptions {
+    SuggestOptions { shortest_us: 8_000_000, longest_us: 20_000_000, target_us: 10_000_000 }
+}
+
+priv fn marks_of(values: [u32]) -> Vec<Mark> {
+    let rubric = current_rubric()
+    [Mark { criterion: rubric.criteria[i].id.clone(), value: values[i] } for i in 0..values.len]
+}
+
+priv fn scored(move scorer: Scorer, value: u32) -> Score {
+    let assert .Ok(s) = try score_of(current_rubric(), scorer, marks_of([value, value, value, value]), "Because.")
+    s
+}
+
+/// Answers every question with `answer`, or fails with `failure`, and keeps what it was asked.
+priv struct Asked { count: u64 = 0, instructions: Vec<str> = [], input: Vec<str> = [] }
+
+priv service AskedLog { fn asked() -> Asked; }
+
+priv layer Model(move answer: str, move failure: Option<ports.FailureKind>): provider.TextModel, AskedLog {
+    let log: std.sync.Mutex<Asked> = std.sync.Mutex.new(Asked {})
+
+    fn reply(instructions: str, input: str) -> str fails { ports.Failure } {
+        log.with { mut a =>
+            a.count += 1
+            a.instructions.push(instructions.clone())
+            a.input.push(input.clone())
+        }
+        if failure is .Some(kind) { fail ports.Failure { kind, message: "api.test failed" } }
+        answer.clone()
+    }
+    fn model() -> str { "judge-1" }
+    fn asked() -> Asked { log.with { a => a.clone() } }
+}

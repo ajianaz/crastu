@@ -2,6 +2,17 @@
 /// bottom and one wrapping layer per feature, which adds its specs and passes other names on.
 namespace agents
 
+/// What a tool has to do with background jobs. The host uses it to keep an agent to its own jobs.
+@derive(Copy, Eq, Show)
+pub enum JobUse {
+    None
+    /// Answers `{"job": id}`. Only for paired agents: nobody else could be told what comes of it. A
+    /// tool that starts a job without saying so starts one that no agent can ask about.
+    Starts
+    /// Takes the id of a job as `job`. For the job of somebody else it gets an id that no job has.
+    Takes
+}
+
 pub struct ToolSpec {
     /// snake_case, unique across features.
     pub name: str
@@ -9,6 +20,10 @@ pub struct ToolSpec {
     pub risk: Risk
     /// JSON Schema for the arguments, an object.
     pub input_schema: std.json.Value
+    /// Asks the person on every call, whatever the policy says. For a tool that only reads, and what
+    /// it reads is private. Say in `description` what the agent gets to see: the person reads it too.
+    pub asks: bool = false
+    pub jobs: JobUse = .None
 }
 
 /// The message goes to the agent. Do not quote arguments in it.
@@ -27,9 +42,20 @@ pub fn ToolError.text(e: ToolError) -> str {
     }
 }
 
+/// The argument that only `Toolbox.prepare` can add. The host refuses it from an agent, and leaves
+/// it out of what the person is asked.
+pub const HELD: str = "_held"
+
 /// Runs tools without asking anyone: only `Host.call` may call `Toolbox.call`.
+///
+/// A layer that wraps another ends with `..`, so that what it does not answer goes on.
 pub service Toolbox {
     fn specs() -> Vec<ToolSpec>
+    /// The arguments as the person is asked about them and as `call` then gets them, for a tool that
+    /// has to make them plain first. The person has not agreed yet: tell nothing about the world,
+    /// only what is wrong with the form. What the person need not see, but `call` has to get for
+    /// this very question, goes under `HELD`.
+    fn prepare(_name: str, args: std.json.Value) -> std.json.Value fails { ToolError } { args.clone() }
     fn call(name: str, args: std.json.Value) -> std.json.Value fails { ToolError }
 }
 
@@ -73,12 +99,36 @@ pub service Jobs {
     fn status(job: std.Uuid) -> Option<JobState>
     /// False when there is no such job or it already ended.
     fn cancel(job: std.Uuid) -> bool
+    /// Notes the agent that started a job. The name is its key in the list of agents: it is never
+    /// given to another one, and only a valid token leads to it.
+    fn own(job: std.Uuid, agent: str)
+    /// `.None` for a job that no agent started, or that is not remembered any more.
+    fn owner(job: std.Uuid) -> Option<str>
+}
+
+/// Which agent started which job, for a layer of `Jobs`. Forgets the oldest beyond `MAX_OWNED`.
+pub struct Owners { priv all: std.VecDeque<(std.Uuid, str)> = std.VecDeque.new() }
+
+pub const MAX_OWNED: u64 = 1_000
+
+pub fn Owners.new() -> Owners { Owners {} }
+
+pub fn Owners.own(mut o: Owners, job: std.Uuid, agent: str) {
+    o.all.push_back((job, agent.clone()))
+    if o.all.len() > MAX_OWNED { let _ = o.all.pop_front() }
+}
+
+pub fn Owners.of(o: Owners, job: std.Uuid) -> Option<str> {
+    for i in 0..o.all.len() { if o.all.get(i) is .Some(e) && e.0 == job { return .Some(e.1.clone()) } }
+    .None
 }
 
 /// For a process that runs no jobs.
 pub layer NoJobs: Jobs {
     fn status(_job: std.Uuid) -> Option<JobState> { .None }
     fn cancel(_job: std.Uuid) -> bool { false }
+    fn own(_job: std.Uuid, _agent: str) {}
+    fn owner(_job: std.Uuid) -> Option<str> { .None }
 }
 
 priv fn json_str(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
@@ -133,8 +183,8 @@ pub layer CoreTools: Toolbox needs { AgentStore, Jobs } {
     fn specs() -> Vec<ToolSpec> {
         [
             spec("project_list", "List Crastu projects, newest first.", .Read, NO_ARGS),
-            spec("job_status", "Get the state and progress of a background job.", .Read, JOB_ARGS),
-            spec("job_cancel", "Cancel a queued or running background job.", .Change, JOB_ARGS),
+            ToolSpec { jobs: .Takes, ..spec("job_status", "Get the state and progress of a background job you started.", .Read, JOB_ARGS) },
+            ToolSpec { jobs: .Takes, ..spec("job_cancel", "Cancel a queued or running background job you started.", .Change, JOB_ARGS) },
         ]
     }
     fn call(name: str, args: std.json.Value) -> std.json.Value fails { ToolError } {

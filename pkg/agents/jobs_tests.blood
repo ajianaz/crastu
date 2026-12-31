@@ -1,0 +1,84 @@
+/// An agent reaches the jobs it started and no others.
+namespace agents
+
+priv const MINE: str = "0193a7e2-0000-7000-8000-000000000001"
+priv const NOWHERE: str = "0193a7e2-0000-7000-8000-000000000002"
+/// Started by the app itself.
+priv const OF_THE_APP: str = "0193a7e2-0000-7000-8000-000000000003"
+
+/// Two jobs that run until they are cancelled.
+priv layer TwoJobs: Jobs {
+    let owners: std.sync.Mutex<Owners> = std.sync.Mutex.new<Owners>(Owners {})
+    let gone: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+
+    fn status(job: std.Uuid) -> Option<JobState> {
+        if job.text() != MINE && job.text() != OF_THE_APP { return .None }
+        if gone.with({ mut g => g.contains(job.text()) }) { .Some(.Cancelled) } else { .Some(.Done { result: json_str("secret words") }) }
+    }
+    fn cancel(job: std.Uuid) -> bool {
+        if job.text() != MINE && job.text() != OF_THE_APP { return false }
+        gone.with { mut g => g.push(job.text()) }
+        true
+    }
+    fn own(job: std.Uuid, agent: str) { owners.with { mut o => o.own(job, agent) } }
+    fn owner(job: std.Uuid) -> Option<str> { owners.with { mut o => o.of(job) } }
+}
+
+priv layer Starter: Toolbox needs { Toolbox } {
+    fn specs() -> Vec<ToolSpec> {
+        let all = Toolbox.specs()
+        all.push(ToolSpec { asks: true, jobs: .Starts, ..spec("work_start", "Starts work", .Read, NO_ARGS) })
+        all
+    }
+    fn call(name: str, args: std.json.Value) -> std.json.Value fails { ToolError } {
+        if name == "work_start" { job_json(MINE) } else { Toolbox.call(name, args)? }
+    }
+    ..
+}
+
+priv fn job_json(id: str) -> std.json.Value { json_of("{\"job\":\"$id\"}") }
+
+priv fn told(h: Host, caller: Caller, tool: str, id: str) -> str needs { Toolbox, AgentStore, Jobs, Approver, Refusals } {
+    match try h.call(caller, tool, job_json(id)) { .Ok(v) => v.encode(), .Err(e) => e.text() }
+}
+
+test "a job answers only the paired agent that started it" {
+    provide { std.sys.Clock.Live, MemoryStore([]), TwoJobs, CoreTools, Starter, NoRefusals, Says(true) } {
+        let host = Host.new()?
+        let nobody = told(host, paired("tole"), "job_status", NOWHERE)
+        assert nobody == "there is no such job" && told(host, paired("tole"), "job_status", MINE) == nobody
+        assert host.call(paired("tole"), "work_start", no_args())? == job_json(MINE)
+        assert told(host, paired("tole"), "job_status", MINE).contains("secret words")
+        // Another agent, and a caller that only says it has that name.
+        for caller in [paired("other"), unpaired("tole"), unpaired("")] {
+            assert told(host, caller, "job_status", MINE) == nobody
+            assert told(host, caller, "job_cancel", MINE) == told(host, caller, "job_cancel", NOWHERE)
+        }
+        // What the app started is nobody's.
+        assert told(host, paired("tole"), "job_status", OF_THE_APP) == nobody
+        assert told(host, paired("tole"), "job_cancel", OF_THE_APP) == r#"{"cancelled":false}"#
+        for id in [MINE, OF_THE_APP] { assert Jobs.status(std.Uuid.parse(id)?) is .Some(.Done { .. }) }
+        assert told(host, paired("tole"), "job_cancel", MINE) == r#"{"cancelled":true}"#
+        assert Jobs.status(std.Uuid.parse(MINE)?) is .Some(.Cancelled)
+    }
+}
+
+test "a tool that starts a job is not for a caller without a token, and nobody is asked" {
+    provide { std.sys.Clock.Live, MemoryStore([]), TwoJobs, CoreTools, Starter, NoRefusals, Says(true) } {
+        let host = Host.new()?
+        assert told(host, unpaired("tole"), "work_start", MINE).contains("for paired agents")
+        assert AgentStore.recent_activity(5)?.map { e => "${e.activity.decision} ${e.activity.outcome}" } == ["not paired blocked"]
+        assert Jobs.owner(std.Uuid.parse(MINE)?) is .None
+    }
+}
+
+test "the oldest owners are forgotten first" {
+    let o = Owners {}
+    let first = std.Uuid.parse(MINE)?
+    let second = std.Uuid.parse(NOWHERE)?
+    o.own(first, "a")
+    for _ in 0..MAX_OWNED - 1 { o.own(second, "b") }
+    assert o.of(first) == .Some("a") && o.of(second) == .Some("b")
+    o.own(second, "b")
+    assert o.of(first) is .None
+}

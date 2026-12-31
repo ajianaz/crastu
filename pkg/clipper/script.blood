@@ -1,0 +1,132 @@
+/// The words of a video as a clip needs them, and how to write them down again.
+namespace clipper
+
+/// The usable words in order. `at[i]` is where `words[i]` is in `Facts.words`, which is how words
+/// are named outside this package.
+priv struct Script { words: Vec<ports.Word>, at: Vec<u64> }
+
+/// The times come from a model, so a word that goes back in time, ends before it starts or starts
+/// after the end of the file is left out. One that only ends past the file ends with it.
+priv fn script_of(facts: ports.Facts) -> Script {
+    let out = Script { words: [], at: [] }
+    let from: u64 = 0
+    for i in 0..facts.words.len() {
+        let w = facts.words[i].clone()
+        if w.text.trim() == "" || w.start_us < from || w.end_us < w.start_us || w.start_us >= facts.info.duration_us { continue }
+        w.end_us = std.num.min(w.end_us, facts.info.duration_us)
+        from = w.start_us
+        out.words.push(w)
+        out.at.push(i)
+    }
+    out
+}
+
+priv const SENTENCE_ENDS: [str; 9] = [".", "!", "?", "…", "。", "！", "？", "．", "।"]
+priv const CLOSING_MARKS: [str; 11] = ["\"", "'", ")", "]", "”", "’", "»", "」", "』", "）", " "]
+
+priv fn ends_sentence(word: str) -> bool { ends_with_any(without_closing(word), SENTENCE_ENDS) }
+
+priv fn asks(word: str) -> bool { ends_with_any(without_closing(word), ["?", "？"]) }
+
+priv fn without_closing(word: str) -> str {
+    let out = word.trim()
+    while last_of(out, CLOSING_MARKS) is .Some(n) { out = out[0..out.len() - n].clone() }
+    out
+}
+
+priv fn ends_with_any(word: str, marks: [str]) -> bool { last_of(word, marks) is .Some(_) }
+
+/// The length of the mark that `word` ends with.
+priv fn last_of(word: str, marks: [str]) -> Option<u64> {
+    for m in marks {
+        if word.ends_with(m) { return .Some(m.len()) }
+    }
+    .None
+}
+
+/// The words `first` to `last` as text. Scripts that write without spaces get none.
+priv fn text_of(words: [ports.Word], first: u64, last: u64) -> str {
+    let out = ""
+    let before: u32 = 0
+    for i in first..last + 1 {
+        let word = words[i].text.trim()
+        let (start, end) = ends_of(word)
+        if out != "" && !(is_spaceless(before) && is_spaceless(start)) { out.push(" ") }
+        out.push(word)
+        before = end
+    }
+    out
+}
+
+/// The first and the last character of a word that is not empty.
+priv fn ends_of(word: str) -> (u32, u32) {
+    let first: u32 = std.text.decode_char(word, 0).c
+    let last: u32 = std.text.decode_char(word, word.floor_char_boundary(word.len() - 1)).c
+    (first, last)
+}
+
+/// Chinese and Japanese with their punctuation, Thai, Lao, Burmese and Khmer. Korean has spaces.
+priv fn is_spaceless(c: u32) -> bool {
+    (c >= 0x0e00 && c <= 0x0eff) || (c >= 0x1000 && c <= 0x109f) || (c >= 0x1780 && c <= 0x17ff)
+        || (c >= 0x3000 && c <= 0x30ff) || (c >= 0x3400 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff)
+        || (c >= 0xff00 && c <= 0xff9f) || (c >= 0x20000 && c <= 0x3ffff)
+}
+
+/// `word` in lower case without the marks around it.
+priv fn plain(word: str) -> str {
+    let low = without_closing(std.text.lower(word))
+    while last_of(low, SENTENCE_ENDS) is .Some(n) { low = without_closing(low[0..low.len() - n]) }
+    std.text.trim_bytes(low, { b => b < 128 && !std.text.is_ascii_alnum(b) })
+}
+
+priv fn one_of(word: str, list: [str]) -> bool {
+    for item in list {
+        if item == word { return true }
+    }
+    false
+}
+
+/// The first `most` characters of `text` on one line, without characters that hide or reorder text.
+priv fn shorten(text: str, most: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    let gap = false
+    for ch in text.chars() {
+        let c: u32 = ch
+        if is_hidden(c) { continue }
+        if c <= 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0x2028 || c == 0x2029 {
+            gap = out != ""
+            continue
+        }
+        let wanted: u64 = if gap { 1 } else { 0 }
+        if count + wanted >= most {
+            out.push("…")
+            break
+        }
+        if gap {
+            out.push(" ")
+            count += 1
+            gap = false
+        }
+        std.text.push_char(mut out, ch)
+        count += 1
+    }
+    out
+}
+
+priv fn characters(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+/// Zero-width characters, the ones that change the direction of text, and tags.
+priv fn is_hidden(c: u32) -> bool {
+    c == 0x00ad || c == 0x061c || c == 0x180e || (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e)
+        || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff || (c >= 0xfff9 && c <= 0xfffb) || (c >= 0xe0000 && c <= 0xe0fff)
+}
+
+/// `a - b`, or 0.
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+priv fn less_apart(a: u64, b: u64) -> u64 { less(a, b) + less(b, a) }
