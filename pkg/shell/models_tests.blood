@@ -1,0 +1,279 @@
+namespace shell
+
+priv const VAD: str = "silero-vad"
+priv const VAD_SIZE: u64 = 2_327_524
+
+/// The Models page, with these models on disk.
+priv fn models_window(installed: Vec<str>) -> State needs { Ready } {
+    change() { mut w => w.installed = installed.clone() }
+    let s = open_window()
+    send(mut s, .Do(.OpenSettings(.Models)))
+    s
+}
+
+priv fn status(s: State, id: str) -> ModelStatus {
+    let .Some(i) = find_model(s.models, id) else { return .Absent }
+    s.models.rows[i].status.clone()
+}
+
+priv fn card(s: State, id: str) -> ModelCard {
+    let cards = s.models_page().cards
+    let i = cards.find_index({ c => c.id == id }) ?? 0
+    cards[i].clone()
+}
+
+priv fn download(mut s: State, id: str) needs { Ready } { send(mut s, .Models(.Download(id.clone()))) }
+
+/// Hands out one event and lets the window read it.
+priv fn report(mut s: State, e: DownloadEvent) needs { Ready } {
+    change() { mut w => w.events.push(e.clone()) }
+    send(mut s, .Tick(200))
+}
+
+priv fn went(done: u64, total: Option<u64>) -> DownloadEvent { .Progress { id: VAD, done, total } }
+
+test "a card shows the catalogue entry and its licence" {
+    provide { Fake } {
+        change() { mut w =>
+            w.catalogue[1].terms = .Conditional("OpenRAIL-M use restrictions")
+            w.catalogue[1].attribution = .Some("Silero Team")
+            w.catalogue[2].size = .None
+        }
+        let s = models_window([])
+        let whisper = card(s, "whisper-small")
+        assert whisper.detail == "Speech to text · 639.4 MB"
+        assert whisper.badge == Badge { label: "Commercial OK", tone: .Accent }
+        assert whisper.licence == "MIT" && whisper.terms is .None
+        assert whisper.status == "Not installed" && whisper.action.label == "Download"
+        let vad = card(s, VAD)
+        assert vad.badge == Badge { label: "Conditional", tone: .Warn }
+        assert vad.licence == "MIT. Silero Team" && vad.terms == Option<str>.Some("OpenRAIL-M use restrictions")
+        assert card(s, "yunet").detail == "Face detection · TBD"
+        send(mut s, vad.licence_link.msg.clone())
+        assert calls() == ["open_url https://example.org/silero-vad"]
+    }
+}
+
+test "the page reads the folder when it opens and adds up the sizes" {
+    provide { Fake } {
+        let s = models_window([VAD])
+        assert s.models_page().summary == "1 of 3 installed, 2.3 MB on disk"
+        change() { mut w => w.installed = [] }
+        send(mut s, .Do(.OpenSettings(.Models)))
+        assert status(s, VAD) is .Installed
+        send(mut s, .Do(.OpenSettings(.About)))
+        send(mut s, .Do(.OpenSettings(.Models)))
+        assert status(s, VAD) is .Absent
+        assert s.models_page().summary == "0 of 3 installed, 0 B on disk"
+    }
+}
+
+test "an unknown size makes the sum unknown and a huge one does not overflow" {
+    provide { Fake } {
+        change() { mut w => w.catalogue[2].size = .None }
+        let s = models_window([VAD, "yunet"])
+        assert s.models_page().summary == "2 of 3 installed, size unknown"
+        s.models.rows[2].info.size = .Some(std.u64.MAX)
+        assert s.models_page().summary.starts_with("2 of 3 installed, 18446744073.7 GB")
+    }
+}
+
+test "a failed read keeps the rows and offers to try again" {
+    provide { Fake } {
+        let s = models_window([VAD])
+        change() { mut w => w.broken = ["installed"] }
+        send(mut s, .Models(.Refresh))
+        assert status(s, VAD) is .Installed
+        let notice = s.models_page().notices[0].clone()
+        assert notice.text == "installed is broken"
+        change() { mut w => w.broken = [] }
+        let .Some(again) = notice.action else { assert false; return }
+        send(mut s, again.msg.clone())
+        assert s.models_page().notices.is_empty()
+    }
+}
+
+test "a download runs from the button to the installed model" {
+    provide { Fake } {
+        let s = models_window([])
+        download(mut s, VAD)
+        download(mut s, VAD)
+        assert calls() == ["download silero-vad"]
+        assert card(s, VAD).progress == Option<f32>.Some(0.0)
+        report(mut s, went(VAD_SIZE / 2, .Some(VAD_SIZE)))
+        assert card(s, VAD).status == "Downloading: 1.2 MB of 2.3 MB (50%)"
+        assert card(s, VAD).progress == Option<f32>.Some(0.5)
+        // Without a total the catalogue's size counts.
+        report(mut s, went(1000, .None))
+        assert status(s, VAD) == ModelStatus.Downloading { done: 1000, total: .Some(VAD_SIZE), cancelling: false }
+        report(mut s, went(VAD_SIZE, .Some(VAD_SIZE)))
+        assert card(s, VAD).status == "Verifying the download" && !card(s, VAD).action.enabled
+        assert card(s, VAD).progress == Option<f32>.Some(1.0) && s.models.is_busy()
+        report(mut s, .Done(VAD))
+        assert status(s, VAD) is .Installed && !s.models.is_busy()
+        assert card(s, VAD).action.label == "Remove"
+    }
+}
+
+test "a refresh does not disturb a running download" {
+    provide { Fake } {
+        let s = models_window([])
+        download(mut s, VAD)
+        change() { mut w => w.installed = [VAD] }
+        send(mut s, .Models(.Refresh))
+        assert status(s, VAD).is_running()
+    }
+}
+
+test "events that come too late are ignored" {
+    provide { Fake } {
+        let s = models_window([])
+        for e in [went(10, .None), DownloadEvent.Failed { id: VAD, reason: "late" }, DownloadEvent.Cancelled("nope")] { report(mut s, e) }
+        assert status(s, VAD) is .Absent && s.toasts.items().is_empty()
+    }
+}
+
+test "Cancel asks once and the last bytes do not undo it" {
+    provide { Fake } {
+        let s = models_window([])
+        send(mut s, .Models(.Cancel(VAD)))
+        assert calls().is_empty()
+        download(mut s, VAD)
+        send(mut s, .Models(.Cancel(VAD)))
+        send(mut s, .Models(.Cancel(VAD)))
+        assert calls() == ["download silero-vad", "cancel silero-vad"]
+        assert card(s, VAD).status.starts_with("Cancelling") && !card(s, VAD).action.enabled
+        report(mut s, went(VAD_SIZE, .Some(VAD_SIZE)))
+        assert card(s, VAD).status.starts_with("Cancelling")
+        report(mut s, .Cancelled(VAD))
+        assert status(s, VAD) is .Absent
+        download(mut s, VAD)
+        assert calls().len() == 3
+    }
+}
+
+test "a failed download says why and can be tried again" {
+    provide { Fake } {
+        let s = models_window([])
+        download(mut s, VAD)
+        report(mut s, .Failed { id: VAD, reason: "checksum mismatch" })
+        assert only_toast(s) == "Silero VAD: checksum mismatch"
+        let c = card(s, VAD)
+        assert c.status == "Failed: checksum mismatch" && c.status_tone == Tone.Danger
+        assert c.action.label == "Try again" && c.action.enabled
+        send(mut s, c.action.msg.clone())
+        assert status(s, VAD).is_running()
+    }
+}
+
+test "a download that cannot start is a failure" {
+    provide { Fake } {
+        let s = models_window([])
+        change() { mut w => w.broken = ["download"] }
+        download(mut s, VAD)
+        assert only_toast(s) == "Silero VAD: download is broken"
+        assert status(s, VAD) == ModelStatus.Failed("download is broken")
+    }
+}
+
+test "Offline disables Download with the reason" {
+    provide { Fake } {
+        change() { mut w => w.offline = true }
+        let s = models_window([VAD])
+        let c = card(s, "yunet")
+        assert !c.action.enabled && c.blocked == Option<str>.Some("Offline is on")
+        assert s.models_page().notices[0].title == "Offline is on."
+        download(mut s, "yunet")
+        assert calls().is_empty() && only_toast(s).starts_with("Offline is on")
+        // An installed model stays usable and can be removed.
+        assert card(s, VAD).blocked is .None && card(s, VAD).action.enabled
+        // Unknown and installed models say nothing.
+        download(mut s, VAD)
+        download(mut s, "../../etc/passwd")
+        assert s.toasts.items().len() == 1
+    }
+}
+
+test "Offline that was switched on elsewhere still blocks the press" {
+    provide { Fake } {
+        let s = models_window([])
+        change() { mut w => w.offline = true }
+        download(mut s, VAD)
+        assert calls().is_empty() && s.offline
+    }
+}
+
+test "turning Offline on stops running downloads and turning it off restarts nothing" {
+    provide { Fake } {
+        let s = models_window([])
+        download(mut s, VAD)
+        download(mut s, "yunet")
+        send(mut s, .Do(.SetOffline(true)))
+        assert calls()[2..5] == ["put network.offline", "cancel silero-vad", "cancel yunet"]
+        report(mut s, .Cancelled(VAD))
+        report(mut s, .Cancelled("yunet"))
+        send(mut s, .Do(.SetOffline(false)))
+        send(mut s, .Tick(200))
+        assert calls().len() == 6 && status(s, VAD) is .Absent
+    }
+}
+
+test "Remove asks first, only for an installed model" {
+    provide { Fake } {
+        let s = models_window([VAD])
+        send(mut s, .Models(.AskRemove("yunet")))
+        send(mut s, .Models(.AskRemove("nope")))
+        assert s.dialog() is .None
+        assert update(mut s, .Models(.AskRemove(VAD))) == Option<Focus>.Some(.Dialog)
+        let .Some(d) = s.dialog() else { assert false; return }
+        assert d.title == "Remove Silero VAD?" && d.text.contains("2.3 MB") && d.confirm.label == "Remove"
+        send(mut s, .Cancel)
+        send(mut s, .Confirm)
+        assert calls().is_empty() && s.dialog() is .None
+        send(mut s, .Models(.AskRemove(VAD)))
+        send(mut s, .Confirm)
+        assert calls() == ["remove silero-vad"]
+        assert status(s, VAD) is .Absent && s.dialog() is .None
+    }
+}
+
+test "a remove that fails keeps the model" {
+    provide { Fake } {
+        let s = models_window([VAD])
+        change() { mut w => w.broken = ["remove"] }
+        send(mut s, .Models(.AskRemove(VAD)))
+        send(mut s, .Confirm)
+        assert only_toast(s) == "Could not remove Silero VAD: remove is broken"
+        assert status(s, VAD) is .Installed
+    }
+}
+
+test "a model that changed behind the question is not removed" {
+    provide { Fake } {
+        let s = models_window([VAD])
+        send(mut s, .Models(.AskRemove(VAD)))
+        s.models.rows[1].status = .Verifying
+        send(mut s, .Confirm)
+        assert calls().is_empty()
+    }
+}
+
+test "leaving the page drops the question" {
+    provide { Fake } {
+        let s = models_window([VAD])
+        send(mut s, .Models(.AskRemove(VAD)))
+        send(mut s, .Do(.ToggleSidebar))
+        assert s.dialog() is .Some(_)
+        send(mut s, .Do(.Go(.Dictation)))
+        assert s.dialog() is .None
+    }
+}
+
+test "sizes and percents print as the page shows them" {
+    assert bytes_text(0) == "0 B" && bytes_text(999) == "999 B"
+    assert bytes_text(232_589) == "232.6 KB"
+    assert bytes_text(639_387_718) == "639.4 MB"
+    assert bytes_text(1_500_000_000) == "1.5 GB"
+    assert percent(50, 200) == 25 && percent(300, 200) == 100 && percent(1, 0) == 0
+    assert percent(29, 100) == 29 && percent(std.u64.MAX, std.u64.MAX) == 100
+}

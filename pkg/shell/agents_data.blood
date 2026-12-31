@@ -1,0 +1,141 @@
+/// The plain data of Settings, Agents, as the `Agents` service reports it.
+namespace shell
+
+/// What happens when an agent calls a tool. Reads are always Auto and cannot be edited.
+@derive(Copy, Eq, Show)
+pub enum Level { Auto, Ask, Deny }
+
+/// The kinds of call whose policy can be edited.
+@derive(Copy, Eq, Show)
+pub enum CallKind { Change, Delete }
+
+@derive(Copy, Eq, Show)
+pub struct Defaults { pub change: Level = .Ask, pub delete: Level = .Ask }
+
+/// One logged call. `at` is UTC in ISO 8601.
+@derive(Eq, Show)
+pub struct Call {
+    pub at: str
+    pub agent: str
+    /// False for a caller without a valid token: its name is only what it says it is.
+    pub paired: bool
+    pub tool: str
+    pub decision: str
+    pub outcome: str
+}
+
+@derive(Eq, Show)
+pub struct Agent {
+    pub name: str
+    pub created_at: str
+    pub revoked: bool = false
+    /// `.None` follows the default.
+    pub change: Option<Level> = .None
+    pub delete: Option<Level> = .None
+    pub last_call: Option<Call> = .None
+}
+
+@derive(Eq, Show)
+pub struct AgentsSnapshot {
+    pub agents: Vec<Agent> = []
+    pub defaults: Defaults = Defaults {}
+    /// The newest calls of every caller, newest first.
+    pub recent: Vec<Call> = []
+    /// The stored policy cannot be understood: only reads work until it is reset, whatever
+    /// `defaults` and the overrides say.
+    pub policy_damaged: bool = false
+}
+
+/// A token, kept only while its box is open. It shows as a placeholder, so a log line never has it.
+@derive(Eq)
+pub struct Secret { priv token: str }
+
+pub fn Secret.new(token: str) -> Secret { Secret { token: token.clone() } }
+
+/// The token itself: for the box and for Copy, nowhere else.
+pub fn Secret.reveal(s: Secret) -> str { s.token.clone() }
+
+impl std.Show for Secret {
+    fn show(s: Secret, mut out: str) { out.push("Secret(hidden)") }
+}
+
+pub fn Level.label(l: Level) -> str {
+    match l { .Auto => "Auto", .Ask => "Ask", .Deny => "Deny" }
+}
+
+pub fn CallKind.label(k: CallKind) -> str {
+    match k { .Change => "Changes", .Delete => "Deletions" }
+}
+
+priv const KINDS: [CallKind; 2] = [.Change, .Delete]
+
+/// The levels that can be chosen. The host refuses Deny for changes.
+priv fn levels_of(k: CallKind) -> Vec<Level> {
+    match k { .Change => [.Ask, .Auto], .Delete => [.Ask, .Auto, .Deny] }
+}
+
+priv fn default_level(d: Defaults, k: CallKind) -> Level {
+    match k { .Change => d.change, .Delete => d.delete }
+}
+
+priv fn override_level(a: Agent, k: CallKind) -> Option<Level> {
+    match k { .Change => a.change, .Delete => a.delete }
+}
+
+// Text from callers
+
+/// The longest caller or tool name shown, and the longest decision or outcome.
+priv const LABEL_MAX: u64 = 64
+priv const DETAIL_MAX: u64 = 160
+
+/// Text a caller chose, made safe to draw: without control characters and the ones that hide or
+/// reorder text, and cut at `max` characters with an ellipsis.
+priv fn clean(raw: str, max: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    // Where the text ends if it turns out to be too long.
+    let cut: u64 = 0
+    for c in raw.chars() {
+        if is_hidden(c) { continue }
+        if count == max {
+            let short = out[0..cut].clone()
+            short.push("…")
+            return short
+        }
+        out.push_char(c)
+        count += 1
+        if count == max - 1 { cut = out.len() }
+    }
+    out
+}
+
+priv fn is_hidden(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7F && c <= 0x9F)
+        || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E)
+        || (c >= 0x2060 && c <= 0x2069) || c == 0xFEFF
+}
+
+priv fn clean_call(mut c: Call) {
+    c.agent = clean(c.agent, LABEL_MAX)
+    c.tool = clean(c.tool, LABEL_MAX)
+    c.decision = clean(c.decision, DETAIL_MAX)
+    c.outcome = clean(c.outcome, DETAIL_MAX)
+}
+
+/// Cleans everything a caller can write, so no view ever gets the raw text.
+priv fn clean_snapshot(mut s: AgentsSnapshot) {
+    for c in mut s.recent { clean_call(mut c) }
+    for a in mut s.agents {
+        if a.last_call is .Some(call) {
+            let c = call.clone()
+            clean_call(mut c)
+            a.last_call = .Some(c)
+        }
+    }
+}
+
+/// `2026-11-12T10:03:22.123Z` as `2026-11-12 10:03`; anything else as it is.
+priv fn short_time(at: str) -> str {
+    if at.len() < 16 || at.byte(10) != 'T' || !at.is_char_boundary(16) { return at.clone() }
+    "${at[0..10]} ${at[11..16]}"
+}

@@ -1,0 +1,51 @@
+/// Settings, Privacy: the Offline switch.
+///
+/// It fails closed. Turning Offline on always works, even when it cannot be saved. Turning it off
+/// only works when it was saved, so a restart never finds it in another state than the user left.
+namespace shell
+
+priv const OFFLINE_KEY: str = "network.offline"
+
+@derive(Eq, Show)
+pub struct PrivacyPage { pub offline: Switch, pub about: str, pub note: Option<str> }
+
+pub fn State.privacy_page(s: State) -> PrivacyPage {
+    PrivacyPage {
+        offline: Switch { label: "Offline", on: s.offline, enabled: !s.offline_locked, msg: .Do(.ToggleOffline) }
+        about: "Refuses every network request, including model downloads. Installed models keep working."
+        note: if s.offline_locked { .Some("Set by the CRASTU_OFFLINE environment variable.") } else { .None }
+    }
+}
+
+priv fn set_offline(mut s: State, on: bool) needs { Settings, Offline, Models } {
+    if s.offline_locked {
+        complain(mut s, "Offline is set by the CRASTU_OFFLINE environment variable.")
+        return
+    }
+    if !s.settings_readable && !on {
+        complain(mut s, "Settings could not be read, so Offline stays on. Fix settings.json and restart Crastu.")
+        return
+    }
+    if s.settings_readable {
+        try { Settings.put(OFFLINE_KEY, .Some("$on"))? } catch {
+            e => {
+                if !on {
+                    complain(mut s, "Could not save the setting, so Offline stays on: ${e.message}")
+                    return
+                }
+                complain(mut s, "Could not save the setting: ${e.message}")
+            }
+        }
+    }
+    Offline.set(on)
+    follow_offline(mut s)
+}
+
+/// Reads the switch. When Offline was turned on, running downloads stop too.
+priv fn follow_offline(mut s: State) needs { Offline, Models } {
+    let on = Offline.is_on()
+    if on && !s.offline {
+        for row in mut s.models.rows { cancel_download(mut row) }
+    }
+    s.offline = on
+}

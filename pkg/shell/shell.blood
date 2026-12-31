@@ -1,0 +1,202 @@
+/// The state of the app window. An app keeps one `State`, draws it with the `State.*_page`
+/// functions and passes every message to `update`. README.md lists the screens.
+namespace shell
+
+pub struct State {
+    pub nav: Nav = Nav {}
+    pub appearance: Appearance = Appearance {}
+    pub shortcut: Shortcut = Shortcut {}
+    pub offline: bool = false
+    /// `CRASTU_OFFLINE` decides.
+    pub offline_locked: bool = false
+    /// False: nothing is saved in this run, so that the damaged file is not overwritten.
+    pub settings_readable: bool = true
+    /// Present until the setup is finished or skipped.
+    pub onboarding: Option<Onboarding> = .None
+    pub history: HistoryState = HistoryState {}
+    pub models: ModelsState = ModelsState {}
+    pub agents: AgentsState = AgentsState {}
+    pub about: AboutInfo = AboutInfo {}
+    /// Present while the palette is open.
+    pub palette: Option<Palette> = .None
+    pub question: Option<Question> = .None
+    pub toasts: Toasts = Toasts {}
+    priv focus: Option<Focus> = .None
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Do { command: Command }
+    Palette { msg: PaletteMsg }
+    Onboarding { msg: OnboardingMsg }
+    History { msg: HistoryMsg }
+    Models { msg: ModelsMsg }
+    Agents { msg: AgentsMsg }
+    About { msg: AboutMsg }
+    /// The answer to the open question.
+    Confirm
+    Cancel
+    DismissToast { id: u64 }
+    /// Send it after `State.tick_ms`.
+    Tick { elapsed_ms: u32 }
+}
+
+/// What needs a yes before it happens.
+@derive(Eq, Show)
+pub enum Question {
+    RemoveModel { id: str }
+    RevokeAgent { name: str }
+    ResetPolicy
+    /// For everything without an override (`agent` is `.None`) or for one agent.
+    AllowAuto { agent: Option<str>, kind: CallKind }
+    DeleteEntry { id: str }
+}
+
+/// Reads the settings and what the first screen shows.
+pub fn start() -> State needs { ports.Permissions, Settings, Offline, Models, Agents, History, Desktop } {
+    let s = State {
+        appearance: load_appearance()
+        shortcut: load_shortcut()
+        offline: Offline.is_on()
+        offline_locked: Offline.is_locked()
+        settings_readable: Settings.readable()
+        about: Desktop.about()
+        models: ModelsState { rows: [ModelRow { info: move m } for m in move Models.catalogue()] }
+    }
+    if !s.settings_readable {
+        complain(mut s, "Settings could not be read, so changes are not saved. Fix settings.json and restart Crastu.")
+    }
+    if Settings.get(ONBOARDED_KEY) != Option.Some("true") {
+        let o = Onboarding {}
+        read_permissions(mut o)
+        s.onboarding = .Some(move o)
+    }
+    refresh_models(mut s)
+    refresh_agents(mut s)
+    refresh_history(mut s)
+    s
+}
+
+/// Applies one message. Returns where the focus has to go, when it has to move.
+pub fn update(
+    mut s: State,
+    move msg: Msg,
+) -> Option<Focus> needs { ports.Permissions, Settings, Offline, Models, Agents, History, Desktop } {
+    match move msg {
+        .Do { command } => run(mut s, command)
+        .Palette { msg: m } => if update_palette(mut s, move m) is .Some(command) { run(mut s, command) }
+        .Onboarding { msg: m } => update_onboarding(mut s, move m)
+        .History { msg: m } => update_history(mut s, move m)
+        .Models { msg: m } => update_models(mut s, move m)
+        .Agents { msg: m } => update_agents(mut s, move m)
+        .About { msg: m } => update_about(mut s, m)
+        .Confirm => if std.mem.replace(mut s.question, .None) is .Some(q) { confirm(mut s, q) }
+        .Cancel => s.question = .None
+        .DismissToast { id } => dismiss_toast(mut s.toasts, id)
+        .Tick { elapsed_ms } => tick(mut s, elapsed_ms)
+    }
+    std.mem.replace(mut s.focus, .None)
+}
+
+/// How long to wait before the next `Tick`; `.None` when nothing moves by itself.
+pub fn State.tick_ms(s: State) -> Option<u32> {
+    if s.models.is_busy() { return .Some(200) }
+    if s.onboarding is .Some(_) || s.toasts.items.any({ t => t.kind == ToastKind.Success }) { return .Some(400) }
+    .None
+}
+
+priv fn tick(mut s: State, elapsed_ms: u32) needs { ports.Permissions, Models, Offline } {
+    age_toasts(mut s.toasts, elapsed_ms)
+    follow_offline(mut s)
+    poll_downloads(mut s)
+    if s.onboarding is .Some(o) {
+        let now = o.clone()
+        read_permissions(mut now)
+        s.onboarding = .Some(move now)
+    }
+}
+
+priv fn run(mut s: State, command: Command) needs { Settings, Offline, Models, Agents, History, Desktop } {
+    match command {
+        .Go { page } => go(mut s, Nav { page, ..s.nav })
+        .OpenSettings { page } => go(mut s, Nav { page: .Settings, settings: page, ..s.nav })
+        .ToggleSidebar => s.nav.sidebar_open = !s.nav.sidebar_open
+        .ToggleInspector => s.nav.inspector_open = !s.nav.inspector_open
+        .SetOffline { on } => set_offline(mut s, on)
+        .ToggleOffline => set_offline(mut s, !s.offline)
+        .SetTheme { theme } => { s.appearance.theme = theme; save(mut s, THEME_KEY, .Some(theme_word(theme))) }
+        .SetFont { font } => { s.appearance.font = font; save(mut s, FONT_KEY, .Some(font_word(font))) }
+        .SetDensity { density } => { s.appearance.density = density; save(mut s, DENSITY_KEY, .Some(density_word(density))) }
+        .SetMotion { motion } => { s.appearance.motion = motion; save(mut s, MOTION_KEY, motion_word(motion)) }
+    }
+}
+
+/// Leaving a page forgets a shown token and an open question; the page that opens is read again.
+priv fn go(mut s: State, to: Nav) needs { Offline, Models, Agents, History, Desktop } {
+    let moved = to.page != s.nav.page || (to.page == Page.Settings && to.settings != s.nav.settings)
+    s.nav = to
+    if !moved { return }
+    s.agents.issued = .None
+    s.question = .None
+    match to.page {
+        .Dictation => refresh_history(mut s)
+        .Settings => match to.settings {
+            .Models => refresh_models(mut s)
+            .Agents => refresh_agents(mut s)
+            .About => s.about = Desktop.about()
+            .Appearance | .Privacy => ()
+        }
+    }
+}
+
+/// Stores a setting. When that fails the change stays for this run and a toast says so.
+priv fn save(mut s: State, key: str, value: Option<str>) needs { Settings } {
+    if !s.settings_readable { return }
+    try { Settings.put(key, value)? } catch { e => complain(mut s, "Could not save the setting: ${e.message}") }
+}
+
+// Questions
+
+priv fn ask(mut s: State, move q: Question) {
+    s.question = .Some(move q)
+    s.focus = .Some(.Dialog)
+}
+
+priv fn confirm(mut s: State, q: Question) needs { Models, Agents, History } {
+    match q {
+        .RemoveModel { id } => remove_model(mut s, id)
+        .RevokeAgent { name } => revoke_agent(mut s, name)
+        .ResetPolicy => reset_policy(mut s)
+        .AllowAuto { agent, kind } => allow_auto(mut s, agent, kind)
+        .DeleteEntry { id } => delete_entry(mut s, id)
+    }
+}
+
+/// The question to draw over the window.
+pub fn State.dialog(s: State) -> Option<Dialog> {
+    let .Some(q) = s.question else { return .None }
+    let (title, text, action) = question_text(s, q)
+    .Some(Dialog { title, text, cancel: button(.Secondary, "Cancel", .Cancel), confirm: button(.Danger, action, .Confirm) })
+}
+
+priv fn question_text(s: State, q: Question) -> (str, str, str) {
+    match q {
+        .RemoveModel { id } => {
+            let (name, size) = match find_model(s.models, id) {
+                .Some(i) => (s.models.rows[i].info.name.clone(), size_text(s.models.rows[i].info.size))
+                .None => (id.clone(), "TBD")
+            }
+            ("Remove $name?", "The downloaded file ($size) is deleted from this computer. Whatever uses the model stops working until you download it again.", "Remove")
+        }
+        .RevokeAgent { name } => ("Revoke $name?", "Its token stops working at once. This cannot be undone; pair a new agent to give access again.", "Revoke")
+        .ResetPolicy => ("Reset the policy to the defaults?", "Changes and deletions go back to Ask and every per-agent setting is removed.", "Reset policy")
+        .AllowAuto { agent, kind } => {
+            let verb = match kind { .Change => "change things", .Delete => "delete things" }
+            match agent {
+                .None => ("Let anything $verb without asking?", "Auto lets any local process $verb without asking, including callers that have no token.", "Allow Auto")
+                .Some(name) => ("Let $name $verb without asking?", "Auto lets this agent $verb without asking you first.", "Allow Auto")
+            }
+        }
+        .DeleteEntry { .. } => ("Delete this dictation?", "The text is deleted from this computer. This cannot be undone.", "Delete")
+    }
+}

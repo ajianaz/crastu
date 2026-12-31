@@ -1,0 +1,356 @@
+/// Settings, Models and licences: one card per catalogue model with its licence, its state and
+/// one button.
+///
+/// With Offline on nothing can be downloaded and running downloads stop, but installed models stay
+/// installed and usable.
+namespace shell
+
+@derive(Copy, Eq, Show)
+pub enum ModelTask { SpeechToText, VoiceActivity, TextToSpeech, FaceDetection, Embedding }
+
+/// Whether the licence allows commercial use.
+@derive(Eq, Show)
+pub enum Terms { Allowed, Conditional { note: str }, Denied }
+
+@derive(Eq, Show)
+pub struct ModelInfo {
+    pub id: str
+    pub name: str
+    pub task: ModelTask
+    pub licence: str
+    pub licence_url: str
+    pub terms: Terms
+    pub size: Option<u64>
+    pub attribution: Option<str>
+}
+
+@derive(Eq, Show)
+pub enum DownloadEvent {
+    Progress { id: str, done: u64, total: Option<u64> }
+    /// Complete, verified and in place.
+    Done { id: str }
+    Failed { id: str, reason: str }
+    Cancelled { id: str }
+}
+
+@derive(Eq, Show)
+pub enum ModelStatus {
+    Absent
+    /// `cancelling`: Cancel was pressed and the download stops at its next read.
+    Downloading { done: u64, total: Option<u64>, cancelling: bool }
+    /// Every byte is on disk and the checksum is being checked.
+    Verifying
+    Installed
+    /// The last download failed. Trying again resumes it.
+    Failed { reason: str }
+}
+
+@derive(Eq, Show)
+pub struct ModelRow { pub info: ModelInfo, pub status: ModelStatus = .Absent }
+
+@derive(Eq, Show)
+pub struct ModelsState {
+    pub rows: Vec<ModelRow> = []
+    /// Why the models folder could not be read. The rows keep what was known.
+    pub unread: Option<str> = .None
+}
+
+/// Models are named by catalogue id.
+@derive(Eq, Show)
+pub enum ModelsMsg { Download { id: str }, Cancel { id: str }, AskRemove { id: str }, OpenLicence { id: str }, Refresh }
+
+/// A download is running or ending.
+pub fn ModelStatus.is_running(s: ModelStatus) -> bool { s is .Downloading { .. } | .Verifying }
+
+priv fn can_start(s: ModelStatus) -> bool { s is .Absent | .Failed { .. } }
+
+pub fn ModelsState.is_busy(m: ModelsState) -> bool { m.rows.any { r => r.status.is_running() } }
+
+priv fn find_model(m: ModelsState, id: str) -> Option<u64> { m.rows.find_index { r => r.info.id == id } }
+
+// What the page shows
+
+@derive(Eq, Show)
+pub struct ModelCard {
+    pub id: str
+    pub name: str
+    pub badge: Badge
+    /// What it is for and its size.
+    pub detail: str
+    pub licence: str
+    pub licence_link: Button
+    /// The extra terms of a Conditional licence.
+    pub terms: Option<str>
+    pub status: str
+    pub status_tone: Tone
+    /// 0.0 to 1.0 for the bar. `.None` when there is no bar.
+    pub progress: Option<f32>
+    pub action: Button
+    /// Why the button is disabled.
+    pub blocked: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct ModelsPage {
+    pub about: str
+    pub summary: str
+    pub notices: Vec<Notice>
+    pub cards: Vec<ModelCard>
+    pub empty: Option<Empty>
+}
+
+pub fn State.models_page(s: State) -> ModelsPage {
+    let notices: Vec<Notice> = []
+    if s.offline {
+        notices.push(Notice {
+            tone: .Warn
+            title: "Offline is on."
+            text: "Downloads are disabled. Models that are installed keep working. Turn Offline off in Settings, Privacy to download."
+        })
+    }
+    if s.models.unread is .Some(why) {
+        notices.push(Notice {
+            tone: .Danger
+            title: "Could not read the models folder."
+            text: why.clone()
+            action: .Some(button(.Secondary, "Try again", .Models(.Refresh)))
+        })
+    }
+    ModelsPage {
+        about: "Models run on this computer. Each one states its licence; every model here may be used commercially, some with extra terms."
+        summary: summary(s.models)
+        notices
+        cards: [model_card(r, s.offline) for r in s.models.rows]
+        empty: if s.models.rows.is_empty() {
+            .Some(Empty { title: "No models", text: "The catalogue has no models." })
+        } else { .None }
+    }
+}
+
+priv fn model_card(r: ModelRow, offline: bool) -> ModelCard {
+    let m = r.info
+    let licence = m.licence.clone()
+    if m.attribution is .Some(who) { licence = "$licence. $who" }
+    ModelCard {
+        id: m.id.clone()
+        name: m.name.clone()
+        badge: licence_badge(m.terms)
+        detail: "${task_label(m.task)} · ${size_text(m.size)}"
+        licence
+        licence_link: button(.Ghost, "Read the licence", .Models(.OpenLicence(m.id.clone())))
+        terms: match m.terms { .Conditional { note } => .Some(note.clone()), .Allowed | .Denied => .None }
+        status: status_text(r.status)
+        status_tone: match r.status {
+            .Failed { .. } => .Danger
+            .Installed => .Accent
+            .Absent | .Downloading { .. } | .Verifying => .Neutral
+        }
+        progress: progress(r.status)
+        action: model_button(r, offline)
+        blocked: if offline && can_start(r.status) { .Some("Offline is on") } else { .None }
+    }
+}
+
+priv fn model_button(r: ModelRow, offline: bool) -> Button {
+    let id = r.info.id.clone()
+    match r.status {
+        .Absent => Button { label: "Download", kind: .Primary, enabled: !offline, msg: .Models(.Download(id)) }
+        .Failed { .. } => Button { label: "Try again", kind: .Primary, enabled: !offline, msg: .Models(.Download(id)) }
+        .Downloading { cancelling, .. } => Button { label: "Cancel", kind: .Secondary, enabled: !cancelling, msg: .Models(.Cancel(id)) }
+        .Verifying => Button { label: "Cancel", kind: .Secondary, enabled: false, msg: .Models(.Cancel(id)) }
+        .Installed => Button { label: "Remove", kind: .Danger, msg: .Models(.AskRemove(id)) }
+    }
+}
+
+/// A `Denied` model cannot be in a loaded catalogue; if it ever is, the badge says so.
+priv fn licence_badge(t: Terms) -> Badge {
+    match t {
+        .Allowed => Badge { label: "Commercial OK", tone: .Accent }
+        .Conditional { .. } => Badge { label: "Conditional", tone: .Warn }
+        .Denied => Badge { label: "Non-commercial", tone: .Danger }
+    }
+}
+
+priv fn task_label(t: ModelTask) -> str {
+    match t {
+        .SpeechToText => "Speech to text"
+        .VoiceActivity => "Voice activity"
+        .TextToSpeech => "Text to speech"
+        .FaceDetection => "Face detection"
+        .Embedding => "Embedding"
+    }
+}
+
+priv fn status_text(s: ModelStatus) -> str {
+    match s {
+        .Absent => "Not installed"
+        .Installed => "Installed"
+        .Verifying => "Verifying the download"
+        .Failed { reason } => "Failed: $reason"
+        .Downloading { done, total, cancelling } => {
+            let head = if cancelling { "Cancelling" } else { "Downloading" }
+            match total {
+                .Some(all) => "$head: ${bytes_text(done)} of ${bytes_text(all)} (${percent(done, all)}%)"
+                .None => "$head: ${bytes_text(done)}"
+            }
+        }
+    }
+}
+
+priv fn progress(s: ModelStatus) -> Option<f32> {
+    match s {
+        .Verifying => .Some(1.0)
+        .Downloading { done, total: .Some(all), .. } if all > 0 =>
+            .Some((std.num.min(done, all).to_f64() / all.to_f64()).to_f32())
+        _ => .None
+    }
+}
+
+/// `1 of 3 installed, 2.3 MB on disk`.
+priv fn summary(m: ModelsState) -> str {
+    let count: u64 = 0
+    let total: Option<u64> = .Some(0)
+    for r in m.rows {
+        if r.status is .Installed {
+            count += 1
+            total = match (total, r.info.size) {
+                (.Some(sum), .Some(n)) => .Some(sum + std.num.min(n, std.u64.MAX - sum))
+                _ => .None
+            }
+        }
+    }
+    let size = match total { .Some(n) => "${bytes_text(n)} on disk", .None => "size unknown" }
+    "$count of ${m.rows.len()} installed, $size"
+}
+
+/// `639.4 MB`, or `TBD` when the catalogue does not say.
+priv fn size_text(n: Option<u64>) -> str {
+    match n { .Some(size) => bytes_text(size), .None => "TBD" }
+}
+
+/// Decimal units, like the catalogue's own figures.
+priv fn bytes_text(n: u64) -> str {
+    let f = n.to_f64()
+    if n >= 1_000_000_000 { return "${std.text.fmt_f64_fixed(f / 1e9, 1)} GB" }
+    if n >= 1_000_000 { return "${std.text.fmt_f64_fixed(f / 1e6, 1)} MB" }
+    if n >= 1_000 { return "${std.text.fmt_f64_fixed(f / 1e3, 1)} KB" }
+    "$n B"
+}
+
+/// Whole percents, rounded down and never above 100.
+priv fn percent(done: u64, total: u64) -> u64 {
+    if total == 0 { return 0 }
+    let part = std.num.min(done, total)
+    if total > std.u64.MAX / 100 { part / (total / 100) } else { part * 100 / total }
+}
+
+// What the messages do
+
+priv fn update_models(mut s: State, move msg: ModelsMsg) needs { Models, Offline, Desktop } {
+    match move msg {
+        .Download { id } => {
+            follow_offline(mut s)
+            if s.offline {
+                if find_model(s.models, id) is .Some(i) && can_start(s.models.rows[i].status) { complain_offline(mut s) }
+            } else { start_download(mut s, id) }
+        }
+        .Cancel { id } => if find_model(s.models, id) is .Some(i) { cancel_download(mut s.models.rows[i]) }
+        .AskRemove { id } => if find_model(s.models, id) is .Some(i) && s.models.rows[i].status is .Installed {
+            ask(mut s, .RemoveModel(move id))
+        }
+        .OpenLicence { id } => if find_model(s.models, id) is .Some(i) {
+            let url = s.models.rows[i].info.licence_url.clone()
+            try { Desktop.open_url(url)? } catch { e => complain(mut s, "Could not open the licence: ${e.message}") }
+        }
+        .Refresh => refresh_models(mut s)
+    }
+}
+
+priv fn complain_offline(mut s: State) {
+    complain(mut s, "Offline is on: turn it off in Settings, Privacy to download models.")
+}
+
+/// Does nothing for a model that is installed, running or unknown.
+priv fn start_download(mut s: State, id: str) needs { Models } {
+    let .Some(i) = find_model(s.models, id) else { return }
+    if !can_start(s.models.rows[i].status) { return }
+    try {
+        Models.download(id)?
+        s.models.rows[i].status = .Downloading { done: 0, total: s.models.rows[i].info.size, cancelling: false }
+    } catch { e => fail_download(mut s, i, e.message) }
+}
+
+priv fn fail_download(mut s: State, i: u64, reason: str) {
+    s.models.rows[i].status = .Failed(reason.clone())
+    let name = s.models.rows[i].info.name.clone()
+    complain(mut s, "$name: $reason")
+}
+
+priv fn cancel_download(mut r: ModelRow) needs { Models } {
+    if r.status is .Downloading { done, total, cancelling: false } {
+        r.status = .Downloading { done, total, cancelling: true }
+        Models.cancel(r.info.id)
+    }
+}
+
+/// Reads which models are on disk. A running download is left alone, and a failed one keeps its
+/// reason until the model is there.
+priv fn refresh_models(mut s: State) needs { Models, Offline } {
+    follow_offline(mut s)
+    let ids = try { Models.installed()? } catch {
+        e => { s.models.unread = .Some(e.message); return }
+    }
+    s.models.unread = .None
+    for row in mut s.models.rows {
+        if row.status.is_running() { continue }
+        if ids.contains(row.info.id) { row.status = .Installed }
+        else if row.status is .Installed { row.status = .Absent }
+    }
+}
+
+/// The most events one tick takes, so a busy download cannot hold up the window.
+priv const EVENTS_PER_TICK: u64 = 256
+
+priv fn poll_downloads(mut s: State) needs { Models } {
+    for _ in 0..EVENTS_PER_TICK {
+        let .Some(event) = Models.poll() else { return }
+        apply_download(mut s, move event)
+    }
+}
+
+/// An event for a model that is not downloading came too late and is ignored, except `Done`: the
+/// file is there.
+priv fn apply_download(mut s: State, move event: DownloadEvent) {
+    match move event {
+        .Progress { id, done, total } => {
+            let .Some(i) = find_model(s.models, id) else { return }
+            let .Downloading { cancelling, .. } = s.models.rows[i].status else { return }
+            let all: Option<u64> = if total is .None { s.models.rows[i].info.size } else { total }
+            let complete = match all { .Some(n) => done >= n, .None => false }
+            s.models.rows[i].status = if complete && !cancelling { .Verifying } else {
+                .Downloading { done, total: all, cancelling }
+            }
+        }
+        .Done { id } => if find_model(s.models, id) is .Some(i) { s.models.rows[i].status = .Installed }
+        .Failed { id, reason } => {
+            let .Some(i) = find_model(s.models, id) else { return }
+            if s.models.rows[i].status.is_running() { fail_download(mut s, i, reason) }
+        }
+        .Cancelled { id } => {
+            let .Some(i) = find_model(s.models, id) else { return }
+            if s.models.rows[i].status.is_running() { s.models.rows[i].status = .Absent }
+        }
+    }
+}
+
+/// The answer to the Remove question. The model may have changed while the question was open.
+priv fn remove_model(mut s: State, id: str) needs { Models } {
+    let .Some(i) = find_model(s.models, id) else { return }
+    if s.models.rows[i].status is .Installed {
+        let name = s.models.rows[i].info.name.clone()
+        try {
+            Models.remove(id)?
+            s.models.rows[i].status = .Absent
+        } catch { e => complain(mut s, "Could not remove $name: ${e.message}") }
+    }
+}

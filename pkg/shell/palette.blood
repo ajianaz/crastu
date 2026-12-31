@@ -1,0 +1,139 @@
+/// The ⌘K command palette: every command, narrowed by typing.
+namespace shell
+
+/// A command the user can give from the palette, the rail or a page.
+@derive(Copy, Eq, Show)
+pub enum Command {
+    Go { page: Page }
+    OpenSettings { page: SettingsPage }
+    ToggleSidebar
+    ToggleInspector
+    SetOffline { on: bool }
+    ToggleOffline
+    SetTheme { theme: Theme }
+    SetFont { font: FontPairing }
+    SetDensity { density: Density }
+    SetMotion { motion: Motion }
+}
+
+/// The most rows on screen; typing narrows a longer list.
+pub const MAX_ROWS: u64 = 8
+
+@derive(Eq, Show)
+pub struct Palette { pub query: str = "", pub selected: u64 = 0 }
+
+@derive(Eq, Show)
+pub enum PaletteMsg {
+    /// Opening an open palette keeps what is typed.
+    Open
+    Close
+    Typed { text: str }
+    Up
+    Down
+    /// Runs the highlighted row.
+    Enter
+    /// A click. It names the command and not the row, so a late click cannot run another one.
+    Choose { command: Command }
+}
+
+@derive(Eq, Show)
+pub struct PaletteRow { pub group: str, pub label: str, pub selected: bool, pub msg: Msg }
+
+@derive(Eq, Show)
+pub struct PaletteView { pub query: str, pub placeholder: str, pub rows: Vec<PaletteRow>, pub empty: Option<str> }
+
+/// `.None` when it is closed.
+pub fn State.palette_view(s: State) -> Option<PaletteView> {
+    let .Some(p) = s.palette else { return .None }
+    let rows: Vec<PaletteRow> = []
+    for e in found(p.query, s.offline_locked) {
+        rows.push(PaletteRow {
+            group: e.group.clone()
+            label: e.label.clone()
+            selected: rows.len() == p.selected
+            msg: .Palette(.Choose(e.command))
+        })
+    }
+    .Some(PaletteView {
+        query: p.query.clone()
+        placeholder: "Type a command or a place to go"
+        empty: if rows.is_empty() { .Some("No command matches") } else { .None }
+        rows
+    })
+}
+
+@derive(Eq, Show)
+priv struct Entry { group: str, label: str, command: Command }
+
+/// Every command in the order of an empty query. While `CRASTU_OFFLINE` decides, the Offline ones
+/// are left out; the Privacy page says why.
+priv fn entries(offline_locked: bool) -> Vec<Entry> {
+    let out: Vec<Entry> = [Entry { group: "Go to", label: p.title(), command: .Go(p) } for p in PAGES]
+    for p in SETTINGS_PAGES { out.push(Entry { group: "Settings", label: p.title(), command: .OpenSettings(p) }) }
+    if !offline_locked {
+        out.push(Entry { group: "Network", label: "Turn Offline on", command: .SetOffline(true) })
+        out.push(Entry { group: "Network", label: "Turn Offline off", command: .SetOffline(false) })
+    }
+    out.push(Entry { group: "View", label: "Toggle the sidebar", command: .ToggleSidebar })
+    out.push(Entry { group: "View", label: "Toggle the inspector", command: .ToggleInspector })
+    for t in THEMES { out.push(Entry { group: "Appearance", label: "Theme: ${t.label()}", command: .SetTheme(t) }) }
+    for f in FONTS { out.push(Entry { group: "Appearance", label: "Font: ${f.label()}", command: .SetFont(f) }) }
+    for d in DENSITIES { out.push(Entry { group: "Appearance", label: "Density: ${d.label()}", command: .SetDensity(d) }) }
+    out
+}
+
+@derive(Copy, Eq, Ord)
+priv struct Rank { late: u8, length: u64, index: u64 }
+
+/// The entries where every word of `query` is in the group or the label, at most `MAX_ROWS`. A
+/// label that starts with the first word comes first, then shorter labels, then the list order.
+priv fn found(query: str, offline_locked: bool) -> Vec<Entry> {
+    let all = entries(offline_locked)
+    let words = [w.clone() for w in std.text.lower(query).split(" ") if !w.is_empty()]
+    let ranks: Vec<Rank> = []
+    for i in 0..all.len() {
+        let label = std.text.lower(all[i].label)
+        let hay = "${std.text.lower(all[i].group)} $label"
+        if !words.all({ w => hay.contains(w) }) { continue }
+        let first = words.is_empty() || label.starts_with(words[0])
+        ranks.push(Rank {
+            late: if first { 0 } else { 1 }
+            length: if words.is_empty() { 0 } else { label.len() }
+            index: i
+        })
+    }
+    ranks.sort()
+    if ranks.len() > MAX_ROWS { ranks.truncate(MAX_ROWS) }
+    [all[r.index].clone() for r in ranks]
+}
+
+/// Returns the command to run; the palette has closed then.
+priv fn update_palette(mut s: State, move msg: PaletteMsg) -> Option<Command> {
+    let .Some(p) = s.palette.clone() else {
+        // The setup has its own screen, without the palette.
+        if msg is .Open && s.onboarding is .None {
+            s.palette = .Some(Palette {})
+            s.focus = .Some(.PaletteField)
+        }
+        return .None
+    }
+    match move msg {
+        .Open => ()
+        .Close => s.palette = .None
+        .Typed { text } => if text != p.query { s.palette = .Some(Palette { query: move text }) }
+        .Up => s.palette = .Some(Palette { selected: if p.selected > 0 { p.selected - 1 } else { 0 }, ..p })
+        .Down => {
+            let rows = found(p.query, s.offline_locked).len()
+            s.palette = .Some(Palette { selected: if p.selected + 1 < rows { p.selected + 1 } else { p.selected }, ..p })
+        }
+        .Enter => {
+            let rows = found(p.query, s.offline_locked)
+            if p.selected < rows.len() {
+                s.palette = .None
+                return .Some(rows[p.selected].command)
+            }
+        }
+        .Choose { command } => { s.palette = .None; return .Some(command) }
+    }
+    .None
+}
