@@ -1,0 +1,128 @@
+/// PEM private keys, and password flags of command lines (`mysql -phunter2`, `curl -u a:b`).
+namespace logs
+
+/// The length of a PEM private key block at the beginning of `b`: from `BEGIN` through the
+/// matching `END`, on many lines or with a literal `\n` between them, or to the end of the text when
+/// the `END` is missing. Public keys and certificates do not match.
+priv fn pem_len(b: [u8]) -> Option<u64> {
+    let begin = "-----BEGIN "
+    let end = "-----END "
+    let dashes = "-----"
+    if !b.starts_with(begin) { return .None }
+    // The label, up to the closing dashes, is short: look no further than that.
+    let label = b[begin.len()..std.num.min(begin.len() + 80, b.len())]
+    let .Some(label_len) = find_in(label, dashes) else { return .None }
+    if find_in(label[0..label_len], "PRIVATE KEY") is .None { return .None }
+    let body = begin.len() + label_len + dashes.len()
+    let .Some(body_len) = find_in(b[body..], end) else { return .Some(b.len()) }
+    let tail = body + body_len + end.len()
+    match find_in(b[tail..std.num.min(tail + 80, b.len())], dashes) {
+        .Some(n) => .Some(tail + n + dashes.len()),
+        .None => .Some(tail),
+    }
+}
+
+/// Commands whose `-p` takes a password.
+priv const PASSWORD_COMMANDS: [str; 15] = [
+    "mysql", "mysqldump", "mysqladmin", "mariadb", "mariadb-dump", "mariadb-admin", "psql", "pg_dump",
+    "pg_restore", "mongo", "mongosh", "mongodump", "mongorestore", "redis-cli", "sshpass",
+]
+
+/// Flags whose value is `user:password` when it holds a colon.
+priv const USER_FLAGS: [str; 4] = ["--proxy-user", "--user", "-u", "-U"]
+
+/// Whether a command or a flag can start after `p`.
+priv fn starts_word_after(p: u8) -> bool {
+    is_space(p) || is_quote(p) || p == '(' || p == '`' || p == '{' || p == '$' || p == ';' || p == '|' || p == '&'
+}
+
+/// What the scan remembers about the current line: whether it has a command whose `-p` is a
+/// password, and which quote is open (so a header inside `-H '...'` ends at the closing quote).
+@derive(Copy)
+priv struct ShellLine {
+    has_command: bool = false,
+    quote: Option<u8> = .None,
+    /// The text before this position has been read for quotes.
+    read: u64 = 0,
+}
+
+/// Called at every position the scan stops at.
+priv fn note_line(mut line: ShellLine, b: [u8], i: u64) {
+    if b[i] == '\n' {
+        line.has_command = false
+        return
+    }
+    if line.has_command { return }
+    if i > 0 && b[i - 1] != '/' && !starts_word_after(b[i - 1]) { return }
+    for command in PASSWORD_COMMANDS {
+        let after = i + command.len()
+        if b[i..].starts_with(command) && (after >= b.len() || is_blank(b[after]) || b[after] == '\n' || b[after] == ';') {
+            line.has_command = true
+            return
+        }
+    }
+}
+
+/// The quote that is open on the current line just before `i`. The text is read once, in order.
+priv fn open_quote(mut line: ShellLine, b: [u8], i: u64) -> Option<u8> {
+    let escaped = false
+    for k in line.read..i {
+        let c = b[k]
+        if c == '\n' {
+            line.quote = .None
+            escaped = false
+        } else if escaped {
+            escaped = false
+        } else if c == '\\' {
+            escaped = true
+        } else if line.quote is .Some(q) {
+            if c == q { line.quote = .None }
+        } else if is_quote(c) && (k == 0 || !std.text.is_ascii_alnum(b[k - 1])) {
+            // Opens an argument or a string; an apostrophe inside a word (`it's`) does not.
+            line.quote = .Some(c)
+        }
+    }
+    line.read = std.num.max(line.read, i)
+    line.quote
+}
+
+/// A password flag at the beginning of `b`, where a word can start: `-p value`, `-pvalue`,
+/// `-u user:pass`, `--user user:pass`, `--proxy-user user:pass`.
+priv fn password_flag(line: ShellLine, b: [u8]) -> Option<Cut> {
+    if b.starts_with("-p") { return p_flag(line, b) }
+    for flag in USER_FLAGS {
+        if !b.starts_with(flag) { continue }
+        let j = flag.len()
+        if j >= b.len() { return .None }
+        // `--username` is another flag.
+        if flag.starts_with("--") && !is_blank(b[j]) && b[j] != '=' { return .None }
+        j += if b[j] == '=' { 1 } else { run(b, j, { c => is_blank(c) }) }
+        let .Some(cut) = flag_value(b, j) else { return .None }
+        return if std.bytes.find_byte_opt(b[cut.keep..cut.len], ':') is .Some(_) { .Some(cut) } else { .None }
+    }
+    .None
+}
+
+/// `-p`: with a password command on the line its value is always a password. Elsewhere only a
+/// separate value is, unless it looks like a port (`docker -p 8080:80`).
+priv fn p_flag(line: ShellLine, b: [u8]) -> Option<Cut> {
+    let blanks = run(b, 2, { c => is_blank(c) })
+    let j = 2 + blanks
+    if j >= b.len() { return .None }
+    if blanks > 0 && pem_len(b[j..]) is .Some(n) {
+        return .Some(Cut { keep: j, len: j + n, mask: .PrivateKey })
+    }
+    if b[j] == '-' || (blanks == 0 && !line.has_command) { return .None }
+    let .Some(cut) = flag_value(b, j) else { return .None }
+    let value = b[cut.keep..cut.len]
+    let port_like = run(value, 0, { c => std.text.is_ascii_digit(c) || c == ':' }) == value.len()
+    if port_like && !line.has_command { .None } else { .Some(cut) }
+}
+
+/// The value of a flag that starts at `j`, quoted or up to the next whitespace.
+priv fn flag_value(b: [u8], j: u64) -> Option<Cut> {
+    if j >= b.len() || is_break(b[j]) { return .None }
+    let start = if is_quote(b[j]) { j + 1 } else { j }
+    let n = if start > j { quoted_len(b, start, b[j]) } else { run(b, j, { c => !is_space(c) }) }
+    if n > 0 { .Some(Cut { keep: start, len: start + n, mask: .Secret }) } else { .None }
+}
