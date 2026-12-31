@@ -1,0 +1,96 @@
+/// The live `ports.NetGate`: one offline switch and a bounded list of what it refused. No socket
+/// is opened here.
+namespace core
+
+/// How many refusals are remembered; the oldest goes first.
+pub const MAX_REFUSALS: u64 = 100
+
+/// A request that Offline stopped. Never holds a path, a query or credentials.
+@derive(Eq, Show)
+pub struct Refusal {
+    /// Counts refusals from 1 in the order they happened.
+    pub seq: u64
+    pub what: str
+    pub host: str
+}
+
+/// The other side of `ports.NetGate`, for settings and the activity log.
+pub shareable service NetSwitch {
+    fn is_offline() -> bool;
+    fn set_offline(offline: bool);
+    /// Takes the refusals kept so far, oldest first, and forgets them.
+    fn take_refusals() -> Vec<Refusal>;
+}
+
+priv struct GateState { offline: bool, seq: u64 = 0, refusals: std.VecDeque<Refusal> = std.VecDeque.new() }
+
+/// Both sides over one state. `offline` is where the switch starts.
+pub layer NetGate(offline: bool): ports.NetGate, NetSwitch {
+    let state: std.sync.Mutex<GateState> = gate_state(offline)
+
+    fn check(what: str, url: str) fails { ports.Failure } { check_gate(state, what, url)? }
+    fn is_offline() -> bool { state.with { mut s => s.offline } }
+    fn set_offline(offline: bool) { state.with { mut s => s.offline = offline } }
+    fn take_refusals() -> Vec<Refusal> { take_all(state) }
+}
+
+priv fn gate_state(offline: bool) -> std.sync.Mutex<GateState> { std.sync.Mutex.new(GateState { offline }) }
+
+priv fn check_gate(state: std.sync.Mutex<GateState>, what: str, url: str) fails { ports.Failure } {
+    let host = host_of(url)
+    let refused = state.with { mut s =>
+        if s.offline {
+            s.seq += 1
+            if s.refusals.len() >= MAX_REFUSALS { let _ = s.refusals.pop_front() }
+            s.refusals.push_back(Refusal { seq: s.seq, what: what.clone(), host: host.clone() })
+        }
+        s.offline
+    }
+    if refused {
+        fail ports.Failure { kind: .Offline, message: "Offline: $what from $host refused" }
+    }
+}
+
+priv fn take_all(state: std.sync.Mutex<GateState>) -> Vec<Refusal> {
+    state.with { mut s =>
+        let out: Vec<Refusal> = []
+        while s.refusals.pop_front() is .Some(r) { out.push(r) }
+        out
+    }
+}
+
+priv const UNKNOWN_HOST: str = "an unknown host"
+
+/// The host of `url` for messages: no scheme, credentials, port, path or query. A missing scheme
+/// is fine; what does not look like a host gives `an unknown host`.
+pub fn host_of(url: str) -> str {
+    let rest: view str = std.text.trim_view(url)
+    if std.text.find_sub_in(rest, 0, rest.len(), "://") is .Some(at) {
+        if before(rest[0..at], "/?#@").len() == at { rest = rest[at + 3..rest.len()] }
+    }
+    rest = before(rest, "/?#")
+    let start = try { std.text.rfind(rest, "@")? + 1 } catch { NotFound {} => 0 }
+    rest = rest[start..rest.len()]
+    let host = host_only(rest).to_owned()
+    plausible(host)
+}
+
+/// `text` up to the first byte that is one of `stops`.
+priv fn before(text: str, stops: str) -> view str from { text } {
+    let end = std.text.find_byte_from(text, 0) { b => std.text.find_byte_in(stops, 0, stops.len(), b) < stops.len() } ?? text.len()
+    text[0..end]
+}
+
+/// The host of `host:port`; the brackets of an IPv6 address stay. Empty when one is not closed.
+priv fn host_only(text: str) -> view str from { text } {
+    if !text.starts_with("[") { return before(text, ":") }
+    let end = before(text, "]").len()
+    if end == text.len() { "" } else { text[0..end + 1] }
+}
+
+priv fn plausible(host: str) -> str {
+    let odd = std.text.find_byte_from(host, 0) { b =>
+        !(std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_' || b == ':' || b == '[' || b == ']')
+    }
+    if host.is_empty() || odd is .Some(_) { UNKNOWN_HOST } else { std.text.ascii_lower_str(host) }
+}

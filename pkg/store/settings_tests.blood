@@ -1,0 +1,83 @@
+namespace store
+
+test "defaults, changes and reset" {
+    let s = Settings.in_memory()
+    s.set_default("appearance.theme", "graphite")
+    assert s.get<str>("appearance.theme")? == .Some("graphite")
+    s.set("appearance.theme", "paper")
+    assert s.get<str>("appearance.theme")? == .Some("paper")
+    assert s.changed_keys() == ["appearance.theme"]
+    s.set("appearance.theme", "graphite")
+    assert s.changed_keys().is_empty()
+    s.set("appearance.theme", "paper")
+    s.reset("appearance.theme")
+    assert s.get<str>("appearance.theme")? == .Some("graphite")
+    assert s.get<u32>("missing")? == .None
+}
+
+test "a value of another type is an error that names the key, not the value" {
+    let s = Settings.in_memory()
+    s.set("voice.speed", "fast")
+    assert (try s.get<f64>("voice.speed")) == .Err(.WrongType { key: "voice.speed" })
+}
+
+test "settings survive a save and a load, readable by the user only" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-settings")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("nested/settings.json")?
+        let s = Settings.load(path)?
+        s.set("voice.speed", 1.5f64)
+        s.set("appearance.density", "comfortable")
+        s.save()?
+        assert std.sys.Fs.read_text(path)? == "{\n  \"appearance.density\": \"comfortable\",\n  \"voice.speed\": 1.5\n}"
+        let again = Settings.load(path)?
+        assert again.get<str>("appearance.density")? == .Some("comfortable")
+        assert again.get<f64>("voice.speed")? == .Some(1.5)
+        assert std.sys.Fs.list(tmp.join("nested")?)?.len() == 1
+        assert mode_of(path)? == 0o600
+        make_readable(path)?
+        again.save()?
+        assert mode_of(path)? == 0o600
+    }
+}
+
+test "a file that is not a JSON object is refused, not overwritten" {
+    provide { std.sys.MemFs } {
+        for text in ["", "{", "[1]", "null"] {
+            std.sys.write_text("/settings.json", text)?
+            assert (try { let _ = Settings.load("/settings.json")?; false } catch { SettingsError.NotJson { .. } => true, _ => ? })
+        }
+    }
+}
+
+/// Whether Offline is on with this settings file and this `CRASTU_OFFLINE`; `.None` leaves it out.
+priv fn offline(file: str, env: Option<str>) -> bool fails { SettingsError, std.sys.IoError, std.Malformed } {
+    let vars: Vec<(str, str)> = match env { .Some(v) => [(OFFLINE_ENV.clone(), v.clone())], .None => [] }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from(vars)?) } {
+        std.sys.write_text("/settings.json", file)?
+        offline_enabled(Settings.load("/settings.json")?)
+    }
+}
+
+test "offline is off by default and follows the setting" {
+    assert !offline("{}", .None)?
+    assert offline("{\"network.offline\": true}", .None)?
+    assert !offline("{\"network.offline\": false}", .None)?
+}
+
+test "the environment wins, and a typo counts as on" {
+    let on = "{\"network.offline\": true}"
+    let off = "{\"network.offline\": false}"
+    for v in ["1", "true", "TRUE", "Yes", "on", " ON ", "2", "maybe", "ture", "of", "-1"] { assert offline(off, .Some(v.clone()))? }
+    for v in ["0", "false", "No", "OFF"] { assert !offline(on, .Some(v.clone()))? }
+    for v in ["", " ", "  \t"] { assert offline(on, .Some(v.clone()))? && !offline(off, .Some(v.clone()))? }
+}
+
+test "a stored switch that is not a bool counts as on" {
+    for raw in ["null", "0", "1", "\"false\""] {
+        let file = "{\"network.offline\": $raw}"
+        assert offline(file, .None)?
+        assert !offline(file, .Some("0"))?
+    }
+}

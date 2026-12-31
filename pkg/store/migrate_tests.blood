@@ -1,0 +1,62 @@
+namespace store
+
+priv fn notes(versions: u64) -> Schema {
+    let steps: Vec<Vec<str>> = [
+        ["CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)"],
+        ["CREATE TABLE tags (name TEXT)", "INSERT INTO tags VALUES ('first')"],
+    ]
+    steps.truncate(versions)
+    Schema { part: "notes", steps }
+}
+
+test "each part migrates once and keeps its own version" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        assert schema_version("notes")? == 0
+        assert migrate(notes(1))? == 1
+        assert migrate(notes(2))? == 1
+        assert migrate(notes(2))? == 0
+        assert schema_version("notes")? == 2
+        assert schema_version("other")? == 0
+        assert sql"SELECT count(*) FROM tags".scalar<i64>()? == 1
+    }
+}
+
+test "a newer database is refused and left alone" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = migrate(notes(2))?
+        let got = try { migrate(notes(1))?; "" } catch {
+            NewerSchema { part, current, known } => "$part $current $known",
+            _ => ?,
+        }
+        assert got == "notes 2 1"
+        assert schema_version("notes")? == 2
+    }
+}
+
+test "a failed step leaves nothing behind" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let broken = Schema { part: "broken", steps: [["CREATE TABLE t (a INTEGER)", "THIS IS NOT SQL"]] }
+        let refused = try { let _ = migrate(broken)?; false } catch { sql.Error.Syntax { .. } => true, _ => ? }
+        assert refused
+        assert schema_version("broken")? == 0
+        assert sql"SELECT count(*) FROM sqlite_master WHERE name = 't'".scalar<i64>()? == 0
+    }
+}
+
+test "connections that migrate one file at once apply each step once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-store")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = database_file(tmp.path())?
+        // One `Open` per task, as separate processes would have.
+        let applied: Vec<str> = scope {
+            let a = fork { try { provide { sql.sqlite.Open(path, .{}) } { "${migrate(notes(2))?}" } } catch { NewerSchema { .. } => "newer", e => "$e" } }
+            let b = fork { try { provide { sql.sqlite.Open(path, .{}) } { "${migrate(notes(2))?}" } } catch { NewerSchema { .. } => "newer", e => "$e" } }
+            let c = fork { try { provide { sql.sqlite.Open(path, .{}) } { "${migrate(notes(2))?}" } } catch { NewerSchema { .. } => "newer", e => "$e" } }
+            let d = fork { try { provide { sql.sqlite.Open(path, .{}) } { "${migrate(notes(2))?}" } } catch { NewerSchema { .. } => "newer", e => "$e" } }
+            [a.join_ok(), b.join_ok(), c.join_ok(), d.join_ok()]
+        }
+        applied.sort()
+        assert applied == ["0", "0", "0", "2"]
+    }
+}

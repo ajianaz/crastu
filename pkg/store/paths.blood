@@ -1,0 +1,70 @@
+/// Where Crastu keeps its data: one lookup for the app and the command line, so both read the same
+/// files. There is no fallback to a shared temporary folder.
+namespace store
+
+/// The folder everything lives in when it is set and not empty.
+pub const DATA_ENV: str = "CRASTU_DATA"
+pub const SETTINGS_FILE: str = "settings.json"
+pub const DATABASE_FILE: str = "crastu.db"
+
+/// Neither `CRASTU_DATA` nor the variable that names the user's folder is set.
+@derive(Eq)
+pub struct NoDataDir { pub missing: str }
+
+impl std.Show for NoDataDir {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.missing} is not set, so there is no per-user data folder; set $DATA_ENV")
+    }
+}
+
+/// The data folder of this process on this platform.
+pub fn data_dir() -> str needs { std.sys.Env } fails { NoDataDir } { data_dir_on(std.os.target())? }
+
+/// `~/Library/Application Support/Crastu` on macOS, `%APPDATA%\Crastu` on Windows, and
+/// `$XDG_DATA_HOME/crastu` or `~/.local/share/crastu` elsewhere.
+pub fn data_dir_on(os: std.os.Os) -> str needs { std.sys.Env } fails { NoDataDir } {
+    if std.sys.Env.var_non_empty(DATA_ENV) is .Some(dir) { return dir }
+    match os {
+        .Windows => under("APPDATA", "Crastu")?,
+        .MacOs => under("HOME", "Library/Application Support/Crastu")?,
+        .Linux | .Wasm => if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(base) {
+            std.path.join(base, "crastu")
+        } else {
+            under("HOME", ".local/share/crastu")?
+        },
+    }
+}
+
+priv fn under(name: str, child: str) -> str needs { std.sys.Env } fails { NoDataDir } {
+    let .Some(base) = std.sys.Env.var_non_empty(name) else { fail NoDataDir { missing: name.clone() } }
+    std.path.join(base, child)
+}
+
+/// Read and write for the user, nothing for anybody else.
+priv const PRIVATE_FILE: u32 = 0o600
+priv const PRIVATE_DIR: u32 = 0o700
+priv const OTHERS: u16 = 0o077
+
+/// Creates `dir` for this user only. A folder that already exists keeps its mode, because
+/// `CRASTU_DATA` may name one the user shares on purpose.
+pub fn make_data_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? { return }
+    if std.path.parent_view(dir) is .Some(parent) { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR)?
+}
+
+/// The database file inside `dir`, ready for `sql.sqlite.Open`: folder and file exist and are
+/// private. SQLite gives its `-wal` and `-shm` files the mode of the database.
+pub fn database_file(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    make_data_dir(dir)?
+    let path = std.path.join(dir, DATABASE_FILE)
+    make_private_file(path)?
+    path
+}
+
+/// Makes sure `path` is a file only the user can read, creating it empty when it is missing.
+priv fn make_private_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, PRIVATE_FILE)?
+    defer std.sys.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)?.mode & OTHERS != 0 { std.sys.set_file_mode(fd, PRIVATE_FILE)? }
+}

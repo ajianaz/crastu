@@ -1,0 +1,61 @@
+namespace jobs
+
+priv fn open() needs { sql.Db } fails { sql.Error, store.NewerSchema } { let _ = store.migrate(jobs_schema())? }
+
+/// The saved status of a job, by id.
+priv fn saved(id: core.Id<core.Job>) -> Option<Job> needs { sql.Db } fails { sql.Error } {
+    for job in recent(100)? { if job.id == id { return .Some(job.clone()) } }
+    .None
+}
+
+test "every state comes back as it was saved" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Queue.Live } {
+        open()?
+        let id = Queue.submit("render", .Gpu, "{\"path\":\"a.mp4\"}")?
+        let states: Vec<Status> = [
+            .Queued, .Running { progress: 0.5, message: "half way" }, .Done { result: "{\"ok\":true}" },
+            .Failed { reason: "disk full" }, .Cancelled, .Interrupted,
+        ]
+        let .Some(job) = Queue.job(id) else { assert false; return }
+        for status in states {
+            job.status = status.clone()
+            job.started_ms = .Some(5)
+            save([job.clone()])?
+            assert saved(id)? == .Some(job.clone())
+        }
+        assert recent(100)?.len() == 1
+    }
+}
+
+test "after a restart unfinished jobs are interrupted, once, and finished ones stay" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Queue.Live } {
+        open()?
+        let done = Queue.submit("a", .Cpu, "{}")?
+        let running = Queue.submit("b", .Cpu, "{}")?
+        let queued = Queue.submit("c", .Gpu, "{\"n\":3}")?
+        let _ = Queue.take(.Cpu)
+        Queue.finish(done, .Done { result: "1" })
+        let _ = Queue.take(.Cpu)
+        save(Queue.changes(0).jobs)?
+
+        // The process ends here and a new one opens the same database.
+        let left = recover()?
+        assert [j.id for j in left] == [running, queued]
+        assert left[1].input == "{\"n\":3}" && left[1].gate == .Gpu
+        assert left[1].status == .Interrupted && left[1].finished_ms is .Some(_)
+        assert saved(running)? == .Some(left[0].clone())
+        assert recover()?.is_empty()
+        let .Some(kept) = saved(done)? else { assert false; return }
+        assert kept.status == .Done { result: "1" }
+    }
+}
+
+test "recent lists the newest first, up to the limit" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Queue.Live } {
+        open()?
+        let ids: Vec<core.Id<core.Job>> = []
+        for _ in 0..3 { ids.push(Queue.submit("a", .Cpu, "{}")?) }
+        save(Queue.changes(0).jobs)?
+        assert [j.id for j in recent(2)?] == [ids[2], ids[1]]
+    }
+}

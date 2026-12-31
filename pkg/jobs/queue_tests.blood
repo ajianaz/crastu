@@ -1,0 +1,172 @@
+namespace jobs
+
+/// Counts how many jobs run at once.
+priv shareable service Gauge { fn enter(); fn leave(); fn peak() -> u64; }
+
+priv layer Gauge.Live: Gauge {
+    let seen: std.sync.Mutex<(u64, u64)> = no_runs()
+    fn enter() { seen.with { mut s => s.0 += 1; s.1 = std.num.max(s.0, s.1) } }
+    fn leave() { seen.with { mut s => s.0 -= 1 } }
+    fn peak() -> u64 { seen.with { mut s => s.1 } }
+}
+
+priv fn no_runs() -> std.sync.Mutex<(u64, u64)> { std.sync.Mutex.new<(u64, u64)>((0, 0)) }
+
+/// `echo` returns its input, `half` reports progress first, `fail` fails, `hold` runs until it is
+/// cancelled and `slow` takes 10 ms.
+priv layer TestWorker: Worker needs { Queue, Gauge, std.sys.Clock } {
+    fn run(job: Job) -> str fails { ports.Failure } {
+        Gauge.enter()
+        defer Gauge.leave()
+        match job.kind {
+            "half" => Queue.progress(job.id, 0.5, "half way"),
+            "fail" => fail ports.Failure { kind: .Model, message: "The model is not downloaded" },
+            "hold" => while !Queue.is_cancelled(job.id) { std.sys.Clock.sleep(std.time.millis(1)) },
+            "slow" => std.sys.Clock.sleep(std.time.millis(10)),
+            _ => (),
+        }
+        job.input.clone()
+    }
+}
+
+priv fn send(kind: str, gate: Gate) -> core.Id<core.Job> needs { Queue } fails { ports.Failure } {
+    Queue.submit(kind, gate, "{\"n\":1}")?
+}
+
+/// Polls until `done` holds for the job, at most five seconds.
+priv fn wait_for(id: core.Id<core.Job>, done: Status -> bool) -> Status needs { Queue, std.sys.Clock } {
+    for _ in 0..5000 {
+        if Queue.job(id) is .Some(job) { if done(job.status) { return job.status.clone() } }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    assert false
+    .Queued
+}
+
+priv fn finished(id: core.Id<core.Job>) -> Status needs { Queue, std.sys.Clock } { wait_for(id) { s => s.is_finished() } }
+
+test "a job runs, reports and finishes" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, Queue.Live, Gauge.Live, TestWorker } {
+        scope {
+            let running = fork { run_jobs(.{}) }
+            defer std.tasks.Task.join_ok(move running)
+            defer Queue.close()
+            let id = send("half", .Gpu)?
+            assert finished(id) == .Done { result: "{\"n\":1}" }
+            let .Some(job) = Queue.job(id) else { assert false; return }
+            assert job.kind == "half" && job.gate == .Gpu
+            assert job.started_ms is .Some(_) && job.finished_ms is .Some(_)
+            assert Queue.active().is_empty()
+        }
+    }
+}
+
+test "a failed job keeps its reason and the worker goes on" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, Queue.Live, Gauge.Live, TestWorker } {
+        scope {
+            let running = fork { run_jobs(.{ cpu: 1 }) }
+            defer std.tasks.Task.join_ok(move running)
+            defer Queue.close()
+            let bad = send("fail", .Cpu)?
+            let good = send("echo", .Cpu)?
+            assert finished(bad) == .Failed { reason: "The model is not downloaded" }
+            assert finished(good) is .Done { .. }
+        }
+    }
+}
+
+test "the gpu gate runs one job at a time" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, Queue.Live, Gauge.Live, TestWorker } {
+        scope {
+            let running = fork { run_jobs(.{ cpu: 4, gpu: 1 }) }
+            defer std.tasks.Task.join_ok(move running)
+            defer Queue.close()
+            let ids: Vec<core.Id<core.Job>> = []
+            for _ in 0..4 { ids.push(send("slow", .Gpu)?) }
+            for id in ids { assert finished(id) is .Done { .. } }
+            assert Gauge.peak() == 1
+        }
+    }
+}
+
+test "a full gate does not hold up the other one" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, Queue.Live, Gauge.Live, TestWorker } {
+        scope {
+            let running = fork { run_jobs(.{ cpu: 1, gpu: 1 }) }
+            defer std.tasks.Task.join_ok(move running)
+            defer Queue.close()
+            let long = send("hold", .Gpu)?
+            assert finished(send("echo", .Cpu)?) is .Done { .. }
+            assert Queue.cancel(long)
+            assert finished(long) == .Cancelled
+        }
+    }
+}
+
+test "a queued job is cancelled at once and never runs, a running one stops" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, Queue.Live, Gauge.Live, TestWorker } {
+        scope {
+            let running = fork { run_jobs(.{ cpu: 1 }) }
+            defer std.tasks.Task.join_ok(move running)
+            defer Queue.close()
+            let first = send("hold", .Cpu)?
+            let second = send("echo", .Cpu)?
+            let _ = wait_for(first) { s => s is .Running { .. } }
+            assert Queue.cancel(second)
+            assert wait_for(second) { _ => true } == .Cancelled
+            assert Queue.cancel(first)
+            assert finished(first) == .Cancelled
+            assert !Queue.cancel(first)
+            assert !Queue.cancel(core.Id { uuid: std.Uuid.nil() })
+            assert finished(send("echo", .Cpu)?) is .Done { .. }
+            let .Some(skipped) = Queue.job(second) else { assert false; return }
+            assert skipped.started_ms == .None
+        }
+    }
+}
+
+test "closing lets the running job end and leaves the queued ones" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, Queue.Live, Gauge.Live, TestWorker } {
+        scope {
+            let running = fork { run_jobs(.{ cpu: 1 }) }
+            defer std.tasks.Task.join_ok(move running)
+            defer Queue.close()
+            let first = send("slow", .Cpu)?
+            let _ = wait_for(first) { s => !(s is .Queued) }
+            let second = send("hold", .Cpu)?
+            Queue.close()
+            assert finished(first) is .Done { .. }
+            assert [j.id for j in Queue.active()] == [second]
+            assert (try Queue.submit("echo", .Cpu, "{}")) is .Err(_)
+        }
+    }
+}
+
+test "changes give each job once, in its latest state" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Queue.Live } {
+        let a = send("a", .Cpu)?
+        let b = send("b", .Cpu)?
+        let first = Queue.changes(0)
+        assert [j.id for j in first.jobs] == [a, b]
+        assert Queue.changes(first.cursor).jobs.is_empty()
+        let _ = Queue.take(.Cpu)
+        Queue.progress(a, 0.25, "one")
+        Queue.progress(a, 7.0, "two")
+        assert Queue.cancel(b)
+        Queue.progress(b, 0.5, "too late")
+        let second = Queue.changes(first.cursor)
+        assert [j.id for j in second.jobs] == [a, b]
+        assert second.jobs[0].status == .Running { progress: 1.0, message: "two" }
+        assert second.jobs[1].status == .Cancelled
+        Queue.finish(a, .Failed { reason: "no" })
+        assert [j.id for j in Queue.changes(second.cursor).jobs] == [a]
+    }
+}
+
+test "ids sort by submission, even within a millisecond" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, Queue.Live } {
+        let ids: Vec<core.Id<core.Job>> = []
+        for _ in 0..50 { ids.push(send("a", .Cpu)?) }
+        for i in 1..ids.len() { assert ids[i - 1] < ids[i] }
+    }
+}
