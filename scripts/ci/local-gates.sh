@@ -5,6 +5,10 @@
 set -eu
 root=$(git rev-parse --show-toplevel)
 sha=$(git -C "$root" rev-parse --short=8 HEAD)
+# Tests open sockets below TMPDIR, and macOS allows 103 bytes for the whole path: its own default,
+# /var/folders/..., is too long. The real path, because /tmp is a link there.
+TMPDIR=$(cd /tmp && pwd -P)
+export TMPDIR
 if [ "${1:-}" = --in-place ]; then
     cd "$root"
     logs=$(mktemp -d)
