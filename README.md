@@ -45,7 +45,7 @@ An AI agent reaches Crastu only while "Let agents connect to this app" is on. Mo
 
 - `dictation_history_search`: the full text of the dictations that match, with the app they went to, the language and the time. At most 50 entries per call, and never a deleted one.
 - `transcribe_file`: the full text of one sound or video file. The window shows the path the file really has, after links. The agent also learns whether the file is there and usable, once you have said yes. The file itself is not handed over. Only a paired agent can use it, and only the agent that started a job can ask for its text with `job_status`. The text and the path are never written to disk: they are in memory for an hour after the job ends, or until Crastu quits.
-- `asset_facts`: what Crastu found in a video or sound file you imported: every word with its time, texts and faces in the picture, cuts and sounds. Without a file it lists the imported files with their paths.
+- `asset_facts`: what Crastu found in a video or sound file you imported: every word with its time, texts and faces in the picture, cuts and sounds. Without a file it lists the names of the imported files.
 - `clip_list` and `clip_suggest`: the clips found in such a file, with what is said in them. `clip_suggest` starts a new search, and only a paired agent can use it. The window names the file.
 
 A search for clips asks the language model you set up for the text cleanup, so what is said in the video goes to that server. Without one, or with Offline on, rules on this computer choose the clips.
