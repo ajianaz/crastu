@@ -1,0 +1,111 @@
+/// The provider layers over TLS from `tls.awslc`, against a server on this machine whose
+/// certificate is made for the test.
+namespace text
+
+/// The system trusts `root` and nothing else.
+priv layer Roots.Only(root: Vec<u8>): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { .Der { certs: [root.clone()] } }
+}
+
+priv fn test_key(tag: u8) -> [u8; 32] {
+    let key: [u8; 32] = [0u8; 32]
+    key[31] = tag
+    key
+}
+
+priv fn test_serial(tag: u8) -> [u8; 16] {
+    let serial: [u8; 16] = [0u8; 16]
+    serial[15] = tag
+    serial
+}
+
+priv fn validity() -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1_600_000_000_000_000_000 },
+        not_after: std.time.Timestamp { ns: 2_500_000_000_000_000_000 },
+    }
+}
+
+priv fn test_root() -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "crastu test root", key: test_key(1), serial: test_serial(1), validity: validity(),
+    })?
+}
+
+priv fn test_server(root: [u8]) -> tls.Server
+    needs { tls.Tls } fails { tls.CertWriteError, tls.ServerConfigError, tls.Error } {
+    let leaf = tls.cert_leaf_p256("127.0.0.1", validity(), root, test_key(1), test_key(2), test_serial(2))?
+    let identity = tls.ServerIdentity.from_pem(tls.cert_pem(leaf), tls.p256_pkcs8_pem(test_key(2))?, ["localhost"])?
+    tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0) })?
+}
+
+/// Adds what arrives next to `rx`; false when the peer has closed.
+priv fn receive(peer: std.os.Fd, mut rx: Vec<u8>) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    let open = std.sys.Net.recv(peer, mut got)? > 0
+    rx.push_bytes(got.view_of())
+    open
+}
+
+/// Shakes hands, reads until the end of the JSON request and answers with `body`.
+/// Returns what it could decrypt.
+priv fn serve_encrypted(listener: std.os.Fd, root: [u8], body: str) -> str
+    needs { std.sys.Net, tls.Tls } fails { std.sys.IoError, tls.CertWriteError, tls.ServerConfigError, tls.Error } {
+    let server = test_server(root)?
+    defer tls.Tls.close_server(move server)
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let conn = tls.Tls.accept(server, test_key(3))?
+    defer tls.Tls.close(move conn)
+    let rx: Vec<u8> = []
+    let tx: Vec<u8> = []
+    while tls.Tls.step(conn, mut rx, mut tx)? is .NeedMore {
+        std.sys.Net.send(peer, tx)?
+        tx.clear()
+        if !receive(peer, mut rx)? { return "" }
+    }
+    let plain: Vec<u8> = []
+    while !std.text.from_utf8_lossy(plain).ends_with(r#""stream":false}"#) {
+        if tls.Tls.open_record(conn, mut rx, mut plain, mut tx)? is .NeedMore && !receive(peer, mut rx)? {
+            return std.text.from_utf8_lossy(plain)
+        }
+    }
+    tls.Tls.seal_pair(conn, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n", body, mut tx)?
+    std.sys.Net.send(peer, tx)?
+    std.text.from_utf8_lossy(plain)
+}
+
+priv fn encrypted_exchange(root: [u8]) -> Seen
+    needs { std.sys.Net, std.tasks.Tasks, tls.Tls, http.Client, ports.NetGate } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let body = r#"{"choices":[{"message":{"content":"Halo, apa kabarnya?"},"finish_reason":"stop"}]}"#
+    scope {
+        let served = fork { serve_encrypted(listener, root, body) ?? "" }
+        let cleaned = ask(.OpenAi, Endpoint { timeout_ms: 5000, ..endpoint("https://127.0.0.1:$port/v1") })
+        Seen { cleaned, request: std.tasks.Task.join_ok(move served) }
+    }
+}
+
+test "a provider is reached over AWS-LC when the system trusts its certificate" {
+    let root = test_root()?
+    provide { Local, tls.awslc.Sys, tls.awslc.Live } {
+        provide { Roots.Only(root) } {
+            provide { http.ClientFetch(client_config()) } {
+                let seen = encrypted_exchange(root)?
+                assert seen.cleaned == Cleaned { text: "Halo, apa kabarnya?", by: .Model }
+                assert seen.request.contains(SECRET)
+            }
+        }
+    }
+}
+
+test "an untrusted certificate gets neither the text nor the key" {
+    let root = test_root()?
+    provide { Local, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(client_config()) } {
+        let seen = encrypted_exchange(root)?
+        assert seen.cleaned.by == .Fallback { reason: ports.Failure { kind: .Model, message: "No secure connection to 127.0.0.1" } }
+        assert seen.cleaned.text == "Halo, apa kabar?" && seen.request == ""
+    }
+}

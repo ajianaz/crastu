@@ -1,0 +1,83 @@
+/// Cleanup of dictated text, in Indonesian and English.
+///
+/// `clean` is pure and needs no model. It only acts on what is clearly a filler, a spoken
+/// punctuation mark or a misspelled word of the user's vocabulary, and leaves the rest alone.
+/// `clean_with_model` lets a language model edit the result, and keeps the result of the rules
+/// when that fails or its answer looks wrong, so a dictation is never lost.
+namespace text
+
+/// How text should look in the app it goes to.
+@derive(Copy, Eq, Show)
+pub enum Style {
+    /// Full sentences: a capital first letter, punctuation kept.
+    Prose
+    /// Like `Prose`, but without the full stop at the very end.
+    Chat
+    /// Commands: no capital that dictation added, no full stop at the end, spacing around
+    /// punctuation kept (`git add .`). A model never edits it.
+    Terminal
+}
+
+@derive(Eq, Show)
+pub struct Options {
+    pub style: Style = .Prose
+    /// Names and terms in the user's spelling, one or more words each.
+    pub vocabulary: Vec<str> = []
+}
+
+priv const CHAT_APPS: [str; 7] = [
+    "com.tinyspeck.slackmacgap", "com.hnc.Discord", "net.whatsapp.WhatsApp", "ru.keepcoder.Telegram",
+    "org.telegram.desktop", "com.apple.MobileSMS", "com.microsoft.teams2",
+]
+priv const TERMINAL_APPS: [str; 7] = [
+    "com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.mitchellh.ghostty",
+    "net.kovidgoyal.kitty", "org.alacritty", "com.github.wez.wezterm",
+]
+
+/// The style for a macOS bundle id (`ports.FocusTarget.bundle_id`); `Prose` for an app not listed.
+pub fn Style.for_app(bundle_id: str) -> Style {
+    if one_of(bundle_id, CHAT_APPS) {
+        .Chat
+    } else if one_of(bundle_id, TERMINAL_APPS) {
+        .Terminal
+    } else {
+        .Prose
+    }
+}
+
+/// Applies the rules to `raw`. Cleaning the result again changes nothing.
+pub fn clean(raw: str, options: Options) -> str {
+    let words = split_words(raw)
+    // Taking a word out can bring two others together that now read as a filler or a mark, so the
+    // rules run until no word goes. Each round has fewer words, so this ends.
+    let before = words.items.len() + 1
+    while words.items.len() < before {
+        before = words.items.len()
+        if options.style != .Terminal { attach_loose_marks(mut words) }
+        drop_fillers(mut words, options.vocabulary)
+        apply_spoken_marks(mut words, options.vocabulary)
+        spell_vocabulary(mut words, options.vocabulary)
+        shape_sentences(mut words, options.style)
+    }
+    join_words(words)
+}
+
+/// What a model's edit of `ruled` still has to obey: the style's rules about capitals and the last
+/// stop, the user's spellings, and the line breaks around the text. The spoken marks and fillers
+/// are settled before a model sees the text.
+priv fn finish(edited: str, ruled: str, options: Options) -> str {
+    let words = split_words(edited)
+    let before = split_words(ruled)
+    spell_vocabulary(mut words, options.vocabulary)
+    words.tail = before.tail
+    if words.items.len() > 0 && before.items.len() > 0 { words.items[0].breaks = before.items[0].breaks }
+    shape_sentences(mut words, options.style)
+    join_words(words)
+}
+
+priv fn one_of(word: str, list: [str]) -> bool {
+    for item in list {
+        if item == word { return true }
+    }
+    false
+}

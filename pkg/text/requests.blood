@@ -1,0 +1,72 @@
+/// One request to a provider: where it may go, the offline gate, and failures that are safe to show.
+namespace text
+
+priv struct Address { url: str, host: str }
+
+/// The address of `path` on the endpoint. The text and the key only leave the machine encrypted,
+/// so plain `http` is for this machine alone.
+priv fn address_of(endpoint: Endpoint, path: str) -> Address fails { ports.Failure } {
+    let base = std.text.trim_bytes(endpoint.base_url.trim(), { b => b == '/' })
+    let url = std.url.parse(base) catch { _ => fail refused("The model's address is not a valid URL") }
+    if url.host == "" || url.userinfo != "" || url.query is .Some(_) || url.fragment is .Some(_) {
+        fail refused("The model's address must be a plain URL such as https://host/v1")
+    }
+    let encrypted = url.scheme == "https"
+    if !encrypted && !(url.scheme == "http" && is_this_machine(url.host)) {
+        fail refused("The model on ${url.host} needs an https address")
+    }
+    if endpoint.model.trim() == "" { fail refused("No model is set for ${url.host}") }
+    Address { url: "$base$path", host: url.host }
+}
+
+priv fn is_this_machine(host: str) -> bool {
+    if host == "localhost" || host == "[::1]" { return true }
+    http.parse_ip(host) is .Some(_) && host.starts_with("127.")
+}
+
+/// Sends the request and returns the body of a 200 answer.
+priv fn send(move request: http.ClientRequest, to: Address, endpoint: Endpoint) -> str
+    needs { http.Client, ports.NetGate } fails { ports.Failure } {
+    ports.NetGate.check("text cleanup", to.url)?
+    let ms = endpoint.timeout_ms
+    let ready = request
+        .with_timeout(http.ClientTimeout { connect_ms: ms, headers_ms: ms, idle_ms: ms, total_ms: ms })
+        .with_max_response_bytes(MAX_REPLY_BYTES)
+    let response = http.Client.execute(ready) catch { e => fail describe(e, to.host) }
+    if response.status != 200 { fail status_failure(response.status, to.host) }
+    response.text() catch { _ => fail unreadable(to.host) }
+}
+
+/// The client's own message holds the whole URL, so it is not passed on.
+priv fn describe(e: http.ClientError, host: str) -> ports.Failure {
+    let .Request { kind, .. } = e else { return unreadable(host) }
+    match kind {
+        .Timeout { .. } => ports.Failure { kind: .Timeout, message: "$host did not answer in time" }
+        .Dns { .. } | .Connect { .. } => ports.Failure { kind: .Offline, message: "Could not reach $host" }
+        .Tls { .. } => ports.Failure { kind: .Model, message: "No secure connection to $host" }
+        .Cancelled => ports.Failure { kind: .Internal, message: "The request to $host was cancelled" }
+        _ => ports.Failure { kind: .Model, message: "The request to $host failed" }
+    }
+}
+
+priv fn status_failure(status: u16, host: str) -> ports.Failure {
+    match status {
+        401 | 403 => ports.Failure { kind: .Permission, message: "$host refused the key ($status)" }
+        429 => ports.Failure { kind: .Model, message: "$host has had too many requests ($status)" }
+        _ => ports.Failure { kind: .Model, message: "$host answered with an error ($status)" }
+    }
+}
+
+priv fn refused(move message: str) -> ports.Failure { ports.Failure { kind: .Unsupported, message } }
+
+priv fn bad_key(host: str) -> ports.Failure {
+    ports.Failure { kind: .Permission, message: "The key for $host has characters that a key cannot have" }
+}
+
+priv fn unreadable(host: str) -> ports.Failure {
+    ports.Failure { kind: .Model, message: "$host sent an answer that cannot be read" }
+}
+
+priv fn unfinished(host: str) -> ports.Failure {
+    ports.Failure { kind: .Model, message: "The model on $host did not finish its answer" }
+}
