@@ -17,6 +17,8 @@ pub enum Invalid {
     BadFps
     /// Not finite, or negative where that makes no sense.
     BadNumber { at: str }
+    /// Before the key in front of it, or not inside the picture.
+    BadCrop { at: str }
     /// Ends before it starts, starts before the word in front of it, or contains a space.
     BadWord { at: str }
 }
@@ -28,7 +30,8 @@ pub fn Invalid.message(e: Invalid) -> str {
         .EmptyFrame => "the frame has no width or no height",
         .TooLarge => "a frame side is over $MAX_SIDE pixels",
         .BadFps => "the frame rate must be at least 1",
-        .BadNumber { at } => "not a finite, non-negative number: $at",
+        .BadNumber { at } => "not a usable number: $at",
+        .BadCrop { at } => "a crop is out of order or outside the picture: $at",
         .BadWord { at } => "a word is out of order or contains a space: $at",
     }
 }
@@ -66,12 +69,14 @@ pub struct Layer {
 pub enum LayerKind {
     /// Fills the frame.
     Solid { color: Rgba }
-    Image { asset: str, area: Rect }
+    /// Fills `area`, fractions of the frame, with the middle of the crop; never stretched. Without
+    /// crop keys the whole picture counts.
+    Image { asset: str, area: Rect, crop: Vec<CropKey> = [] }
     /// `source_start` is the asset time shown at the layer's start.
-    Video { asset: str, area: Rect, source_start: f64 }
+    Video { asset: str, area: Rect, source_start: f64, crop: Vec<CropKey> = [] }
     /// One block of text, wrapped and centred in `area` (fractions of the frame). `font_size` is in
     /// frame pixels. It fades in with the progress of `enter`, which runs from the layer's start.
-    Title { text: str, font_size: f64, color: Rgba, area: Rect, enter: Option<PopIn> }
+    Title { text: str, font: Option<str>, font_size: f64, color: Rgba, area: Rect, enter: Option<PopIn> }
     /// Words in spoken order.
     Caption { words: Vec<WordTiming>, style: CaptionStyle }
 }
@@ -105,6 +110,17 @@ pub fn Composition.frame_time(c: Composition, index: u64) -> f64 {
     if c.fps == 0 { 0.0 } else { index.to_f64() / c.fps.to_f64() }
 }
 
+/// The frame on screen at `t` seconds.
+pub fn Composition.frame_at(c: Composition, t: f64) -> u64 {
+    // A little over, because the time of a frame is rounded.
+    std.f64.floor(std.f64.max(finite(t), 0.0) * c.fps.to_f64() + 1.0e-6).to_u64()
+}
+
+/// How many frames the composition is long.
+pub fn Composition.frames(c: Composition) -> u64 {
+    std.f64.ceil(std.f64.max(finite(c.duration), 0.0) * c.fps.to_f64() - 1.0e-6).to_u64()
+}
+
 /// What an editor should refuse. Rendering is safe without it: bad numbers count as 0 there.
 pub fn Composition.validate(c: Composition) fails { Invalid } {
     if c.version == 0 || c.version > COMPOSITION_VERSION { fail Invalid.Version { version: c.version } }
@@ -121,6 +137,8 @@ pub fn Composition.validate(c: Composition) fails { Invalid } {
             check_style_version(style)?
             check_words(words, i)?
         }
+        check_place(layer.kind, i)?
+        if layer.kind is .Image { crop, .. } | .Video { crop, .. } { check_crop(crop, i)? }
     }
 }
 
@@ -133,6 +151,30 @@ priv fn check_words(words: [WordTiming], layer: u64) fails { Invalid } {
             fail Invalid.BadWord { at: "layer $layer word $i" }
         }
         last = w.start
+    }
+}
+
+/// The size of the text and the place on the frame.
+priv fn check_place(kind: LayerKind, layer: u64) fails { Invalid } {
+    let (area, font_size) = match kind {
+        .Solid { .. } => return,
+        .Image { area, .. } | .Video { area, .. } => (area, 1.0f64),
+        .Title { area, font_size, .. } => (area, font_size),
+        .Caption { style, .. } => (style.area, style.font_size),
+    }
+    if !(font_size > 0.0) || !font_size.is_finite() { fail Invalid.BadNumber { at: "layer $layer font size" } }
+    let sound = area.x.is_finite() && area.y.is_finite() && is_time(area.w) && is_time(area.h) && area.w > 0.0 && area.h > 0.0
+    if !sound { fail Invalid.BadNumber { at: "layer $layer area" } }
+}
+
+priv fn check_crop(keys: [CropKey], layer: u64) fails { Invalid } {
+    let last = 0.0
+    for i in 0..keys.len() {
+        let r = keys[i].rect
+        let sound = is_time(keys[i].at) && keys[i].at >= last && is_time(r.x) && is_time(r.y) && r.w > 0.0 && r.h > 0.0
+            && r.x + r.w <= 1.000001 && r.y + r.h <= 1.000001
+        if !sound { fail Invalid.BadCrop { at: "layer $layer crop $i" } }
+        last = keys[i].at
     }
 }
 

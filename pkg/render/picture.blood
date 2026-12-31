@@ -1,0 +1,86 @@
+/// Pictures that come from outside: photos and video frames as pixels, and which part of them shows.
+namespace render
+
+@derive(Copy, Eq, Show)
+pub enum AssetKind { Image, Video }
+
+/// RGBA, rows top first without padding, colours premultiplied by alpha.
+@derive(Eq)
+pub struct Picture {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// Every pixel has alpha 255.
+    pub opaque: bool = true
+    pub pixels: Vec<u8> = []
+    /// Names what the pixels are, the asset and the moment. Empty: nothing.
+    pub name: str = ""
+}
+
+/// Where pixels come from. `FilesFrames` reads files; tests draw their own.
+pub service Frames {
+    /// Makes `out` the picture `asset` shows at `time` seconds of its own time; an image ignores the
+    /// time. The same asset and time always give the same pixels, whatever was asked before.
+    ///
+    /// `out` holds what an earlier call left. When that is the wanted picture, by its `name`, it can
+    /// stay as it is.
+    fn load(kind: AssetKind, asset: str, time: f64, mut out: Picture) fails { ports.Failure };
+}
+
+/// The part of a picture that shows at a moment, as fractions of the picture.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CropKey {
+    /// Seconds from the start of the layer.
+    pub at: f64
+    pub rect: Rect
+    /// How the crop travels here from the key before. Two keys at one time make it jump.
+    pub ease: Easing
+}
+
+priv const WHOLE: Rect = Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+
+/// The crop at `t` seconds into a layer: still before the first key and after the last, and the whole
+/// picture without keys.
+priv fn crop_at(keys: [CropKey], t: f64) -> Rect {
+    if keys.len() == 0 { return WHOLE }
+    let next: u64 = 0
+    while next < keys.len() && finite(keys[next].at) <= t { next += 1 }
+    if next == 0 { return keys[0].rect }
+    let a = keys[next - 1]
+    if next == keys.len() { return a.rect }
+    let b = keys[next]
+    let p = b.ease.at((t - finite(a.at)) / (b.at - finite(a.at)))
+    Rect {
+        x: std.f64.lerp(a.rect.x, b.rect.x, p), y: std.f64.lerp(a.rect.y, b.rect.y, p),
+        w: std.f64.lerp(a.rect.w, b.rect.w, p), h: std.f64.lerp(a.rect.h, b.rect.h, p),
+    }
+}
+
+/// Places `picture` in `rect` of the frame: the middle of the crop, as much of it as has the shape of
+/// `rect`, so nothing is ever stretched. `.None` when nothing of it is visible.
+priv fn place(picture: Picture, crop: Rect, rect: Rect, frame: PixelBox) -> Option<Placement> {
+    let box = to_box(rect)
+    let area = meet(box, frame)
+    let (w, h) = (picture.width.to_f64(), picture.height.to_f64())
+    if is_empty(area) || w == 0.0 || h == 0.0 { return .None }
+    let part = inside(crop)
+    let shape = (box.x1 - box.x0).to_f64() / (box.y1 - box.y0).to_f64()
+    let wide = std.f64.min(part.w * w, part.h * h * shape)
+    let high = wide / shape
+    let left = part.x * w + (part.w * w - wide) / 2.0
+    let top = part.y * h + (part.h * h - high) / 2.0
+    .Some(Placement {
+        area,
+        across: taps_for(picture.width.to_u64(), left, wide, box.x1 - box.x0, area.x0 - box.x0, area.x1 - box.x0),
+        down: taps_for(picture.height.to_u64(), top, high, box.y1 - box.y0, area.y0 - box.y0, area.y1 - box.y0),
+    })
+}
+
+/// A crop that lies in the picture. One without any size, or with impossible numbers, is the whole.
+priv fn inside(crop: Rect) -> Rect {
+    let x = unit(finite(crop.x))
+    let y = unit(finite(crop.y))
+    let w = unit(finite(crop.x) + finite(crop.w)) - x
+    let h = unit(finite(crop.y) + finite(crop.h)) - y
+    if w < 1.0e-6 || h < 1.0e-6 { WHOLE } else { Rect { x, y, w, h } }
+}
