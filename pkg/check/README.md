@@ -67,7 +67,8 @@ Other third-party figures differ by up to 250 pixels at the bottom. No zone is `
 - A sentence ends at a mark (`.`, `!`, `?` and those of Arabic, Urdu, Hindi, Chinese and Japanese) or a pause: 0.7 s in a transcript without marks, 1.4 s in one with marks. After a dot that may belong to a short form ("5 a.m.", "plan B.") and after dots that trail off no rule fires. A transcript with wrong marks gives wrong findings.
 - Whose sentence it is comes from the words: the first and last spoken word of the clip are looked up in the source. A muted shot over the talk changes nothing. A word that is not found there is in `skipped`.
 - A video or colour over the whole frame hides what is under it unless its opacity is under 1. An image may have transparent parts that are not known here: text under it is still judged, and a stray shot, black bars, text of the source or a still picture under it goes to `skipped` instead of the findings.
-- Captions are compared with the speech when at least two in five of their words are found in it, in order. With fewer, as in a translation, `text_off_word` is in `skipped`.
+- Text and black bars of the source count where the layer's crop puts them, and not at all where it leaves them out. When a crop moves, the bars are looked for in the middle of the layer and at every key.
+- Captions are compared with the speech when they have three words or more and at least two in five of their words are found in it, in order. With fewer, as in a translation, `text_off_word` is in `skipped`.
 - The rules about words around the clip, stray shots, black bars and texts of the source need the `Facts` of every video asset. A rule that lacks them is in `skipped`.
 - The seam of a split screen and a title across it are not checked.
 - Flashing needs every frame. Faces and words are only as good as the ingest facts.
