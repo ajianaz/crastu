@@ -1,0 +1,42 @@
+namespace models
+
+test "a missing, damaged or short model is not installed, and removing it is safe" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        let missing = (try require_installed(m, dir)).err().map({ move e => "$e" })
+        assert missing == .Some("Tiny is not installed; download it once with Offline turned off")
+        assert !is_present(m, dir)
+        remove(m, dir)?
+
+        std.sys.Fs.make_dir_all("$dir/tiny")?
+        std.sys.Fs.write("$dir/tiny/a.onnx", Vec.filled(150_000, 1u8))?
+        // The quick check reads sizes only.
+        assert is_present(m, dir)
+        assert (try require_installed(m, dir)) is .Err(.NotInstalled)
+        std.sys.Fs.write("$dir/tiny/a.onnx", weights().slice(0, 10))?
+        assert !is_present(m, dir)
+
+        remove(m, dir)?
+        assert !std.sys.Fs.exists("$dir/tiny")?
+    }
+}
+
+test "a file is hashed in pieces" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let path = tmp.join("abc")?
+        std.sys.Fs.write(path, b"abc".to_vec())?
+        assert sha256_file(path)? == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        std.sys.Fs.write(path, weights())?
+        assert sha256_file(path)? == sha(weights())
+    }
+}
+
+test "messages never show the folder" {
+    let e = Error.Disk { error: std.sys.io(.Denied, "/home/ada/models") }
+    assert e.failure() == ports.Failure { kind: .Internal, message: "the model folder cannot be used: Permission denied" }
+}

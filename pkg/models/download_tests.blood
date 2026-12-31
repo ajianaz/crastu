@@ -1,0 +1,334 @@
+/// The downloader on a real folder, against the server in `fake_server_tests.blood`.
+namespace models
+
+test "a full download gets its final name and reports progress" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault {}), Gate("") } {
+            let seen: Vec<Progress> = []
+            assert download(m, dir) { p =>
+                seen.push(p)
+                .Continue
+            }? == "$dir/tiny"
+            assert std.sys.Fs.read("$dir/tiny/a.onnx")? == weights()
+            assert names(dir)? == ["a.onnx"]
+            assert offsets() == [0u64]
+            assert seen.len() > 3 && seen[0].done == 0 && seen[seen.len() - 1].done == 150_000
+            for i in 1..seen.len() { assert seen[i - 1].done <= seen[i].done && seen[i].total == 150_000 }
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}
+
+test "a cut connection keeps the part and the next call resumes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault { cut_after: .Some(70_000) }), Gate("") } {
+            assert failure_of(m, dir) is .Some(.Network)
+            assert names(dir)? == ["a.onnx.part"]
+            assert std.sys.Fs.stat("$dir/tiny/a.onnx.part")?.len == 70_000
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault {}), Gate("") } {
+            assert failure_of(m, dir) is .None
+            assert offsets() == [70_000u64]
+            assert std.sys.Fs.read("$dir/tiny/a.onnx")? == weights()
+            assert names(dir)? == ["a.onnx"]
+        }
+    }
+}
+
+test "a server that ignores the range starts from zero without duplicating bytes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        std.sys.Fs.make_dir_all("$dir/tiny")?
+        std.sys.Fs.write("$dir/tiny/a.onnx.part", weights().slice(0, 1000))?
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault { ignore_range: true }), Gate("") } {
+            assert failure_of(m, dir) is .None
+            assert offsets() == [1000u64]
+            assert std.sys.Fs.read("$dir/tiny/a.onnx")? == weights()
+        }
+    }
+}
+
+test "a part of an older file starts over once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        std.sys.Fs.make_dir_all("$dir/tiny")?
+        std.sys.Fs.write("$dir/tiny/a.onnx.part", Vec.filled(5000, 9u8))?
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault {}), Gate("") } {
+            assert failure_of(m, dir) is .None
+            assert offsets() == [5000u64, 0]
+            assert std.sys.Fs.read("$dir/tiny/a.onnx")? == weights()
+        }
+    }
+}
+
+test "a wrong checksum deletes the part, and a fresh download is not repeated" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault {}), Gate("") } {
+            let wrong = Model { files: [ModelFile { sha256: sha(b"something else"), ..m.files[0].clone() }], ..m.clone() }
+            assert failure_of(wrong, dir) is .Some(.Checksum)
+            assert names(dir)?.is_empty()
+            assert offsets() == [0u64]
+        }
+    }
+}
+
+test "stopping keeps the part for a later resume" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault {}), Gate("") } {
+            let stopped = try download(m, dir) { p => if p.done >= 65_536 { .Stop } else { .Continue } }
+            assert stopped is .Err(.Cancelled)
+            assert names(dir)? == ["a.onnx.part"]
+            let kept = std.sys.Fs.stat("$dir/tiny/a.onnx.part")?.len
+            assert kept >= 65_536 && kept < 150_000
+            assert failure_of(m, dir) is .None
+            assert offsets() == [0u64, kept]
+            assert std.sys.Fs.read("$dir/tiny/a.onnx")? == weights()
+        }
+    }
+}
+
+test "fewer bytes than promised is an error and the part stays" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault { announce: .Some(150_010) }), Gate("") } {
+            let longer = Model { files: [ModelFile { size_bytes: 150_010, ..m.files[0].clone() }], ..m.clone() }
+            assert failure_of(longer, dir) is .Some(.Size { expected: 150_010, actual: 150_000, .. })
+            assert names(dir)? == ["a.onnx.part"]
+        }
+    }
+}
+
+test "more bytes than promised is an error and the part goes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault { extra: 10 }), Gate("") } {
+            assert failure_of(m, dir) is .Some(.Size { expected: 150_000, .. })
+            assert names(dir)?.is_empty()
+        }
+    }
+}
+
+test "a server that announces another size is refused before a byte is written" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault { announce: .Some(150_001) }), Gate("") } {
+            assert failure_of(m, dir) is .Some(.Size { actual: 150_001, .. })
+            assert names(dir)?.is_empty()
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}
+
+test "a complete part is verified without a request" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        std.sys.Fs.make_dir_all("$dir/tiny")?
+        std.sys.Fs.write("$dir/tiny/a.onnx.part", weights())?
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault {}), Gate("") } {
+            assert failure_of(m, dir) is .None
+            assert offsets().is_empty()
+            assert names(dir)? == ["a.onnx"]
+        }
+    }
+}
+
+test "a part longer than the file is dropped, and a good file is not fetched again" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        std.sys.Fs.make_dir_all("$dir/tiny")?
+        std.sys.Fs.write("$dir/tiny/a.onnx.part", Vec.filled(150_001, 1u8))?
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault {}), Gate("") } {
+            assert failure_of(m, dir) is .None
+            assert offsets() == [0u64]
+            assert failure_of(m, dir) is .None
+            assert offsets() == [0u64]
+        }
+    }
+}
+
+test "a damaged file is fetched again" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        std.sys.Fs.make_dir_all("$dir/tiny")?
+        std.sys.Fs.write("$dir/tiny/a.onnx", Vec.filled(150_000, 1u8))?
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault {}), Gate("") } {
+            assert failure_of(m, dir) is .None
+            assert std.sys.Fs.read("$dir/tiny/a.onnx")? == weights()
+        }
+    }
+}
+
+test "a body that starts somewhere else is refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        std.sys.Fs.make_dir_all("$dir/tiny")?
+        std.sys.Fs.write("$dir/tiny/a.onnx.part", weights().slice(0, 100))?
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault { start_at: .Some(7) }), Gate("") } {
+            assert failure_of(m, dir) is .Some(.Server)
+        }
+    }
+}
+
+test "every file of a model is fetched, and only the missing ones after a failure" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        let two = Model { files: [m.files[0].clone(), file("b.txt", b"tokens")], ..m.clone() }
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault {}), Gate("") } {
+            // This server has the weights for every address, so the second file has a wrong size.
+            assert failure_of(two, dir) is .Some(.Size)
+            assert names(dir)? == ["a.onnx"]
+        }
+        provide { http.Client.Stub(.empty()), FakeServer(b"tokens".to_vec(), Fault {}), Gate("") } {
+            let last = Progress { done: 0, total: 0 }
+            let _ = download(two, dir) { p =>
+                last = p
+                .Continue
+            }?
+            assert last == Progress { done: 150_006, total: 150_006 }
+            assert http.ClientStubCtrl.request_count() == 1
+            assert names(dir)? == ["a.onnx", "b.txt"]
+        }
+    }
+}
+
+test "a model that is being downloaded cannot be downloaded or removed, and the first goes on" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault {}), Gate("") } {
+            let inner: Option<Error> = .None
+            let removal: Option<Error> = .None
+            let _ = download(m, dir) { p =>
+                if p.done > 0 && inner is .None {
+                    inner = failure_of(m, dir)
+                    removal = (try remove(m, dir)).err()
+                }
+                .Continue
+            }?
+            assert inner == .Some(.Busy { id: "tiny" }) && removal == .Some(.Busy { id: "tiny" })
+            assert std.sys.Fs.read("$dir/tiny/a.onnx")? == weights()
+        }
+    }
+}
+
+test "a lock held by another process blocks, and dies with it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        let hold = "import fcntl,sys,time; f=open(sys.argv[1],'w'); fcntl.flock(f,fcntl.LOCK_EX); print('locked',flush=True); time.sleep(60)"
+        let holder = std.sys.spawn_io(std.sys.argv_command(["python3", "-c", hold, "$dir/.tiny.lock"]), .{
+            stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: false,
+        })?
+        defer { let _ = try holder.close_exit() }
+        let said = std.bytes.Bytes.new()
+        let _ = holder.read_stdout_within(mut said, 20_000_000_000)?
+        assert said.to_str()? == "locked\n"
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault {}), Gate("") } {
+            assert failure_of(m, dir) is .Some(.Busy)
+            assert offsets().is_empty()
+            // A kill skips every cleanup of the process; the system must still release the lock.
+            std.sys.Process.kill(holder.pid().to_u64(), 9)?
+            assert holder.wait_within(20_000_000_000)? is .Some
+            assert failure_of(m, dir) is .None
+        }
+    }
+}
+
+test "the lock is free after an error, and a leftover lock file does not block" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault { cut_after: .Some(1000) }), Gate("") } {
+            assert failure_of(m, dir) is .Some(.Network)
+            assert failure_of(m, dir) is .Some(.Network)
+            assert std.sys.Fs.exists("$dir/.tiny.lock")?
+        }
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault {}), Gate("") } {
+            assert failure_of(m, dir) is .None
+        }
+    }
+}
+
+test "offline refuses before any request and leaves nothing behind" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault {}), Gate("example.org") } {
+            assert failure_of(m, dir).map({ move e => e.failure() }) == .Some(ports.Failure { kind: .Offline, message: "Offline: model download tiny refused" })
+            assert http.ClientStubCtrl.request_count() == 0
+            assert names(dir)?.is_empty()
+        }
+    }
+}
+
+test "an installed model works offline without a request" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let m = model(weights())
+        std.sys.Fs.make_dir_all("$dir/tiny")?
+        std.sys.Fs.write("$dir/tiny/a.onnx", weights())?
+        provide { http.Client.Stub(.empty()), FakeServer(weights(), Fault {}), Gate("https") } {
+            assert failure_of(m, dir) is .None
+            assert require_installed(m, dir)? == "$dir/tiny"
+            assert is_present(m, dir)
+            assert http.ClientStubCtrl.request_count() == 0
+        }
+    }
+}

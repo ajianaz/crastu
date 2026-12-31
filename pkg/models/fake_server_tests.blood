@@ -1,0 +1,93 @@
+/// A server, a gate and a model for the tests. The server answers ranged requests for one body from
+/// memory and misbehaves as told.
+namespace models
+
+@derive(Copy)
+priv struct Fault {
+    ignore_range: bool = false
+    /// Cut the connection after this many bytes of the answer.
+    cut_after: Option<u64> = .None
+    /// Send this many bytes that do not belong to the file.
+    extra: u64 = 0
+    /// Claim this size for the whole file.
+    announce: Option<u64> = .None
+    /// Answer 206 with a body that starts here.
+    start_at: Option<u64> = .None
+}
+
+priv layer FakeServer(move file: Vec<u8>, fault: Fault): http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        http.ClientStubCtrl.set_default_reply(.Some(answer(file, fault, req)))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn answer(file: Vec<u8>, fault: Fault, req: http.ClientRequest) -> http.StubReply {
+    let asked = offset_of(req)
+    let start = fault.start_at ?? if fault.ignore_range { 0u64 } else { asked }
+    let total = fault.announce ?? file.len()
+    let body = file.view_of()[start..file.len()].to_vec()
+    for _ in 0..fault.extra { body.push(0xAA) }
+    let headers = http.ClientHeaders.new()
+    let status: u16 = if start > 0 { 206 } else { 200 }
+    if start > 0 {
+        headers.set("Content-Range", "bytes $start-${total - 1}/$total") ?? ()
+    } else {
+        headers.set("Content-Length", "$total") ?? ()
+    }
+    match fault.cut_after {
+        .Some(n) => .BodyErr {
+            status, headers, prefix: body.view_of()[0..n].to_vec(), kind: .BodyRead { detail: "cut" },
+        }
+        .None => .Ok { status, headers, body }
+    }
+}
+
+priv fn offset_of(req: http.ClientRequest) -> u64 {
+    let range = req.headers.get("Range") ?? return 0
+    std.num.parse_u64(range.replace("bytes=", "").replace("-", "")) ?? 0
+}
+
+/// The offset of every request so far.
+priv fn offsets() -> Vec<u64> needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.requests().map({ r => offset_of(r) })
+}
+
+/// Offline is off, except for addresses holding `refuse`.
+priv layer Gate(move refuse: str): ports.NetGate {
+    fn check(what: str, url: str) fails { ports.Failure } {
+        if !refuse.is_empty() && url.contains(refuse) {
+            fail ports.Failure { kind: .Offline, message: "Offline: $what refused" }
+        }
+    }
+}
+
+/// Longer than two chunks, so the copy loop runs several times.
+priv fn weights() -> Vec<u8> { [(i % 251).to_u8() for i in 0..150_000u64] }
+
+priv fn sha(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+
+priv fn file(name: str, bytes: [u8]) -> ModelFile {
+    ModelFile { name: name.clone(), url: "https://example.org/$name?token=abc", sha256: sha(bytes), size_bytes: bytes.len() }
+}
+
+priv fn model(bytes: [u8]) -> Model {
+    Model {
+        id: "tiny", name: "Tiny", task: .SpeechToText, licence: "MIT"
+        licence_url: "https://example.org/licence", commercial: .Allowed
+        files: [file("a.onnx", bytes)], attribution: .None, note: .None
+    }
+}
+
+/// What is in the model's folder. The lock file lives next to it, not in it.
+priv fn names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    [e.name.clone() for e in std.sys.Fs.list("$dir/tiny")?]
+}
+
+priv fn quiet(_p: Progress) -> Step { .Continue }
+
+/// The error a download ends with.
+priv fn failure_of(m: Model, dir: str) -> Option<Error> needs { std.sys.Fs, http.Client, ports.NetGate } {
+    (try download(m, dir, quiet)).err()
+}
