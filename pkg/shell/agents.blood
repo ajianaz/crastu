@@ -1,0 +1,345 @@
+/// Settings, Agents: the paired agents, the approval policy and the one-time token box.
+///
+/// A new token is refused while one is on screen, because it is shown only once. Everything that
+/// gives an agent more freedom or takes its access away is asked first.
+namespace shell
+
+/// The variable the MCP shim reads the token from.
+pub const TOKEN_ENV: str = "CRASTU_AGENT_TOKEN"
+
+priv const NAME_MAX: u64 = 64
+
+/// The open token box. `rotated`: the agent had a token before, which stopped working.
+@derive(Eq, Show)
+pub struct Issued { pub agent: str, pub token: Secret, pub rotated: bool }
+
+@derive(Eq, Show)
+pub struct AgentsState {
+    pub snapshot: AgentsSnapshot = AgentsSnapshot {}
+    /// What is typed in the name field.
+    pub name: str = ""
+    pub issued: Option<Issued> = .None
+}
+
+@derive(Eq, Show)
+pub enum AgentsMsg {
+    NameTyped { text: str }
+    Pair
+    Rotate { name: str }
+    AskRevoke { name: str }
+    AskResetPolicy
+    SetDefault { kind: CallKind, level: Level }
+    SetOverride { name: str, kind: CallKind, level: Option<Level> }
+    CopyToken
+    CloseToken
+    Refresh
+}
+
+priv fn AgentsState.is_active(a: AgentsState, name: str) -> bool {
+    a.snapshot.agents.any { x => x.name == name && !x.revoked }
+}
+
+/// How many agents have a working token, as last read.
+pub fn AgentsState.active_count(a: AgentsState) -> u64 {
+    let n: u64 = 0
+    for x in a.snapshot.agents { if !x.revoked { n += 1 } }
+    n
+}
+
+/// The host's own rule for a name.
+priv fn is_allowed_name(name: str) -> bool {
+    if name.is_empty() || name.len() > NAME_MAX { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+// What the page shows
+
+@derive(Eq, Show)
+pub struct TokenBox { pub title: str, pub token: Secret, pub notes: Vec<str>, pub copy: Button, pub done: Button }
+
+@derive(Eq, Show)
+pub struct AgentCard {
+    pub name: str
+    pub badge: Badge
+    pub paired: str
+    pub last_call: str
+    /// Empty for a revoked agent, like `actions`.
+    pub overrides: Vec<Choices>
+    pub actions: Vec<Button>
+    pub note: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct CallLine { pub at: str, pub who: str, pub tool: str, pub result: str }
+
+@derive(Eq, Show)
+pub struct AgentsPage {
+    pub about: str
+    pub damaged: Option<Notice>
+    pub name_label: str
+    pub name_placeholder: str
+    pub name_help: str
+    /// Shown in place of the help.
+    pub name_error: Option<str>
+    pub pair: Button
+    pub token: Option<TokenBox>
+    pub agents: Vec<AgentCard>
+    pub no_agents: Option<str>
+    pub policy_about: str
+    pub policy: Vec<Choices>
+    pub calls: Vec<CallLine>
+    pub no_calls: Option<str>
+    pub refresh: Button
+}
+
+pub fn State.agents_page(s: State) -> AgentsPage {
+    let a = s.agents
+    let snap = a.snapshot
+    let allowed = is_allowed_name(a.name)
+    AgentsPage {
+        about: "AI agents reach Crastu through MCP. Each paired agent has its own token; a caller without one only ever gets the default policy."
+        damaged: if snap.policy_damaged {
+            .Some(Notice {
+                tone: .Danger
+                title: "The approval policy is damaged: the host allows reads only."
+                text: "Changes and deletions are refused until the policy is reset. The policy settings below are disabled until then; pairing, Rotate and Revoke still work."
+                action: .Some(button(.Danger, "Reset policy to defaults", .Agents(.AskResetPolicy)))
+            })
+        } else { .None }
+        name_label: "Agent name"
+        name_placeholder: "claude-code"
+        name_help: "Letters a-z, digits, '-', '_' and '.'; up to 64 characters."
+        name_error: if allowed || a.name.is_empty() { .None } else { .Some(NAME_RULE) }
+        pair: Button { label: "Pair", kind: .Primary, enabled: allowed && a.issued is .None, msg: .Agents(.Pair) }
+        token: match a.issued { .Some(t) => .Some(token_box(t)), .None => .None }
+        agents: [agent_card(x, a.issued is .None, !snap.policy_damaged) for x in snap.agents]
+        no_agents: if snap.agents.is_empty() {
+            .Some("No agents are paired yet. Pair one above, then add its token to the client's configuration.")
+        } else { .None }
+        policy_about: "Applies to every agent without an override of its own, and to callers without a token. Reads always run automatically."
+        policy: [default_choices(k, default_level(snap.defaults, k), !snap.policy_damaged) for k in KINDS]
+        calls: [call_line(c) for c in snap.recent]
+        no_calls: if snap.recent.is_empty() { .Some("No agent has called Crastu yet.") } else { .None }
+        refresh: button(.Ghost, "Refresh", .Agents(.Refresh))
+    }
+}
+
+priv const NAME_RULE: str = "Use 1 to 64 characters of a-z, 0-9, '-', '_' and '.'."
+
+priv fn token_box(t: Issued) -> TokenBox {
+    let notes: Vec<str> = []
+    if t.rotated { notes.push("The old token no longer works.") }
+    notes.push("Shown once. Crastu keeps only a hash of it, so it cannot show it again; rotate the token if it is lost.")
+    notes.push("Put it in the \"env\" block of the client's own MCP configuration as $TOKEN_ENV. Do not put it on the command line: the shell history and the process list can expose it.")
+    TokenBox {
+        title: if t.rotated { "New token for ${t.agent}" } else { "Token for ${t.agent}" }
+        token: t.token.clone()
+        notes
+        copy: button(.Secondary, "Copy", .Agents(.CopyToken))
+        done: button(.Primary, "Done", .Agents(.CloseToken))
+    }
+}
+
+priv fn agent_card(a: Agent, can_rotate: bool, can_edit: bool) -> AgentCard {
+    let last_call = match a.last_call {
+        .Some(c) => "Last call ${short_time(c.at)}: ${c.tool}"
+        .None => "No calls yet"
+    }
+    let paired = "Paired ${short_time(a.created_at)}"
+    if a.revoked {
+        return AgentCard {
+            name: a.name.clone()
+            badge: Badge { label: "Revoked", tone: .Danger }
+            paired
+            last_call
+            overrides: []
+            actions: []
+            note: .Some("Its token no longer works. Pair a new agent under another name.")
+        }
+    }
+    AgentCard {
+        name: a.name.clone()
+        badge: Badge { label: "Paired", tone: .Accent }
+        paired
+        last_call
+        overrides: [override_choices(a, k, can_edit) for k in KINDS]
+        actions: [
+            Button { label: "Rotate", kind: .Secondary, enabled: can_rotate, msg: .Agents(.Rotate(a.name.clone())) }
+            button(.Danger, "Revoke", .Agents(.AskRevoke(a.name.clone())))
+        ]
+        note: .None
+    }
+}
+
+priv fn default_choices(kind: CallKind, now: Level, enabled: bool) -> Choices {
+    let levels = levels_of(kind)
+    Choices {
+        title: kind.label()
+        about: match kind {
+            .Change => "Edits, renames and other changes that can be undone."
+            .Delete => "Deletions; the files go to the trash."
+        }
+        labels: [l.label() for l in levels]
+        selected: position(levels, now)
+        enabled
+        msgs: [Msg.Agents(.SetDefault { kind, level: l }) for l in levels]
+    }
+}
+
+/// The default first, then the levels of the kind.
+priv fn override_choices(a: Agent, kind: CallKind, enabled: bool) -> Choices {
+    let labels: Vec<str> = ["Default"]
+    let msgs: Vec<Msg> = [.Agents(.SetOverride { name: a.name.clone(), kind, level: .None })]
+    let selected: u64 = 0
+    for l in levels_of(kind) {
+        if override_level(a, kind) == Option.Some(l) { selected = labels.len() }
+        labels.push(l.label())
+        msgs.push(.Agents(.SetOverride { name: a.name.clone(), kind, level: .Some(l) }))
+    }
+    Choices { title: kind.label(), about: "", labels, selected, enabled, msgs }
+}
+
+priv fn call_line(c: Call) -> CallLine {
+    CallLine {
+        at: short_time(c.at)
+        who: if c.paired { c.agent.clone() } else { "${c.agent} (unpaired)" }
+        tool: c.tool.clone()
+        result: "${c.decision}, ${c.outcome}"
+    }
+}
+
+// What the messages do
+
+priv fn update_agents(mut s: State, move msg: AgentsMsg) needs { Agents, Desktop } {
+    match move msg {
+        .NameTyped { text } => s.agents.name = move text
+        .Pair => pair_agent(mut s)
+        .Rotate { name } => rotate_agent(mut s, name)
+        .AskRevoke { name } => {
+            if s.agents.is_active(name) { ask(mut s, .RevokeAgent(move name)) } else { refresh_agents(mut s) }
+        }
+        .AskResetPolicy => {
+            if s.agents.snapshot.policy_damaged { ask(mut s, .ResetPolicy) } else { refresh_agents(mut s) }
+        }
+        .SetDefault { kind, level } => {
+            if refuse_damaged(mut s) || !levels_of(kind).contains(level) { return }
+            if default_level(s.agents.snapshot.defaults, kind) == level { return }
+            if level == Level.Auto { ask(mut s, .AllowAuto { agent: .None, kind }) } else { save_default(mut s, kind, level) }
+        }
+        .SetOverride { name, kind, level } => {
+            if refuse_damaged(mut s) { return }
+            let .Some(i) = s.agents.snapshot.agents.find_index({ a => a.name == name && !a.revoked }) else {
+                refresh_agents(mut s)
+                return
+            }
+            if override_level(s.agents.snapshot.agents[i], kind) == level { return }
+            if level is .Some(l) && !levels_of(kind).contains(l) { return }
+            if level == Option.Some(Level.Auto) && kind == CallKind.Delete {
+                ask(mut s, .AllowAuto { agent: .Some(move name), kind })
+            } else { save_override(mut s, name, kind, level) }
+        }
+        .CopyToken => if s.agents.issued is .Some(t) {
+            let token = t.token.reveal()
+            copy_text(mut s, token, "Token copied.")
+        }
+        .CloseToken => s.agents.issued = .None
+        .Refresh => refresh_agents(mut s)
+    }
+}
+
+priv fn refuse_damaged(mut s: State) -> bool {
+    if s.agents.snapshot.policy_damaged {
+        complain(mut s, "The policy is damaged: reset it before changing it.")
+        return true
+    }
+    false
+}
+
+/// Reads the agents again. A failure keeps what is shown. A token of an agent that was revoked
+/// elsewhere is of no use, so its box closes.
+priv fn refresh_agents(mut s: State) needs { Agents } {
+    let snap = try { Agents.snapshot()? } catch {
+        e => { complain(mut s, "Could not read the agents: ${e.message}"); return }
+    }
+    clean_snapshot(mut snap)
+    s.agents.snapshot = move snap
+    let useless = match s.agents.issued { .Some(t) => !s.agents.is_active(t.agent), .None => false }
+    if useless { s.agents.issued = .None }
+}
+
+/// True, with a word about it, while a token is on screen.
+priv fn refuse_second_token(mut s: State) -> bool {
+    if s.agents.issued is .None { return false }
+    complain(mut s, "Copy the token and press Done first: it is shown only once.")
+    true
+}
+
+priv fn pair_agent(mut s: State) needs { Agents } {
+    if refuse_second_token(mut s) { return }
+    let name = s.agents.name.clone()
+    if !is_allowed_name(name) { complain(mut s, NAME_RULE); return }
+    let token = try { Agents.pair(name)? } catch {
+        e => { complain(mut s, "Could not pair the agent: ${e.message}"); return }
+    }
+    s.agents.name = ""
+    show_token(mut s, Issued { agent: name, token, rotated: false })
+}
+
+priv fn rotate_agent(mut s: State, name: str) needs { Agents } {
+    if refuse_second_token(mut s) { return }
+    if !s.agents.is_active(name) {
+        complain(mut s, "$name is not an active agent.")
+        refresh_agents(mut s)
+        return
+    }
+    let token = try { Agents.rotate(name)? } catch {
+        e => { complain(mut s, "Could not rotate the token: ${e.message}"); return }
+    }
+    show_token(mut s, Issued { agent: name.clone(), token, rotated: true })
+}
+
+priv fn show_token(mut s: State, move issued: Issued) needs { Agents } {
+    s.agents.issued = .Some(move issued)
+    refresh_agents(mut s)
+    if s.agents.issued is .Some(_) { s.focus = .Some(.TokenBox) }
+}
+
+/// Shows what is really stored after a write, also when it failed.
+priv fn save_default(mut s: State, kind: CallKind, level: Level) needs { Agents } {
+    try { Agents.set_default(kind, level)? } catch { e => complain(mut s, "Could not save the policy: ${e.message}") }
+    refresh_agents(mut s)
+}
+
+priv fn save_override(mut s: State, name: str, kind: CallKind, level: Option<Level>) needs { Agents } {
+    try { Agents.set_override(name, kind, level)? } catch { e => complain(mut s, "Could not save the policy: ${e.message}") }
+    refresh_agents(mut s)
+}
+
+// The answers to the questions
+
+priv fn revoke_agent(mut s: State, name: str) needs { Agents } {
+    try { Agents.revoke(name)? } catch { e => complain(mut s, "Could not revoke $name: ${e.message}") }
+    refresh_agents(mut s)
+}
+
+priv fn reset_policy(mut s: State) needs { Agents } {
+    try {
+        if !Agents.reset_policy()? { complain(mut s, "Policy is no longer damaged; nothing was reset.") }
+    } catch { e => complain(mut s, "Could not reset the policy: ${e.message}") }
+    refresh_agents(mut s)
+}
+
+priv fn allow_auto(mut s: State, agent: Option<str>, kind: CallKind) needs { Agents } {
+    match agent {
+        .None => save_default(mut s, kind, .Auto)
+        .Some(name) => if s.agents.is_active(name) { save_override(mut s, name, kind, .Some(.Auto)) } else {
+            complain(mut s, "Could not save the policy: $name is not an active agent")
+            refresh_agents(mut s)
+        }
+    }
+}

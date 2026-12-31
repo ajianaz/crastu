@@ -1,0 +1,199 @@
+/// The services in memory, for tests and for drawing the window without the rest of Crastu.
+///
+/// Everything it knows is one `World`: read it with `shell.FakeControl.world()` and change it with
+/// `shell.FakeControl.set_world(..)`.
+namespace shell
+
+@derive(Eq)
+pub struct World {
+    pub settings: Vec<Line> = []
+    pub readable: bool = true
+    pub offline: bool = false
+    pub offline_locked: bool = false
+    /// In the order of `Onboarding.permissions`; a permission that is missing is `.Unknown`.
+    pub permissions: Vec<PermissionState> = []
+    pub catalogue: Vec<ModelInfo> = fake_catalogue()
+    pub installed: Vec<str> = []
+    pub events: Vec<DownloadEvent> = []
+    pub agents: AgentsSnapshot = AgentsSnapshot {}
+    pub history: Vec<HistoryEntry> = []
+    pub today: std.time.Date = std.time.Date { year: 2026, month: 12, day: 31 }
+    pub about: AboutInfo = AboutInfo { version: "0.1.0", system: "macOS (aarch64)", log_folder: .Some("/logs") }
+    pub clipboard: Option<str> = .None
+    /// Everything that was asked for, for example `download whisper-small`. Reads are not listed.
+    pub calls: Vec<str> = []
+    /// The calls that fail, by their first word, for example `download`; reads are `installed`,
+    /// `agents`, `history` and `diagnostics`.
+    pub broken: Vec<str> = []
+}
+
+/// The token every fake pairing gets.
+pub const FAKE_TOKEN: str = "crastu_0123456789abcdef"
+
+pub service FakeControl {
+    fn world() -> World;
+    fn set_world(w: World);
+}
+
+/// The models of the shipped catalogue, plus one that dictation does not use.
+priv fn fake_catalogue() -> Vec<ModelInfo> {
+    [
+        fake_model("whisper-small", "Whisper Small", .SpeechToText, 639_387_718)
+        fake_model("silero-vad", "Silero VAD", .VoiceActivity, 2_327_524)
+        fake_model("yunet", "YuNet", .FaceDetection, 232_589)
+    ]
+}
+
+priv fn fake_model(id: str, name: str, task: ModelTask, size: u64) -> ModelInfo {
+    ModelInfo {
+        id: id.clone()
+        name: name.clone()
+        task
+        licence: "MIT"
+        licence_url: "https://example.org/$id"
+        terms: .Allowed
+        size: .Some(size)
+        attribution: .None
+    }
+}
+
+/// Notes the call and fails when it is broken.
+priv fn ask_world(mut w: World, verb: str, about: str) fails { ports.Failure } {
+    if w.broken.contains(verb) { fail ports.Failure { kind: .Internal, message: "$verb is broken" } }
+    w.calls.push(if about.is_empty() { verb.clone() } else { "$verb $about" })
+}
+
+priv fn read_world(w: World, what: str) fails { ports.Failure } {
+    if w.broken.contains(what) { fail ports.Failure { kind: .Internal, message: "$what is broken" } }
+}
+
+pub layer Fake: Settings, Offline, Models, Agents, History, Desktop, ports.Permissions, FakeControl {
+    let state: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+
+    fn world() -> World { state.with_mutex { mut w => w.clone() } }
+    fn set_world(new: World) { state.with_mutex { mut w => w = new.clone() } }
+
+    fn readable() -> bool { state.with_mutex { mut w => w.readable } }
+    fn get(key: str) -> Option<str> {
+        state.with_mutex { mut w =>
+            match w.settings.find_index({ l => l.label == key }) {
+                .Some(i) => .Some(w.settings[i].value.clone())
+                .None => .None
+            }
+        }
+    }
+    fn put(key: str, value: Option<str>) fails { ports.Failure } {
+        state.with_mutex { mut w =>
+            ask_world(mut w, "put", key)?
+            w.settings.retain { l => l.label != key }
+            if value is .Some(v) { w.settings.push(line(key, v)) }
+        }
+    }
+
+    fn is_on() -> bool { state.with_mutex { mut w => w.offline } }
+    fn is_locked() -> bool { state.with_mutex { mut w => w.offline_locked } }
+    fn set(on: bool) { state.with_mutex { mut w => w.offline = on } }
+
+    fn status(p: ports.Permission) -> ports.PermissionStatus {
+        state.with_mutex { mut w =>
+            match w.permissions.find_index({ x => x.permission == p }) {
+                .Some(i) => w.permissions[i].status
+                .None => .Unknown
+            }
+        }
+    }
+    fn request(p: ports.Permission) { state.with_mutex { mut w => w.calls.push("request $p") } }
+    fn open_settings(p: ports.Permission) { state.with_mutex { mut w => w.calls.push("open_settings $p") } }
+
+    fn catalogue() -> Vec<ModelInfo> { state.with_mutex { mut w => w.catalogue.clone() } }
+    fn installed() -> Vec<str> fails { ports.Failure } {
+        state.with_mutex { mut w => read_world(w, "installed")?; w.installed.clone() }
+    }
+    fn download(id: str) fails { ports.Failure } { state.with_mutex { mut w => ask_world(mut w, "download", id)? } }
+    fn cancel(id: str) { state.with_mutex { mut w => w.calls.push("cancel $id") } }
+    fn remove(id: str) fails { ports.Failure } {
+        state.with_mutex { mut w =>
+            ask_world(mut w, "remove", id)?
+            w.installed.retain { x => x != id }
+        }
+    }
+    fn poll() -> Option<DownloadEvent> { state.with_mutex { mut w => w.events.try_remove(0) } }
+
+    fn snapshot() -> AgentsSnapshot fails { ports.Failure } {
+        state.with_mutex { mut w => read_world(w, "agents")?; w.agents.clone() }
+    }
+    fn pair(name: str) -> Secret fails { ports.Failure } {
+        state.with_mutex { mut w =>
+            ask_world(mut w, "pair", name)?
+            if w.agents.agents.any({ a => a.name == name }) {
+                fail ports.Failure { kind: .Internal, message: "an agent named $name already exists" }
+            }
+            w.agents.agents.push(Agent { name: name.clone(), created_at: "2026-12-31T10:00:00.000Z" })
+            Secret.new(FAKE_TOKEN)
+        }
+    }
+    fn rotate(name: str) -> Secret fails { ports.Failure } {
+        state.with_mutex { mut w => ask_world(mut w, "rotate", name)?; Secret.new(FAKE_TOKEN) }
+    }
+    fn revoke(name: str) fails { ports.Failure } {
+        state.with_mutex { mut w =>
+            ask_world(mut w, "revoke", name)?
+            for a in mut w.agents.agents { if a.name == name { a.revoked = true } }
+        }
+    }
+    fn reset_policy() -> bool fails { ports.Failure } {
+        state.with_mutex { mut w =>
+            ask_world(mut w, "reset_policy", "")?
+            if w.agents.policy_damaged {
+                w.agents.policy_damaged = false
+                w.agents.defaults = Defaults {}
+                for a in mut w.agents.agents { a.change = .None; a.delete = .None }
+                true
+            } else { false }
+        }
+    }
+    fn set_default(kind: CallKind, level: Level) fails { ports.Failure } {
+        state.with_mutex { mut w =>
+            ask_world(mut w, "set_default", "${kind.label()} ${level.label()}")?
+            match kind { .Change => w.agents.defaults.change = level, .Delete => w.agents.defaults.delete = level }
+        }
+    }
+    fn set_override(agent: str, kind: CallKind, level: Option<Level>) fails { ports.Failure } {
+        state.with_mutex { mut w =>
+            let to = match level { .Some(l) => l.label(), .None => "Default" }
+            ask_world(mut w, "set_override", "$agent ${kind.label()} $to")?
+            for a in mut w.agents.agents {
+                if a.name == agent { match kind { .Change => a.change = level, .Delete => a.delete = level } }
+            }
+        }
+    }
+
+    fn find(text: str, limit: u64) -> Vec<HistoryEntry> fails { ports.Failure } {
+        state.with_mutex { mut w =>
+            read_world(w, "history")?
+            let all = [e.clone() for e in w.history if text.is_empty() || e.text.contains(text)]
+            if all.len() > limit { all.truncate(limit) }
+            all
+        }
+    }
+    fn delete(id: str) fails { ports.Failure } {
+        state.with_mutex { mut w =>
+            ask_world(mut w, "delete", id)?
+            w.history.retain { e => e.id != id }
+        }
+    }
+    fn today() -> std.time.Date { state.with_mutex { mut w => w.today } }
+
+    fn about() -> AboutInfo { state.with_mutex { mut w => w.about.clone() } }
+    fn open_logs() fails { ports.Failure } { state.with_mutex { mut w => ask_world(mut w, "open_logs", "")? } }
+    fn diagnostics() -> str fails { ports.Failure } {
+        state.with_mutex { mut w => read_world(w, "diagnostics")?; "report" }
+    }
+    fn copy(text: str) fails { ports.Failure } {
+        state.with_mutex { mut w =>
+            read_world(w, "copy")?
+            w.clipboard = .Some(text.clone())
+        }
+    }
+    fn open_url(url: str) fails { ports.Failure } { state.with_mutex { mut w => ask_world(mut w, "open_url", url)? } }
+}

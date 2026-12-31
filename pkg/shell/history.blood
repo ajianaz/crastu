@@ -1,0 +1,230 @@
+/// The Dictation page: what was dictated, by day, with a search field, a filter by app and the
+/// selected entry in the inspector.
+namespace shell
+
+@derive(Eq, Show)
+pub struct HistoryEntry {
+    pub id: str
+    /// Local time.
+    pub at: std.time.DateTime
+    /// The app the text went to.
+    pub app: str
+    /// The text that was inserted.
+    pub text: str
+    /// What the recogniser heard, before cleanup.
+    pub raw: str
+    pub seconds: u32
+    /// A BCP 47 code.
+    pub language: Option<str>
+    /// `.None` when the text could not be inserted.
+    pub how: Option<ports.InsertMethod>
+}
+
+@derive(Eq)
+pub struct HistoryState {
+    pub entries: Vec<HistoryEntry> = []
+    pub today: Option<std.time.Date> = .None
+    pub search: str = ""
+    /// Only this app. `.None` shows all.
+    pub app: Option<str> = .None
+    pub show_raw: bool = false
+    pub selected: Option<str> = .None
+    pub unread: Option<str> = .None
+}
+
+/// Send `Refresh` when a dictation has been stored.
+@derive(Eq, Show)
+pub enum HistoryMsg {
+    SearchTyped { text: str }
+    FilterApp { app: Option<str> }
+    ShowRaw { on: bool }
+    Select { id: str }
+    Copy { id: str }
+    AskDelete { id: str }
+    Refresh
+}
+
+/// How many entries the page asks for. Older ones are found with the search.
+pub const HISTORY_LIMIT: u64 = 200
+
+@derive(Eq, Show)
+pub struct HistoryRow { pub time: str, pub app: str, pub text: str, pub length: str, pub selected: bool, pub msg: Msg }
+
+@derive(Eq, Show)
+pub struct HistoryDay { pub label: str, pub rows: Vec<HistoryRow> }
+
+@derive(Eq, Show)
+pub struct Inspector { pub title: str, pub detail: str, pub cleaned: str, pub raw: str, pub actions: Vec<Button> }
+
+@derive(Eq, Show)
+pub struct DictationPage {
+    pub search: str
+    pub search_placeholder: str
+    pub apps_title: str
+    pub apps: Vec<NavItem>
+    /// The key to talk with, for example `Right ⌥, hold to talk`.
+    pub shortcut: str
+    pub versions: Choices
+    pub notice: Option<Notice>
+    pub days: Vec<HistoryDay>
+    pub empty: Option<Empty>
+    pub inspector: Option<Inspector>
+    /// Shown when nothing is selected.
+    pub inspector_empty: str
+}
+
+pub fn State.dictation_page(s: State) -> DictationPage {
+    let h = s.history
+    let days = history_days(h)
+    DictationPage {
+        search: h.search.clone()
+        search_placeholder: "Search dictations"
+        apps_title: "Filter by app"
+        apps: history_apps(h)
+        shortcut: s.shortcut.text()
+        versions: Choices {
+            title: "Show"
+            about: ""
+            labels: ["Cleaned", "Raw"]
+            selected: if h.show_raw { 1 } else { 0 }
+            msgs: [.History(.ShowRaw(false)), .History(.ShowRaw(true))]
+        }
+        notice: match h.unread {
+            .Some(why) => .Some(Notice {
+                tone: .Danger
+                title: "Could not read the history."
+                text: why.clone()
+                action: .Some(button(.Secondary, "Try again", .History(.Refresh)))
+            })
+            .None => .None
+        }
+        empty: if !days.is_empty() || h.unread is .Some(_) { .None }
+            else if h.search.is_empty() && h.app is .None {
+                .Some(Empty { title: "No dictations yet", text: "${try_it(s.shortcut)} Your text appears here." })
+            } else { .Some(Empty { title: "No dictation matches", text: "Try other words, or show all apps." }) }
+        days
+        inspector: history_inspector(h)
+        inspector_empty: "Nothing is selected."
+    }
+}
+
+priv fn HistoryState.shows(h: HistoryState, e: HistoryEntry) -> bool {
+    match h.app { .Some(app) => e.app == app, .None => true }
+}
+
+priv fn HistoryState.version(h: HistoryState, e: HistoryEntry) -> str {
+    if h.show_raw { e.raw.clone() } else { e.text.clone() }
+}
+
+priv fn history_days(h: HistoryState) -> Vec<HistoryDay> {
+    let days: Vec<HistoryDay> = []
+    let last: Option<std.time.Date> = .None
+    for e in h.entries {
+        if !h.shows(e) { continue }
+        if last != Option.Some(e.at.date) {
+            days.push(HistoryDay { label: day_label(e.at, h.today), rows: [] })
+            last = .Some(e.at.date)
+        }
+        let i = days.len() - 1
+        days[i].rows.push(HistoryRow {
+            time: clock_text(e.at)
+            app: e.app.clone()
+            text: h.version(e)
+            length: length_text(e.seconds)
+            selected: h.selected == Option.Some(e.id.clone())
+            msg: .History(.Select(e.id.clone()))
+        })
+    }
+    days
+}
+
+/// All apps, then every app in the list, the most recent first. The chosen one is always there,
+/// also when a search leaves nothing of it, so it can be seen and changed.
+priv fn history_apps(h: HistoryState) -> Vec<NavItem> {
+    let names: Vec<str> = []
+    if h.app is .Some(app) && !h.entries.any({ e => e.app == app }) { names.push(app.clone()) }
+    for e in h.entries { if !names.contains(e.app) { names.push(e.app.clone()) } }
+    let items: Vec<NavItem> = [NavItem { label: "All apps", selected: h.app is .None, msg: .History(.FilterApp(.None)) }]
+    for name in names {
+        items.push(NavItem {
+            label: name.clone()
+            selected: h.app == Option.Some(name.clone())
+            msg: .History(.FilterApp(.Some(name.clone())))
+        })
+    }
+    items
+}
+
+/// The selected entry, unless the filter or the search hides it.
+priv fn history_inspector(h: HistoryState) -> Option<Inspector> {
+    let .Some(id) = h.selected else { return .None }
+    let .Some(i) = h.entries.find_index({ e => e.id == id }) else { return .None }
+    let e = h.entries[i]
+    if !h.shows(e) { return .None }
+    let detail = length_text(e.seconds)
+    if e.language is .Some(code) { detail = "${language_name(code)}, $detail" }
+    detail.push(match e.how { .Some(.Paste) => ", pasted", .Some(.Type) => ", typed", .None => ", not inserted" })
+    .Some(Inspector {
+        title: "${e.app}, ${clock_text(e.at)}"
+        detail
+        cleaned: e.text.clone()
+        raw: e.raw.clone()
+        actions: [
+            button(.Secondary, "Copy", .History(.Copy(id.clone())))
+            button(.Danger, "Delete entry", .History(.AskDelete(id.clone())))
+        ]
+    })
+}
+
+priv fn day_label(at: std.time.DateTime, today: Option<std.time.Date>) -> str {
+    if today is .Some(now) {
+        if at.date == now { return "Today" }
+        if std.time.add_days_checked(at.date, 1) == Option.Some(now) { return "Yesterday" }
+    }
+    std.time.format_civil(at, "%e %B %Y").trim()
+}
+
+priv fn clock_text(at: std.time.DateTime) -> str { std.time.format_civil(at, "%H:%M") }
+
+/// `0:12`, `61:05`.
+priv fn length_text(seconds: u32) -> str {
+    let rest = seconds % 60
+    if rest < 10 { "${seconds / 60}:0$rest" } else { "${seconds / 60}:$rest" }
+}
+
+/// Crastu is made for these two; any other language shows its code.
+priv fn language_name(code: str) -> str {
+    match code { "id" => "Indonesian", "en" => "English", _ => code.clone() }
+}
+
+priv fn update_history(mut s: State, move msg: HistoryMsg) needs { History, Desktop } {
+    match move msg {
+        .SearchTyped { text } => { s.history.search = move text; refresh_history(mut s) }
+        .FilterApp { app } => s.history.app = move app
+        .ShowRaw { on } => s.history.show_raw = on
+        .Select { id } => s.history.selected = .Some(move id)
+        .Copy { id } => if s.history.entries.find_index({ e => e.id == id }) is .Some(i) {
+            let text = s.history.version(s.history.entries[i])
+            copy_text(mut s, text, "Copied.")
+        }
+        .AskDelete { id } => if s.history.entries.any({ e => e.id == id }) { ask(mut s, .DeleteEntry(move id)) }
+        .Refresh => refresh_history(mut s)
+    }
+}
+
+/// A failure keeps the list.
+priv fn refresh_history(mut s: State) needs { History } {
+    s.history.today = .Some(History.today())
+    try {
+        s.history.entries = History.find(s.history.search.trim(), HISTORY_LIMIT)?
+        s.history.unread = .None
+    } catch { e => s.history.unread = .Some(e.message) }
+}
+
+priv fn delete_entry(mut s: State, id: str) needs { History } {
+    try { History.delete(id)? } catch {
+        e => { complain(mut s, "Could not delete the entry: ${e.message}"); return }
+    }
+    if s.history.selected == Option.Some(id.clone()) { s.history.selected = .None }
+    refresh_history(mut s)
+}
