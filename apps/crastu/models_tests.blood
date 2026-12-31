@@ -1,0 +1,37 @@
+/// The Models page over the shipped catalogue and a real folder.
+namespace crastu.models_tests
+
+fn put(folder: str, name: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let file = store.open_private(std.path.join(folder, name))?
+    let sized = try std.sys.Fs.truncate(file, size)
+    std.sys.close_quiet(move file)
+    assert sized.is_ok()
+}
+
+test "a model that Crastu no longer offers can stay on disk, and the setup asks for none but those it offers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, jobs.Queue.Live, shell.Fake } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-models")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let catalogue = models.Catalogue.builtin()?
+        put(std.path.join(tmp.path(), "silero-vad"), "silero_vad.onnx", 2_327_524)?
+        put(std.path.join(tmp.path(), "yunet"), "face_detection_yunet_2023mar.onnx", 232_589)?
+        let whisper = catalogue.get("whisper-small").get()?
+        for f in whisper.files { put(whisper.folder(tmp.path()), f.name, f.size_bytes)? }
+        provide { crastu.downloads.ShellModels(catalogue, .Some(tmp.path().clone())) } {
+            let s = shell.start()
+            let _ = shell.update(mut s, .Models { msg: .Refresh })
+            let page = s.models_page()
+            assert page.cards.len() == 2 && page.notices.is_empty()
+            assert page.summary == "1 of 2 installed, 375.5 MB on disk"
+            let o = shell.Onboarding {}
+            assert !o.picks.is_empty()
+            for p in o.picks { assert catalogue.get(p.id) is .Some(_) }
+            // Asked for by an older window or an old setting.
+            assert (try shell.Models.remove("yunet")).is_err()
+            let _ = shell.update(mut s, .Models { msg: .Download { id: "yunet" } })
+            assert jobs.Queue.active().is_empty()
+        }
+        assert std.sys.Fs.exists(std.path.join(tmp.path(), "yunet/face_detection_yunet_2023mar.onnx"))?
+    }
+}
