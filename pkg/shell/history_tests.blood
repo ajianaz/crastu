@@ -1,0 +1,123 @@
+namespace shell
+
+priv fn entry(id: str, day: std.time.Day, hour: std.time.Hour, app: str, text: str) -> HistoryEntry {
+    HistoryEntry {
+        id: id.clone()
+        at: std.time.DateTime {
+            date: std.time.Date { year: 2026, month: 12, day }
+            time: std.time.TimeOfDay { hour, minute: 5, second: 0, nano: 0 }
+        }
+        app: app.clone()
+        text: text.clone()
+        raw: "eh $text"
+        seconds: 72
+        language: .Some("id")
+        how: .Some(.Paste)
+    }
+}
+
+/// Four dictations; the fake's today is 31 December 2026.
+priv fn history_window() -> State needs { Ready } {
+    change() { mut w =>
+        w.history = [
+            entry("4", 31, 10, "Slack", "Oke")
+            entry("3", 31, 9, "Notes", "Ide episode")
+            entry("2", 30, 21, "Slack", "Thanks")
+            entry("1", 9, 8, "Chrome", "Ringkas")
+        ]
+    }
+    open_window()
+}
+
+test "dictations are listed by day, the newest first" {
+    provide { Fake } {
+        let s = history_window()
+        let page = s.dictation_page()
+        assert [d.label.clone() for d in page.days] == ["Today", "Yesterday", "9 December 2026"]
+        assert [r.text.clone() for r in page.days[0].rows] == ["Oke", "Ide episode"]
+        let row = page.days[0].rows[1].clone()
+        assert row.time == "09:05" && row.app == "Notes" && row.length == "1:12" && !row.selected
+        assert page.empty is .None && page.shortcut == "Right ⌥, hold to talk"
+    }
+}
+
+test "the list can show the raw text" {
+    provide { Fake } {
+        let s = history_window()
+        send(mut s, s.dictation_page().versions.msgs[1].clone())
+        assert s.dictation_page().versions.selected == 1
+        assert s.dictation_page().days[0].rows[0].text == "eh Oke"
+        // Copy takes the version that the list shows.
+        send(mut s, .History(.Copy("4")))
+        assert FakeControl.world().clipboard == Option<str>.Some("eh Oke")
+    }
+}
+
+test "the filter shows one app and stays visible when a search empties it" {
+    provide { Fake } {
+        let s = history_window()
+        assert [a.label.clone() for a in s.dictation_page().apps] == ["All apps", "Slack", "Notes", "Chrome"]
+        send(mut s, s.dictation_page().apps[1].msg.clone())
+        assert [d.label.clone() for d in s.dictation_page().days] == ["Today", "Yesterday"]
+        send(mut s, .History(.SearchTyped(" Ide ")))
+        let page = s.dictation_page()
+        assert [a.label.clone() for a in page.apps] == ["All apps", "Slack", "Notes"] && page.apps[1].selected
+        assert page.days.is_empty()
+        let .Some(e) = page.empty else { assert false; return }
+        assert e.title == "No dictation matches"
+        send(mut s, .History(.FilterApp(.None)))
+        assert s.dictation_page().days[0].rows[0].text == "Ide episode"
+        assert s.history.search == " Ide "
+    }
+}
+
+test "the inspector shows the selected entry unless it is hidden" {
+    provide { Fake } {
+        let s = history_window()
+        assert s.dictation_page().inspector is .None
+        send(mut s, s.dictation_page().days[0].rows[0].msg.clone())
+        assert s.dictation_page().days[0].rows[0].selected
+        let .Some(i) = s.dictation_page().inspector else { assert false; return }
+        assert i.title == "Slack, 10:05" && i.detail == "Indonesian, 1:12, pasted"
+        assert i.cleaned == "Oke" && i.raw == "eh Oke"
+        send(mut s, .History(.FilterApp(.Some("Notes"))))
+        assert s.dictation_page().inspector is .None
+    }
+}
+
+test "deleting an entry asks first" {
+    provide { Fake } {
+        let s = history_window()
+        send(mut s, .History(.Select("4")))
+        send(mut s, .History(.AskDelete("nope")))
+        assert s.dialog() is .None
+        assert update(mut s, .History(.AskDelete("4"))) == Option<Focus>.Some(.Dialog)
+        assert calls().is_empty()
+        change() { mut w => w.broken = ["delete"] }
+        send(mut s, .Confirm)
+        assert only_toast(s) == "Could not delete the entry: delete is broken" && s.history.entries.len() == 4
+        change() { mut w => w.broken = [] }
+        send(mut s, .History(.AskDelete("4")))
+        send(mut s, .Confirm)
+        assert calls() == ["delete 4"] && s.history.entries.len() == 3 && s.history.selected is .None
+    }
+}
+
+test "a new dictation shows after a refresh, and a failed one keeps the list" {
+    provide { Fake } {
+        let s = open_window()
+        let .Some(e) = s.dictation_page().empty else { assert false; return }
+        assert e.title == "No dictations yet" && e.text.starts_with("Hold Right ⌥ in any app")
+        change() { mut w => w.history = [entry("1", 31, 8, "Notes", "Halo")] }
+        send(mut s, .History(.Refresh))
+        assert s.dictation_page().days.len() == 1
+        change() { mut w => w.broken = ["history"] }
+        send(mut s, .History(.Refresh))
+        assert s.dictation_page().days.len() == 1 && s.dictation_page().notice is .Some(_)
+    }
+}
+
+test "lengths and unknown languages print plainly" {
+    assert length_text(5) == "0:05" && length_text(3665) == "61:05"
+    assert language_name("fr") == "fr"
+}

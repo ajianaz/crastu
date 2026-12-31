@@ -1,0 +1,112 @@
+namespace shell
+
+priv fn labels(query: str) -> Vec<str> { [e.label.clone() for e in found(query, false)] }
+
+priv fn typed(mut s: State, text: str) needs { Ready } { send(mut s, .Palette(.Typed(text.clone()))) }
+
+/// The highlighted row of the open palette.
+priv fn highlighted(s: State) -> Option<str> {
+    let .Some(v) = s.palette_view() else { return .None }
+    for r in v.rows { if r.selected { return .Some(r.label.clone()) } }
+    .None
+}
+
+test "an empty query lists the first commands in order" {
+    assert labels("") == ["Dictation", "Settings", "Appearance", "Models and licences", "Agents (MCP)", "Privacy", "About", "Turn Offline on"]
+    assert labels("   ") == labels("")
+}
+
+test "every word must match and case does not matter" {
+    assert labels("PAPER") == ["Theme: Paper"]
+    assert labels("theme paper") == ["Theme: Paper"]
+    assert labels("theme zzz").is_empty()
+    assert labels("appearance density") == ["Density: Compact", "Density: Comfortable"]
+}
+
+test "a label that starts with the first word comes first, then the shorter one" {
+    // The Settings pages have "set" only in their group.
+    assert labels("set") == ["Settings", "About", "Privacy", "Appearance", "Agents (MCP)", "Models and licences"]
+    assert labels("t")[0..5] == ["Theme: Paper", "Theme: Signal", "Turn Offline on", "Theme: Graphite", "Turn Offline off"]
+}
+
+test "the Offline commands are left out while the environment decides" {
+    assert entries(false).len() == entries(true).len() + 2
+    for e in entries(true) { assert !(e.command is .SetOffline { .. }) }
+}
+
+test "opening puts the focus in the field and typing goes back to the first row" {
+    provide { Fake } {
+        let s = open_window()
+        assert s.palette_view() is .None
+        assert update(mut s, .Palette(.Open)) == Option<Focus>.Some(.PaletteField)
+        send(mut s, .Palette(.Down))
+        send(mut s, .Palette(.Down))
+        assert highlighted(s) == Option<str>.Some("Appearance")
+        typed(mut s, "t")
+        assert highlighted(s) == Option<str>.Some("Theme: Paper")
+        // Opening again, or a change that is none, keeps the query and the row.
+        send(mut s, .Palette(.Down))
+        assert update(mut s, .Palette(.Open)) is .None
+        typed(mut s, "t")
+        assert highlighted(s) == Option<str>.Some("Theme: Signal")
+    }
+}
+
+test "the highlight stays on the visible rows" {
+    provide { Fake } {
+        let s = open_window()
+        send(mut s, .Palette(.Open))
+        for _ in 0..50u64 { send(mut s, .Palette(.Down)) }
+        assert highlighted(s) == Option<str>.Some("Turn Offline on")
+        for _ in 0..50u64 { send(mut s, .Palette(.Up)) }
+        assert highlighted(s) == Option<str>.Some("Dictation")
+    }
+}
+
+test "Enter runs the highlighted command and closes" {
+    provide { Fake } {
+        let s = open_window()
+        send(mut s, .Palette(.Open))
+        typed(mut s, "signal")
+        send(mut s, .Palette(.Enter))
+        assert s.appearance.theme == Theme.Signal
+        assert s.palette_view() is .None
+        // It opens empty the next time.
+        send(mut s, .Palette(.Open))
+        assert s.palette == Option<Palette>.Some(Palette {})
+    }
+}
+
+test "without a match Enter does nothing and the palette stays" {
+    provide { Fake } {
+        let s = open_window()
+        send(mut s, .Palette(.Open))
+        typed(mut s, "qqqq")
+        for m in [PaletteMsg.Down, PaletteMsg.Enter] { send(mut s, .Palette(m.clone())) }
+        let .Some(v) = s.palette_view() else { assert false; return }
+        assert v.rows.is_empty() && v.empty == Option<str>.Some("No command matches")
+        send(mut s, .Palette(.Close))
+        assert s.palette_view() is .None
+    }
+}
+
+test "a click runs its command, and a closed palette ignores everything" {
+    provide { Fake } {
+        let s = open_window()
+        send(mut s, .Palette(.Open))
+        send(mut s, .Palette(.Choose(.ToggleInspector)))
+        assert !s.nav.inspector_open && s.palette is .None
+        for m in [PaletteMsg.Choose(.ToggleInspector), PaletteMsg.Enter, PaletteMsg.Typed("x")] {
+            send(mut s, .Palette(m.clone()))
+        }
+        assert !s.nav.inspector_open && s.palette is .None
+    }
+}
+
+test "the setup has no palette" {
+    provide { Fake } {
+        let s = start()
+        assert update(mut s, .Palette(.Open)) is .None
+        assert s.palette is .None
+    }
+}

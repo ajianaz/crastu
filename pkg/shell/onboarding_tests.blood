@@ -1,0 +1,215 @@
+namespace shell
+
+priv fn set_permission(p: ports.Permission, status: ports.PermissionStatus) needs { FakeControl } {
+    change() { mut w =>
+        w.permissions.retain { x => x.permission != p }
+        w.permissions.push(PermissionState { permission: p, status })
+    }
+}
+
+/// The setup as shown. Fails when it is over.
+priv fn screen(s: State) -> OnboardingScreen fails { std.NotFound } {
+    let .Some(o) = s.onboarding_screen() else { fail std.NotFound {} }
+    o
+}
+
+priv fn step(s: State) -> Step fails { std.NotFound } {
+    let .Some(o) = s.onboarding else { fail std.NotFound {} }
+    o.step
+}
+
+priv fn permission_rows(s: State) -> Vec<PermissionRow> fails { std.NotFound } {
+    match screen(s)?.body { .Permissions { rows } => rows.clone(), _ => [] }
+}
+
+/// The setup with the microphone granted, at `to`.
+priv fn setup_at(to: Step) -> State needs { Ready } {
+    set_permission(.Microphone, .Granted)
+    let s = start()
+    send(mut s, .Onboarding(.GoTo(to)))
+    s
+}
+
+test "the microphone gates the permissions step" {
+    provide { Fake } {
+        let s = start()
+        assert screen(s)?.back is .None && screen(s)?.next.enabled
+        send(mut s, .Onboarding(.Next))
+        assert step(s)? == Step.Permissions && !screen(s)?.next.enabled
+        send(mut s, .Onboarding(.Next))
+        send(mut s, .Onboarding(.GoTo(.Models)))
+        assert step(s)? == Step.Permissions
+        assert [r.enabled for r in screen(s)?.steps] == [true, true, false, false, false, false]
+        set_permission(.Microphone, .Granted)
+        send(mut s, .Tick(400))
+        assert screen(s)?.next.enabled && screen(s)?.steps[5].enabled
+        send(mut s, .Onboarding(.Next))
+        assert step(s)? == Step.Models
+    }
+}
+
+test "the step list marks done, current and upcoming steps" {
+    provide { Fake } {
+        let s = setup_at(.Models)
+        assert [r.mark for r in screen(s)?.steps] == [StepMark.Done, .Done, .Current, .Upcoming, .Upcoming, .Upcoming]
+        assert screen(s)?.progress == "Step 3 of 6"
+        assert screen(s)?.steps[5].number == 6
+        send(mut s, .Onboarding(.Back))
+        assert step(s)? == Step.Permissions
+    }
+}
+
+test "the system is asked only by a button" {
+    provide { Fake } {
+        let s = start()
+        send(mut s, .Onboarding(.Next))
+        for _ in 0..3u64 { send(mut s, .Tick(400)) }
+        assert calls().is_empty()
+        let .Some(b) = permission_rows(s)?[0].button else { assert false; return }
+        assert b.label == "Allow"
+        send(mut s, b.msg.clone())
+        assert calls() == ["request Permission.Microphone"]
+    }
+}
+
+test "after a denial the button opens System Settings" {
+    provide { Fake } {
+        let s = start()
+        send(mut s, .Onboarding(.Next))
+        // Denied since the last tick: the press reads the status first.
+        set_permission(.Accessibility, .Denied)
+        send(mut s, .Onboarding(.Ask(.Accessibility)))
+        assert calls() == ["open_settings Permission.Accessibility"]
+        let .Some(b) = permission_rows(s)?[1].button else { assert false; return }
+        assert b.label == "Open System Settings"
+        // Granted since the last tick: there is nothing to ask.
+        set_permission(.Accessibility, .Granted)
+        send(mut s, .Onboarding(.Ask(.Accessibility)))
+        assert calls().len() == 1
+        assert permission_rows(s)?[1].granted == Option<str>.Some("Allowed") && permission_rows(s)?[1].button is .None
+    }
+}
+
+test "Unknown keeps a denial but takes a grant away" {
+    provide { Fake } {
+        set_permission(.Microphone, .Granted)
+        set_permission(.Accessibility, .Denied)
+        let s = start()
+        set_permission(.Microphone, .Unknown)
+        set_permission(.Accessibility, .Unknown)
+        send(mut s, .Tick(400))
+        let .Some(o) = s.onboarding else { assert false; return }
+        assert [p.status for p in o.permissions] == [ports.PermissionStatus.Unknown, .Denied, .Unknown]
+        // A definite answer always counts.
+        set_permission(.Accessibility, .NotAsked)
+        send(mut s, .Tick(400))
+        let .Some(o) = s.onboarding else { assert false; return }
+        assert o.permissions[1].status == ports.PermissionStatus.NotAsked
+    }
+}
+
+test "the models show the catalogue and a required one stays ticked" {
+    provide { Fake } {
+        let s = setup_at(.Models)
+        send(mut s, .Onboarding(.ToggleModel("silero-vad")))
+        let .Models { rows, .. } = screen(s)?.body else { assert false; return }
+        assert rows.len() == 2
+        assert rows[0].name == "Whisper Small" && rows[0].note == "recommended" && rows[0].size == "639.4 MB"
+        assert rows[0].badge.label == "Commercial OK" && rows[0].used_for == "Dictation"
+        assert rows[1].note == "required" && rows[1].selected && !rows[1].enabled
+        send(mut s, .Onboarding(.ToggleModel("whisper-small")))
+        send(mut s, .Onboarding(.Next))
+        assert calls() == ["download silero-vad"]
+    }
+}
+
+test "a model the catalogue does not know gets the careful badge" {
+    provide { Fake } {
+        change() { mut w => w.catalogue = [] }
+        let s = setup_at(.Models)
+        let .Models { rows, .. } = screen(s)?.body else { assert false; return }
+        assert rows[0].name == "whisper-small" && rows[0].size == "TBD" && rows[0].note == "optional"
+        assert rows[0].badge.label == "Conditional"
+        send(mut s, .Onboarding(.Next))
+        assert calls().is_empty()
+    }
+}
+
+test "passing the models step starts the downloads once, also by a jump" {
+    provide { Fake } {
+        let s = setup_at(.Shortcut)
+        assert calls() == ["download whisper-small", "download silero-vad"]
+        assert s.models.is_busy() && s.tick_ms() == Option<u32>.Some(200)
+        for to in [Step.Done, Step.Models, Step.Agents] { send(mut s, .Onboarding(.GoTo(to))) }
+        assert calls().len() == 2
+    }
+}
+
+test "a model that is installed is not downloaded again" {
+    provide { Fake } {
+        change() { mut w => w.installed = ["whisper-small"] }
+        let _ = setup_at(.Shortcut)
+        assert calls() == ["download silero-vad"]
+    }
+}
+
+test "with Offline on the setup goes on without downloads and says so once" {
+    provide { Fake } {
+        change() { mut w => w.offline = true }
+        let s = setup_at(.Models)
+        let .Models { notice, .. } = screen(s)?.body else { assert false; return }
+        assert notice is .Some(_)
+        send(mut s, .Onboarding(.Next))
+        assert step(s)? == Step.Shortcut && calls().is_empty()
+        assert only_toast(s).starts_with("Offline is on")
+    }
+}
+
+test "the key and the way to use it are stored and shown" {
+    provide { Fake } {
+        let s = setup_at(.Shortcut)
+        send(mut s, .Onboarding(.SetHotkey(.F13)))
+        send(mut s, .Onboarding(.SetHold(false)))
+        let .Shortcut { keys, key, mode } = screen(s)?.body else { assert false; return }
+        assert keys == "F13" && key.selected == 3 && mode.selected == 1
+        assert start().shortcut == Shortcut { key: .F13, hold: false }
+        send(mut s, .Onboarding(.GoTo(.Done)))
+        let .Done { text } = screen(s)?.body else { assert false; return }
+        assert text == "Try it now. Tap F13 in any app, say a sentence, and tap it again to stop."
+    }
+}
+
+test "the agents step copies the command and shows the policy" {
+    provide { Fake } {
+        change() { mut w => w.agents.defaults.delete = .Deny }
+        let s = setup_at(.Agents)
+        let .Agents { policy, .. } = screen(s)?.body else { assert false; return }
+        assert policy == [line("Reads", "Auto"), line("Changes", "Ask"), line("Deletions", "Deny")]
+        send(mut s, .Onboarding(.CopyCommand))
+        assert FakeControl.world().clipboard == Option<str>.Some(MCP_COMMAND)
+    }
+}
+
+test "finishing works only on the last step and is remembered" {
+    provide { Fake } {
+        let s = setup_at(.Agents)
+        send(mut s, .Onboarding(.Finish))
+        assert step(s)? == Step.Agents
+        send(mut s, .Onboarding(.Next))
+        assert screen(s)?.next.label == "Open Crastu"
+        send(mut s, .Onboarding(.Next))
+        assert step(s)? == Step.Done
+        send(mut s, .Onboarding(.Finish))
+        assert s.onboarding_screen() is .None
+        assert start().onboarding is .None
+    }
+}
+
+test "skipping shows the window and the setup comes back at the next start" {
+    provide { Fake } {
+        let s = start()
+        send(mut s, .Onboarding(.Skip))
+        assert s.onboarding_screen() is .None
+        assert start().onboarding is .Some(_)
+    }
+}

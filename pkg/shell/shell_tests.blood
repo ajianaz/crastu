@@ -1,0 +1,228 @@
+namespace shell
+
+test "appearance changes are stored and read again" {
+    provide { Fake } {
+        let s = open_window()
+        assert s.appearance == Appearance {}
+        send(mut s, .Do(.SetTheme(.Paper)))
+        send(mut s, .Do(.SetFont(.SpaceGrotesk)))
+        send(mut s, .Do(.SetDensity(.Comfortable)))
+        send(mut s, .Do(.SetMotion(.Reduced)))
+        let want = Appearance { theme: .Paper, font: .SpaceGrotesk, density: .Comfortable, motion: .Reduced }
+        assert s.appearance == want
+        assert start().appearance == want
+        // Following the system is the absence of a choice.
+        send(mut s, .Do(.SetMotion(.System)))
+        assert stored("appearance.reduce_motion") == Option<str>.None
+        assert start().appearance.motion == Motion.System
+    }
+}
+
+test "unknown stored values fall back to the defaults" {
+    provide { Fake } {
+        change() { mut w => w.settings = [line("appearance.theme", "neon"), line("appearance.density", "42"), line("dictation.hotkey", "caps")] }
+        let s = start()
+        assert s.appearance == Appearance {}
+        assert s.shortcut == Shortcut {}
+    }
+}
+
+test "every appearance option sends the message that selects it" {
+    provide { Fake } {
+        let s = open_window()
+        for row in 0..4u64 {
+            let count = s.appearance_page()[row].labels.len()
+            assert s.appearance_page()[row].msgs.len() == count
+            for i in 0..count {
+                let msg = s.appearance_page()[row].msgs[i].clone()
+                send(mut s, move msg)
+                assert s.appearance_page()[row].selected == i
+            }
+        }
+    }
+}
+
+test "a setting that cannot be saved stays for this run and says so" {
+    provide { Fake } {
+        let s = open_window()
+        change() { mut w => w.broken = ["put"] }
+        send(mut s, .Do(.SetTheme(.Signal)))
+        assert s.appearance.theme == Theme.Signal
+        assert only_toast(s) == "Could not save the setting: put is broken"
+    }
+}
+
+test "the rail, the settings sidebar and the breadcrumb follow the page" {
+    provide { Fake } {
+        let s = open_window()
+        assert [i.label.clone() for i in s.rail()] == ["Dictate", "Settings"]
+        assert s.rail()[0].selected && !s.rail()[1].selected
+        assert s.header().breadcrumb == ["Dictation"]
+        send(mut s, .Do(.OpenSettings(.Agents)))
+        assert s.rail()[1].selected
+        assert s.header().breadcrumb == ["Settings", "Agents (MCP)"]
+        assert [i.label.clone() for i in s.settings_sidebar() if i.selected] == ["Agents (MCP)"]
+        // Settings opens where it was left.
+        send(mut s, .Do(.Go(.Dictation)))
+        send(mut s, .Do(.Go(.Settings)))
+        assert s.nav.shows(.Agents)
+    }
+}
+
+test "the sidebar and the inspector fold, and Settings has no inspector" {
+    provide { Fake } {
+        let s = open_window()
+        assert s.header().sidebar.label == "Hide sidebar"
+        send(mut s, .Do(.ToggleSidebar))
+        send(mut s, .Do(.ToggleInspector))
+        assert !s.nav.sidebar_open && !s.nav.inspector_open
+        assert s.header().sidebar.label == "Show sidebar"
+        let .Some(b) = s.header().inspector else { assert false; return }
+        assert b.label == "Show inspector"
+        send(mut s, .Do(.Go(.Settings)))
+        assert s.header().inspector is .None
+    }
+}
+
+test "the header counts the agents that have a working token" {
+    provide { Fake } {
+        change() { mut w =>
+            w.agents.agents = [Agent { name: "a", created_at: "" }, Agent { name: "b", created_at: "", revoked: true }]
+        }
+        let s = open_window()
+        assert s.header().agents.label == "MCP: 1 agent"
+        send(mut s, .Agents(.AskRevoke("a")))
+        send(mut s, .Confirm)
+        assert s.header().agents.label == "MCP: 0 agents"
+    }
+}
+
+test "Offline flips the switch behind the gate and is stored" {
+    provide { Fake } {
+        let s = open_window()
+        for want in [true, false, true] {
+            send(mut s, .Do(.ToggleOffline))
+            assert s.offline == want && s.privacy_page().offline.on == want
+            assert Offline.is_on() == want
+            assert stored("network.offline") == Option<str>.Some("$want")
+        }
+        assert s.toasts.items().is_empty()
+    }
+}
+
+test "the environment locks Offline" {
+    provide { Fake } {
+        change() { mut w => w.offline = true; w.offline_locked = true }
+        let s = open_window()
+        let page = s.privacy_page()
+        assert page.offline.on && !page.offline.enabled
+        assert page.note == Option<str>.Some("Set by the CRASTU_OFFLINE environment variable.")
+        for c in [Command.SetOffline(false), Command.ToggleOffline] {
+            send(mut s, .Do(c))
+            assert s.offline && Offline.is_on()
+        }
+        assert calls().is_empty()
+        assert toast_texts(s).len() == 2
+    }
+}
+
+test "unreadable settings keep Offline on and nothing is written" {
+    provide { Fake } {
+        change() { mut w => w.offline = true; w.readable = false }
+        let s = start()
+        assert only_toast(s).starts_with("Settings could not be read")
+        send(mut s, .Onboarding(.Skip))
+        for c in [Command.SetOffline(false), Command.ToggleOffline] {
+            send(mut s, .Do(c))
+            assert s.offline && Offline.is_on()
+        }
+        assert toast_texts(s)[1].contains("Offline stays on")
+        send(mut s, .Do(.SetOffline(true)))
+        send(mut s, .Do(.SetTheme(.Paper)))
+        assert s.appearance.theme == Theme.Paper
+        assert calls().is_empty()
+    }
+}
+
+test "a failed save refuses Offline off and keeps Offline on" {
+    provide { Fake } {
+        let s = open_window()
+        change() { mut w => w.broken = ["put"] }
+        send(mut s, .Do(.SetOffline(true)))
+        assert s.offline && Offline.is_on()
+        assert only_toast(s) == "Could not save the setting: put is broken"
+        send(mut s, .Do(.SetOffline(false)))
+        assert s.offline && Offline.is_on()
+        assert toast_texts(s)[1] == "Could not save the setting, so Offline stays on: put is broken"
+    }
+}
+
+test "a success toast goes away and an error stays until it is dismissed" {
+    provide { Fake } {
+        let s = open_window()
+        succeed(mut s, "done")
+        complain(mut s, "broken")
+        assert s.tick_ms() == Option<u32>.Some(400)
+        send(mut s, .Tick(3999))
+        assert toast_texts(s) == ["done", "broken"]
+        send(mut s, .Tick(1))
+        assert toast_texts(s) == ["broken"]
+        assert s.tick_ms() is .None
+        send(mut s, .Tick(std.u32.MAX))
+        let id = s.toasts.items()[0].id
+        send(mut s, .DismissToast(id + 1))
+        assert toast_texts(s) == ["broken"]
+        send(mut s, .DismissToast(id))
+        assert s.toasts.items().is_empty()
+        complain(mut s, "again")
+        assert s.toasts.items()[0].id != id
+    }
+}
+
+test "a full screen drops the oldest success first" {
+    let t = Toasts {}
+    push_toast(mut t, .Error, "keep")
+    push_toast(mut t, .Success, "old")
+    push_toast(mut t, .Success, "newer")
+    push_toast(mut t, .Error, "newest")
+    assert [x.text.clone() for x in t.items()] == ["keep", "newer", "newest"]
+    let all = Toasts {}
+    for text in ["1", "2", "3", "4"] { push_toast(mut all, .Error, text) }
+    assert [x.text.clone() for x in all.items()] == ["2", "3", "4"]
+}
+
+test "About shows the version, the system and the log folder" {
+    provide { Fake } {
+        let s = open_window()
+        send(mut s, .Do(.OpenSettings(.About)))
+        assert s.about_page().lines == [line("Version", "0.1.0"), line("System", "macOS (aarch64)"), line("Log folder", "/logs")]
+        change() { mut w => w.about.log_folder = .None }
+        send(mut s, .Do(.OpenSettings(.Privacy)))
+        send(mut s, .Do(.OpenSettings(.About)))
+        assert s.about_page().lines[2].value == "No log folder for this run"
+    }
+}
+
+test "copying the diagnostics fills the clipboard and says so" {
+    provide { Fake } {
+        let s = open_window()
+        send(mut s, .About(.CopyDiagnostics))
+        assert FakeControl.world().clipboard == Option<str>.Some("report")
+        assert only_toast(s) == "Diagnostics copied. Nothing was sent anywhere."
+        assert s.toasts.items()[0].mark() == "✓"
+    }
+}
+
+test "a failure in About is an error and leaves the clipboard alone" {
+    provide { Fake } {
+        let s = open_window()
+        send(mut s, .About(.OpenLogs))
+        assert calls() == ["open_logs"] && s.toasts.items().is_empty()
+        change() { mut w => w.broken = ["open_logs", "diagnostics"] }
+        send(mut s, .About(.OpenLogs))
+        send(mut s, .About(.CopyDiagnostics))
+        assert toast_texts(s) == ["Could not open the log folder: open_logs is broken", "Could not build the diagnostics: diagnostics is broken"]
+        assert s.toasts.items()[0].tone() == Tone.Danger
+        assert FakeControl.world().clipboard is .None
+    }
+}

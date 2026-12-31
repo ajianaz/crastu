@@ -1,0 +1,333 @@
+namespace shell
+
+/// The Agents page with these agents paired.
+priv fn agents_window(names: Vec<str>) -> State needs { Ready } {
+    change() { mut w =>
+        w.agents.agents = [Agent { name: n.clone(), created_at: "2026-11-12T10:03:22.123Z" } for n in names]
+    }
+    let s = open_window()
+    send(mut s, .Do(.OpenSettings(.Agents)))
+    s
+}
+
+priv fn type_name(mut s: State, name: str) needs { Ready } { send(mut s, .Agents(.NameTyped(name.clone()))) }
+
+priv fn set_default(mut s: State, kind: CallKind, level: Level) needs { Ready } {
+    send(mut s, .Agents(.SetDefault { kind, level }))
+}
+
+priv fn set_override(mut s: State, name: str, kind: CallKind, level: Option<Level>) needs { Ready } {
+    send(mut s, .Agents(.SetOverride { name: name.clone(), kind, level }))
+}
+
+test "pairing shows the token once and lists the agent" {
+    provide { Fake } {
+        let s = agents_window([])
+        assert s.agents_page().no_agents is .Some(_) && !s.agents_page().pair.enabled
+        type_name(mut s, "claude-code")
+        assert s.agents_page().pair.enabled
+        assert update(mut s, .Agents(.Pair)) == Option<Focus>.Some(.TokenBox)
+        let .Some(t) = s.agents_page().token else { assert false; return }
+        assert t.title == "Token for claude-code" && t.token.reveal() == FAKE_TOKEN && t.notes.len() == 2
+        assert s.agents.name == "" && s.agents_page().agents[0].name == "claude-code"
+        send(mut s, .Agents(.CloseToken))
+        assert s.agents_page().token is .None
+        send(mut s, .Agents(.CopyToken))
+        assert FakeControl.world().clipboard is .None
+    }
+}
+
+test "a name that is not allowed never reaches the host" {
+    provide { Fake } {
+        let s = agents_window([])
+        let long = ""
+        for _ in 0..NAME_MAX { long.push("a") }
+        for good in ["a", "claude-code", "a.b_c-9", long.clone()] { assert is_allowed_name(good) }
+        long.push("a")
+        for bad in ["Claude", "has space", "ünï", "a/b", long] {
+            type_name(mut s, bad)
+            assert !s.agents_page().pair.enabled && s.agents_page().name_error == Option<str>.Some(NAME_RULE)
+            send(mut s, .Agents(.Pair))
+        }
+        type_name(mut s, "")
+        assert !s.agents_page().pair.enabled && s.agents_page().name_error is .None
+        send(mut s, .Agents(.Pair))
+        assert toast_texts(s) == [NAME_RULE, NAME_RULE, NAME_RULE]
+        assert calls().is_empty() && s.agents.issued is .None
+    }
+}
+
+test "a failed pairing keeps the name for a correction" {
+    provide { Fake } {
+        let s = agents_window(["tole"])
+        type_name(mut s, "tole")
+        send(mut s, .Agents(.Pair))
+        assert only_toast(s) == "Could not pair the agent: an agent named tole already exists"
+        assert s.agents.issued is .None && s.agents.name == "tole"
+    }
+}
+
+test "rotating shows a new token and says the old one is dead" {
+    provide { Fake } {
+        let s = agents_window(["tole"])
+        assert update(mut s, .Agents(.Rotate("tole"))) == Option<Focus>.Some(.TokenBox)
+        let .Some(t) = s.agents_page().token else { assert false; return }
+        assert t.title == "New token for tole" && t.notes[0] == "The old token no longer works."
+    }
+}
+
+test "the token reaches the clipboard only through Copy and is never printed" {
+    provide { Fake } {
+        let s = agents_window(["tole", "other"])
+        send(mut s, .Agents(.Rotate("tole")))
+        type_name(mut s, "x")
+        set_override(mut s, "other", .Delete, .Some(.Ask))
+        send(mut s, .Agents(.Refresh))
+        assert FakeControl.world().clipboard is .None
+        assert !"${s.agents} ${s.agents_page()}".contains("crastu_0")
+        send(mut s, .Agents(.CopyToken))
+        assert FakeControl.world().clipboard == Option<str>.Some(FAKE_TOKEN)
+        assert only_toast(s) == "Token copied."
+    }
+}
+
+test "a second token is refused while one is on screen" {
+    provide { Fake } {
+        let s = agents_window(["tole", "other"])
+        type_name(mut s, "third")
+        send(mut s, .Agents(.Rotate("tole")))
+        let page = s.agents_page()
+        assert !page.pair.enabled && !page.agents[0].actions[0].enabled && page.agents[0].actions[1].enabled
+        assert update(mut s, .Agents(.Rotate("other"))) is .None
+        send(mut s, .Agents(.Rotate("tole")))
+        send(mut s, .Agents(.Pair))
+        for t in toast_texts(s) { assert t.contains("Done first") }
+        assert calls() == ["rotate tole"]
+        send(mut s, .Agents(.CloseToken))
+        send(mut s, .Agents(.Pair))
+        let .Some(t) = s.agents.issued else { assert false; return }
+        assert t.agent == "third"
+    }
+}
+
+test "a revoked or missing agent cannot be rotated" {
+    provide { Fake } {
+        let s = agents_window(["tole"])
+        change() { mut w => w.agents.agents[0].revoked = true }
+        send(mut s, .Agents(.Refresh))
+        send(mut s, .Agents(.Rotate("tole")))
+        send(mut s, .Agents(.Rotate("ghost")))
+        assert toast_texts(s) == ["tole is not an active agent.", "ghost is not an active agent."]
+        assert calls().is_empty()
+        let card = s.agents_page().agents[0].clone()
+        assert card.badge.label == "Revoked" && card.actions.is_empty() && card.overrides.is_empty() && card.note is .Some(_)
+    }
+}
+
+test "the box closes when its agent is revoked elsewhere" {
+    provide { Fake } {
+        let s = agents_window(["tole"])
+        send(mut s, .Agents(.Rotate("tole")))
+        change() { mut w => w.agents.agents[0].revoked = true }
+        send(mut s, .Agents(.Refresh))
+        assert s.agents.issued is .None
+    }
+}
+
+test "revoking needs the confirmation and closes only its own box" {
+    provide { Fake } {
+        let s = agents_window(["tole", "other"])
+        send(mut s, .Agents(.Rotate("tole")))
+        assert update(mut s, .Agents(.AskRevoke("other"))) == Option<Focus>.Some(.Dialog)
+        let .Some(d) = s.dialog() else { assert false; return }
+        assert d.title == "Revoke other?" && d.confirm.label == "Revoke"
+        send(mut s, .Cancel)
+        send(mut s, .Confirm)
+        assert calls() == ["rotate tole"]
+        send(mut s, .Agents(.AskRevoke("other")))
+        send(mut s, .Confirm)
+        assert s.agents.issued is .Some(_)
+        assert [a.revoked for a in s.agents.snapshot.agents] == [false, true]
+        send(mut s, .Agents(.AskRevoke("tole")))
+        send(mut s, .Confirm)
+        assert s.agents.issued is .None
+        assert calls() == ["rotate tole", "revoke other", "revoke tole"]
+        // Nobody is left to ask about.
+        send(mut s, .Agents(.AskRevoke("tole")))
+        assert s.dialog() is .None
+    }
+}
+
+test "every way off the page forgets the token and the question" {
+    for away in [Command.OpenSettings(.Appearance), Command.Go(.Dictation), Command.OpenSettings(.Privacy)] {
+        provide { Fake } {
+            let s = agents_window(["tole"])
+            send(mut s, .Agents(.Rotate("tole")))
+            send(mut s, .Agents(.AskRevoke("tole")))
+            send(mut s, .Do(.ToggleInspector))
+            send(mut s, .Do(.OpenSettings(.Agents)))
+            assert s.agents.issued is .Some(_) && s.question is .Some(_)
+            send(mut s, .Do(away))
+            assert s.agents.issued is .None && s.question is .None
+            send(mut s, .Do(.OpenSettings(.Agents)))
+            assert s.agents.issued is .None
+        }
+    }
+}
+
+test "Auto by default is asked first" {
+    for kind in KINDS {
+        provide { Fake } {
+            let s = agents_window([])
+            set_default(mut s, kind, .Auto)
+            let .Some(d) = s.dialog() else { assert false; return }
+            assert d.text.contains("without asking, including callers that have no token") && d.confirm.label == "Allow Auto"
+            send(mut s, .Cancel)
+            assert calls().is_empty()
+            set_default(mut s, kind, .Auto)
+            send(mut s, .Confirm)
+            assert default_level(s.agents.snapshot.defaults, kind) == Level.Auto
+        }
+    }
+}
+
+test "other defaults are set at once, and no change writes nothing" {
+    provide { Fake } {
+        let s = agents_window([])
+        set_default(mut s, .Delete, .Ask)
+        set_default(mut s, .Change, .Deny)
+        assert calls().is_empty()
+        set_default(mut s, .Delete, .Deny)
+        assert s.question is .None && calls() == ["set_default Deletions Deny"]
+        let policy = s.agents_page().policy
+        assert policy[0].labels == ["Ask", "Auto"] && policy[0].selected == 0
+        assert policy[1].labels == ["Ask", "Auto", "Deny"] && policy[1].selected == 2
+    }
+}
+
+test "an override belongs to one agent and only Auto for deletions is asked" {
+    provide { Fake } {
+        let s = agents_window(["tole", "other"])
+        set_override(mut s, "tole", .Change, .Some(.Auto))
+        assert s.question is .None
+        set_override(mut s, "tole", .Delete, .Some(.Auto))
+        let .Some(d) = s.dialog() else { assert false; return }
+        assert d.title == "Let tole delete things without asking?"
+        send(mut s, .Confirm)
+        let page = s.agents_page()
+        assert page.agents[0].overrides[0].labels == ["Default", "Ask", "Auto"] && page.agents[0].overrides[0].selected == 2
+        assert page.agents[0].overrides[1].labels == ["Default", "Ask", "Auto", "Deny"] && page.agents[0].overrides[1].selected == 2
+        assert page.agents[1].overrides[1].selected == 0
+        send(mut s, page.agents[0].overrides[1].msgs[0].clone())
+        assert s.agents.snapshot.agents[0].delete is .None
+        // The host refuses Deny for changes, and a missing agent takes nothing.
+        let before = calls().len()
+        set_override(mut s, "tole", .Change, .Some(.Deny))
+        set_override(mut s, "ghost", .Delete, .Some(.Deny))
+        assert calls().len() == before
+    }
+}
+
+test "Auto for an agent that was revoked behind the question is refused" {
+    provide { Fake } {
+        let s = agents_window(["tole"])
+        set_override(mut s, "tole", .Delete, .Some(.Auto))
+        s.agents.snapshot.agents[0].revoked = true
+        send(mut s, .Confirm)
+        assert calls().is_empty() && only_toast(s).contains("not an active agent")
+    }
+}
+
+test "a policy that cannot be saved shows what is stored" {
+    provide { Fake } {
+        let s = agents_window([])
+        change() { mut w => w.broken = ["set_default"] }
+        set_default(mut s, .Delete, .Deny)
+        assert only_toast(s) == "Could not save the policy: set_default is broken"
+        assert s.agents.snapshot.defaults.delete == Level.Ask
+    }
+}
+
+test "a damaged policy blocks its settings until it is reset" {
+    provide { Fake } {
+        change() { mut w => w.agents.policy_damaged = true }
+        let s = agents_window(["tole"])
+        let page = s.agents_page()
+        assert page.damaged is .Some(_) && !page.policy[0].enabled && !page.agents[0].overrides[0].enabled
+        set_default(mut s, .Delete, .Deny)
+        set_override(mut s, "tole", .Change, .Some(.Auto))
+        for t in toast_texts(s) { assert t.contains("damaged") }
+        assert calls().is_empty() && s.question is .None
+        // Rotate and Revoke still work.
+        send(mut s, .Agents(.Rotate("tole")))
+        assert s.agents.issued is .Some(_)
+        send(mut s, .Agents(.AskResetPolicy))
+        let .Some(d) = s.dialog() else { assert false; return }
+        assert d.confirm.label == "Reset policy"
+        send(mut s, .Confirm)
+        assert calls() == ["rotate tole", "reset_policy"] && s.agents_page().damaged is .None
+        send(mut s, .Agents(.AskResetPolicy))
+        assert s.question is .None
+    }
+}
+
+test "a policy that was fixed behind the question is not reset" {
+    provide { Fake } {
+        change() { mut w => w.agents.policy_damaged = true }
+        let s = agents_window(["tole"])
+        send(mut s, .Agents(.AskResetPolicy))
+        change() { mut w => w.agents.policy_damaged = false; w.agents.agents[0].delete = .Some(.Deny) }
+        send(mut s, .Confirm)
+        assert only_toast(s) == "Policy is no longer damaged; nothing was reset."
+        assert s.agents.snapshot.agents[0].delete == Option<Level>.Some(.Deny)
+    }
+}
+
+test "a failed read keeps the list and says why" {
+    provide { Fake } {
+        let s = agents_window(["tole"])
+        change() { mut w => w.broken = ["agents"] }
+        send(mut s, .Agents(.Refresh))
+        assert only_toast(s) == "Could not read the agents: agents is broken" && s.agents.snapshot.agents.len() == 1
+    }
+}
+
+priv fn call(agent: str, paired: bool) -> Call {
+    Call { at: "2026-11-12T10:03:22.123Z", agent: agent.clone(), paired, tool: "history_search", decision: "auto", outcome: "ok" }
+}
+
+test "text from a caller is cut and loses hidden characters" {
+    provide { Fake } {
+        let hostile = "a\u{1b}[31mred\u{202E}\n"
+        for _ in 0..300u64 { hostile.push("é") }
+        change() { mut w => w.agents.recent = [call(hostile, false), call("tole", true)] }
+        let s = agents_window(["tole"])
+        let shown = s.agents.snapshot.recent[0].agent.clone()
+        assert shown.starts_with("a[31mredéé") && shown.ends_with("é…")
+        assert [c for c in shown.chars()].len() == LABEL_MAX
+        let lines = s.agents_page().calls
+        assert lines[0].who.ends_with("… (unpaired)")
+        assert lines[1] == CallLine { at: "2026-11-12 10:03", who: "tole", tool: "history_search", result: "auto, ok" }
+    }
+    assert clean("abc", 3) == "abc" && clean("abcd", 3) == "ab…" && clean("", 3) == ""
+}
+
+test "the last call of an agent is cleaned too" {
+    provide { Fake } {
+        let s = agents_window(["tole"])
+        assert s.agents_page().agents[0].last_call == "No calls yet"
+        change() { mut w =>
+            let c = call("tole\u{7}", true)
+            c.tool = "li\u{200B}st"
+            w.agents.agents[0].last_call = .Some(c)
+        }
+        send(mut s, .Agents(.Refresh))
+        assert s.agents_page().agents[0].last_call == "Last call 2026-11-12 10:03: list"
+        assert s.agents_page().agents[0].paired == "Paired 2026-11-12 10:03"
+    }
+}
+
+test "times are shown short, and odd ones as they are" {
+    assert short_time("2026-11-12T10:03:22.123Z") == "2026-11-12 10:03"
+    for odd in ["later", "", "2026-11-12T10:0é"] { assert short_time(odd) == odd }
+}
