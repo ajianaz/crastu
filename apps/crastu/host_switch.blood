@@ -1,0 +1,77 @@
+/// The switch of the agent host inside the app, and the thread behind it. The status is what the host
+/// does, not what the switch says.
+namespace crastu.host_switch
+
+struct Notes { wanted: bool, status: shell.HostStatus }
+
+pub shareable service Switch {
+    // For the interface.
+    fn status() -> shell.HostStatus;
+    fn set(on: bool);
+    fn close();
+
+    // For the thread of the host.
+    fn wanted() -> bool;
+    /// Waits until the switch moved; false when it is closed.
+    fn moved() -> bool;
+    fn put(status: shell.HostStatus);
+}
+
+pub layer Live(on: bool): Switch {
+    let bell: std.sync.Channel<bool> = open_line()
+    defer release_line(move bell)
+    let notes: std.sync.Mutex<Notes> = first(on)
+
+    fn status() -> shell.HostStatus { notes.with { mut n => n.status.clone() } }
+    fn set(on: bool) {
+        notes.with { mut n =>
+            n.wanted = on
+            if on && !(n.status is .Running) { n.status = .Starting }
+            if !on && !(n.status is .Off) { n.status = .Stopping }
+        }
+        let _ = bell.try_send(on)
+    }
+    fn close() {
+        notes.with { mut n => n.wanted = false }
+        bell.close()
+    }
+    fn wanted() -> bool { notes.with { mut n => n.wanted } }
+    fn moved() -> bool { (try bell.recv()).is_ok() }
+    fn put(status: shell.HostStatus) { notes.with { mut n => n.status = status.clone() } }
+}
+
+fn release_line(move line: std.sync.Channel<bool>) { std.sync.Channel.release(move line) }
+fn open_line() -> std.sync.Channel<bool> { std.sync.Channel.unbounded() }
+fn first(on: bool) -> std.sync.Mutex<Notes> { std.sync.Mutex.new(Notes { wanted: on, status: if on { .Starting } else { .Off } }) }
+
+/// Runs the host while the switch is on, until `Switch.close`.
+pub fn run(dir: Option<str>, socket: Option<str>, version: str) needs {
+    Switch, crastu.approvals.Board, jobs.Queue, core.NetSwitch, std.Log, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock,
+    std.sys.Random, std.os.Libc, std.tasks.Tasks
+} {
+    while true {
+        if Switch.wanted() {
+            Switch.put(.Starting)
+            let why: Option<str> = match (dir, socket) {
+                (.Some(d), .Some(path)) => crastu.agent_host.run(d, path, version)
+                _ => Option<str>.Some("There is no folder for the socket")
+            }
+            // Switched off and on again while it ended.
+            if why is .None && Switch.wanted() { continue }
+            if why is .Some(reason) {
+                std.Log.log(.Warn, "agents", "agents cannot reach this app", [.Str("why", reason)])
+                Switch.put(.Failed { reason: reason.clone() })
+            } else { Switch.put(.Off) }
+        } else {
+            // One that `crastu mcp` started while this app was not there.
+            if dir is .Some(d) && socket is .Some(path) { crastu.agent_host.end_other(d, path) }
+            Switch.put(.Off)
+        }
+        if !Switch.moved() { return }
+    }
+}
+
+pub layer ShellHost: shell.AgentHost needs { Switch } {
+    fn host_status() -> shell.HostStatus { Switch.status() }
+    fn set_host(on: bool) { Switch.set(on) }
+}

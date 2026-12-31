@@ -5,7 +5,9 @@
 /// - desk: the database
 /// - downloads: the models
 /// - addresses: looks up the host of the user's cleanup model when a recording starts
-/// - agents: answers `crastu mcp`, when the setting is on
+/// - keys: the key of that model in the system's store
+/// - trials: the test of that model
+/// - agents: answers `crastu mcp` while the setting is on
 ///
 /// `start.blood` adds the log and its thread.
 namespace crastu.compose
@@ -19,17 +21,19 @@ pub struct Place {
     pub offline: bool
     pub locked: bool
     pub about: shell.AboutInfo
-    /// Where agents find the app, when the setting is on.
+    /// Where agents find the app, while the setting is on.
     pub socket: Option<str> = .None
+    /// The folder of the fonts, when they are all there.
+    pub fonts: Option<str> = .None
 }
 
 /// How long quitting waits for texts that are on their way to the database.
 const DESK_GRACE_MS: u64 = 5_000
 
 pub fn run(o: crastu.app.Settings, place: Place) -> u8 needs {
-    ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, sherpa.Stt, tls.Tls, std.os.Libc,
+    ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, ports.Secrets, sherpa.Stt, tls.Tls, std.os.Libc,
     std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
-    std.sys.Stdio, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
+    std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
     std.Log, crastu.journal.Journal, jobs.Queue
 } {
     // Part of the program, and read by the tests of `pkg/models`.
@@ -39,12 +43,12 @@ pub fn run(o: crastu.app.Settings, place: Place) -> u8 needs {
     let replies = std.sync.Channel.new<dictation.Reply>(0)
     let starts = std.sync.Channel.new<u64>(0)
     let status: u8 = 0
+    let agents_on = crastu.prefs.lets_agents_in(place.settings, place.readable)
     provide {
-        crastu.prefs.Stored(place.settings, place.readable), core.NetGate(place.offline), store.Secrets.Memory,
-        crastu.desk.Live, crastu.speech.Ready,
+        crastu.prefs.Stored(place.settings, place.readable), core.NetGate(place.offline), crastu.keys.Live,
+        crastu.desk.Live, crastu.speech.Ready, crastu.trials.Live, crastu.approvals.Live, crastu.host_switch.Live(agents_on),
         http.DnsLookup, crastu.text_model.Known, http.ClientFetch(cleanup.client_config()),
     } {
-        let socket: Option<str> = if crastu.prefs.is_on(crastu.prefs.HOST_KEY) { place.socket.clone() } else { .None }
         scope {
             let speech = fork {
                 provide { crastu.speech.Cleaner } { crastu.speech.run(line, replies, catalogue, folder) }
@@ -52,17 +56,18 @@ pub fn run(o: crastu.app.Settings, place: Place) -> u8 needs {
             let desk = fork { crastu.desk_work.run(place.dir) }
             let downloads = fork { crastu.downloads.run(catalogue, folder) }
             let addresses = fork { crastu.text_model.keep_warm(starts) }
-            let host = fork {
-                if socket is .Some(path) && place.dir is .Some(d) { crastu.agent_host.run(d, path, place.about.version) }
-            }
+            let keys = fork { crastu.keys.run() }
+            let trials = fork { crastu.trials.run() }
+            let host = fork { crastu.host_switch.run(place.dir, place.socket, place.about.version) }
 
             provide {
                 crastu.speech.GuardedMic, crastu.front.Live, crastu.front.WindowClipboard,
                 crastu.prefs.ShellSettings, crastu.prefs.ShellOffline(place.locked),
                 crastu.downloads.ShellModels(catalogue, folder), crastu.agents_desk.ShellAgents,
-                crastu.history.ShellHistory, crastu.front.Desktop(place.about),
+                crastu.history.ShellHistory, crastu.history.ShellWipe, crastu.front.Desktop(place.about),
+                crastu.trials.ShellCleanup, crastu.host_switch.ShellHost, crastu.approvals.ShellApprovals,
             } {
-                status = crastu.app.run(o, line, replies, starts)
+                status = crastu.app.run(o, line, replies, starts, place.fonts)
             }
 
             // The hotkey, the microphone and the clipboard are released by now, so a thread that is
@@ -70,15 +75,18 @@ pub fn run(o: crastu.app.Settings, place: Place) -> u8 needs {
             dictation.hang_up(line)
             starts.close()
             crastu.downloads.stop()
+            crastu.approvals.Board.close()
+            crastu.host_switch.Switch.close()
+            crastu.trials.Trials.close()
+            crastu.keys.Keys.close()
             crastu.desk.Desk.close()
-            let host_runs = !std.tasks.Task.is_finished(host)
-            let stopper = fork { if host_runs && socket is .Some(path) { crastu.agent_host.stop(path) } }
             let ended = crastu.app.wind_down(desk, DESK_GRACE_MS)
             if !ended { std.Log.log(.Error, "app", "the database did not finish in time", []) }
             for ok in [
-                crastu.app.wind_down(stopper, crastu.app.QUIT_GRACE_MS),
+                crastu.app.wind_down(keys, crastu.app.QUIT_GRACE_MS),
                 crastu.app.wind_down(speech, crastu.app.QUIT_GRACE_MS), crastu.app.wind_down(downloads, crastu.app.QUIT_GRACE_MS),
                 crastu.app.wind_down(addresses, crastu.app.QUIT_GRACE_MS), crastu.app.wind_down(host, crastu.app.QUIT_GRACE_MS),
+                crastu.app.wind_down(trials, crastu.app.QUIT_GRACE_MS),
             ] { ended = ended && ok }
             if !ended {
                 crastu.journal.Journal.close_and_wait(crastu.app.QUIT_GRACE_MS)
@@ -89,7 +97,8 @@ pub fn run(o: crastu.app.Settings, place: Place) -> u8 needs {
             std.tasks.Task.join_ok(move downloads)
             std.tasks.Task.join_ok(move addresses)
             std.tasks.Task.join_ok(move host)
-            std.tasks.Task.join_ok(move stopper)
+            std.tasks.Task.join_ok(move keys)
+            std.tasks.Task.join_ok(move trials)
         }
     }
     std.sync.Channel.release(move line)

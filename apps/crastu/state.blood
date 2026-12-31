@@ -13,6 +13,8 @@ pub struct App {
     pub shell: shell.State
     pub driver: dictation.Driver
     pub main_open: bool = false
+    /// The main window is to come to the front.
+    pub raise_main: bool = false
     /// Asked to end.
     pub quitting: bool = false
     /// The app that was in front before Crastu's own window.
@@ -22,6 +24,7 @@ pub struct App {
     priv was_recording: bool = false
     priv ticked_ms: u64 = 0
     priv wake_ms: u64 = 0
+    priv exchanged_ms: u64 = 0
 }
 
 /// How often the speech thread looks whether the model or a setting changed.
@@ -40,8 +43,14 @@ pub fn App.update(mut a: App, move msg: Msg) -> Option<shell.Focus>
     needs { ports.Permissions, shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop } {
     match move msg {
         .Shell { msg: m } => return shell.update(mut a.shell, move m)
-        .OpenMain => a.main_open = true
-        .CloseMain => a.main_open = false
+        .OpenMain => {
+            a.main_open = true
+            a.raise_main = true
+        }
+        .CloseMain => {
+            a.main_open = false
+            return shell.update(mut a.shell, .WindowClosed)
+        }
     }
     .None
 }
@@ -56,10 +65,12 @@ pub fn App.round(
     starts: std.sync.Channel<u64>,
     host: u64,
 ) -> bool needs {
-    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions,
+    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar,
     shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
+    shell.Cleanup, shell.AgentHost, shell.Approvals, shell.Wipe,
     crastu.desk.Desk, crastu.front.Front
 } {
+    while ports.MenuBar.poll() is .Some(event) { let _ = a.update(chosen(event)) }
     // First, while "the last text" is still the one the user meant.
     for action in crastu.front.Front.take_wishes() {
         match action {
@@ -79,8 +90,11 @@ pub fn App.round(
     }
     for news in a.driver.take_news() { crastu.desk.Desk.tell(news) }
 
-    let moved = false
+    // Before the news of the desk, so that what it shows is as new.
+    let moved = shell.exchange(mut a.shell, std.num.min(now_ms - a.exchanged_ms, 60_000).to_u32())
+    a.exchanged_ms = now_ms
     let changed = crastu.desk.Desk.changed()
+    if changed.open { let _ = a.update(.OpenMain) }
     if changed.history { moved = true; let _ = shell.update(mut a.shell, .History(.Refresh)) }
     if changed.agents { moved = true; let _ = shell.update(mut a.shell, .Agents(.Refresh)) }
     if a.shell.tick_ms() is .Some(ms) {
@@ -92,8 +106,25 @@ pub fn App.round(
     } else { a.ticked_ms = now_ms }
 
     a.look_at_front()
+    ports.MenuBar.set(ports.MenuState {
+        has_last: a.driver.last_text() is .Some(_)
+        key: crastu.pill.key_name(a.shell.shortcut.key)
+        offline: shell.Offline.is_on()
+        offline_locked: shell.Offline.is_locked()
+    })
     crastu.front.Front.put_status(crastu.front.Status { host, last_text: a.driver.last_text(), has_target: a.other is .Some(_) })
     moved
+}
+
+/// The menu does what the shortcuts and the Privacy page do.
+fn chosen(event: ports.MenuEvent) -> Msg {
+    match event {
+        .Open => .OpenMain
+        .PasteLast => crastu.shortcuts.message(.PasteLast)
+        .CopyLast => crastu.shortcuts.message(.CopyLast)
+        .ToggleOffline => .Shell { msg: .Do { command: .ToggleOffline } }
+        .Quit => crastu.shortcuts.message(.Quit)
+    }
 }
 
 /// The way out: no key, no microphone, no insertion any more, but the texts of finished recordings

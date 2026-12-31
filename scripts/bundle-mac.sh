@@ -5,7 +5,8 @@
 # Usage: sh scripts/bundle-mac.sh [--smoke]     --smoke: also run the bundled program with --smoke
 # Environment:
 #   CRASTU_SIGN_ID  codesign identity. Without it the signature is ad hoc, and macOS asks for the
-#                   microphone and accessibility permissions again after every build.
+#                   microphone and accessibility permissions, and for access to the key in the
+#                   Keychain, again after every build.
 #   CRASTU_VERSION  CFBundleShortVersionString (default: VERSION in apps/crastu/start.blood)
 #   BLOOD           the compiler (default: blood on PATH)
 set -eu
@@ -72,13 +73,18 @@ for lib in libonnxruntime.dylib libsherpa-onnx-c-api.dylib; do
 done
 
 resources=$app/Contents/Resources
-fonts=crates/ui/crastu-ui/assets/fonts
+fonts=apps/crastu/fonts
 mkdir -p "$resources/Fonts" "$resources/Licences"
-cp "$fonts"/inter/*.ttf "$fonts"/jetbrains-mono/*.ttf "$resources/Fonts/"
 cp apps/crastu/licences/*.txt "$resources/Licences/"
 cp LICENSE "$resources/Licences/crastu.txt"
-cp "$fonts/inter/OFL.txt" "$resources/Licences/inter.txt"
-cp "$fonts/jetbrains-mono/OFL.txt" "$resources/Licences/jetbrains-mono.txt"
+# The program looks for Fonts/<family>/<file>; each family has its licence next to it.
+for family in "$fonts"/*/; do
+    family=$(basename "$family")
+    [ -f "$fonts/$family/OFL.txt" ] || die "$fonts/$family has no licence"
+    mkdir -p "$resources/Fonts/$family"
+    cp "$fonts/$family"/*.ttf "$fonts/$family/OFL.txt" "$resources/Fonts/$family/"
+    cp "$fonts/$family/OFL.txt" "$resources/Licences/$family.txt"
+done
 
 # Inner code first: the app's signature covers it. No hardened runtime: only notarising needs it,
 # and it would need a microphone entitlement.

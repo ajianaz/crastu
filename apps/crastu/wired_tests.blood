@@ -1,0 +1,325 @@
+/// The parts that answer later, composed: the user's language model against a server on this machine,
+/// and the calls of agents against the real host. There is no real key and nothing leaves the machine.
+namespace crastu.wired_tests
+
+const SECRET: str = "sk-test-0123456789"
+const MODELS: str = "Send the ZANZIBAR report."
+
+@derive(Copy, Eq)
+enum Mood { Answers, Silent, Closed }
+
+/// A server that speaks OpenAI's protocol and takes `SECRET`, or no key at all.
+shareable service Web {
+    fn mood() -> Mood;
+    fn set_mood(m: Mood);
+    fn note(request: str);
+    fn requests() -> Vec<str>;
+}
+
+struct Seen { mood: Mood = .Answers, requests: Vec<str> = [] }
+
+layer Pages: Web {
+    let seen: std.sync.Mutex<Seen> = nothing_seen()
+    fn mood() -> Mood { seen.with { mut s => s.mood } }
+    fn set_mood(m: Mood) { seen.with { mut s => s.mood = m } }
+    fn note(request: str) { seen.with { mut s => s.requests.push(request.clone()) } }
+    fn requests() -> Vec<str> { seen.with { mut s => s.requests.clone() } }
+}
+
+fn nothing_seen() -> std.sync.Mutex<Seen> { std.sync.Mutex.new(Seen {}) }
+
+/// Reads one request: the head and as many bytes as its Content-Length says.
+fn read_request(peer: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    while (std.sys.Net.recv(peer, mut got) ?? 0) > 0u64 {
+        let text = std.text.from_utf8_lossy(got.view_of())
+        let head = text.find("\r\n\r\n") ?? continue
+        let lower = std.text.lower(text[0..head])
+        let at = (lower.find("content-length: ") ?? continue) + 16
+        let end = lower.find_from("\r\n", at) ?? lower.len()
+        if got.len() >= head + 4 + (std.num.parse_u64(lower[at..end].trim()) ?? 0) { return text }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+fn answer_one(peer: std.os.Fd) needs { std.sys.Net, Web } {
+    let request = read_request(peer)
+    if request.is_empty() { return }
+    Web.note(request)
+    if Web.mood() == .Silent {
+        // Until the client gives up.
+        let rest = std.bytes.Bytes.new()
+        while (std.sys.Net.recv(peer, mut rest) ?? 0) > 0u64 {}
+        return
+    }
+    let lower = std.text.lower(request)
+    let allowed = !lower.contains("\r\nauthorization:") || request.contains("Bearer $SECRET\r\n")
+    let text = if lower.contains("zanzibar") { MODELS } else { "So, can you send me the notes from Monday before lunch?" }
+    let body = if allowed { "{\"choices\":[{\"message\":{\"content\":\"$text\"},\"finish_reason\":\"stop\"}]}" } else { "{}" }
+    let status = if allowed { "200 OK" } else { "401 Unauthorized" }
+    let _ = try std.sys.Net.send(peer, "HTTP/1.1 $status\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+}
+
+fn serve(listener: std.os.Fd) needs { std.sys.Net, Web } {
+    while Web.mood() != .Closed {
+        let .Ok(peer) = try std.sys.Net.accept(listener) else { return }
+        answer_one(peer)
+        std.sys.Net.close_quiet(move peer)
+    }
+}
+
+/// What the interface has.
+layer Outside = {
+    crastu.speech.Cleaner, crastu.prefs.ShellSettings, crastu.agents_desk.ShellAgents, crastu.history.ShellHistory, crastu.history.ShellWipe,
+    crastu.trials.ShellCleanup, crastu.host_switch.ShellHost, crastu.approvals.ShellApprovals,
+}
+layer Base = {
+    std.Log.Null, crastu.composed_tests.Paper, crastu.composed_tests.LogBook, jobs.Queue.Live, crastu.journal.Live, store.Secrets.Memory,
+    crastu.keys.Live, crastu.trials.Live, crastu.approvals.Live, crastu.desk.Live, crastu.speech.Ready, crastu.front.Live,
+    ports.MenuBar.Fake, dictation.fakes.Fakes, crastu.composed_tests.Granted, crastu.composed_tests.FakeClipboard,
+}
+
+@derive(Copy, Eq)
+enum Scenario { Model, Approvals }
+
+/// The app with every thread but the downloads. Returns the log.
+fn run(dir: str, port: u16, scenario: Scenario) -> str needs {
+    std.sys.Host, std.os.Libc, std.tasks.Tasks, tls.Tls, Web
+} {
+    let assert .Ok(catalogue) = try models.Catalogue.builtin()
+    let folder: Option<str> = .Some(dir.clone())
+    let path = std.path.join(dir, "s/c.sock")
+    let socket: Option<str> = .Some(path.clone())
+    let (settings, readable) = crastu.prefs.load(folder)
+    provide {
+        Base, crastu.host_switch.Live(false), core.NetGate(false),
+        http.DnsLookup, crastu.text_model.Known, http.ClientFetch(cleanup.client_config()),
+        crastu.prefs.Stored(settings, readable), Outside,
+        crastu.prefs.ShellOffline(false), crastu.downloads.ShellModels(catalogue, folder), crastu.front.Desktop(shell.AboutInfo {}),
+    } {
+        let line = std.sync.Channel.new<dictation.Job>(0)
+        let replies = std.sync.Channel.new<dictation.Reply>(0)
+        let starts = std.sync.Channel.new<u64>(0)
+        let script = [crastu.composed_tests.heard("um, send the zanzibar report") for _ in 0..8]
+        scope {
+            let desk = fork { crastu.desk_work.run(folder) }
+            let speech = fork { crastu.composed_tests.listen(line, replies, script) }
+            let addresses = fork { crastu.text_model.keep_warm(starts) }
+            let keys = fork { crastu.keys.run() }
+            let trials = fork { crastu.trials.run() }
+            let host = fork { crastu.host_switch.run(folder, socket, "0") }
+            let r = crastu.composed_tests.Rig { app: crastu.state.App.start() }
+            // What waits is asked for while the main window is closed, too.
+            r.app.main_open = false
+            match scenario {
+                .Model => model(mut r, port, line, replies, starts)
+                .Approvals => approvals(mut r, path, line, replies, starts)
+            }
+            crastu.app.finish(mut r.app, line, replies, 5_000)
+            dictation.hang_up(line)
+            starts.close()
+            crastu.approvals.Board.close()
+            crastu.host_switch.Switch.close()
+            crastu.trials.Trials.close()
+            crastu.keys.Keys.close()
+            crastu.desk.Desk.close()
+            std.tasks.Task.join_ok(move speech)
+            std.tasks.Task.join_ok(move addresses)
+            std.tasks.Task.join_ok(move keys)
+            std.tasks.Task.join_ok(move trials)
+            std.tasks.Task.join_ok(move host)
+            std.tasks.Task.join_ok(move desk)
+        }
+        std.sync.Channel.release(move line)
+        std.sync.Channel.release(move replies)
+        std.sync.Channel.release(move starts)
+        crastu.composed_tests.Logged.text()
+    }
+}
+
+fn page(move msg: shell.CleanupMsg) -> crastu.state.Msg { .Shell { msg: .Cleanup { msg: move msg } } }
+
+fn model(mut r: crastu.composed_tests.Rig, port: u16, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>) needs {
+    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, crastu.desk.Desk, crastu.front.Front, std.sys.Clock,
+    shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
+    shell.Cleanup, shell.AgentHost, shell.Approvals, shell.Wipe,
+    dictation.fakes.Control, crastu.prefs.Prefs, crastu.composed_tests.Logged, Web
+} {
+    // Off: only the rules.
+    assert says(mut r, line, replies, starts, 1) != MODELS && Web.requests().is_empty()
+
+    // A server without a key.
+    let _ = r.app.update(page(.UrlTyped { text: "http://127.0.0.1:$port/v1" }))
+    let _ = r.app.update(page(.ModelTyped { text: "small" }))
+    let _ = r.app.update(page(.SaveServer))
+    assert r.until(line, replies, starts) { a => a.shell.cleanup.key.state == .Absent }
+    let _ = r.app.update(page(.SetModel { on: true }))
+    assert r.app.shell.cleanup.model_on
+    assert says(mut r, line, replies, starts, 2) == MODELS
+    assert Web.requests().len() == 1 && !std.text.lower(Web.requests()[0]).contains("authorization")
+
+    // A wrong key, which the test says and the dictation survives.
+    let _ = r.app.update(page(.KeyTyped { text: shell.Secret.new("sk-wrong") }))
+    let _ = r.app.update(page(.SaveKey))
+    assert r.until(line, replies, starts) { a => a.shell.cleanup.key.state == .Saved }
+    assert tried(mut r, line, replies, starts) is .Failed { reason } && reason.contains("401")
+    assert says(mut r, line, replies, starts, 3) != MODELS
+    assert crastu.composed_tests.Logged.text().contains("Permission")
+
+    // The right one.
+    let _ = r.app.update(page(.KeyTyped { text: shell.Secret.new(SECRET) }))
+    let _ = r.app.update(page(.SaveKey))
+    r.round(line, replies, starts)
+    assert r.until(line, replies, starts) { a => a.shell.cleanup.key.state == .Saved }
+    assert tried(mut r, line, replies, starts) is .Edited { .. }
+    assert says(mut r, line, replies, starts, 4) == MODELS
+
+    // A slow server: the rules, after the time a dictation can wait.
+    Web.set_mood(.Silent)
+    assert says(mut r, line, replies, starts, 5) != MODELS
+    assert crastu.composed_tests.Logged.text().contains("Timeout")
+    Web.set_mood(.Answers)
+
+    // Offline: nothing is sent.
+    let before = Web.requests().len()
+    let _ = r.app.update(.Shell { msg: .Do { command: .SetOffline { on: true } } })
+    assert says(mut r, line, replies, starts, 6) != MODELS && Web.requests().len() == before
+    let _ = r.app.update(.Shell { msg: .Do { command: .SetOffline { on: false } } })
+
+    // Another address, behind the page's back: nothing goes there, and the test says why.
+    crastu.prefs.Prefs.put(crastu.prefs.CLEANUP_URL_KEY, .Some(.Str { value: "http://localhost:$port/v1" })) ?? ()
+    assert says(mut r, line, replies, starts, 7) != MODELS && Web.requests().len() == before
+    assert tried(mut r, line, replies, starts) is .Failed { reason } && reason.contains("another server")
+    assert crastu.composed_tests.Logged.text().contains("another server")
+
+    // And without the rules no model either.
+    let sent = Web.requests().len()
+    let _ = r.app.update(page(.SetRules { on: false }))
+    assert says(mut r, line, replies, starts, 8) == "um, send the zanzibar report" && Web.requests().len() == sent
+}
+
+/// Dictates once and returns the text that landed, the `count`th.
+fn says(mut r: crastu.composed_tests.Rig, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>, count: u64) -> str needs {
+    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, crastu.desk.Desk, crastu.front.Front, std.sys.Clock,
+    shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
+    shell.Cleanup, shell.AgentHost, shell.Approvals, shell.Wipe, dictation.fakes.Control
+} {
+    r.speak(line, replies, starts)
+    assert r.until(line, replies, starts) { _a => dictation.fakes.Control.inserted().len() == count }
+    dictation.fakes.Control.inserted()[count - 1].text.trim()
+}
+
+/// Presses Test and returns the outcome that the page gets.
+fn tried(mut r: crastu.composed_tests.Rig, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>) -> shell.TestOutcome needs {
+    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, crastu.desk.Desk, crastu.front.Front, std.sys.Clock,
+    shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
+    shell.Cleanup, shell.AgentHost, shell.Approvals, shell.Wipe
+} {
+    shell.Cleanup.test_cleanup(77, shell.TEST_TEXT)
+    for _ in 0..2_000 {
+        if shell.Cleanup.take_test() is .Some(t) { return t.outcome }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    r.round(line, replies, starts)
+    .Failed { reason: "no outcome" }
+}
+
+/// One call that needs a yes, as `crastu mcp` makes it. Returns the answer.
+fn call_tool(socket: str) -> str needs { std.sys.Unix, std.sys.Net } {
+    // As the shim sends it.
+    let .Ok(params) = try std.json.decode<std.json.Value>(r#"{"agent":"helper","name":"job_cancel","args":{"job":"0193a7e2-0000-7000-8000-000000000000"}}"#) else { return "no request" }
+    let .Ok(client) = try agents.Client.connect(socket) else { return "no host" }
+    defer client.close()
+    match try client.call(agents.TOOLS_CALL, params) { .Ok(answer) => "done ${answer.encode()}", .Err(e) => e.text() }
+}
+
+fn approvals(mut r: crastu.composed_tests.Rig, socket: str, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>) needs {
+    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, crastu.desk.Desk, crastu.front.Front, std.sys.Clock,
+    shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
+    shell.Cleanup, shell.AgentHost, shell.Approvals, shell.Wipe,
+    std.sys.Fs, std.sys.Unix, std.sys.Net, std.tasks.Tasks, crastu.approvals.Board
+} {
+    r.round(line, replies, starts)
+    assert r.app.shell.agents.host == .Off
+    let _ = r.app.update(.Shell { msg: .Agents { msg: .SetHost { on: true } } })
+    assert r.until(line, replies, starts) { a => a.shell.agents.host == .Running }
+
+    for allow in [true, false] {
+        scope {
+            let agent = fork { call_tool(socket) }
+            assert r.until(line, replies, starts) { a => a.shell.approval() is .Some(q) && q.allow.enabled }
+            let assert .Some(q) = r.app.shell.approval()
+            assert q.title.contains("helper") && !q.what.is_empty() && q.args.len() == 1
+            let _ = r.app.update(.Shell { msg: if allow { q.allow.msg } else { shell.Msg.Approvals { msg: .DenyShown } } })
+            r.round(line, replies, starts)
+            let answer = std.tasks.Task.join_ok(move agent)
+            assert answer != "no host" && answer.contains("needs approval") == !allow
+        }
+        assert r.until(line, replies, starts) { a => a.shell.approval() is .None }
+    }
+
+    // The agent leaves: the question goes, and a late yes finds nothing.
+    let asked: u64 = 0
+    scope {
+        let all = std.tasks.scope_token()
+        let agent = fork { let _ = call_tool(socket) }
+        assert r.until(line, replies, starts) { a => a.shell.approval() is .Some(_) }
+        if r.app.shell.approval() is .Some(q) { asked = q.id }
+        all.cancel()
+        agent.join_ok()
+    }
+    assert r.until(line, replies, starts) { a => a.shell.approval() is .None }
+    crastu.approvals.Board.answer(asked, true)
+    assert crastu.approvals.Board.outcome(asked) == .Some(false)
+
+    // The switch goes off with one open.
+    scope {
+        let agent = fork { call_tool(socket) }
+        assert r.until(line, replies, starts) { a => a.shell.approval() is .Some(_) }
+        let _ = r.app.update(.Shell { msg: .Agents { msg: .SetHost { on: false } } })
+        assert r.until(line, replies, starts) { a => a.shell.agents.host == .Off && a.shell.approval() is .None }
+        assert !std.tasks.Task.join_ok(move agent).starts_with("done")
+    }
+    assert (try std.sys.Fs.exists(socket)) == .Ok(false)
+    let _ = r.app.update(.Shell { msg: .Agents { msg: .SetHost { on: true } } })
+    assert r.until(line, replies, starts) { a => a.shell.agents.host == .Running }
+
+    // The app quits with one open.
+    scope {
+        let agent = fork { call_tool(socket) }
+        assert r.until(line, replies, starts) { a => a.shell.approval() is .Some(_) }
+        crastu.approvals.Board.close()
+        assert std.tasks.Task.join_ok(move agent).contains("needs approval")
+    }
+}
+
+test "the user's model: on, off, without a key, a wrong one, slow, offline and moved, and the key stays secret" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, Pages } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let log = ""
+        scope {
+            let server = fork { serve(listener) }
+            log = run(tmp.path(), port, .Model)
+            Web.set_mood(.Closed)
+            // Wakes the server so that it sees that.
+            if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+            server.join_ok()
+        }
+        for word in [SECRET, "sk-wrong"] {
+            assert !log.contains(word) && !crastu.desk_tests.files_hold(tmp.path(), word)?
+        }
+        assert !log.contains("zanzibar") && !log.contains("127.0.0.1")
+    }
+}
+
+test "a call of an agent is allowed, denied, withdrawn, and denied when the app ends" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, Pages } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let _ = run(tmp.path(), 0, .Approvals)
+    }
+}

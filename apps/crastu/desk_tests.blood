@@ -44,7 +44,8 @@ test "a text is in the history with what was heard and how it landed, also after
                 assert found[0].text == "hello world" && found[0].raw == "um hello world" && found[0].app == "Notes"
                 assert found[0].seconds == 3 && found[0].how == .Some(.Type) && found[0].language == .Some("en")
                 assert crastu.desk.Desk.changed().history
-                assert (try crastu.desk.Desk.carry_out(.Clear)) is .Ok(.Answer { yes: true })
+                crastu.desk.Desk.wipe(true)
+                assert crastu.desk.Desk.wipe_status() == .Running
                 assert entries_when(all()) { e => e.is_empty() }.is_empty()
                 assert (try crastu.desk.Desk.entries(all())) == .Ok([])
                 crastu.desk.Desk.tell(spoken(2, "hello world"))
@@ -318,5 +319,65 @@ test "a second Crastu is told that there is one, until the first ends" {
         let nowhere = crastu.single.claim(.None)
         assert !nowhere.taken
         nowhere.release()
+    }
+}
+
+/// Waits until the page would show `want`.
+fn wiped(want: shell.WipeStatus) -> bool needs { shell.Wipe, std.sys.Clock } {
+    for _ in 0..2_000 {
+        if shell.Wipe.wipe_status() == want { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+/// Deletes everything while another program reads the database.
+fn with_reader() needs { sql.Db, shell.Wipe, std.sys.Clock } fails { sql.Error } {
+    sql.tx(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"SELECT count(*) FROM dictations")?
+        shell.Wipe.delete_all()
+        assert shell.Wipe.wipe_status() == .Running
+        assert wiped(.WordsLeft) && shell.Wipe.kept_count() == .Some(0)
+        shell.Wipe.scrub_words()
+        assert wiped(.WordsLeft)
+    })?
+}
+
+test "Delete all counts, says when words are left, and the desk tries again by itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, jobs.Queue.Live, crastu.desk.Live, crastu.history.ShellWipe } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-desk")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let path = store.database_file(dir)?
+        provide { sql.sqlite.Open(path, .{ busy_ms: 0 }) } { scope {
+            let worker = fork { crastu.desk_work.run(.Some(dir.clone())) }
+            crastu.desk.Desk.tell(spoken(1, "zanzibar"))
+            assert entries_when(all()) { e => e.len() == 1 }.len() == 1
+            assert shell.Wipe.kept_count() == .Some(1)
+            let read = try with_reader()
+            assert read.is_ok()
+            assert wiped(.Idle)
+            crastu.desk.Desk.close()
+            std.tasks.Task.join_ok(move worker)
+        } }
+        assert !files_hold(dir, "zanzibar")?
+    }
+}
+
+test "every font and its licence is in the repository, and the bundle needs them all" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-fonts")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let program = std.path.join(tmp.path(), "Contents/MacOS/crastu")
+        let fonts = std.path.join(tmp.path(), "Contents/Resources/Fonts")
+        for f in design.font_files() {
+            assert crastu.fonts.folder(program) is .None
+            let from = std.path.join("apps/crastu/fonts", f.path)
+            assert std.sys.Fs.exists(std.path.join(std.path.parent(from) ?? "", "OFL.txt"))?
+            let to = std.path.join(fonts, f.path)
+            std.sys.Fs.make_dir_all(std.path.parent(to) ?? "")?
+            std.sys.Fs.write(to, std.sys.Fs.read(from)?)?
+        }
+        assert crastu.fonts.folder(program) == .Some(fonts)
     }
 }

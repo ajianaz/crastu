@@ -1,0 +1,87 @@
+/// The key of the cleanup model over a store that counts, and the commands of agents.
+namespace crastu.keys_tests
+
+const HOME: str = "https://api.test"
+
+service Looks { fn count() -> u64; }
+
+/// Refuses, or has an entry.
+layer Counting(entry: Option<str>): ports.Secrets, Looks {
+    let looks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn get(_name: str) -> Option<str> fails { ports.Failure } {
+        let _ = looks.fetch_add(1, .Relaxed)
+        if entry is .None { fail refused() }
+        entry.clone()
+    }
+    fn set(_name: str, _secret: str) fails { ports.Failure } {}
+    fn delete(_name: str) fails { ports.Failure } { fail refused() }
+    fn count() -> u64 { looks.load(.Relaxed) }
+}
+
+fn refused() -> ports.Failure { ports.Failure { kind: .Permission, message: "the dialog was refused" } }
+
+/// Lets the thread of the keys do what was asked until now.
+fn settle() needs { crastu.keys.Keys, ports.Secrets, std.Log } {
+    crastu.keys.Keys.close()
+    crastu.keys.run()
+}
+
+test "the store is read once, and a key is only for the server it was saved for" {
+    provide { std.Log.Null, Counting(.Some("$HOME\nsk-one")), crastu.keys.Live } {
+        assert crastu.keys.Keys.key_for(HOME) == .Unknown && crastu.keys.Keys.status().state == .Busy
+        settle()
+        for _ in 0..3 { assert crastu.keys.Keys.key_for(HOME) == .Key { key: "sk-one" } }
+        for other in ["https://api.test:8443", "http://api.test", "https://api.test.evil", ""] {
+            assert crastu.keys.Keys.key_for(other) == .OtherServer
+        }
+        assert crastu.keys.Keys.status() == shell.KeyStatus { state: .Saved, origin: HOME } && Looks.count() == 1
+    }
+}
+
+test "an entry without a server is for none" {
+    provide { std.Log.Null, Counting(.Some("sk-one")), crastu.keys.Live } {
+        settle()
+        assert crastu.keys.Keys.key_for("") == .Key { key: "" }
+        assert crastu.keys.Keys.key_for(HOME) == .OtherServer
+    }
+}
+
+test "a refused dialog does not come back, and a new key works at once" {
+    provide { std.Log.Null, Counting(.None), crastu.keys.Live } {
+        crastu.keys.Keys.save(HOME, shell.Secret.new("sk-two"))
+        settle()
+        assert crastu.keys.Keys.key_for(HOME) == .Key { key: "sk-two" } && Looks.count() == 1
+    }
+    provide { std.Log.Null, Counting(.None), crastu.keys.Live } {
+        settle()
+        assert crastu.keys.Keys.key_for(HOME) == .Unknown && crastu.keys.Keys.status().problem is .Some(_)
+    }
+}
+
+test "a key that could not be removed is said to be there" {
+    provide { std.Log.Null, Counting(.Some("$HOME\nsk-one")), crastu.keys.Live } {
+        crastu.keys.Keys.remove()
+        settle()
+        assert crastu.keys.Keys.status().state == .Saved && crastu.keys.Keys.status().problem is .Some(_)
+        assert crastu.keys.Keys.key_for("https://other.test") == .OtherServer
+    }
+}
+
+test "agents are refused while the setting is off or cannot be read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } { provide { std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-agents")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.Env.TestControl.set(store.DATA_ENV, tmp.path())
+        std.sys.Env.TestControl.set("CRASTU_SOCKET", std.path.join(tmp.path(), "s/c.sock"))
+        let file = std.path.join(tmp.path(), store.SETTINGS_FILE)
+        for text in ["", "{}", "{\"agents.host\": false}", "{\"agents.host\": \"yes\"}", "{ broken"] {
+            if !text.is_empty() { std.sys.Fs.write(file, std.bytes.of_str(text))? }
+            for word in ["mcp", "host"] {
+                assert crastu.agent_host.command([word.clone()], "0") == crastu.agent_host.EXIT_AGENTS_OFF
+            }
+        }
+        assert (try std.sys.Fs.exists(std.path.join(tmp.path(), "s/c.sock"))) == .Ok(false)
+        std.sys.Fs.write(file, std.bytes.of_str("{\"agents.host\": true}"))?
+        assert crastu.agent_host.refusal() is .None
+    } }
+}
