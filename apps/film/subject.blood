@@ -1,36 +1,23 @@
 /// What the export check is told about a film.
 namespace film
 
-/// `check` places the source by the area of its layer and knows no crop, so here every video layer has
-/// the area that all of the source would take, most of it beyond the frame. Same picture, other words.
+/// The composition with the starts of the frames instead of their middles, see `Stretch.aim`: the times
+/// of the source stand for themselves here.
 priv fn subject_of(order: FilmOrder, comp: render.Composition) -> check.Subject {
     let s = stretch_of(order)
     let seen = comp.clone()
     for i in 0..comp.layers.len() {
-        seen.layers[i].kind = match comp.layers[i].kind {
-            .Video { asset, area, source_start, crop } => .Video {
-                asset: asset.clone(), area: all_of(area, crop[0].rect), source_start: source_start - s.aim(), crop: [],
-            },
-            other => other.clone(),
+        if comp.layers[i].kind is .Video { asset, area, source_start, crop } {
+            seen.layers[i].kind = .Video { asset: asset.clone(), area, source_start: source_start - s.aim(), crop: crop.clone() }
         }
     }
     let facts = order.facts.clone()
-    // The crop never shows a bar.
-    facts.picture = .None
-    // Over a split picture nobody can tell from this which half shows a text of the source.
-    if order.layout is .TwoFaces { facts.done.retain { d => !(d is .Texts) } }
     check.Subject {
-        composition: seen,
         words: if facts.done.contains(.Words) { .Some(heard_words(facts, s)) } else { .None },
         faces: if facts.done.contains(.Faces) { .Some(shown_faces(facts, s, comp)) } else { .None },
-        sources: [check.Source { asset: order.facts.fingerprint.clone(), facts }],
+        composition: seen,
+        sources: [check.Source { asset: facts.fingerprint.clone(), facts }],
     }
-}
-
-/// Where the whole source would be when `crop` of it fills `area`.
-priv fn all_of(area: render.Rect, crop: render.Rect) -> render.Rect {
-    let (w, h) = (area.w / crop.w, area.h / crop.h)
-    render.Rect { x: area.x - crop.x * w, y: area.y - crop.y * h, w, h }
 }
 
 /// The words as they were said, in microseconds of the film. One that the end cuts through keeps its
@@ -48,10 +35,14 @@ priv fn heard_words(facts: ports.Facts, s: Stretch) -> Vec<ports.Word> {
 
 /// The faces where the film shows them.
 priv fn shown_faces(facts: ports.Facts, s: Stretch, comp: render.Composition) -> Vec<ports.FaceSpan> {
+    let (width, height): (u32, u32) = if facts.info.video is .Some(v) { (v.width, v.height) } else { (0, 0) }
     let out: Vec<ports.FaceSpan> = []
     for l in comp.layers {
-        let .Video { area, crop, .. } = l.kind else { continue }
-        let on = all_of(area, crop[0].rect)
+        let .Video { area, .. } = l.kind else { continue }
+        // One crop for the whole layer, see `composition_of`.
+        let .Some(part) = comp.part_shown(l, l.start, width, height) else { continue }
+        let (w, h) = (area.w / part.w, area.h / part.h)
+        let on = render.Rect { x: area.x - part.x * w, y: area.y - part.y * h, w, h }
         for f in facts.faces {
             let from = std.f64.max(f.start_us.to_f64() / 1.0e6 - s.start(), l.start)
             let to = std.f64.min(f.end_us.to_f64() / 1.0e6 - s.start(), l.start + l.duration)
