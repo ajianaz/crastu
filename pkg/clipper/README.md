@@ -39,7 +39,7 @@ Two limits. While low scores are hidden the user rarely decides on them, so new 
 
 ## What agents can do
 
-They add clips and mark clips that the user has not decided on. They never change or remove a suggestion, and never keep the user's next run from making one. So:
+They add clips and mark clips that the user has not decided on. They never change a suggestion, except its place when they look for something, and never remove one, and never keep the user's next run from making one. So:
 
 - `clip_move` makes a copy with the new ends, at most three minutes long and twenty per source. The suggestion stays.
 - A run that an agent starts adds to the list (`save_clips` with `.Agent`). Only the user's run replaces it.
