@@ -96,7 +96,7 @@ Licence badges: `Commercial OK` (accent-soft), `Conditional` (warn), `Non-commer
 ## 7. Screens in v1
 
 1. Onboarding (macOS): Welcome, Permissions (Microphone, Accessibility, Input Monitoring, in the Blood version without screen recording), Models, Shortcut, AI agents (MCP command, default policy, optional AI provider key), Done.
-2. Dictation: history by day, filter by app, inspector with cleaned and raw text, audio, engines, dictionary action.
+2. Dictation: history by day, filter by app, inspector with cleaned and raw text, audio, engines, dictionary action. A clip that plays is paused before the microphone opens, and does not go on by itself afterwards.
 3. Voice studio: built-in Supertonic presets, user-installed engines, script editor, takes, licence card.
 4. Auto-clipper: sources, accepted clips, candidate grid with score and reason, source timeline with markers, 9:16 preview, transcript, framing, accept/reject/open in editor.
 5. Timeline editor: media bin, 9:16 preview with safe area, toolbar (select, split, ripple, snap, zoom), tracks V2/V1/A1/A2/C1, inspector (transform, reframe, speed, volume) and AI suggestion.

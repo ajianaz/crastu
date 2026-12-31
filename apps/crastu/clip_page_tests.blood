@@ -1,10 +1,31 @@
 /// The Clip page over the real parts of the app: a film from the dialog of the system to the finished file.
 namespace crastu.clip_page_tests
 
+service Counts { fn images() -> u64; fn released() -> u64; }
+
+/// The images of the window, counted.
+layer Counted: crastu.clip_outside.Canvas, Counts {
+    let made: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0)
+    let gone: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0)
+    fn image(host: u64, p: clips.Picture, instead: u32) -> u32 {
+        assert host == WINDOW && p.pixels.len() == p.width.to_u64() * p.height.to_u64() * 4 && instead <= made.load(.Relaxed)
+        if instead != 0 { instead } else { made.fetch_add(1, .Relaxed) + 1 }
+    }
+    fn release(host: u64, raw: u32) {
+        assert host == WINDOW && raw != 0 && raw <= made.load(.Relaxed)
+        let _ = gone.fetch_add(1, .Relaxed)
+    }
+    fn images() -> u64 { made.load(.Relaxed).to_u64() }
+    fn released() -> u64 { gone.load(.Relaxed).to_u64() }
+}
+
+/// The handle of the main window.
+const WINDOW: u64 = 9
+
 /// Turns of the interface until `ready`, for at most two minutes.
 fn turn_until(mut s: shell.State, ready: shell.State -> bool) needs { crastu.clip_desk.Page, std.sys.Clock } {
     for _ in 0..12_000 {
-        let _ = crastu.clip_desk.Page.exchange(mut s, 0)
+        let _ = crastu.clip_desk.Page.exchange(mut s, WINDOW)
         if ready(s) { return }
         std.sys.Clock.sleep(std.time.millis(10))
     }
@@ -28,10 +49,12 @@ fn use_page(film: str) -> str needs {
     assert calls.len() == 1 && calls[0].allows_multiple
     shell.Clips.order(2, .FindClips { source: s.clips.known.sources[0].id.clone(), brief: shell.Private { text: "" }, length: .Upto { seconds: 20 } })
     turn_until(mut s, { s => first_clip(s) is .Some(_) })
+    // Each clip has its picture in the window.
+    turn_until(mut s, { s => s.clips.known.sources[0].clips.all({ c => c.picture != 0 }) })
     let assert .Some(clip) = first_clip(s)
     // In the player: its clock runs, or there is a reason on the page.
     shell.Clips.order(3, .Play { clip: clip.id.clone(), format: .Tall, captions: .Bold })
-    turn_until(mut s, { s => s.clips.playback.clip == .Some(clip.id.clone()) && s.clips.playback.at_ms > 0 })
+    turn_until(mut s, { s => s.clips.playback.clip == .Some(clip.id.clone()) && s.clips.playback.at_ms > 0 && s.clips.playback.picture != 0 && s.clips.playback.picture != clip.picture })
     shell.Clips.order(4, .Pause)
     shell.Clips.order(5, .Export { clips: [clip.id.clone()], format: .Tall, captions: .Bold, anyway: true })
     turn_until(mut s, { s => first_clip(s) is .Some(c) && c.export is .Some(e) && e.state is .Done { .. } | .Failed { .. } })
@@ -81,7 +104,7 @@ test "a film goes from the dialog of the system over the page to a file that the
                 let cutting = fork { crastu.clip_desk.run(.Some(dir.clone()), std.path.join(dir, "out")) }
                 let engines = fork { crastu.engines.run(catalogue, .Some(dir.clone())) }
                 let player = fork { film.run_player(fonts) }
-                provide { crastu.clip_outside.SeenFilms(true), crastu.clip_outside.Screen, clips.PageClips, clips.PageStorage, crastu.clip_desk.ClipPage(true) } { made = use_page(movie) }
+                provide { Counted, crastu.clip_outside.SeenFilms(true), crastu.clip_outside.Screen, clips.PageClips, clips.PageStorage, crastu.clip_desk.ClipPage(true) } { made = use_page(movie) }
                 crastu.clip_desk.stop()
                 cutting.join_ok()
                 crastu.engines.stop()
@@ -116,7 +139,7 @@ test "the settings of the page and of the user's model reach the clips" {
 }
 
 test "the images belong to one main window" {
-    provide { ui.WindowHost, crastu.clip_outside.Screen } {
+    provide { Counted, crastu.clip_outside.Screen } {
         assert clips.Screen.window() == 0
         crastu.clip_outside.MainWindow.put(0)
         assert clips.Screen.window() == 0
@@ -128,6 +151,15 @@ test "the images belong to one main window" {
         assert clips.Screen.window() == 0
         crastu.clip_outside.MainWindow.put(9)
         assert clips.Screen.window() != 0 && clips.Screen.window() != first
+        let dot = clips.Picture { number: 1, width: 1, height: 1, pixels: [0, 0, 0, 255] }
+        let raw = clips.Screen.show(dot, 0)
+        assert raw != 0 && clips.Screen.show(dot, raw) == raw && Counts.images() == 1
+        clips.Screen.free(raw)
+        assert Counts.released() == 1
+        crastu.clip_outside.MainWindow.put(0)
+        assert clips.Screen.show(dot, 0) == 0
+        clips.Screen.free(raw)
+        assert Counts.images() == 1 && Counts.released() == 1
     }
 }
 

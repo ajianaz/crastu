@@ -106,16 +106,38 @@ fn run_crastu(dir: str, film: str, act: Act) -> u64 needs {
                 std.sys.Clock.now()
             }
             let person = fork { say_yes(film) }
+            let lookout = fork { priorities(film) }
             // When a thread does not end in time the app ends the process, and this test with it.
             assert crastu.compose.run_with(crastu.app.Settings { headless: true, until: .Elapsed { ms: MOST_MS } }, place) == crastu.app.EXIT_OK
             took = (std.sys.Clock.now() - driver.join_ok()) / 1_000_000
             person.join_ok()
+            // Nobody watches a clip here, so every FFmpeg that reads the film lets a dictation go first.
+            let nice = lookout.join_ok()
+            if std.os.target() is .Linux && act is .GoOn { assert nice.len() > 0 && nice.all({ n => n == "19" }) }
         }
         // The name of a film and what is said in it are the user's.
         let log = crastu.composed_tests.Logged.text()
         assert !log.contains("holiday") && !log.contains("lesson")
     }
     took
+}
+
+/// How nice each running FFmpeg is that reads the film, as Linux tells it, until the app ends.
+fn priorities(film: str) -> Vec<str> needs { crastu.engines.Ending, std.sys.Fs, std.sys.Clock } {
+    let seen: Vec<str> = []
+    while std.os.target() is .Linux && !crastu.engines.Ending.is_set() {
+        for e in std.sys.Fs.list("/proc") ?? [] {
+            let line = std.sys.Fs.read_text("/proc/${e.name}/cmdline") ?? continue
+            // `nice` is still about to become FFmpeg.
+            if !line.contains(film) || !line.split("\0")[0].ends_with("ffmpeg") { continue }
+            let stat = std.sys.Fs.read_text("/proc/${e.name}/stat") ?? continue
+            // After the name in brackets the state is the first field, and the nice value the 17th.
+            let fields = stat.split(") ")
+            if fields.len() == 2 { let rest = fields[1].split(" "); if rest.len() > 16 { seen.push(rest[16].clone()) } }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    seen
 }
 
 /// Allows every question that says what it is about, until the board is closed.

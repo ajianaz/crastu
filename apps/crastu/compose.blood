@@ -101,22 +101,37 @@ priv fn run_threads(o: crastu.app.Settings, place: Place, right: std.sync.Channe
 } {
     provide { film.Player.Live, crastu.clip_outside.AskedLive, clips.Board.Live } {
         if crastu.fonts.captions(place.fonts) is .Some(fonts) {
-            provide { clips.RealFilms(fonts.clone()) } {
-                let status: u8 = 0
-                scope {
-                    // It ends with the page, in `crastu.clip_desk.stop`.
-                    let player = fork {
-                        let (w, h) = views.player_room()
-                        film.Player.fit((w * SHARP).to_u32(), (h * SHARP).to_u32())
-                        film.run_player(fonts)
-                    }
-                    status = provide { crastu.clip_outside.NotedFilms } { run_parts(o, place, right, true) }
-                    std.tasks.Task.join_ok(move player)
+            let status: u8 = 0
+            scope {
+                // It ends with the page, in `crastu.clip_desk.stop`. Somebody watches, so it reads the files
+                // as `main` has them.
+                let player = fork {
+                    let (w, h) = views.player_room()
+                    film.Player.fit((w * SHARP).to_u32(), (h * SHARP).to_u32())
+                    film.run_player(fonts)
                 }
-                status
+                // Exports and the pictures of the list leave the machine to a dictation.
+                let ffmpeg = crastu.engines.background()
+                status = if std.os.target() is .MacOs {
+                    provide { mac_media.MacMedia, media.WithFfmpeg(ffmpeg), clips.RealFilms(fonts.clone()), crastu.clip_outside.NotedFilms } { run_parts(o, place, right, true) }
+                } else {
+                    provide { media.Ffmpeg(ffmpeg), clips.RealFilms(fonts.clone()), crastu.clip_outside.NotedFilms } { run_parts(o, place, right, true) }
+                }
+                join_or_leave(move player, status)
             }
+            status
         } else { provide { crastu.clip_outside.NoFilms } { run_parts(o, place, right, false) } }
     }
+}
+
+/// Joins a thread that was told to end. One that is stuck, for example in a file on a disk that is gone,
+/// would hold up quitting, so the process ends instead.
+fn join_or_leave(move worker: std.tasks.Task<(), std.tasks.NoError>, status: u8) needs { crastu.journal.Journal, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if !crastu.app.wind_down(worker, crastu.app.QUIT_GRACE_MS) {
+        crastu.journal.Journal.close_and_wait(crastu.app.QUIT_GRACE_MS)
+        std.sys.Process.exit(status)
+    }
+    std.tasks.Task.join_ok(move worker)
 }
 
 priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<jobs.Owner>, can_draw: bool) -> u8 needs {
@@ -138,7 +153,7 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
         crastu.keys.Live, crastu.desk.Live, crastu.speech.Ready, crastu.trials.Live, crastu.host_switch.Live(agents_on),
         http.DnsLookup, crastu.text_model.Known, http.ClientFetch(provider.client_config()),
         crastu.engines.Shared,
-        crastu.clip_desk.Shared,
+        crastu.clip_desk.Shared, crastu.clip_outside.HushingMic,
     } {
         scope {
             let speech = fork {
@@ -158,7 +173,7 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
                 crastu.downloads.ShellModels(catalogue, folder), crastu.agents_desk.ShellAgents,
                 crastu.history.ShellHistory, crastu.history.ShellWipe, crastu.front.Desktop(place.about),
                 crastu.trials.ShellCleanup, crastu.host_switch.ShellHost, crastu.approvals.ShellApprovals,
-                crastu.clip_outside.SeenFilms(can_draw), crastu.clip_outside.Screen, clips.PageClips, clips.PageStorage, crastu.clip_desk.ClipPage(place.dir is .Some(_)),
+                crastu.clip_outside.SeenFilms(can_draw), crastu.clip_outside.WindowCanvas, crastu.clip_outside.Screen, clips.PageClips, clips.PageStorage, crastu.clip_desk.ClipPage(place.dir is .Some(_)),
             } {
                 status = crastu.app.run(o, line, replies, starts, place.fonts)
             }

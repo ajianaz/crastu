@@ -1,0 +1,158 @@
+/// The player next to the rest of the app: what the interface sees of it, the microphone, and the end.
+namespace crastu.player_tests
+
+shareable service Scene { fn put(s: film.PlayerState); }
+
+fn first_state() -> std.sync.Mutex<film.PlayerState> { std.sync.Mutex.new(film.PlayerState {}) }
+
+/// Says what the test wants, and does what it is told.
+layer FakePlayer: film.Player, Scene {
+    let s: std.sync.Mutex<film.PlayerState> = first_state()
+    fn put(x: film.PlayerState) { s.with { mut p => p = x.clone() } }
+    fn load(_order: Option<film.FilmOrder>) {}
+    fn play() { s.with { mut p => p.playing = true } }
+    fn pause() { s.with { mut p => p.playing = false } }
+    fn seek(_us: u64) {}
+    fn fit(_width: u32, _height: u32) {}
+    fn state() -> film.PlayerState { s.with { mut p => p.clone() } }
+    fn picture(after: u64) -> Option<film.Shown> {
+        if after < 7 { .Some(film.Shown { number: 7, width: 1, height: 2, pixels: [1, 2, 3, 255, 5, 6, 7, 255] }) } else { .None }
+    }
+    fn close() {}
+}
+
+fn piece() -> clips.Piece {
+    clips.Piece {
+        path: "/films/a.mp4"
+        facts: ports.Facts {
+            version: 1, fingerprint: "a", done: [], picture: .None, cuts_us: [], words: [], sounds: [], faces: [], texts: []
+            info: ports.MediaInfo { duration_us: 9_000_000, video: .None, audio: .None }
+        }
+        start_us: 0, end_us: 5_000_000, corrections: Map.new(), layout: .Whole, format: .Tall, captions: .Bold
+    }
+}
+
+fn answers() -> (clips.Playing, Option<clips.Picture>, Option<clips.Picture>) needs { clips.Films } {
+    (clips.Films.now(), clips.Films.picture(6), clips.Films.picture(7))
+}
+
+fn both_agree() needs { clips.Films, Scene, crastu.clip_outside.Asked, film.Player } {
+    let states: Vec<film.PlayerState> = [
+        film.PlayerState { clip: 1, playing: true, position_us: 1_234_567, duration_us: 5_000_000, picture: 7 }
+        film.PlayerState { clip: 1, playing: false, position_us: 2_000_999, duration_us: 5_000_000, picture: 8 }
+        film.PlayerState { clip: 2, playing: false, loading: true }
+        film.PlayerState { clip: 2, playing: true, loading: true, picture: 9 }
+        film.PlayerState { clip: 3, playing: true, position_us: 40_000, problem: .Some("The file cannot be read") }
+    ]
+    for state in states {
+        Scene.put(state)
+        let real = answers()
+        assert real == provide { crastu.clip_outside.SeenFilms(true) } { answers() }
+        assert real.0.clip == clips.Films.now().clip && real.1.is_some() && real.2 is .None
+    }
+}
+
+test "the interface sees of the player what the threads of the clips see" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, jobs.Queue.Live, clips.Board.Live, FakePlayer, crastu.clip_outside.AskedLive, media.Ffmpeg(media.Programs { ffmpeg: "", ffprobe: "" })
+    } {
+        let assert .Some(fonts) = crastu.fonts.captions(.Some("apps/crastu/fonts"))
+        provide { clips.RealFilms(fonts) } { provide { crastu.clip_outside.NotedFilms } {
+            both_agree()
+            clips.Films.play("one", piece())
+            assert clips.Films.now().clip == .Some("one")
+            both_agree()
+            Scene.put(film.PlayerState { playing: true })
+            assert clips.Films.now().playing
+            clips.Films.pause()
+            both_agree()
+        } }
+    }
+}
+
+/// A microphone that fails when something plays while it opens.
+layer Listens: ports.Mic needs { film.Player } {
+    fn start() fails { ports.Failure } { if film.Player.state().playing { fail ports.Failure { kind: .Device, message: "it hears the clip" } } }
+    fn drain(mut _out: Vec<f32>) -> u64 { 0 }
+    fn level() -> f32 { 0.0 }
+    fn dropped() -> u64 { 0 }
+    fn stop() {}
+}
+
+test "a clip is paused before the microphone opens, and stays so" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, jobs.Queue.Live, clips.Board.Live, FakePlayer, crastu.clip_outside.AskedLive, media.Ffmpeg(media.Programs { ffmpeg: "", ffprobe: "" }), Listens
+    } {
+        let assert .Some(fonts) = crastu.fonts.captions(.Some("apps/crastu/fonts"))
+        provide { clips.RealFilms(fonts) } { provide { crastu.clip_outside.NotedFilms, crastu.clip_outside.HushingMic } {
+            clips.Films.play("one", piece())
+            assert clips.Films.now().playing
+            assert (try ports.Mic.start()).is_ok()
+            assert !film.Player.state().playing && !clips.Films.now().playing
+            // Neither the user nor a proxy that is ready now starts it while the microphone is open.
+            clips.Films.play("one", piece())
+            assert !film.Player.state().playing && !clips.Films.now().playing
+            ports.Mic.stop()
+            assert !film.Player.state().playing && !clips.Films.now().playing
+            clips.Films.play("one", piece())
+            assert film.Player.state().playing && clips.Films.now().playing
+        } }
+    }
+}
+
+shareable service Ended { fn put(code: u8); fn status() -> u8; }
+
+layer EndedLive: Ended {
+    let with: std.sync.Atomic<u8> = std.sync.Atomic.new<u8>(0)
+    fn put(code: u8) { with.store(code, .Release) }
+    fn status() -> u8 { with.load(.Acquire) }
+}
+
+/// Notes how the process was to end, as the test goes on.
+layer NoExit: std.sys.Process needs { std.sys.Process, Ended } {
+    fn exit(code: u8) { Ended.put(code) }
+    ..
+}
+
+/// Reads a file on a disk that is gone, until the process ends.
+fn stuck() needs { Ended, std.sys.Clock } { while Ended.status() == 0 { std.sys.Clock.sleep(std.time.millis(5)) } }
+
+@timeout(ms: 20000)
+test "a player that is stuck does not hold up quitting" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crastu.journal.Live, EndedLive, NoExit } {
+        crastu.journal.Journal.close()
+        let from = std.sys.Clock.now()
+        scope {
+            let player = fork { stuck() }
+            crastu.compose.join_or_leave(move player, 3)
+        }
+        assert Ended.status() == 3
+        assert std.sys.Clock.now() - from < 5_000_000_000
+    }
+}
+
+shareable service Order { fn note(on: u32); fn all() -> Vec<u32>; }
+
+fn no_notes() -> std.sync.Mutex<Vec<u32>> { std.sync.Mutex.new([]) }
+
+layer OrderLive: Order, crastu.engines.Rank {
+    let v: std.sync.Mutex<Vec<u32>> = no_notes()
+    fn give_way(on: bool) { v.with { mut x => x.push(if on { 1 } else { 0 }) } }
+    fn note(on: u32) { v.with { mut x => x.push(on) } }
+    fn all() -> Vec<u32> { v.with { mut x => x.clone() } }
+}
+
+layer Works: jobs.Worker needs { Order } { fn run(_job: jobs.Job) -> str fails { ports.Failure } { Order.note(7); "" } }
+
+fn job_of(kind: str) -> jobs.Job needs { jobs.Queue } {
+    let assert .Ok(id) = try jobs.Queue.submit(kind, .Cpu, "")
+    let assert .Some(j) = jobs.Queue.job(id)
+    j
+}
+
+test "an export runs on a thread that lets a dictation go first, and only then" {
+    provide { std.sys.Host, jobs.Queue.Live, OrderLive, Works, crastu.engines.LowExports } {
+        assert (try jobs.Worker.run(job_of(clips.FIND))).is_ok() && Order.all() == [7]
+        assert (try jobs.Worker.run(job_of(clips.EXPORT))).is_ok() && Order.all() == [7, 1, 7, 0]
+    }
+}

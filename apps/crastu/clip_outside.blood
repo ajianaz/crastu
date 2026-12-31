@@ -100,37 +100,68 @@ struct Open { handle: u64 = 0, count: u64 = 0 }
 
 fn no_window() -> std.sync.Mutex<Open> { std.sync.Mutex.new(Open {}) }
 
+/// Images in a window, by its handle.
+pub service Canvas {
+    /// As `clips.Screen.show`.
+    fn image(host: u64, picture: clips.Picture, instead: u32) -> u32;
+    fn release(host: u64, raw: u32);
+}
+
+pub layer WindowCanvas: Canvas needs { ui.WindowHost } {
+    fn image(host: u64, p: clips.Picture, instead: u32) -> u32 {
+        ui.WindowHost.image(host, instead.to_u64(), p.pixels, p.width.to_u64(), p.height.to_u64()).to_u32()
+    }
+    fn release(host: u64, raw: u32) { let _ = ui.WindowHost.release_image(host, raw.to_u64()) }
+}
+
 /// The images of the main window.
-pub layer Screen: clips.Screen, MainWindow needs { ui.WindowHost } {
+pub layer Screen: clips.Screen, MainWindow needs { Canvas } {
     let open: std.sync.Mutex<Open> = no_window()
 
     fn put(handle: u64) { open.with { mut o => if o.handle != handle { o = Open { handle, count: o.count + 1 } } } }
     fn window() -> u64 { open.with { mut o => if o.handle == 0 { 0 } else { o.count } } }
     fn show(picture: clips.Picture, instead: u32) -> u32 {
         let host = open.with { mut o => o.handle }
-        if host == 0 { return 0 }
-        ui.WindowHost.image(host, instead.to_u64(), picture.pixels, picture.width.to_u64(), picture.height.to_u64()).to_u32()
+        if host == 0 { 0 } else { Canvas.image(host, picture, instead) }
     }
     fn free(raw: u32) {
         let host = open.with { mut o => o.handle }
-        if host != 0 && raw != 0 { let _ = ui.WindowHost.release_image(host, raw.to_u64()) }
+        if host != 0 && raw != 0 { Canvas.release(host, raw) }
     }
 }
 
 /// The clip that the player was asked for last. The thread of the clips writes it, the interface reads it.
 pub shareable service Asked {
     fn put(clip: str);
-    fn set_playing(on: bool);
+    fn pause();
     fn last() -> (Option<str>, bool);
+    /// While the microphone is open nothing plays. Turning it on pauses, and nothing goes on by itself later.
+    fn hush(on: bool);
+    fn is_hushed() -> bool;
 }
 
-fn nobody_asked() -> std.sync.Mutex<(Option<str>, bool)> { std.sync.Mutex.new((Option<str>.None, false)) }
+struct Wanted { clip: Option<str> = .None, playing: bool = false, hushed: bool = false }
+
+fn nobody_asked() -> std.sync.Mutex<Wanted> { std.sync.Mutex.new(Wanted {}) }
 
 pub layer AskedLive: Asked {
-    let a: std.sync.Mutex<(Option<str>, bool)> = nobody_asked()
-    fn put(clip: str) { a.with { mut x => x = (.Some(clip.clone()), true) } }
-    fn set_playing(on: bool) { a.with { mut x => x.1 = on } }
-    fn last() -> (Option<str>, bool) { a.with { mut x => (x.0.clone(), x.1) } }
+    let a: std.sync.Mutex<Wanted> = nobody_asked()
+    fn put(clip: str) { a.with { mut w => w.clip = .Some(clip.clone()); w.playing = !w.hushed } }
+    fn pause() { a.with { mut w => w.playing = false } }
+    fn last() -> (Option<str>, bool) { a.with { mut w => (w.clip.clone(), w.playing) } }
+    fn hush(on: bool) { a.with { mut w => w.hushed = on; if on { w.playing = false } } }
+    fn is_hushed() -> bool { a.with { mut w => w.hushed } }
+}
+
+/// The microphone, which would hear a clip that plays: the clip is paused before it opens.
+pub layer HushingMic: ports.Mic needs { ports.Mic, Asked, film.Player } {
+    fn start() fails { ports.Failure } {
+        Asked.hush(true)
+        film.Player.pause()
+        ports.Mic.start() catch { e => { Asked.hush(false); fail e } }
+    }
+    fn stop() { ports.Mic.stop(); Asked.hush(false) }
+    ..
 }
 
 /// The films below it, for the threads. They note what the player is to show.
@@ -140,9 +171,19 @@ pub layer NotedFilms: clips.Films needs { clips.Films, Asked } {
     }
     fn judge(piece: clips.Piece) -> check.Report fails { ports.Failure } { clips.Films.judge(piece)? }
     fn still(piece: clips.Piece, width: u32, height: u32) -> Option<clips.Picture> fails { ports.Failure } { clips.Films.still(piece, width, height)? }
-    fn play(clip: str, piece: clips.Piece) { Asked.put(clip); clips.Films.play(clip, piece) }
-    fn pause() { Asked.set_playing(false); clips.Films.pause() }
-    fn now() -> clips.Playing { clips.Films.now() }
+    fn play(clip: str, piece: clips.Piece) {
+        Asked.put(clip)
+        clips.Films.play(clip, piece)
+        // Asked last, so a microphone that opened in between is seen here or pauses the player itself.
+        if Asked.is_hushed() { clips.Films.pause() }
+    }
+    fn pause() { Asked.pause(); clips.Films.pause() }
+    fn now() -> clips.Playing {
+        let p = clips.Films.now()
+        // The microphone pauses the player and not the films.
+        p.playing = p.playing && Asked.last().1
+        p
+    }
     fn picture(after: u64) -> Option<clips.Picture> { clips.Films.picture(after) }
 }
 

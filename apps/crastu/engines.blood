@@ -64,19 +64,37 @@ pub layer NoWorker: jobs.Worker {
     fn run(_job: jobs.Job) -> str fails { ports.Failure } { fail ports.Failure { kind: .Internal, message: "There is nobody for this job" } }
 }
 
+/// The priority of the calling thread. Turn it back before the thread does something else.
+pub shareable service Rank { fn give_way(on: bool); }
+
+pub layer ThreadRank: Rank needs { mac_media.MediaSys } { fn give_way(on: bool) { mac_media.MediaSys.give_way(if on { 1 } else { 0 }) } }
+
 /// Makes the proxies. The limit of the settings counts from the next one on.
 pub layer ProxyMaker: jobs.Worker needs {
-    jobs.Worker, jobs.Queue, proxy.Proxies, ports.Media, mac_media.MediaSys, crastu.prefs.Prefs, std.sys.Fs, std.sys.Clock
+    jobs.Worker, jobs.Queue, proxy.Proxies, ports.Media, Rank, crastu.prefs.Prefs, std.sys.Fs, std.sys.Clock
 } {
     fn run(job: jobs.Job) -> str fails { ports.Failure } {
         if job.kind != proxy.KIND { return jobs.Worker.run(job)? }
         let wanted = proxy_settings(crastu.prefs.text(crastu.prefs.PROXY_LIMIT_KEY))
         if wanted != proxy.Proxies.settings() { proxy.Proxies.change(wanted) }
-        mac_media.MediaSys.give_way(1)
-        defer mac_media.MediaSys.give_way(0)
+        Rank.give_way(true)
+        defer Rank.give_way(false)
         proxy.make(job)?
     }
 }
+
+/// Exports wait for nobody, but a dictation goes first. FFmpeg has its own priority, `background`.
+pub layer LowExports: jobs.Worker needs { jobs.Worker, Rank } {
+    fn run(job: jobs.Job) -> str fails { ports.Failure } {
+        if job.kind != clips.EXPORT { return jobs.Worker.run(job)? }
+        Rank.give_way(true)
+        defer Rank.give_way(false)
+        jobs.Worker.run(job)?
+    }
+}
+
+/// FFmpeg for work that lets a dictation go first.
+pub fn background() -> media.Programs needs { std.sys.Fs } { media.Programs { gives_way: true, ..crastu.media_programs.find() } }
 
 /// `limit_gb` as the settings have it. Without one that makes sense, the package's own limit.
 pub fn proxy_settings(limit_gb: Option<str>) -> proxy.Settings {
@@ -97,7 +115,7 @@ pub fn run(catalogue: models.Catalogue, dir: Option<str>) needs {
 } {
     let .Some(data) = dir else { return }
     // Files as `main` has them, but this work leaves the machine to a dictation.
-    let ffmpeg = media.Programs { gives_way: true, ..crastu.media_programs.find() }
+    let ffmpeg = background()
     if std.os.target() is .MacOs {
         provide { mac_media.MacMedia, media.WithFfmpeg(ffmpeg), crastu.quiet.Reading } { work(catalogue, data) }
     } else {
@@ -116,11 +134,10 @@ fn work(catalogue: models.Catalogue, data: str) needs {
             mac_media.MediaSys.give_way(1)
             read_films(data)
         } for _ in 0..READERS]
-        // The clips ask the user's model through the client of the app, and are drawn from the files as
-        // `main` has them: somebody waits for them.
+        // The clips ask the user's model through the client of the app.
         provide {
-            NoWorker, crastu.downloads.Downloading(catalogue, std.path.join(data, crastu.downloads.FOLDER)),
-            ProxyMaker, clips.ClipJobs, tools.Transcribing, ingest.Ingester,
+            NoWorker, ThreadRank, crastu.downloads.Downloading(catalogue, std.path.join(data, crastu.downloads.FOLDER)),
+            ProxyMaker, clips.ClipJobs, LowExports, tools.Transcribing, ingest.Ingester,
         } { jobs.run_jobs(jobs.Slots { cpu: 3 }) }
         ingest.Desk.close()
         tools.FileSpeech.close()
