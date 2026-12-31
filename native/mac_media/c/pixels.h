@@ -24,6 +24,26 @@ int crastu_pixels_read(const crastu_nv12 *in, uint32_t matrix, uint32_t rotation
 int crastu_pixels_read_packed(const uint8_t *nv12, uint32_t in_width, uint32_t in_height, uint32_t matrix, uint32_t rotation,
                               uint32_t rgba, uint32_t width, uint32_t height, uint8_t *out);
 
+/* As crastu_pixels_read, for planes of 16-bit values with 10 bits in the high part, and strides in
+ * bytes. Red, green and blue go through `table`: CRASTU_TABLE_STEPS steps in each channel, red the
+ * fastest, three 16-bit values each. Luma is BT.709 of what comes out. */
+#define CRASTU_TABLE_STEPS 64
+#define CRASTU_TABLE_LEN (CRASTU_TABLE_STEPS * CRASTU_TABLE_STEPS * CRASTU_TABLE_STEPS * 3)
+typedef struct crastu_p010 {
+    const uint16_t *luma;
+    size_t luma_stride;
+    const uint16_t *chroma;
+    size_t chroma_stride;
+    uint32_t width;
+    uint32_t height;
+} crastu_p010;
+int crastu_pixels_read_deep(const crastu_p010 *in, uint32_t matrix, const uint16_t *table, uint32_t rotation, uint32_t rgba,
+                            uint32_t width, uint32_t height, uint8_t *out);
+/* The same for planes without padding, one after the other. The tests use it. */
+int crastu_pixels_read_deep_packed(const uint16_t *p010, uint32_t in_width, uint32_t in_height, uint32_t matrix,
+                                   const uint16_t *table, uint32_t rotation, uint32_t rgba, uint32_t width, uint32_t height,
+                                   uint8_t *out);
+
 /* RGBA to NV12, BT.709 in video range. Width and height are even. */
 void crastu_pixels_write(const uint8_t *rgba, uint32_t width, uint32_t height, uint8_t *luma, size_t luma_stride,
                          uint8_t *chroma, size_t chroma_stride);

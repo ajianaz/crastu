@@ -2,10 +2,20 @@
 namespace media
 
 /// A stream of the file: its place, and what only this package needs to know of it.
-struct Picture { index: u64, info: ports.VideoInfo, time_base: str }
+struct Picture {
+    index: u64
+    info: ports.VideoInfo
+    time_base: str
+    colour: media_base.Colour
+    /// FFmpeg's names for the primaries and the curve, empty where the file has none.
+    primaries: str
+    transfer: str
+}
 struct Track { index: u64, info: ports.AudioInfo }
 struct Facts {
     duration_us: u64
+    /// Where the file's own clock begins. Ours begins there with 0.
+    start_us: i64
     picture: Option<Picture>
     track: Option<Track>
     /// The container finds a time by an index, not by a guess.
@@ -19,6 +29,10 @@ priv const FRAMES_CHECKED: u64 = 300
 
 fn check_exists(path: str) needs { std.sys.Fs } fails { ports.Failure } {
     if !(std.sys.Fs.exists(path) ?? false) { fail media_base.missing() }
+    // A pipe or a device could be waited for without an end.
+    let whole = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => fail media_base.missing() }
+    let stat = std.sys.Fs.stat(whole) catch { std.sys.IoError { .. } => fail media_base.missing() }
+    if stat.kind != .File { fail media_base.unreadable() }
 }
 
 fn check_new(path: str) needs { std.sys.Fs } fails { ports.Failure } {
@@ -87,6 +101,11 @@ priv fn microseconds_of(v: std.json.Value, key: str) -> u64 {
     if seconds > 0.0 { (seconds * 1_000_000.0 + 0.5).to_u64() } else { 0 }
 }
 
+priv fn start_of(format: std.json.Value) -> i64 {
+    let seconds = std.num.clamp(std.num.parse_f64(text_of(format, "start_time")) ?? 0.0, -1.0e9, 1.0e9)
+    std.f64.round(seconds * 1_000_000.0).to_i64()
+}
+
 /// A fraction such as `30000/1001` or `4:3`, 0/0 when it is not one.
 fn fraction(text: str, sign: str) -> media_base.Rate {
     let none = media_base.Rate { num: 0, den: 0 }
@@ -105,7 +124,7 @@ priv fn facts_of(root: std.json.Value) -> Option<Facts> {
     let .Some(streams) = root.get_view("streams") else { return .None }
     let container = text_of(format, "format_name").split(",")[0].clone()
     let facts = Facts {
-        duration_us: microseconds_of(format, "duration"), picture: .None, track: .None,
+        duration_us: microseconds_of(format, "duration"), start_us: start_of(format), picture: .None, track: .None,
         seeks_well: std.slice.any(WITH_INDEX) { name => name == container },
     }
     let longest: u64 = 0
@@ -156,7 +175,23 @@ priv fn picture_of(stream: std.json.Value) -> Option<Picture> {
         rotation: turn, fps_num: rate.num, fps_den: rate.den, matrix,
         full_range: text_of(stream, "color_range") == "pc",
     }
-    .Some(Picture { index: number_of(stream, "index"), info, time_base: text_of(stream, "time_base") })
+    let (primaries, transfer) = (text_of(stream, "color_primaries"), text_of(stream, "color_transfer"))
+    let colour = media_base.colour_of(primaries_of(primaries), match transfer {
+        "arib-std-b67" => .Hlg,
+        "smpte2084" => .Pq,
+        _ => .Sdr,
+    }, matrix)
+    .Some(Picture { index: number_of(stream, "index"), info, time_base: text_of(stream, "time_base"), colour, primaries, transfer })
+}
+
+/// Those of standard definition count as BT.709, which they are close to.
+priv fn primaries_of(name: str) -> Option<media_base.Primaries> {
+    match name {
+        "" | "unknown" | "reserved" => .None,
+        "bt2020" => .Some(.Bt2020),
+        "smpte432" | "smpte431" => .Some(.P3),
+        _ => .Some(.Bt709),
+    }
 }
 
 /// FFmpeg counts the other way round: -90 is a quarter turn clockwise.

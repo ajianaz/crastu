@@ -15,7 +15,7 @@ fn open_sound(programs: Programs, path: str, rate: u32, channels: u32, start_us:
     let facts = read_facts(programs, path)?
     let .Some(track) = facts.track else { fail media_base.no_sound() }
     let args = quiet()
-    args.append_move(["-noaccurate_seek", "-copyts", "-start_at_zero"])
+    args.append_move(["-noaccurate_seek", "-copyts"])
     // From a whole second, so that converted samples lie where they do when all is read, and early
     // enough for decoders that need a moment. The filters drop what is too early.
     let from = std.num.min(start_us, MAX_US)
@@ -25,7 +25,7 @@ fn open_sound(programs: Programs, path: str, rate: u32, channels: u32, start_us:
     only_file(mut args, path)
     let skip = (from * rate.to_u64() + 500_000) / 1_000_000 - second * rate.to_u64()
     args.append_move([
-        "-map", "0:${track.index}", "-af", "${sound_chain(track.info, rate, channels, second)},atrim=start_sample=$skip",
+        "-map", "0:${track.index}", "-af", "${sound_chain(track.info, facts.start_us, rate, channels, second)},atrim=start_sample=$skip",
         "-c:a", "pcm_f32le", "-f", "f32le", "pipe:1",
     ])
     Sound {
@@ -38,11 +38,11 @@ fn open_sound(programs: Programs, path: str, rate: u32, channels: u32, start_us:
 priv const MAX_US: u64 = 31_536_000_000_000
 
 /// Turns the sound into 1 or 2 channels at `rate` that begin exactly at `second`, with silence where
-/// the file has none. One channel of two is their mean.
+/// the file has none. The file's clock begins at `start_us`. One channel of two is their mean.
 ///
 /// The first resampler only moves the start, at the file's own rate. Asked for both at once it
 /// starts in the wrong place.
-fn sound_chain(info: ports.AudioInfo, rate: u32, channels: u32, second: u64) -> str {
+fn sound_chain(info: ports.AudioInfo, start_us: i64, rate: u32, channels: u32, second: u64) -> str {
     let mix = match (info.channels, channels) {
         (1, 1) | (2, 2) => "",
         (1, _) => "pan=stereo|c0=c0|c1=c0,",
@@ -51,7 +51,7 @@ fn sound_chain(info: ports.AudioInfo, rate: u32, channels: u32, second: u64) -> 
         (_, _) => "aformat=channel_layouts=stereo,",
     }
     let first = second * info.rate.to_u64()
-    "aresample=${info.rate}:async=1:min_comp=0.00001:first_pts=$first,${mix}aresample=$rate"
+    "asetpts=PTS-round($start_us/1000000/TB),aresample=${info.rate}:async=1:min_comp=0.00001:first_pts=$first,${mix}aresample=$rate"
 }
 
 fn Sound.stop(move s: Sound) needs { std.sys.Process } {

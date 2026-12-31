@@ -202,7 +202,7 @@ fn check_tone(samples: [f32], rate: u32, channels: u32, first: u64) needs { std.
 }
 
 /// Colours of high definition survive being written and read, and each frame shows its own.
-pub fn check_written_colours(folder: str) needs { ports.Media } fails { ports.Failure } {
+pub fn check_written_colours(folder: str) needs { std.r#test.Asserts, ports.Media } fails { ports.Failure } {
     let path = "$folder/colours.mp4"
     let chart: Vec<[u8; 3]> = [
         [191, 191, 191], [191, 191, 0], [0, 191, 191], [0, 191, 0], [191, 0, 191], [191, 0, 0], [0, 0, 191],
@@ -237,13 +237,16 @@ fn first_frame(path: str, width: u32) -> Vec<u8> needs { ports.Media } fails { p
 }
 
 /// The mean of a square of RGBA pixels is `want`, give or take `most` in each channel.
-fn check_area(pixels: [u8], width: u64, left: u64, top: u64, side: u64, want: [f64], most: f64) {
+fn check_area(pixels: [u8], width: u64, left: u64, top: u64, side: u64, want: [f64], most: f64) needs { std.r#test.Asserts } {
     for channel in 0..3u64 {
         let sum: u64 = 0
         for y in top..top + side {
             for x in left..left + side { sum += pixels[(y * width + x) * 4 + channel].to_u64() }
         }
-        assert (sum.to_f64() / (side * side).to_f64() - want[channel]).abs() <= most
+        let mean = sum.to_f64() / (side * side).to_f64()
+        if (mean - want[channel]).abs() > most {
+            std.r#test.fail_msg("channel $channel at $left, $top is $mean and not ${want[channel]}")
+        }
     }
 }
 
@@ -257,7 +260,7 @@ fn converted(area: [f64], kr: f64, kb: f64) -> Vec<f64> {
 }
 
 /// Files of others: BT.601 and BT.709 colours each by their own matrix, and a turned picture upright.
-pub fn check_foreign_files(folder: str) needs { ports.Media, std.sys.Fs } fails { ports.Failure, std.sys.IoError } {
+pub fn check_foreign_files(folder: str) needs { std.r#test.Asserts, ports.Media, std.sys.Fs } fails { ports.Failure, std.sys.IoError } {
     let plain = "$folder/plain.mp4"
     let turned = "$folder/turned.mp4"
     write_sample(plain, PLAIN_709)?
@@ -280,13 +283,13 @@ pub fn check_foreign_files(folder: str) needs { ports.Media, std.sys.Fs } fails 
     }
 }
 
-priv fn write_sample(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn write_sample(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let bytes = std.enc.base64_decode_vec(text, .Standard) catch { std.Malformed { .. } => [] }
     std.sys.Fs.write(path, bytes)?
 }
 
 /// Copies `source` to its end, and the share done only grows.
-fn copy_all(source: str, target: str, max_height: u32) needs { ports.Media } fails { ports.Failure } {
+pub fn copy_all(source: str, target: str, max_height: u32) needs { ports.Media } fails { ports.Failure } {
     let copy = ports.Media.open_copy(source, target, max_height)?
     let before = 0.0f32
     while true {
@@ -324,6 +327,7 @@ pub fn check_copy(folder: str) needs { std.r#test.Asserts, ports.Media, std.sys.
     read_sound(sound, mut samples, 2, 48000)?
     ports.Media.close(sound)
     check_tone(samples, 48000, 2, 48000)
+    check_sound_end(source, target)?
 
     // Another matrix, no sound and a turned picture.
     let turned = "$folder/turned.mp4"
@@ -336,6 +340,20 @@ pub fn check_copy(folder: str) needs { std.r#test.Asserts, ports.Media, std.sys.
     assert info.audio.is_none()
     let want = converted(AREAS[2], 0.299, 0.114)
     check_area(first_frame("$folder/turned.mov", 0)?, 48, 6, 10, 12, want, 5.0)
+}
+
+/// The last half second of a sound of five is there, and then it ends.
+priv fn check_sound_end(source: str, target: str) needs { std.r#test.Asserts, ports.Media } fails { ports.Failure } {
+    for path in [source.clone(), target.clone()] {
+        let sound = ports.Media.open_audio(path, 48000, 2, 4_500_000)?
+        let samples: Vec<f32> = []
+        read_sound(sound, mut samples, 2, 480_000)?
+        ports.Media.close(sound)
+        // 150 frames at 30000/1001 are 5.005 seconds. Whole packets may add a little.
+        let count = samples.len() / 2
+        assert count >= 24_240 - 64 && count <= 24_240 + 2400
+        check_tone(samples[0..48_000], 48000, 2, 216_000)
+    }
 }
 
 /// What is no video or only part of one gives a failure or an early end, and never more than that.
@@ -359,6 +377,11 @@ pub fn check_damaged_files(folder: str) needs { ports.Media, std.sys.Fs } fails 
     let gone = "$folder/gone.mp4"
     assert failure_of(try ports.Media.probe(gone)) == .Some(.Internal)
     assert failure_of(try ports.Media.open_video(gone, .{ format: .Luma })) == .Some(.Internal)
+    // Only a file is opened: a device or a folder could keep a reader waiting for ever.
+    for path in ["/dev/zero", folder.clone()] {
+        assert failure_of(try ports.Media.probe(path)) == .Some(.Unsupported)
+        assert failure_of(try ports.Media.open_video(path, .{ format: .Luma })) == .Some(.Unsupported)
+    }
     check_cut_film(folder)?
 }
 
@@ -443,38 +466,10 @@ pub fn check_handles(folder: str) needs { ports.Media, std.sys.Fs } fails { port
     assert failure_of(try ports.Media.open_audio(silent, 48000, 2, 0)) == .Some(.Unsupported)
 }
 
-/// The container follows from what is written and never from the name, which may end in anything.
-pub fn check_names(folder: str) needs { ports.Media, std.sys.Fs } fails { ports.Failure, std.sys.IoError } {
-    // A name, whether it is for editing, and whether it has to become a QuickTime file.
-    let cases: Vec<(str, bool)> = [
-        ("clip.mp4.partial", false), ("clip.mov.partial", true), ("wrong.mov", false), ("wrong.mp4", true), ("bare", false),
-    ]
-    for (name, intra) in cases {
-        let path = "$folder/$name"
-        write_film(path, film(if intra { .Intra } else { DELIVERY }, 30, 1, 48000), 12)?
-        assert is_quicktime(path)? == intra
-        let assert .Some(video) = ports.Media.probe(path)?.video
-        assert video.intra_only == intra && video.fps_num == 30
-        assert first_frame(path, 0)?.len() == WIDTH.to_u64() * HEIGHT.to_u64() * 4
-        let copy = "$folder/copy-of-$name.partial"
-        copy_all(path, copy, 1000)?
-        assert is_quicktime(copy)?
-        let assert .Some(copied) = ports.Media.probe(copy)?.video
-        assert copied.intra_only && copied.height == HEIGHT
-    }
-}
-
-/// Whether the file says of itself that it is QuickTime; otherwise it has to be another MP4 kind.
-priv fn is_quicktime(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let bytes = std.sys.Fs.read(path)?
-    assert bytes.slice(4, 8) == std.bytes.of_str("ftyp")
-    bytes.slice(8, 12) == std.bytes.of_str("qt  ")
-}
-
 /// Every check, each in a folder of its own.
 pub fn check_all(folder: str) needs { std.r#test.Asserts, ports.Media, std.sys.Fs } fails { ports.Failure, std.sys.IoError } {
     let parts: Vec<str> = []
-    for i in 0..10 {
+    for i in 0..13 {
         parts.push("$folder/$i")
         std.sys.Fs.create_dir(parts[i])?
     }
@@ -488,4 +483,7 @@ pub fn check_all(folder: str) needs { std.r#test.Asserts, ports.Media, std.sys.F
     check_damaged_files(parts[7])?
     check_handles(parts[8])?
     check_names(parts[9])?
+    check_wide_colours(parts[10])?
+    check_references(parts[11])?
+    check_short_sound(parts[12])?
 }

@@ -7,8 +7,10 @@ pub layer Live = { MediaSys, MacMedia }
 
 /// Files Apple's frameworks cannot read fail with `Unsupported`, so that another layer may try.
 ///
-/// A film with sound takes picture and sound side by side: when one runs ahead by more than about a
-/// second, writing it waits ten seconds for the other and then fails.
+/// HDR, BT.2020 and Display P3 are read with 10 bits and take the way of `media_base.table_of`.
+///
+/// When one of picture and sound has to wait for the other in writing, half a second goes by before
+/// the other counts as ended. It cannot go on after that.
 pub layer MacMedia: ports.Media needs { MediaSys } {
     let table: std.sync.Mutex<Table> = new_table()
     defer clear(move table)
@@ -16,13 +18,15 @@ pub layer MacMedia: ports.Media needs { MediaSys } {
     fn probe(path: str) -> ports.MediaInfo fails { ports.Failure } { look_at(path)? }
 
     fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } {
-        let .Some(video) = look_at(path)?.video else { fail media_base.no_picture() }
+        let facts = facts_of(path)?
+        let .Some(video) = info_of(facts).video else { fail media_base.no_picture() }
+        let colours = media_base.table_of(colour_of(facts, video.matrix), 1.0)
         let size = media_base.fit(video, want.width)
         let rgba = want.format is .Rgba
         let status: i32 = 0
         let handle = MediaSys.open_video(
             std.bytes.of_str(path), size.width, size.height, if rgba { 1 } else { 0 }, matrix_code(video.matrix),
-            want.start_us, mut status,
+            colours, want.start_us, mut status,
         )
         add(table, handle, status, .Frames { size, rgba })?
     }
@@ -168,8 +172,10 @@ priv fn take(table: std.sync.Mutex<Table>, id: u64) -> Slot fails { ports.Failur
 
 priv fn check(status: i32) fails { ports.Failure } { if status != OK { fail failure_of(status) } }
 
-priv fn look_at(path: str) -> ports.MediaInfo needs { MediaSys } fails { ports.Failure } {
+priv fn facts_of(path: str) -> Facts needs { MediaSys } fails { ports.Failure } {
     let facts = Facts {}
     check(MediaSys.probe(std.bytes.of_str(path), mut facts))?
-    info_of(facts)
+    facts
 }
+
+priv fn look_at(path: str) -> ports.MediaInfo needs { MediaSys } fails { ports.Failure } { info_of(facts_of(path)?) }

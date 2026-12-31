@@ -1,0 +1,106 @@
+/// From the colours of a file to sRGB. BT.709 needs only the matrix. HDR, BT.2020 and Display P3 go
+/// through a table that every layer uses, so that a film looks the same whichever reads it:
+///
+/// 1. The file's curve gives light, with 1.0 for diffuse white. HLG is shown on a screen of
+///    1000 cd/m2 as BT.2100 has it, PQ is light already, and diffuse white is 203 cd/m2 in both
+///    (BT.2408). SDR counts as sRGB, as it does for BT.709.
+/// 2. A matrix gives light in the primaries of sRGB.
+/// 3. HDR only: light up to `KNEE` stays as it is. From there to 1000 cd/m2 the brightest channel
+///    is bent into what is left below 1.0, and the others follow it, so that hues stay.
+/// 4. What sRGB cannot show is cut off, and the sRGB curve ends it.
+namespace media_base
+
+@derive(Copy, Eq, Show)
+pub enum Primaries { Bt709, Bt2020, P3 }
+
+@derive(Copy, Eq, Show)
+pub enum Transfer { Sdr, Hlg, Pq }
+
+@derive(Copy, Eq, Show)
+pub struct Colour { pub primaries: Primaries, pub transfer: Transfer }
+
+/// What a file means that does not name its primaries: those of its matrix, and BT.2020 for HDR.
+pub fn colour_of(primaries: Option<Primaries>, transfer: Transfer, matrix: ports.ColourMatrix) -> Colour {
+    let wide = transfer != .Sdr || matrix == .Bt2020
+    Colour { primaries: primaries ?? if wide { .Bt2020 } else { .Bt709 }, transfer }
+}
+
+/// Steps of the table in each channel. FFmpeg wants a square picture, 512 by 512 with this many.
+pub const TABLE_STEPS: u64 = 64
+
+/// sRGB in 16 bits for every red, green and blue of the file, red the fastest. Empty for BT.709.
+/// `white` is the share of the table that the brightest signal reaches.
+pub fn table_of(colour: Colour, white: f64) -> Vec<u16> {
+    if colour == (Colour { primaries: .Bt709, transfer: .Sdr }) { return [] }
+    let m = to_srgb(colour.primaries)
+    let light = Vec.with_capacity<f64>(TABLE_STEPS)
+    for i in 0..TABLE_STEPS { light.push(light_of(std.num.min(i.to_f64() / (TABLE_STEPS - 1).to_f64() / white, 1.0), colour.transfer)) }
+    let table = Vec.with_capacity<u16>(TABLE_STEPS * TABLE_STEPS * TABLE_STEPS * 3)
+    for blue in 0..TABLE_STEPS {
+        for green in 0..TABLE_STEPS {
+            for red in 0..TABLE_STEPS {
+                let (r, g, b) = (light[red], light[green], light[blue])
+                let gain = if colour.transfer is .Hlg { screen_gain(r, g, b) } else { 1.0 }
+                let (x, y, z) = (
+                    gain * (m[0] * r + m[1] * g + m[2] * b), gain * (m[3] * r + m[4] * g + m[5] * b),
+                    gain * (m[6] * r + m[7] * g + m[8] * b),
+                )
+                let bend = if colour.transfer is .Sdr { 1.0 } else { bend_of(std.num.max(x, std.num.max(y, z))) }
+                for value in [x, y, z] { table.push((srgb(value * bend) * 65535.0 + 0.5).to_u16()) }
+            }
+        }
+    }
+    table
+}
+
+/// Light in linear sRGB from light in these primaries, row by row. The white is D65 in all of them.
+priv fn to_srgb(primaries: Primaries) -> [f64; 9] {
+    match primaries {
+        .Bt709 => [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        .Bt2020 => [1.660491, -0.587641, -0.072850, -0.124550, 1.132900, -0.008349, -0.018151, -0.100579, 1.118730],
+        .P3 => [1.224940, -0.224940, 0.0, -0.042057, 1.042057, 0.0, -0.019638, -0.078636, 1.098274],
+    }
+}
+
+/// Diffuse white in cd/m2, and the brightest light that is still told apart.
+priv const WHITE: f64 = 203.0
+priv const PEAK: f64 = 1000.0
+
+/// Light for one channel of the signal. For HLG it is the light of the scene, up to 1.0.
+priv fn light_of(signal: f64, transfer: Transfer) -> f64 {
+    match transfer {
+        .Sdr => if signal <= 0.04045 { signal / 12.92 } else { std.f64.pow((signal + 0.055) / 1.055, 2.4) },
+        .Hlg => {
+            if signal <= 0.5 { signal * signal / 3.0 }
+            else { (std.f64.exp((signal - 0.55991073) / 0.17883277) + 0.28466892) / 12.0 }
+        }
+        .Pq => {
+            let p = std.f64.pow(signal, 1.0 / 78.84375)
+            let light = std.num.max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p)
+            std.f64.pow(light, 1.0 / 0.1593017578125) * 10_000.0 / WHITE
+        }
+    }
+}
+
+/// What the screen makes of the light of an HLG scene: BT.2100, system gamma 1.2.
+priv fn screen_gain(r: f64, g: f64, b: f64) -> f64 {
+    let luminance = 0.2627 * r + 0.6780 * g + 0.0593 * b
+    if luminance <= 0.0 { 0.0 } else { std.f64.pow(luminance, 0.2) * PEAK / WHITE }
+}
+
+/// Light below this share of white is not touched. In sRGB it is 217 of 255, and white becomes 238.
+priv const KNEE: f64 = 0.7
+
+/// What all channels are multiplied with when the brightest is `most`.
+priv fn bend_of(most: f64) -> f64 {
+    if most <= KNEE { return 1.0 }
+    let room = 1.0 - KNEE
+    let whole = (PEAK / WHITE - KNEE) / room
+    let over = std.num.min((most - KNEE) / room, whole)
+    (KNEE + room * over / (1.0 + over * (1.0 - 1.0 / whole))) / most
+}
+
+priv fn srgb(light: f64) -> f64 {
+    let v = std.num.clamp(light, 0.0, 1.0)
+    if v <= 0.0031308 { v * 12.92 } else { std.num.min(1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055, 1.0) }
+}

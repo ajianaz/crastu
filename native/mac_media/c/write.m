@@ -3,9 +3,12 @@
 
 #include <unistd.h>
 
-// How long an input may refuse more. It does when the encoder is busy, for moments, and when the
-// other input lags behind, for good.
-static const int kWaits = 10000; // of a millisecond each
+// How long an input may refuse more, in milliseconds. It does when the encoder is busy, for moments,
+// and when the other input lags behind, until that one has more or is marked as finished.
+static const int kWaits = 10000;
+static const int kWaitsForOther = 500;
+// The other input is late only by this much.
+static const double kLateSeconds = 0.5;
 
 @interface CrastuWriter : CrastuMedia {
 @public
@@ -17,17 +20,9 @@ static const int kWaits = 10000; // of a millisecond each
     uint32_t width, height, fpsNum, fpsDen, rate;
     int64_t frames;  // written so far
     int64_t samples; // frames of sound written so far
+    BOOL pictureOver, soundOver;
 }
 @end
-
-static int32_t waitUntilReady(AVAssetWriter *writer, AVAssetWriterInput *input) {
-    for (int i = 0; i < kWaits; i++) {
-        if (writer.status != AVAssetWriterStatusWriting) return crastuStatus(writer.error);
-        if (input.isReadyForMoreMediaData) return CRASTU_MEDIA_OK;
-        usleep(1000);
-    }
-    return CRASTU_MEDIA_BEHIND;
-}
 
 static void tag709(CVPixelBufferRef picture) {
     CVBufferSetAttachment(picture, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
@@ -46,6 +41,30 @@ static void tag709(CVPixelBufferRef picture) {
 
 - (void)cancel {
     if (writer.status == AVAssetWriterStatusWriting) [writer cancelWriting];
+}
+
+- (int32_t)waitFor:(AVAssetWriterInput *)input {
+    for (int i = 0; i < kWaits; i++) {
+        if (writer.status != AVAssetWriterStatusWriting) return crastuStatus(writer.error);
+        if (input.isReadyForMoreMediaData) return CRASTU_MEDIA_OK;
+        if (i == kWaitsForOther) [self endTheOther:input];
+        usleep(1000);
+    }
+    return CRASTU_MEDIA_FAILED;
+}
+
+// Sound may end before the picture does, and the other way round. The writer would wait for more.
+- (void)endTheOther:(AVAssetWriterInput *)input {
+    if (sound == nil) return;
+    double seen = (double)frames * fpsDen / fpsNum, heard = (double)samples / rate;
+    if (input == picture && !soundOver && heard + kLateSeconds < seen) {
+        soundOver = YES;
+        [sound markAsFinished];
+    }
+    if (input == sound && !pictureOver && seen + kLateSeconds < heard) {
+        pictureOver = YES;
+        [picture markAsFinished];
+    }
 }
 
 - (NSDictionary *)pictureSettings:(uint32_t)bitsPerSecond {
@@ -115,7 +134,8 @@ static void tag709(CVPixelBufferRef picture) {
 }
 
 - (int32_t)addFrame:(const uint8_t *)rgba {
-    int32_t status = waitUntilReady(writer, picture);
+    if (pictureOver) return CRASTU_MEDIA_BEHIND;
+    int32_t status = [self waitFor:picture];
     if (status != CRASTU_MEDIA_OK) return status;
     CVPixelBufferRef target = NULL;
     if (adaptor.pixelBufferPool == NULL ||
@@ -138,7 +158,8 @@ static void tag709(CVPixelBufferRef picture) {
 }
 
 - (int32_t)addSound:(const float *)values frames:(size_t)count {
-    int32_t status = waitUntilReady(writer, sound);
+    if (soundOver) return CRASTU_MEDIA_BEHIND;
+    int32_t status = [self waitFor:sound];
     if (status != CRASTU_MEDIA_OK) return status;
     size_t bytes = count * 2 * sizeof(float);
     CMBlockBufferRef block = NULL;
@@ -160,8 +181,8 @@ static void tag709(CVPixelBufferRef picture) {
 - (int32_t)finish {
     if (writer.status != AVAssetWriterStatusWriting) return crastuStatus(writer.error);
     if (frames == 0) return CRASTU_MEDIA_FAILED;
-    [picture markAsFinished];
-    [sound markAsFinished];
+    if (!pictureOver) [picture markAsFinished];
+    if (!soundOver) [sound markAsFinished];
     // The last picture stays for a whole frame, and sound that is longer stays whole.
     CMTime end = CMTimeMake(frames * fpsDen, (int32_t)fpsNum);
     if (sound != nil) end = CMTimeMaximum(end, CMTimeMake(samples, (int32_t)rate));

@@ -51,6 +51,7 @@ static int32_t endOf(AVAssetReader *reader) {
     CMSampleBufferRef held[2]; // read already, not given yet
     uint32_t width, height, rotation, matrix;
     uint32_t rgba;
+    NSData *table; // to sRGB, nil when the matrix is enough
 }
 @end
 
@@ -69,12 +70,18 @@ static int32_t endOf(AVAssetReader *reader) {
 - (int32_t)startAt:(int64_t)microseconds {
     if (reader != nil) [reader cancelReading];
     BOOL sideways = rotation == 90 || rotation == 270;
-    // The decoder's own scaling, and the range the pixel code expects. The matrix stays the file's.
+    // The decoder's own scaling, and the range the pixel code expects. The colours stay the file's.
     NSDictionary *settings = @{
         (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
         (__bridge NSString *)kCVPixelBufferWidthKey : @(sideways ? height : width),
         (__bridge NSString *)kCVPixelBufferHeightKey : @(sideways ? width : height),
     };
+    // The reader does not scale pictures of more than 8 bits, so those are scaled here.
+    if (table != nil) {
+        settings = @{
+            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr10BiPlanarFullRange),
+        };
+    }
     int32_t status = CRASTU_MEDIA_OK;
     reader = readerFrom(asset, track, settings, microseconds, &output, &status);
     return status;
@@ -141,21 +148,25 @@ static int32_t endOf(AVAssetReader *reader) {
 }
 
 - (int32_t)convert:(CVPixelBufferRef)picture into:(uint8_t *)pixels {
-    if (CVPixelBufferGetPixelFormatType(picture) != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) return CRASTU_MEDIA_FAILED;
+    OSType wanted = table != nil ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+    if (CVPixelBufferGetPixelFormatType(picture) != wanted) return CRASTU_MEDIA_FAILED;
     CFTypeRef name = CVBufferCopyAttachment(picture, kCVImageBufferYCbCrMatrixKey, NULL);
     uint32_t named = crastuMatrix(name);
     if (name != NULL) CFRelease(name);
+    if (named == CRASTU_MATRIX_UNKNOWN) named = matrix;
     if (CVPixelBufferLockBaseAddress(picture, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return CRASTU_MEDIA_FAILED;
-    crastu_nv12 in = {
-        CVPixelBufferGetBaseAddressOfPlane(picture, 0),
-        CVPixelBufferGetBytesPerRowOfPlane(picture, 0),
-        CVPixelBufferGetBaseAddressOfPlane(picture, 1),
-        CVPixelBufferGetBytesPerRowOfPlane(picture, 1),
-        (uint32_t)CVPixelBufferGetWidth(picture),
-        (uint32_t)CVPixelBufferGetHeight(picture),
-    };
-    int done = in.luma != NULL && in.chroma != NULL &&
-               crastu_pixels_read(&in, named != CRASTU_MATRIX_UNKNOWN ? named : matrix, rotation, rgba, width, height, pixels);
+    const void *luma = CVPixelBufferGetBaseAddressOfPlane(picture, 0), *chroma = CVPixelBufferGetBaseAddressOfPlane(picture, 1);
+    size_t lumaStride = CVPixelBufferGetBytesPerRowOfPlane(picture, 0);
+    size_t chromaStride = CVPixelBufferGetBytesPerRowOfPlane(picture, 1);
+    uint32_t across = (uint32_t)CVPixelBufferGetWidth(picture), down = (uint32_t)CVPixelBufferGetHeight(picture);
+    int done = 0;
+    if (luma != NULL && chroma != NULL && table != nil) {
+        crastu_p010 in = {luma, lumaStride, chroma, chromaStride, across, down};
+        done = crastu_pixels_read_deep(&in, named, table.bytes, rotation, rgba, width, height, pixels);
+    } else if (luma != NULL && chroma != NULL) {
+        crastu_nv12 in = {luma, lumaStride, chroma, chromaStride, across, down};
+        done = crastu_pixels_read(&in, named, rotation, rgba, width, height, pixels);
+    }
     CVPixelBufferUnlockBaseAddress(picture, kCVPixelBufferLock_ReadOnly);
     return done ? CRASTU_MEDIA_OK : CRASTU_MEDIA_FAILED;
 }
@@ -163,9 +174,11 @@ static int32_t endOf(AVAssetReader *reader) {
 @end
 
 void *crastu_media_open_video(const uint8_t *path, size_t path_len, uint32_t width, uint32_t height, uint32_t rgba,
-                              uint32_t matrix, uint64_t start_us, int32_t *status) {
+                              uint32_t matrix, const uint16_t *table, size_t table_len, uint64_t start_us,
+                              int32_t *status) {
     __block CrastuFrames *frames = nil;
     *status = crastuGuard(^int32_t {
+        if (table_len != 0 && table_len != CRASTU_TABLE_LEN) return CRASTU_MEDIA_FAILED;
         int32_t opened = CRASTU_MEDIA_OK;
         AVURLAsset *asset = crastuAsset(path, path_len, &opened);
         if (asset == nil) return opened;
@@ -178,6 +191,7 @@ void *crastu_media_open_video(const uint8_t *path, size_t path_len, uint32_t wid
         frames->height = height;
         frames->rgba = rgba;
         frames->matrix = matrix;
+        if (table_len > 0) frames->table = [NSData dataWithBytes:table length:table_len * sizeof *table];
         frames->rotation = crastuRotation(track);
         return [frames seek:(int64_t)(start_us < INT64_MAX ? start_us : INT64_MAX)];
     });

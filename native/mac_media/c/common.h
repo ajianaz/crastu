@@ -31,6 +31,9 @@ CMFormatDescriptionRef crastuFormat(AVAssetTrack *track);
 uint32_t crastuRotation(AVAssetTrack *track);
 // A CRASTU_MATRIX for the name the frameworks use, 0 when it is another one or missing.
 uint32_t crastuMatrix(CFTypeRef name);
+// A CRASTU_PRIMARIES and a CRASTU_TRANSFER in the same way.
+uint32_t crastuPrimaries(CFTypeRef name);
+uint32_t crastuTransfer(CFTypeRef name);
 int64_t crastuMicroseconds(CMTime time);
 
 // Settings for sound as interleaved 32-bit floats.

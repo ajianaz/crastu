@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 
 // Frames looked at to tell whether every one stands alone. Longer than any usual distance between
 // key frames.
@@ -88,25 +89,30 @@ static NSString *typeOfContent(NSURL *url) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
+// A QuickTime file may name others to take its pictures from. No file here may.
+static AVURLAsset *openAsset(NSURL *url, NSString *type) {
+    NSMutableDictionary *options = [NSMutableDictionary dictionary];
+    options[AVURLAssetPreferPreciseDurationAndTimingKey] = @YES;
+    options[AVURLAssetReferenceRestrictionsKey] = @(AVAssetReferenceRestrictionForbidAll);
+    if (type != nil) options[AVURLAssetOverrideMIMETypeKey] = type;
+    return [AVURLAsset URLAssetWithURL:url options:options];
+}
+
 AVURLAsset *crastuAsset(const uint8_t *path, size_t length, int32_t *status) {
     NSURL *url = crastuURL(path, length);
-    BOOL folder = NO;
-    if (url == nil || ![NSFileManager.defaultManager fileExistsAtPath:url.path isDirectory:&folder]) {
+    struct stat facts;
+    if (url == nil || stat(url.fileSystemRepresentation, &facts) != 0) {
         *status = CRASTU_MEDIA_MISSING;
         return nil;
     }
-    *status = folder ? CRASTU_MEDIA_UNSUPPORTED : CRASTU_MEDIA_OK;
-    if (folder) return nil;
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url
-                                            options:@{AVURLAssetPreferPreciseDurationAndTimingKey : @YES}];
+    // A pipe or a device could be waited for without an end.
+    *status = S_ISREG(facts.st_mode) ? CRASTU_MEDIA_OK : CRASTU_MEDIA_UNSUPPORTED;
+    if (*status != CRASTU_MEDIA_OK) return nil;
+    AVURLAsset *asset = openAsset(url, nil);
     if (asset.tracks.count > 0) return asset;
     NSString *type = typeOfContent(url);
     if (type != nil) {
-        asset = [AVURLAsset URLAssetWithURL:url
-                                    options:@{
-                                        AVURLAssetPreferPreciseDurationAndTimingKey : @YES,
-                                        AVURLAssetOverrideMIMETypeKey : type,
-                                    }];
+        asset = openAsset(url, type);
         if (asset.tracks.count > 0) return asset;
     }
     *status = CRASTU_MEDIA_UNSUPPORTED;
@@ -131,6 +137,23 @@ uint32_t crastuMatrix(CFTypeRef name) {
     if (CFEqual(name, kCVImageBufferYCbCrMatrix_ITU_R_601_4)) return CRASTU_MATRIX_601;
     if (CFEqual(name, kCVImageBufferYCbCrMatrix_ITU_R_2020)) return CRASTU_MATRIX_2020;
     return CRASTU_MATRIX_UNKNOWN;
+}
+
+static BOOL isText(CFTypeRef name) { return name != NULL && CFGetTypeID(name) == CFStringGetTypeID(); }
+
+uint32_t crastuPrimaries(CFTypeRef name) {
+    if (!isText(name)) return 0;
+    if (CFEqual(name, kCVImageBufferColorPrimaries_ITU_R_2020)) return CRASTU_PRIMARIES_2020;
+    if (CFEqual(name, kCVImageBufferColorPrimaries_P3_D65)) return CRASTU_PRIMARIES_P3;
+    if (CFEqual(name, kCVImageBufferColorPrimaries_DCI_P3)) return CRASTU_PRIMARIES_P3;
+    return CRASTU_PRIMARIES_709;
+}
+
+uint32_t crastuTransfer(CFTypeRef name) {
+    if (!isText(name)) return 0;
+    if (CFEqual(name, kCVImageBufferTransferFunction_ITU_R_2100_HLG)) return CRASTU_TRANSFER_HLG;
+    if (CFEqual(name, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)) return CRASTU_TRANSFER_PQ;
+    return CRASTU_TRANSFER_SDR;
 }
 
 int64_t crastuMicroseconds(CMTime time) {
@@ -170,6 +193,8 @@ static int32_t probeAsset(AVURLAsset *asset, crastu_media_facts *facts) {
             facts->frame_den = (uint32_t)shortest.timescale;
         }
         facts->matrix = crastuMatrix(CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_YCbCrMatrix));
+        facts->primaries = crastuPrimaries(CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_ColorPrimaries));
+        facts->transfer = crastuTransfer(CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_TransferFunction));
         CFTypeRef full = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_FullRangeVideo);
         facts->full_range = full != NULL && CFEqual(full, kCFBooleanTrue);
         facts->intra_only = everyFrameStandsAlone(video);

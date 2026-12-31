@@ -213,3 +213,128 @@ test "contract: both layers together, all of it" {
         provide { Never() } { provide { WithFfmpeg(programs) } { media_base.check_all(folder.path())? } }
     }
 }
+
+priv fn run(programs: Programs, move args: Vec<str>) needs { std.sys.Process } fails { ports.Failure } {
+    let all: Vec<str> = ["-v", "quiet", "-nostdin", "-y"]
+    all.append_move(move args)
+    assert output(programs.ffmpeg, move all, 1000)?.is_some()
+}
+
+@tag("ffmpeg")
+@timeout(ms: 60000)
+test "streams that begin late do so in every container" {
+    provide { std.sys.Host } {
+        let assert .Some(programs) = installed()
+        let folder = std.r#test.TempDir.with_prefix("media-start")?
+        defer folder.close() ?? ()
+        for (name, format) in [("a.mp4", "mp4"), ("a.ts", "mpegts"), ("a.vob", "vob"), ("a.mkv", "matroska")] {
+            for (picture_late, sound_late) in [(0u64, 1500u64), (1000u64, 0u64)] {
+                let path = "${folder.path()}/$sound_late-$name"
+                run(programs, [
+                    "-f", "lavfi", "-itsoffset", "${picture_late}ms", "-i", "color=gray:s=64x48:r=25:d=4",
+                    "-f", "lavfi", "-itsoffset", "${sound_late}ms", "-i", "aevalsrc=0.5:s=48000:d=4",
+                    "-map", "0:v", "-map", "1:a", "-fps_mode", "passthrough", "-c:v", "mpeg2video", "-bf", "0", "-c:a", "mp2", "-f", format.clone(), path.clone(),
+                ])?
+                provide { Ffmpeg(programs) } {
+                    let pixels: Vec<u8> = []
+                    let reader = ports.Media.open_video(path, .{ format: .Luma })?
+                    let assert .Some(first) = ports.Media.next_frame(reader, mut pixels)?
+                    // The sound encoder begins up to 481 samples before its first one.
+                    if !media_base.close_to(first.at_us, picture_late * 1000, 12_000) { std.r#test.fail_msg("$name $picture_late $sound_late: ${first.at_us}") }
+                    let assert .Some(second) = ports.Media.next_frame(reader, mut pixels)?
+                    assert media_base.close_to(second.at_us, first.at_us + 40_000, 20)
+                    ports.Media.close(reader)
+                    let later = ports.Media.open_video(path, .{ format: .Luma, start_us: 2_500_000 })?
+                    let assert .Some(shown) = ports.Media.next_frame(later, mut pixels)?
+                    assert shown.at_us <= 2_500_000 && shown.at_us > 2_459_000
+                    ports.Media.close(later)
+                    for start_us in [0u64, 2_000_000u64] {
+                        let sound = ports.Media.open_audio(path, 48000, 1, start_us)?
+                        let samples: Vec<f32> = []
+                        while samples.len() < 96_000 && ports.Media.read_audio(sound, mut samples, 9600)? > 0 {}
+                        ports.Media.close(sound)
+                        let begins = std.slice.find_index(samples) { value => value > 0.2f32 } ?? 1_000_000
+                        let wanted = if start_us == 0 { sound_late * 48 } else { 0 }
+                        assert media_base.close_to(begins, wanted, 1000)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@tag("ffmpeg")
+@timeout(ms: 60000)
+test "a pipe with a film's name is not waited for" {
+    provide { std.sys.Host } {
+        let assert .Some(programs) = installed()
+        let folder = std.r#test.TempDir.with_prefix("media-pipe")?
+        defer folder.close() ?? ()
+        let path = "${folder.path()}/film.mp4"
+        assert output("/usr/bin/mkfifo", [path.clone()], 100)?.is_some()
+        provide { Ffmpeg(programs) } {
+            assert kind_of(try ports.Media.probe(path)) == .Some(.Unsupported)
+            assert kind_of(try ports.Media.open_audio(path, 48000, 2, 0)) == .Some(.Unsupported)
+        }
+    }
+}
+
+@tag("ffmpeg")
+@timeout(ms: 60000)
+test "a copy keeps the names of its colours" {
+    provide { std.sys.Host } {
+        let assert .Some(programs) = installed()
+        let folder = std.r#test.TempDir.with_prefix("media-tags")?
+        defer folder.close() ?? ()
+        let source = "${folder.path()}/hlg.mp4"
+        let target = "${folder.path()}/hlg.mov"
+        provide { Ffmpeg(programs) } {
+            media_base.write_hlg(source)?
+            media_base.copy_all(source, target, 1000)?
+        }
+        for path in [source, target] {
+            let args: Vec<str> = ["-v", "quiet", "-show_entries", "stream=color_space,color_transfer,color_primaries", "-of", "csv=p=0"]
+            only_file(mut args, path)
+            let text = (output(programs.ffprobe, move args, 1000)? ?? []).to_str() ?? ""
+            assert text.trim() == "bt2020nc,arib-std-b67,bt2020"
+        }
+    }
+}
+
+@target(os: "linux")
+@tag("ffmpeg")
+@timeout(ms: 60000)
+test "a copy ends when nobody is left to hear of it" {
+    provide { std.sys.Host } {
+        let assert .Some(programs) = installed()
+        let folder = std.r#test.TempDir.with_prefix("media-orphan")?
+        defer folder.close() ?? ()
+        let source = "${folder.path()}/long.mp4"
+        run(programs, [
+            "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=40", "-c:v", "libx264", "-preset", "ultrafast", source.clone(),
+        ])?
+        let Copying { child, .. } = start_copy(programs, find_encoder(programs)?, source, "${folder.path()}/long.mov", 720)?
+        // As when Crastu goes: its ends of the pipes close, and the program is left alone.
+        let Running { child: processes } = move child
+        let pid: u32 = 0
+        for one in move processes {
+            pid = one.pid()
+            match move std.sys.IoChild.detach(move one) {
+                .Ok(_) => (),
+                .Err(refused) => {
+                    let std.sys.IoDetachError { child: still, .. } = move refused
+                    still.abort()
+                    assert false
+                }
+            }
+        }
+        let over = false
+        for _ in 0..50 {
+            let state: Option<str> = try std.sys.Fs.read_text("/proc/$pid/stat")
+            over = match state { .Some(text) => text.contains(") Z "), .None => true }
+            if over { break }
+            let _ = output("/bin/sleep", ["0.1"], 10)?
+        }
+        assert pid > 0 && over
+    }
+}
