@@ -55,6 +55,7 @@ typedef struct {
     crastu_ring *ring;
     _Atomic bool capturing; // frames go to the ring
     _Atomic bool *renderFailed;
+    _Atomic bool *muted;
 } Capture;
 
 static OSStatus captureInput(void *refCon, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *time,
@@ -62,7 +63,7 @@ static OSStatus captureInput(void *refCon, AudioUnitRenderActionFlags *flags, co
     (void)bus;
     (void)unused;
     Capture *capture = refCon;
-    bool capturing = atomic_load_explicit(&capture->capturing, memory_order_acquire);
+    bool capturing = atomic_load_explicit(&capture->capturing, memory_order_acquire) && !atomic_load(capture->muted);
     if (frames > capture->maxFrames) {
         if (capturing) crastu_ring_add_dropped(capture->ring, frames);
         return noErr;
@@ -77,7 +78,7 @@ static OSStatus captureInput(void *refCon, AudioUnitRenderActionFlags *flags, co
         atomic_store_explicit(capture->renderFailed, true, memory_order_relaxed);
         return status;
     }
-    if (capturing && list.mBuffers[0].mData != NULL) {
+    if (capturing && !atomic_load(capture->muted) && list.mBuffers[0].mData != NULL) {
         size_t samples = list.mBuffers[0].mDataByteSize / sizeof(float);
         (void)crastu_ring_push(capture->ring, list.mBuffers[0].mData, samples, capture->channels);
     }
@@ -127,14 +128,16 @@ static int32_t permission(void) {
 @interface CrastuMic : NSObject {
 @public
     dispatch_queue_t queue;
-    crastu_ring *ring;           // the consumer side belongs to the caller of read()
+    crastu_ring *ring;         // the consumer side belongs to the caller of read()
     _Atomic bool closing;      // any thread
     _Atomic bool running;      // any thread: samples are arriving
     _Atomic bool renderFailed; // any thread: read() asks for a new unit
+    _Atomic bool muted;        // any thread: the caller believes the microphone is off
 @private
     Capture *capture;
     AudioObjectPropertyListenerBlock listener;
     bool wanted; // between a start that worked and stop, or until recovery gives up
+    bool retryPending;
     int retries;
     int recoveries;
 }
@@ -190,15 +193,14 @@ static int32_t permission(void) {
     capture->device = device;
     capture->ring = ring;
     capture->renderFailed = &renderFailed;
-    int32_t result = [self initialiseUnit:status];
-    if (result != CRASTU_MIC_STARTED) {
-        [self discardUnit];
-        return result;
-    }
+    capture->muted = &muted;
+    // Before the format is read, so that no change after that goes unnoticed.
     for (int i = 0; i < kDeviceChangeCount; i++) {
         (void)AudioObjectAddPropertyListenerBlock(device, &kDeviceChanges[i], queue, listener);
     }
-    return CRASTU_MIC_STARTED;
+    int32_t result = [self initialiseUnit:status];
+    if (result != CRASTU_MIC_STARTED) [self discardUnit];
+    return result;
 }
 
 - (int32_t)initialiseUnit:(OSStatus *)status {
@@ -320,29 +322,37 @@ static int32_t permission(void) {
 }
 
 - (void)start:(CrastuMicStart *)request {
-    if (atomic_load(&request->claimed)) return; // the caller has given up already
-    request->result = permission();
-    if (request->result == CRASTU_MIC_STARTED) {
-        if (wanted && atomic_load(&running)) {
-            request->result = CRASTU_MIC_ALREADY_RUNNING;
-        } else {
-            wanted = false;
-            request->result = [self runUnit:&request->status];
-        }
-    }
-    if (atomic_exchange(&request->claimed, true)) {
-        if (!wanted) [self endCapture];
+    if (atomic_load(&request->claimed)) { // the caller has given up and believes it is off
+        [self endCapture];
         return;
     }
-    // From here on nothing blocks: the caller now waits without a limit. It is also the ring's
-    // consumer, so the ring is not in use on either side.
-    if (request->result == CRASTU_MIC_STARTED) {
-        crastu_ring_reset(ring);
-        retries = recoveries = 0;
-        wanted = [self beginStoring];
-        if (!wanted) request->result = CRASTU_MIC_DEVICE_ERROR;
+    bool resuming = wanted; // a second start, maybe in the middle of a recovery
+    int32_t result = permission();
+    if (result == CRASTU_MIC_STARTED && !(wanted && atomic_load(&running))) {
+        result = [self runUnit:&request->status];
     }
+    if (atomic_exchange(&request->claimed, true)) {
+        [self endCapture];
+        return;
+    }
+    // From here on the caller waits without a limit. It is also the ring's consumer, so the ring
+    // is not in use on either side unless a capture is already running.
+    if (result == CRASTU_MIC_STARTED && !(resuming && atomic_load(&running))) {
+        if (!resuming) {
+            crastu_ring_reset(ring);
+            retries = recoveries = 0;
+        }
+        atomic_store(&muted, false);
+        wanted = [self beginStoring];
+        if (!wanted) result = CRASTU_MIC_DEVICE_ERROR;
+    }
+    if (result == CRASTU_MIC_STARTED && resuming) result = CRASTU_MIC_ALREADY_RUNNING;
+    request->result = result;
+    // A start that failed leaves nothing on, not even an earlier recording.
+    bool failed = result != CRASTU_MIC_STARTED && result != CRASTU_MIC_ALREADY_RUNNING;
+    if (failed) atomic_store(&muted, true);
     dispatch_semaphore_signal(request->done);
+    if (failed) [self endCapture];
 }
 
 // Stops the device and keeps the unit initialised for the next start.
@@ -362,6 +372,7 @@ static int32_t permission(void) {
     if (!forced && [self unitIsCurrent]) return;
     atomic_store(&running, false);
     [self discardUnit];
+    if (atomic_load(&muted)) wanted = false;
     OSStatus status = noErr;
     if (!wanted) {
         (void)[self prepare:&status];
@@ -374,13 +385,15 @@ static int32_t permission(void) {
     if ([self runUnit:&status] == CRASTU_MIC_STARTED) {
         recoveries++;
         retries = 0;
-        if (![self beginStoring]) [self endCapture];
+        if (atomic_load(&muted) || ![self beginStoring]) [self endCapture];
         return;
     }
+    if (retryPending) return;
     if (++retries > kMaxRetries) {
         wanted = false; // what was captured stays readable, and the next start reports the reason
         return;
     }
+    retryPending = true;
     __weak CrastuMic *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kRetryDelay), queue, ^{
         [weakSelf retry];
@@ -388,6 +401,7 @@ static int32_t permission(void) {
 }
 
 - (void)retry {
+    retryPending = false;
     if (wanted) [self refreshForced:false];
 }
 
@@ -432,7 +446,10 @@ int32_t crastu_mic_start(crastu_mic *handle, int32_t *os_status) {
             [mic start:request];
         });
         if (dispatch_semaphore_wait(request->done, dispatch_time(DISPATCH_TIME_NOW, kStartLimit)) != 0) {
-            if (!atomic_exchange(&request->claimed, true)) return CRASTU_MIC_TIMED_OUT;
+            if (!atomic_exchange(&request->claimed, true)) {
+                atomic_store(&mic->muted, true); // the queue ends the capture when it gets there
+                return CRASTU_MIC_TIMED_OUT;
+            }
             (void)dispatch_semaphore_wait(request->done, DISPATCH_TIME_FOREVER);
         }
         *os_status = request->status;
@@ -443,6 +460,7 @@ int32_t crastu_mic_start(crastu_mic *handle, int32_t *os_status) {
 void crastu_mic_stop(crastu_mic *handle) {
     @autoreleasepool {
         CrastuMic *mic = object(handle);
+        atomic_store(&mic->muted, true); // at once, even when the queue is stuck
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         dispatch_async(mic->queue, ^{
             [mic endCapture];
@@ -453,19 +471,28 @@ void crastu_mic_stop(crastu_mic *handle) {
 }
 
 size_t crastu_mic_read(crastu_mic *handle, float *out, size_t cap, uint32_t *rate) {
-    CrastuMic *mic = object(handle);
-    // Renders that fail mean a format change the listeners missed.
-    if (atomic_load(&mic->renderFailed) && atomic_exchange(&mic->renderFailed, false)) {
-        dispatch_async(mic->queue, ^{
-            [mic refreshForced:true];
-        });
+    @autoreleasepool {
+        CrastuMic *mic = object(handle);
+        // Renders that fail mean a format change the listeners missed. A new unit clears the flag,
+        // so a unit that was replaced meanwhile is left alone.
+        if (atomic_load(&mic->renderFailed)) {
+            dispatch_async(mic->queue, ^{
+                if (atomic_exchange(&mic->renderFailed, false)) [mic refreshForced:true];
+            });
+        }
+        return crastu_ring_read(mic->ring, out, cap, rate);
     }
-    return crastu_ring_read(mic->ring, out, cap, rate);
 }
 
 float crastu_mic_level(const crastu_mic *handle) {
-    CrastuMic *mic = object(handle);
-    return atomic_load(&mic->running) ? crastu_ring_level(mic->ring) : 0.0f;
+    @autoreleasepool {
+        CrastuMic *mic = object(handle);
+        return atomic_load(&mic->running) && !atomic_load(&mic->muted) ? crastu_ring_level(mic->ring) : 0.0f;
+    }
 }
 
-uint64_t crastu_mic_dropped(const crastu_mic *handle) { return crastu_ring_dropped(object(handle)->ring); }
+uint64_t crastu_mic_dropped(const crastu_mic *handle) {
+    @autoreleasepool {
+        return crastu_ring_dropped(object(handle)->ring);
+    }
+}
