@@ -1,0 +1,32 @@
+namespace crastu.database
+
+priv fn schema() -> store.Schema { store.Schema { part: "notes", steps: [["CREATE TABLE notes (id INTEGER PRIMARY KEY)"]] } }
+
+test "many can open a new database at once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        // Without the lock a round fails about once in a few hundred.
+        for _ in 0..40 {
+            let tmp = std.r#test.TempDir.with_prefix("crastu-database")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let dir = tmp.path()
+            let made: Vec<str> = scope {
+                let a = fork { try { let path = ready(dir)?; provide { sql.sqlite.Open(path, .{}) } { "${store.migrate(schema())?}" } } catch { _ => "failed" } }
+                let b = fork { try { let path = ready(dir)?; provide { sql.sqlite.Open(path, .{}) } { "${store.migrate(schema())?}" } } catch { _ => "failed" } }
+                let c = fork { try { let path = ready(dir)?; provide { sql.sqlite.Open(path, .{}) } { "${store.migrate(schema())?}" } } catch { _ => "failed" } }
+                [a.join_ok(), b.join_ok(), c.join_ok()]
+            }
+            made.sort()
+            assert made == ["0", "0", "1"]
+        }
+    }
+}
+
+test "the file already asks for a write-ahead log when others open it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-database")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let header = std.sys.Fs.read(ready(tmp.path())?)?
+        assert header.len() >= 20 && header[18] == 2 && header[19] == 2
+        assert std.sys.Fs.stat(std.path.join(tmp.path(), "database.lock"))?.mode & 0o077 == 0
+    }
+}
