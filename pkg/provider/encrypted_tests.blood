@@ -1,6 +1,6 @@
 /// The provider layers over TLS from `tls.awslc`, against a server on this machine whose
 /// certificate is made for the test.
-namespace cleanup
+namespace provider
 
 /// The system trusts `root` and nothing else.
 priv layer Roots.Only(root: Vec<u8>): std.sys.TlsRoots {
@@ -83,8 +83,8 @@ priv fn encrypted_exchange(root: [u8]) -> Seen
     let body = r#"{"choices":[{"message":{"content":"Halo, apa kabarnya?"},"finish_reason":"stop"}]}"#
     scope {
         let served = fork { serve_encrypted(listener, root, body) ?? "" }
-        let cleaned = ask(.OpenAi, Endpoint { timeout_ms: 5000, ..endpoint("https://127.0.0.1:$port/v1") })
-        Seen { cleaned, request: std.tasks.Task.join_ok(move served) }
+        let answer = ask(.OpenAi, Endpoint { timeout_ms: 5000, ..endpoint("https://127.0.0.1:$port/v1") })
+        Seen { answer, request: std.tasks.Task.join_ok(move served) }
     }
 }
 
@@ -94,7 +94,7 @@ test "a provider is reached over AWS-LC when the system trusts its certificate" 
         provide { Roots.Only(root) } {
             provide { http.ClientFetch(client_config()) } {
                 let seen = encrypted_exchange(root)?
-                assert seen.cleaned == Cleaned { text: "Halo, apa kabarnya?", by: .Model }
+                assert seen.answer == .Ok("Halo, apa kabarnya?")
                 assert seen.request.contains(SECRET)
             }
         }
@@ -105,7 +105,7 @@ test "an untrusted certificate gets neither the text nor the key" {
     let root = test_root()?
     provide { Local, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(client_config()) } {
         let seen = encrypted_exchange(root)?
-        assert seen.cleaned.by == .Fallback { reason: ports.Failure { kind: .Model, message: "No secure connection to 127.0.0.1" } }
-        assert seen.cleaned.text == "Halo, apa kabar?" && seen.request == ""
+        assert seen.answer == .Err(ports.Failure { kind: .Model, message: "No secure connection to 127.0.0.1" })
+        assert seen.request == ""
     }
 }

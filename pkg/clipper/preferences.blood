@@ -1,0 +1,67 @@
+/// What the user's decisions say about their taste, small enough to go into every request. It
+/// stands in for the memory that Crastu does not have yet.
+namespace clipper
+
+@derive(Eq, std.Json)
+pub struct Preferences {
+    pub accepted: u32 = 0
+    pub rejected: u32 = 0
+    /// The middle length of the accepted clips, once there are enough of them.
+    pub typical_us: Option<u64> = .None
+    /// How the last few accepted and rejected clips begin.
+    pub liked: Vec<str> = []
+    pub disliked: Vec<str> = []
+}
+
+/// Decisions looked at, newest first.
+priv const RECENT: u32 = 200
+priv const EXAMPLES: u64 = 3
+priv const EXAMPLE_CHARS: u64 = 140
+priv const ENOUGH_LENGTHS: u64 = 5
+
+@derive(sql.Row)
+priv struct Taste { accepted: bool, length_us: i64, text: str }
+
+/// The summary as of the last decision, empty before the first.
+pub fn preferences() -> Preferences needs { sql.Db } fails { sql.Error } {
+    let .Some(json) = sql"SELECT summary FROM clip_preferences WHERE id = 1".scalar_opt<str>()? else { return Preferences {} }
+    std.json.decode<Preferences>(json) ?? Preferences {}
+}
+
+/// `options` with the length this user tends to accept.
+pub fn Preferences.applied(p: Preferences, move options: SuggestOptions) -> SuggestOptions {
+    if p.typical_us is .Some(us) { options.target_us = std.num.clamp(us, options.shortest_us, options.longest_us) }
+    options
+}
+
+/// Makes the summary again from the user's last word on each clip.
+priv fn keep_preferences(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let rows = tx.query_as<Taste>(sql"SELECT d.accepted, c.end_us - c.start_us AS length_us, c.text
+        FROM clip_decisions d JOIN clips c ON c.id = d.clip
+        WHERE d.id IN (SELECT max(id) FROM clip_decisions WHERE decider = 'user' GROUP BY clip)
+        ORDER BY d.id DESC LIMIT $RECENT")?
+    let summary = std.json.encode(summary_of(rows))
+    let _ = tx.exec(sql"INSERT INTO clip_preferences (id, summary) VALUES (1, $summary)
+        ON CONFLICT(id) DO UPDATE SET summary = excluded.summary")?
+}
+
+priv fn summary_of(rows: [Taste]) -> Preferences {
+    let p = Preferences {}
+    let lengths: Vec<i64> = []
+    for r in rows {
+        let example = shorten(r.text, EXAMPLE_CHARS)
+        if r.accepted {
+            p.accepted += 1
+            lengths.push(r.length_us)
+            if p.liked.len() < EXAMPLES { p.liked.push(example) }
+        } else {
+            p.rejected += 1
+            if p.disliked.len() < EXAMPLES { p.disliked.push(example) }
+        }
+    }
+    if lengths.len() >= ENOUGH_LENGTHS {
+        lengths.sort()
+        p.typical_us = .Some(lengths[lengths.len() / 2].to_u64())
+    }
+    p
+}
