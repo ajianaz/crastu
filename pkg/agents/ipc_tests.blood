@@ -244,6 +244,180 @@ test "a live host keeps its socket, a dead one is replaced, and a file is never 
     }
 }
 
+/// Answers only when the test says so, even after its task was cancelled. It "opens" a second time
+/// when that happens.
+priv layer Stubborn: Approver, Dialog needs { std.sys.Clock } {
+    let opened: std.sync.Channel<bool> = new_channel()
+    let answers: std.sync.Channel<bool> = new_channel()
+    defer drop_channel(move opened)
+    defer drop_channel(move answers)
+
+    fn approve(_request: ApprovalRequest) -> bool {
+        let _ = opened.try_send(true)
+        let noticed = false
+        loop {
+            if !noticed && std.tasks.scope_cancelled() {
+                noticed = opened.try_send(true).is_ok()
+            }
+            if answers.try_recv() is .Ok(yes) { return yes }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    fn wait_until_open() { let _ = opened.recv() ?? false }
+    fn answer(yes: bool) { let _ = answers.try_send(yes) }
+}
+
+priv const REJECT_LINE: str = r#"{"id":1,"method":"tools.call","params":{"agent":"a","name":"clip_reject"}}"#
+
+/// The newest log line once there is one, as `decision outcome`.
+priv fn first_log() -> str needs { AgentStore, std.sys.Clock } fails { StoreError } {
+    for _ in 0..500 {
+        let log = AgentStore.recent_activity(1)?
+        if !log.is_empty() { return "${log[0].activity.decision} ${log[0].activity.outcome}" }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    "nothing"
+}
+
+/// Asks for a change and leaves while the dialog is open.
+priv fn ask_and_leave(path: str) needs { std.sys.Unix, std.sys.Net, Dialog } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move fd)
+    send_line(fd, REJECT_LINE.clone())?
+    Dialog.wait_until_open()
+}
+
+@timeout(ms: 30000)
+test "a dialog is withdrawn when the client leaves, and a late yes runs nothing" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, NoJobs, Online, NoRefusals } {
+        let dir = std.r#test.TempDir.with_prefix("ag")?
+        defer dir.close()?
+        let path = dir.join("s.sock")?
+        provide { MemoryStore([]), CoreTools, ClipTools, OpenDialog } {
+            let host = Host.new()?
+            scope {
+                let server = fork { host_at(host, path) }
+                assert wait_for_host(path)
+                assert (try ask_and_leave(path)).is_ok()
+                // Nobody answers this dialog: only the cancelled task can end it.
+                let logged = (try first_log()).ok()
+                let _ = raw_exchange(path, STOP_LINE)
+                assert server.join_ok()
+                assert logged == .Some("not approved blocked")
+            }
+        }
+        provide { MemoryStore([]), CoreTools, ClipTools, Stubborn } {
+            let host = Host.new()?
+            scope {
+                let server = fork { host_at(host, path) }
+                assert wait_for_host(path)
+                assert (try ask_and_leave(path)).is_ok()
+                // The host noticed that the client left.
+                Dialog.wait_until_open()
+                Dialog.answer(true)
+                let logged = (try first_log()).ok()
+                let _ = raw_exchange(path, STOP_LINE)
+                assert server.join_ok()
+                assert logged == .Some("not approved blocked")
+            }
+        }
+    }
+}
+
+priv fn is_gone(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..500 {
+        if !(std.sys.Fs.exists(path) ?? true) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+@timeout(ms: 30000)
+test "after stop nobody can connect, even while a call still runs" {
+    provide {
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools,
+        Stubborn, NoRefusals,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("ag")?
+        defer dir.close()?
+        let path = dir.join("s.sock")?
+        let host = Host.new()?
+        scope {
+            let server = fork { host_at(host, path) }
+            assert wait_for_host(path)
+            let waiting = fork { raw_exchange(path, REJECT_LINE) }
+            Dialog.wait_until_open()
+            let _ = raw_exchange(path, STOP_LINE)
+            let removed = is_gone(path)
+            let running = !server.is_finished()
+            let late = raw_exchange(path, r#"{"id":2,"method":"host.ping"}"#)
+            Dialog.answer(true)
+            let ended = server.join_ok()
+            let _ = waiting.join_ok()
+            assert removed && running && ended
+            assert late == "no connection"
+        }
+        assert AgentStore.recent_activity(1)?[0].activity.outcome == "blocked"
+    }
+}
+
+test "a host that does not answer counts as absent after a while" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ag")?
+        defer dir.close()?
+        let path = dir.join("s.sock")?
+        let deaf = std.sys.Unix.listen(path, 4)?
+        defer std.sys.Net.close_quiet(move deaf)
+        let c = Client.connect(path)?
+        defer c.close()
+        assert !answers_ping(mut c, 100)
+    }
+}
+
+/// The answer to a ping while `n` connections are open that each sent `line`, or nothing at all.
+priv fn answer_among(path: str, n: u64, line: str) -> str
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let open = Vec.new_linear<std.os.Fd>()
+    defer open.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    for _ in 0..n {
+        open.push_linear(std.sys.Unix.connect(path)?)
+        if !line.is_empty() { send_line(open.view_linear()[open.len_linear() - 1], line.clone())? }
+    }
+    std.sys.Clock.sleep(std.time.millis(500))
+    raw_exchange(path, r#"{"id":2,"method":"host.ping"}"#)
+}
+
+@timeout(ms: 60000)
+test "many connections do not stop the host: idle ones make room, and busy ones are counted" {
+    provide {
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools,
+        OpenDialog, NoRefusals,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("ag")?
+        defer dir.close()?
+        let path = dir.join("s.sock")?
+        let host = Host.new()?
+        scope {
+            let server = fork { host_at(host, path) }
+            assert wait_for_host(path)
+            let idle = (try answer_among(path, 300, "")).ok()
+            let busy = (try answer_among(path, MAX_CLIENTS, REJECT_LINE)).ok()
+            let after = wait_for_host(path)
+            let _ = raw_exchange(path, STOP_LINE)
+            assert server.join_ok()
+            assert (idle ?? "").contains("\"id\":2")
+            assert (busy ?? "").contains("the Crastu host is busy")
+            assert after
+        }
+    }
+}
+
+test "only this user's host counts" {
+    let me = std.os.current_euid() ?? 0
+    assert is_own_user(me)
+    assert !is_own_user(me + 1)
+}
+
 @timeout(ms: 30000)
 test "hosts that start together cannot take each other's socket" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {

@@ -69,6 +69,34 @@ if [ -r "/proc/$pid/environ" ] && grep -q CRASTU_AGENT_TOKEN "/proc/$pid/environ
     fail "the host inherited the token"
 fi
 
+# Another user's directory and a socket that another user planted. Only root can set this up.
+if [ "$(id -u)" = 0 ] && command -v python3 >/dev/null; then
+    planted=$(mktemp -d /tmp/agp.XXXXXX)
+    chmod 755 "$tmp" "$planted"
+    chown nobody "$planted"
+    for name in s.sock ./s.sock "$planted/s.sock"; do
+        out=$(cd "$planted" && CRASTU_SOCKET=$name "$bin" host 2>&1) && fail "a host in another user's directory"
+        has "$out" 'belongs to another user' "socket $name"
+    done
+    python3 -I - "$planted/s.sock" "$planted/got" <<'PY' &
+import os, pwd, socket, sys
+os.setuid(pwd.getpwnam("nobody").pw_uid)
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); os.chmod(sys.argv[1], 0o666); s.listen(4); s.settimeout(20)
+got = b""
+c, _ = s.accept(); c.settimeout(5)
+try:
+    while (part := c.recv(65536)): got += part
+except OSError: pass
+open(sys.argv[2], "wb").write(b"got:" + got)
+PY
+    thief=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$planted/s.sock" ] && break; sleep 0.3; done
+    CRASTU_SOCKET="$planted/s.sock" CRASTU_AGENT_TOKEN="$token" "$bin" stop >/dev/null 2>&1 && fail "stop at a planted socket"
+    wait "$thief"
+    [ "$(cat "$planted/got")" = got: ] || fail "something was sent to a planted socket"
+    rm -rf "$planted"
+fi
+
 "$bin" stop
 if "$bin" stop 2>/dev/null; then fail "a second stop"; fi
 [ ! -e "$CRASTU_SOCKET" ] || fail "stop removes the socket"
