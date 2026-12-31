@@ -1,0 +1,126 @@
+namespace render
+
+/// Three seconds of the film, small, with a moving crop, a title, a caption and a transparent colour.
+priv fn film_page() -> Composition {
+    let c = caption_page()
+    c.width = 160
+    c.height = 284
+    let crop: Vec<CropKey> = [
+        CropKey { at: 0.0, rect: Rect.new(0.0, 0.0, 0.3164, 1.0), ease: .Linear },
+        CropKey { at: 2.0, rect: Rect.new(0.6, 0.0, 0.3164, 1.0), ease: .CubicInOut },
+    ]
+    c.layers[0] = Layer.new(0.0, 3.0, .Video { asset: "film.mp4", area: WHOLE, source_start: 0.5, crop })
+    c.layers.push(Layer { opacity: 0.3, ..Layer.new(1.0, 1.0, .Solid { color: Rgba.rgb(200, 0, 0) }) })
+    for i in 1u64..3 {
+        c.layers[i].kind = match c.layers[i].kind {
+            .Caption { words, style } => .Caption { words: words.clone(), style: CaptionStyle { font_size: 15.0, ..style.clone() } },
+            .Title { text, font, color, area, enter, .. } => .Title { text: text.clone(), font: font.clone(), font_size: 11.0, color, area, enter },
+            other => other.clone(),
+        }
+    }
+    c
+}
+
+priv const SPEC: ExportSpec = ExportSpec { codec: .H264 { bits_per_second: 8_000_000 }, audio_rate: 44100 }
+
+test "the export and the preview show the same bytes, forward and in any order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = inter()?
+        provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20), Counting } {
+            let c = film_page()
+            assert export(c, f, "out.mp4", SPEC, { (_done, _all) -> bool => true })? == ExportEnd.Done { frames: 90 }
+            let film = MediaControl.frames()
+            assert film.len() == 90
+            // The corner shows the film itself, half a second in; from one second on a colour lies over it.
+            for i in 0u64..30 { assert film[i][0].to_u64() == i + 15 }
+            for i in 60u64..90 { assert film[i][0].to_u64() == std.num.min(i + 15, FILM - 1) }
+            let p = Preview.new(1 << 22)
+            for i in 0u64..120 {
+                let n = i * 37 % 90
+                // Any moment within the frame.
+                assert p.at(c, c.frame_time(n) + 0.01, f)?.pixels == film[n]
+            }
+            assert p.cache.len() == (1 << 22) / (160 * 284 * 4)
+            // The sound is whole: every sample once, in order, for exactly three seconds.
+            let sound = MediaControl.sound()
+            assert sound.len() == 3 * 44100 * 2
+            for i in 0..sound.len() { assert sound[i] == (i / 2).to_f32() }
+        }
+    }
+}
+
+/// The message an export of `c` fails with.
+priv fn refused(c: Composition, f: Fonts) -> str needs { ports.Media, Frames, Sound, std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let _ = export(c, f, "out.mp4", SPEC, { (_done, _all) -> bool => true })?
+        "nothing"
+    } catch {
+        ports.Failure { message, .. } => message,
+        e => e.message(),
+    }
+}
+
+test "an export has its name only when it is complete" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = inter()?
+        provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20), Counting } {
+            let c = film_page()
+            std.sys.write_text("out.mp4", "older")?
+            std.sys.write_text("out.mp4.partial", "left by a crash")?
+            let end = export(c, f, "out.mp4", SPEC, { (done, all) -> bool =>
+                all == 90 && done < 7 && (std.sys.Fs.exists("out.mp4.partial") ?? false)
+            })?
+            assert end == ExportEnd.Cancelled
+            assert MediaControl.frames().len() == 7
+            assert std.sys.Fs.read_text("out.mp4")? == "older"
+            assert !std.sys.Fs.exists("out.mp4.partial")?
+            assert MediaControl.world().2 == 0
+
+            MediaControl.break_at(5)
+            assert refused(c, f) == "disk full"
+            assert std.sys.Fs.read_text("out.mp4")? == "older"
+            assert !std.sys.Fs.exists("out.mp4.partial")?
+            assert MediaControl.world().2 == 0
+
+            MediaControl.break_at(1000)
+            MediaControl.break_finish()
+            assert refused(c, f) == "disk full at the end"
+            assert std.sys.Fs.read_text("out.mp4")? == "older"
+            assert !std.sys.Fs.exists("out.mp4.partial")?
+        }
+    }
+}
+
+test "the sound of an uneven rate stays in step with the frames" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = inter()?
+        provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20), Counting } {
+            let c = Composition { fps: 60000, fps_den: 2002, ..film_page() }
+            c.layers = [Layer.new(0.0, 3.0, .Video { asset: "30000-1001-1000000.mp4", area: WHOLE, source_start: 0.0, crop: [] })]
+            assert export(c, f, "out.mp4", ExportSpec { audio_rate: 48000, ..SPEC }, { (_done, _all) -> bool => true })? == ExportEnd.Done { frames: 90 }
+            let film = MediaControl.frames()
+            for i in 0u64..90 { assert film[i][0].to_u64() == i }
+            assert MediaControl.spec() == .Some(ports.WriteSpec { width: 160, height: 284, fps_num: 30000, fps_den: 1001, codec: SPEC.codec, audio_rate: 48000 })
+            // 1601.6 samples a frame: after every frame the sound is less than one sample behind.
+            let heard: u64 = 0
+            let pieces = MediaControl.pieces()
+            for i in 0..pieces.len() {
+                heard += pieces[i]
+                assert heard == (i + 1) * 48048 / 30
+            }
+            assert heard == 144144
+        }
+    }
+}
+
+test "what cannot be exported is refused before a file exists" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = inter()?
+        provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20), Counting } {
+            assert refused(Composition { width: 161, ..film_page() }, f).contains("even")
+            assert refused(Composition { duration: 0.0, ..film_page() }, f).contains("nothing to export")
+            assert refused(Composition { fps: 0, ..film_page() }, f).contains("frame rate")
+            assert !std.sys.Fs.exists("out.mp4.partial")?
+        }
+    }
+}

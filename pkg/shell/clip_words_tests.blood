@@ -1,0 +1,308 @@
+namespace shell
+
+/// Words one second apart, from word 100 of the source; each sentence ends with a full stop.
+priv fn speech(text: str, from: u64, to: u64) -> ClipWords {
+    let list: Vec<ClipWord> = []
+    for w in text.split(" ") {
+        let at = list.len() * 1000 + 100_000
+        list.push(ClipWord { text: w.clone(), heard: w.clone(), start_ms: at, end_ms: at + 900 })
+    }
+    ClipWords { first: 100, list, from, to }
+}
+
+priv const TALK: str = "Hello there. Many say three months. You need six months now. That is all. Bye now."
+
+/// A clip of the words "You need six months".
+priv fn worded() -> State needs { Studio } {
+    let c = candidate("w", 80, 106)
+    c.words = .Some(speech(TALK, 106, 109))
+    edit_clips() { mut w => w.known.sources = [video("a", [c.clone()])] }
+    let s = open_studio()
+    send_clip(mut s, .Clips(.SelectClip("w")))
+    s
+}
+
+priv fn word(mut s: State, move m: WordMsg) needs { Studio } { send_clip(mut s, .Clips(.Words(move m))) }
+
+priv fn part(s: State) -> WordsPart {
+    let assert .Some(p) = shown_clip(s).words
+    p
+}
+
+/// The words inside the clip.
+priv fn inside(s: State) -> str { std.text.join([w.text.clone() for w in part(s).words if w.inside], " ") }
+
+priv fn at_cursor(s: State) -> str {
+    for w in part(s).words { if w.is_cursor { return w.text.clone() } }
+    ""
+}
+
+test "start and end move to the word under the cursor" {
+    provide { Fake, FakeClips } {
+        let s = worded()
+        assert inside(s) == "You need six months" && at_cursor(s) == "You" && !part(s).start_here.enabled
+        word(mut s, .Step(.Right))
+        assert at_cursor(s) == "need" && part(s).label == "Words of the clip. need, in the clip"
+        send_clip(mut s, part(s).start_here.msg.clone())
+        assert inside(s) == "need six months"
+        word(mut s, .PointAt(110))
+        assert at_cursor(s) == "now." && !part(s).start_here.enabled
+        send_clip(mut s, part(s).end_here.msg.clone())
+        assert inside(s) == "need six months now."
+        // The clip got the times of its words, and the old score is marked as old.
+        assert s.clips_page().cards[0].range == "01:47 – 01:50" && shown_clip(s).scorer.ends_with("You changed the clip after that.")
+        assert s.clips_page().undo is .Some(_)
+        act(mut s, .Undo)
+        act(mut s, .Undo)
+        assert inside(s) == "You need six months" && s.clips_page().undo is .None
+    }
+}
+
+test "a clip cannot become empty, and the cursor stays among the words" {
+    provide { Fake, FakeClips } {
+        let s = worded()
+        word(mut s, .PointAt(112))
+        word(mut s, .StartHere)
+        word(mut s, .PointAt(101))
+        word(mut s, .EndHere)
+        word(mut s, .PointAt(5000))
+        assert at_cursor(s) == "there." && inside(s) == "You need six months" && orders().is_empty()
+        for _ in 0..40u64 { word(mut s, .Step(.Left)) }
+        assert at_cursor(s) == "Hello"
+        for _ in 0..40u64 { word(mut s, .Step(.Right)) }
+        assert at_cursor(s) == "now."
+        word(mut s, .Step(.First))
+        assert at_cursor(s) == "You"
+        word(mut s, .Step(.Last))
+        assert at_cursor(s) == "months"
+    }
+}
+
+test "the sentence before and the one after are added" {
+    provide { Fake, FakeClips } {
+        let s = worded()
+        send_clip(mut s, part(s).sentence_before.msg.clone())
+        assert inside(s) == "Many say three months. You need six months"
+        // It ends in the middle of one: that one is completed first.
+        send_clip(mut s, part(s).sentence_after.msg.clone())
+        assert inside(s) == "Many say three months. You need six months now."
+        for _ in 0..4u64 { word(mut s, .SentenceAfter) }
+        word(mut s, .SentenceBefore)
+        assert inside(s) == TALK && !part(s).sentence_before.enabled && !part(s).sentence_after.enabled
+    }
+}
+
+test "without punctuation a pause ends a sentence" {
+    let w = speech("one two three four five six", 104, 104)
+    // A long silence before "three", and one before "six".
+    for i in 2..6u64 { w.list[i].start_ms += 2000; w.list[i].end_ms += 2000 }
+    w.list[5].start_ms += 2000
+    assert sentence_before(w) == Option<u64>.Some(102) && sentence_after(w) == Option<u64>.Some(105)
+    w.from = 100
+    assert sentence_before(w) is .None
+    assert ends_sentence(speech("He said \"no.\" Then", 100, 100).list, 2)
+}
+
+test "a word is corrected for the captions, and an empty field takes it back" {
+    provide { Fake, FakeClips } {
+        let s = worded()
+        word(mut s, .PointAt(108))
+        assert part(s).word.text == "six" && !part(s).save.enabled
+        word(mut s, .Typed(Private { text: " 6 " }))
+        assert part(s).word.text == " 6 " && part(s).save.enabled
+        word(mut s, .Save)
+        assert inside(s) == "You need 6 months" && part(s).word_about.starts_with("Heard as \"six\".")
+        assert part(s).words[8].is_corrected && !part(s).words[7].is_corrected
+        // A word that is typed is forgotten when the cursor moves on.
+        word(mut s, .Typed(Private { text: "seven" }))
+        word(mut s, .Step(.Right))
+        word(mut s, .Step(.Left))
+        assert part(s).word.text == "6"
+        word(mut s, .Typed(Private { text: "" }))
+        word(mut s, .Save)
+        assert inside(s) == "You need six months"
+        act(mut s, .Undo)
+        assert inside(s) == "You need 6 months"
+        // The text is in no order as it is written to a log.
+        assert !orders().any({ o => o.contains("text: \"") }) && last(orders()).contains("Private(")
+    }
+}
+
+test "nothing of a clip moves while it is exported, and a change needs a new export" {
+    provide { Fake, FakeClips } {
+        let s = worded()
+        act(mut s, .Accept)
+        act(mut s, .Export)
+        let count = orders().len()
+        for m in [WordMsg.SentenceBefore, .Step(.Right), .StartHere] { word(mut s, m.clone()) }
+        send_clip(mut s, .Clips(.SetLayout(.Whole)))
+        assert orders().len() == count && !part(s).sentence_before.enabled && !shown_clip(s).layout.enabled
+        for _ in 0..4u64 { FakeClipsControl.step(1.0); let _ = exchange_clips(mut s) }
+        assert !s.clips_page().export.enabled
+        word(mut s, .SentenceBefore)
+        assert s.clips_page().export.label == "Export 1 clip" && shown_clip(s).check is .None
+    }
+}
+
+test "the word that is being said is marked" {
+    provide { Fake, FakeClips } {
+        let s = worded()
+        edit_clips() { mut w => w.playback = Playback { clip: .Some("w"), playing: true, at_ms: 1_200 }; w.known.sources[0].clips[0].start_ms = 106_000 }
+        let _ = exchange_clips(mut s)
+        assert [w.text.clone() for w in part(s).words if w.is_now] == ["need"]
+    }
+}
+
+test "words that do not fit together are not shown" {
+    provide { Fake, FakeClips } {
+        let c = candidate("w", 80, 106)
+        c.words = .Some(speech(TALK, 109, 900))
+        c.transcript = "Plain text."
+        edit_clips() { mut w => w.known.sources = [video("a", [c.clone()])] }
+        let s = open_studio()
+        send_clip(mut s, .Clips(.SelectClip("w")))
+        assert shown_clip(s).words is .None && shown_clip(s).transcript == "Plain text."
+        word(mut s, .StartHere)
+        assert orders().is_empty()
+    }
+}
+
+test "what to look for and the longest clip go along with Find clips" {
+    provide { Fake, FakeClips } {
+        edit_clips() { mut w => w.known.sources = [video("a", [])]; w.finds = [candidate("x", 80, 5)] }
+        let s = open_studio()
+        let assert .Some(b) = s.clips_page().brief
+        assert b.length.labels[0] == "Auto" && b.length.selected == 0 && b.whole == ""
+        send_clip(mut s, b.length.msgs[2].clone())
+        assert stored("clipper.length_s") == Option<str>.Some("30") && start().clips.length == ClipLength.Upto(30)
+        let long = ""
+        for _ in 0..5001u64 { long.push("ä") }
+        send_clip(mut s, .Clips(.BriefTyped(Private { text: long })))
+        let assert .Some(over) = s.clips_page().brief
+        assert over.text.error is .Some(_) && over.count == "5001 of 5000 characters" && !s.clips_page().find.enabled
+        send_clip(mut s, .Clips(.BriefTyped(Private { text: " Money, and only with a number in it. No jokes, and never the sponsor's part. " })))
+        let assert .Some(fine) = s.clips_page().brief
+        assert fine.text.error is .None && fine.whole.contains("never the sponsor's part")
+        act(mut s, .Find)
+        assert last(orders()).contains("Upto") && !last(orders()).contains("Money")
+        for _ in 0..2u64 { FakeClipsControl.step(1.0); let _ = exchange_clips(mut s) }
+        // It makes room for the candidates, and comes back when it is asked for.
+        assert s.clips_page().brief is .None
+        let assert .Some(open) = s.clips_page().brief_button
+        send_clip(mut s, open.msg.clone())
+        assert s.clips_page().brief is .Some(_)
+    }
+}
+
+test "too little speech says what was found and offers a clip by hand" {
+    provide { Fake, FakeClips } {
+        let cases = [(41_000u64, true), (0u64, true), (0u64, false)]
+        let says: Vec<str> = []
+        for (speech_ms, has_sound) in cases {
+            let x = video("a", [])
+            x.finding = .TooLittle { speech_ms, has_sound }
+            edit_clips() { mut w => w.known.sources = [x.clone()] }
+            let s = open_studio()
+            let assert .Some(e) = s.clips_page().start
+            says.push(e.text.split(" Clips are")[0].clone())
+            assert s.clips_page().sources[0].label == "a.mp4, 58:24, not enough speech"
+            let assert .Some(b) = e.action
+            send_clip(mut s, b.msg.clone())
+            assert s.clips_page().hand is .Some(_)
+        }
+        assert says == [
+            "There are only 00:41 of speech in the 58:24 of this video.", "There is no speech in the 58:24 of this video."
+            "This video is 58:24 long and has no sound track."
+        ]
+    }
+}
+
+test "a clip by hand gets its times from the form and comes on screen" {
+    provide { Fake, FakeClips } {
+        let x = video("a", [candidate("one", 80, 5)])
+        edit_clips() { mut w => w.known.sources = [x.clone()] }
+        let s = open_studio()
+        act(mut s, .MarkByHand)
+        for (from, to, ok) in [("", "", false), ("0:30", "0:10", false), ("abc", "1:00", false), ("1:75", "2:00", false), ("58:00", "59:00", false), ("90", "1:59", true), ("58:00", "58:24", true)] {
+            send_clip(mut s, .Clips(.HandTyped { is_end: false, text: from.clone() }))
+            send_clip(mut s, .Clips(.HandTyped { is_end: true, text: to.clone() }))
+            let assert .Some(h) = s.clips_page().hand
+            assert h.add.enabled == ok
+        }
+        send_clip(mut s, .Clips(.AddByHand))
+        assert last(orders()).contains("from_ms: 3480000") && s.clips_page().hand is .None
+        let i = shown_clip(s)
+        assert i.why_title == "Marked by hand" && i.scorer == "It has no score: you chose it." && i.title == "Clip at 58:00"
+        // It is first in the list, and no filter leaves it out.
+        send_clip(mut s, .Clips(.SetShow(.High)))
+        assert s.clips_page().cards[0].reason == "Marked by hand" && s.clips_page().cards.len() == 2
+        act(mut s, .Accept)
+        assert s.clips_page().accepted.len() == 1
+    }
+}
+
+test "times are read the way they are shown" {
+    assert read_time("12:04") == Option<u64>.Some(724_000) && read_time(" 1:02:10 ") == Option<u64>.Some(3_730_000) && read_time("45") == Option<u64>.Some(45_000)
+    for bad in ["", ":", "1:60", "1:2:3:4", "-1", "99999999999"] { assert read_time(bad) is .None }
+}
+
+test "picks just below the line are marked, and the list is sorted and filtered" {
+    provide { Fake, FakeClips } {
+        let near = candidate("near", 58, 500)
+        near.near = true
+        edit_clips() { mut w => w.known.sources = [video("a", [candidate("late", 91, 900), candidate("early", 70, 10), near.clone()])] }
+        let s = open_studio()
+        assert cards(s) == ["late", "early", "near"]
+        assert s.clips_page().cards[2].badge == Option.Some(Badge { label: "Just below the line", tone: .Neutral })
+        let assert .Some(l) = s.clips_page().list
+        assert l.left_out is .None
+        send_clip(mut s, l.sort.msgs[1].clone())
+        assert cards(s) == ["early", "near", "late"] && s.clips_page().about.ends_with("sorted by time")
+        send_clip(mut s, l.show.msgs[1].clone())
+        assert cards(s) == ["early", "late"]
+        send_clip(mut s, l.show.msgs[2].clone())
+        assert cards(s) == ["late"]
+        let assert .Some(cut) = s.clips_page().list
+        assert cut.left_out == Option<str>.Some("2 not shown.")
+        edit_clips() { mut w => w.known.sources[0].clips = [candidate("low", 40, 1)] }
+        let _ = exchange_clips(mut s)
+        let assert .Some(e) = s.clips_page().start
+        assert e.title == "No candidate matches"
+    }
+}
+
+test "the picture of one clip is chosen for that clip" {
+    provide { Fake, FakeClips } {
+        let s = three()
+        assert shown_clip(s).layout.selected == 0
+        send_clip(mut s, shown_clip(s).layout.msgs[2].clone())
+        assert shown_clip(s).layout.selected == 2
+        send_clip(mut s, .Clips(.SelectClip("mid")))
+        assert shown_clip(s).layout.selected == 0
+    }
+}
+
+test "the page says what a search sends away, with and without a text" {
+    provide { Fake, FakeClips } {
+        edit_clips() { mut w => w.known.sources = [video("a", [candidate("one", 80, 5)])] }
+        let s = open_studio()
+        for (place, to) in [(TextModel.None, ""), (.OnThisComputer, ""), (.NotKnown, "the text model you chose"), (.Elsewhere("api.example.org"), "api.example.org")] {
+            edit_clips() { mut w => w.known.text_model = place.clone() }
+            send_clip(mut s, .Clips(.BriefTyped(Private { text: " " })))
+            let bare = s.clips_page().sends ?? ""
+            send_clip(mut s, .Clips(.BriefTyped(Private { text: "money" })))
+            let full = s.clips_page().sends ?? ""
+            if to.is_empty() { assert bare.is_empty() && full.is_empty() && offers(s).contains("Find clips again"); continue }
+            assert bare == "Find clips sends what is said in each candidate, and how clips you decided about begin, to $to."
+            assert full.starts_with("Find clips sends the whole transcript, your text in ") && full.ends_with("to $to.")
+            // The card with the text is closed: it says that the text still counts. The palette names the host too.
+            assert s.clips_page().brief is .None && (s.clips_page().brief_button is .Some(b) && b.label == "What to look for: in use")
+            assert offers(s).contains("Find clips again, with $to")
+            send_clip(mut s, .Do(.SetOffline(true)))
+            assert s.clips_page().sends is .None
+            send_clip(mut s, .Do(.SetOffline(false)))
+        }
+    }
+    // Before the app has said anything, it is not known.
+    assert ClipsState {}.known.text_model == TextModel.NotKnown
+}

@@ -1,0 +1,125 @@
+/// Making a proxy, as a job.
+namespace proxy
+
+/// The kind of the job; its input is a `Source`.
+pub const KIND: str = "proxy"
+
+priv const NOTHING_TO_DO: str = ""
+/// How often a running copy looks at the space that is left.
+priv const ROOM_EVERY_NS: u64 = 2_000_000_000
+priv const WAIT_MS: i64 = 50
+
+/// Queues the proxy of `source` when it needs one and has none. The job that already makes it is
+/// returned instead of a second one. A film whose copy came out wrong is not copied again before it
+/// changes or the user clears the proxies.
+pub fn request(source: Source) -> Option<core.Id<core.Job>> needs { Proxies, jobs.Queue } fails { ports.Failure } {
+    if !needs_proxy(source.info, Proxies.settings()) || Proxies.has(source) || Proxies.is_refused(source) { return .None }
+    for job in jobs.Queue.active() {
+        if job.kind == KIND && !jobs.Queue.is_cancelled(job.id) {
+            let other = std.json.decode<Source>(job.input) ?? continue
+            if other.fingerprint == source.fingerprint { return .Some(job.id) }
+        }
+    }
+    .Some(jobs.Queue.submit(KIND, .Copy, std.json.encode(source))?)
+}
+
+/// The work of a job of `KIND`, for the app's `jobs.Worker`. However it ends, no unfinished file is
+/// ever in use: the copy gets its final name only when it is complete, checked and on the disk.
+pub fn make(job: jobs.Job) -> str
+    needs { Proxies, ports.Media, jobs.Queue, std.sys.Fs, std.sys.Clock } fails { ports.Failure } {
+    let source = std.json.decode<Source>(job.input) catch { _ => fail broken("the job has no readable source") }
+    let key = key_of(source.fingerprint)
+    // Two jobs for one source: the second waits, and finds the file or takes over.
+    while !Proxies.claim(key) {
+        if jobs.Queue.is_cancelled(job.id) { return NOTHING_TO_DO }
+        std.sys.Clock.sleep(std.time.millis(WAIT_MS))
+    }
+    defer Proxies.unclaim(key)
+    if Proxies.has(source) { return NOTHING_TO_DO }
+    let .Some(video) = source.info.video else { return NOTHING_TO_DO }
+    check_source(source)?
+    let (path, partial) = Proxies.paths(key)
+    try {
+        if std.path.parent_view(path) is .Some(dir) { std.sys.Fs.make_dir_all(dir.to_owned())? }
+        std.sys.Fs.remove_tree(partial)?
+    } catch { _ => fail broken("the proxy folder cannot be used") }
+    // After the folder is there: the free space is asked for by its name.
+    if !Proxies.make_room(copy_bytes(source.info)) { fail no_room() }
+    // After the rename there is nothing left to remove.
+    defer { std.sys.Fs.remove_tree(partial) ?? () }
+    if !copy(job.id, source, partial, copy_height(video))? { return NOTHING_TO_DO }
+
+    if !is_good_copy(source.info, ports.Media.probe(partial)?) || !has_same_times(source, video, partial)? {
+        fail refuse(source, "the proxy came out incomplete")
+    }
+    if !Proxies.make_room(0) { fail no_room() }
+    // Last, so that a file replaced at any moment of the copy is noticed.
+    check_source(source)?
+    try { settle(partial, path)? } catch { _ => fail broken("the proxy could not be saved") }
+    Proxies.renewed(key)
+    NOTHING_TO_DO
+}
+
+/// Fails when the file is not the one the fingerprint was taken of: its copy would show another film
+/// under this name, also for a backup of the old one.
+priv fn check_source(source: Source) needs { std.sys.Fs } fails { ports.Failure } {
+    if stamp_of(source.path) != .Some(source.stamp) { fail broken("the video changed or is gone; add it again") }
+}
+
+/// Whether the copy has a frame where the source has one, at the start and in the middle: a copy can
+/// have the right length and still be shifted. The copy is asked half a frame later than the time the
+/// source gave. Files round times differently, and on the edge between two frames that would decide
+/// which one comes.
+priv fn has_same_times(source: Source, video: ports.VideoInfo, copy: str) -> bool needs { ports.Media } fails { ports.Failure } {
+    let half_frame_us = 500_000 * video.fps_den.to_u64() / std.num.max(video.fps_num, 1).to_u64()
+    for start_us in [0u64, source.info.duration_us / 2] {
+        let .Some(from) = frame_time(source.path, start_us)? else { return false }
+        let .Some(to) = frame_time(copy, from + half_frame_us)? else { return false }
+        if std.num.max(from, to) - std.num.min(from, to) > half_frame_us { return false }
+    }
+    true
+}
+
+priv fn frame_time(path: str, start_us: u64) -> Option<u64> needs { ports.Media } fails { ports.Failure } {
+    let reader = ports.Media.open_video(path, .{ format: .Luma, width: 64, start_us })?
+    defer ports.Media.close(reader)
+    let pixels: Vec<u8> = []
+    ports.Media.next_frame(reader, mut pixels)?.map({ move f => f.at_us })
+}
+
+/// False when the job was cancelled.
+priv fn copy(job: core.Id<core.Job>, source: Source, to: str, height: u32) -> bool
+    needs { Proxies, ports.Media, jobs.Queue, std.sys.Fs, std.sys.Clock } fails { ports.Failure } {
+    let id = ports.Media.open_copy(source.path, to, height)?
+    defer ports.Media.close(id)
+    let checked = std.sys.Clock.now()
+    while ports.Media.copy_step(id)? is .Some(share) {
+        if jobs.Queue.is_cancelled(job) { return false }
+        jobs.Queue.progress(job, share, "Making a proxy")
+        if std.sys.Clock.now() - checked >= ROOM_EVERY_NS {
+            if stamp_of(to) is .Some(now) && now.bytes > most_bytes(source.info) { fail refuse(source, "the proxy grows larger than it should") }
+            if !Proxies.make_room(0) { fail no_room() }
+            checked = std.sys.Clock.now()
+        }
+    }
+    !jobs.Queue.is_cancelled(job)
+}
+
+/// Gives the file its final name once its bytes are on the disk, so that a power cut cannot leave an
+/// empty file under it.
+priv fn settle(partial: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(partial, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.rename(partial, path)?
+}
+
+/// Unless the file changed meanwhile, which would explain the copy.
+priv fn refuse(source: Source, why: str) -> ports.Failure needs { Proxies, std.sys.Fs } {
+    if stamp_of(source.path) == .Some(source.stamp) { Proxies.refuse(source) }
+    broken(why)
+}
+
+priv fn no_room() -> ports.Failure { broken("there is no room for the proxy; see Settings, Storage") }
+
+priv fn broken(message: str) -> ports.Failure { ports.Failure { kind: .Internal, message: message.clone() } }

@@ -1,0 +1,150 @@
+/// Changes to a composition as data, for agents and the inspector: all of a list or none of it, and
+/// what came of it. The tool that calls this belongs to the timeline.
+namespace render
+
+/// Fields left out stay as they are; `null` takes an optional one away. Layers and words count from 0.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "do", rename_all: "snake_case", deny_unknown_fields)
+pub enum Edit {
+    SetTimes { layer: u64, start: Option<f64>, duration: Option<f64> }
+    SetTitle {
+        layer: u64
+        text: Option<str>
+        font: std.FieldPatch<str> = .Unchanged
+        font_size: Option<f64>
+        color: Option<Rgba>
+        area: Option<Rect>
+        enter: std.FieldPatch<PopIn> = .Unchanged
+    }
+    SetStyle { layer: u64, style: StylePatch }
+    SetWord { layer: u64, word: u64, text: Option<str>, start: Option<f64>, end: Option<f64> }
+    /// Every word of a caption anew.
+    SetWords { layer: u64, words: Vec<WordTiming> }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StylePatch {
+    pub font: std.FieldPatch<str> = .Unchanged
+    pub font_size: Option<f64>
+    pub color: Option<Rgba>
+    pub area: Option<Rect>
+    pub words_per_page: Option<u64>
+    pub break_at_sentences: Option<bool>
+    pub max_pause: Option<f64>
+    pub linger: Option<f64>
+    pub unspoken_opacity: Option<f64>
+    pub highlight: std.FieldPatch<Highlight> = .Unchanged
+    pub pop_in: std.FieldPatch<PopIn> = .Unchanged
+    pub karaoke: std.FieldPatch<Karaoke> = .Unchanged
+}
+
+/// One value that is different now, as JSON. `.None` is "not there".
+@derive(Eq, Show, std.Json)
+pub struct Change { pub at: str, pub from: Option<str>, pub to: Option<str> }
+
+@derive(Eq, Show)
+pub struct Edited { pub comp: Composition, pub changes: Vec<Change> }
+
+/// Which edit cannot be made, counted from 0, and why. `.None` when it is the result of all together.
+@derive(Eq, Show)
+pub struct EditError { pub edit: Option<u64>, pub reason: str }
+
+/// Reads a JSON list of edits.
+pub fn edits_from_json(json: str) -> Vec<Edit> fails { Invalid } {
+    std.json.decode<Vec<Edit>>(json) catch { e => { fail unparsed(e) } }
+}
+
+/// `comp` after all `edits`, in order. When one of them cannot be made, or the result is not a sound
+/// composition, it fails and nothing has changed.
+pub fn apply_edits(comp: Composition, edits: [Edit]) -> Edited fails { EditError } {
+    let new = comp.clone()
+    for i in 0..edits.len() {
+        apply_edit(mut new, edits[i]) catch { Refused { reason } => fail EditError { edit: .Some(i), reason } }
+    }
+    new.validate() catch { e => fail EditError { edit: .None, reason: e.message() } }
+    let changes: Vec<Change> = []
+    compare(as_value(comp), as_value(new), "", mut changes)
+    Edited { comp: new, changes }
+}
+
+priv struct Refused { reason: str }
+
+priv fn apply_edit(mut comp: Composition, edit: Edit) fails { Refused } {
+    let index = match edit {
+        .SetTimes { layer, .. } | .SetTitle { layer, .. } | .SetStyle { layer, .. } | .SetWord { layer, .. } | .SetWords { layer, .. } => layer,
+    }
+    if index >= comp.layers.len() { fail Refused { reason: "there is no layer $index" } }
+    if edit is .SetTimes { start, duration, .. } {
+        comp.layers[index].start = start ?? comp.layers[index].start
+        comp.layers[index].duration = duration ?? comp.layers[index].duration
+        return
+    }
+    comp.layers[index].kind = edited_kind(comp.layers[index].kind, index, edit)?
+}
+
+priv fn edited_kind(kind: LayerKind, index: u64, edit: Edit) -> LayerKind fails { Refused } {
+    if edit is .SetTitle { text: new_text, font: new_font, font_size: size, color: new_color, area: new_area, enter: new_enter, .. } {
+        let .Title { text, font, font_size, color, area, enter } = kind else {
+            fail Refused { reason: "layer $index is not a title" }
+        }
+        return .Title {
+            text: new_text.clone() ?? text.clone(), font: patched(font, new_font), font_size: size ?? font_size,
+            color: new_color ?? color, area: new_area ?? area, enter: patched(enter, new_enter),
+        }
+    }
+    let .Caption { words, style } = kind else { fail Refused { reason: "layer $index is not a caption" } }
+    match edit {
+        .SetStyle { style: patch, .. } => .Caption { words: words.clone(), style: edited_style(style, patch) },
+        .SetWords { words: new, .. } => .Caption { words: new.clone(), style: style.clone() },
+        .SetWord { word, text, start, end, .. } => {
+            if word >= words.len() { fail Refused { reason: "layer $index has no word $word" } }
+            let all = words.clone()
+            let old = words[word]
+            all[word] = WordTiming { text: text.clone() ?? old.text.clone(), start: start ?? old.start, end: end ?? old.end }
+            .Caption { words: all, style: style.clone() }
+        }
+        .SetTimes { .. } | .SetTitle { .. } => kind.clone(),
+    }
+}
+
+priv fn edited_style(s: CaptionStyle, p: StylePatch) -> CaptionStyle {
+    CaptionStyle {
+        version: s.version, font: patched(s.font, p.font), font_size: p.font_size ?? s.font_size, color: p.color ?? s.color,
+        area: p.area ?? s.area, words_per_page: p.words_per_page ?? s.words_per_page,
+        break_at_sentences: p.break_at_sentences ?? s.break_at_sentences, max_pause: p.max_pause ?? s.max_pause, linger: p.linger ?? s.linger,
+        unspoken_opacity: p.unspoken_opacity ?? s.unspoken_opacity, highlight: patched(s.highlight, p.highlight),
+        pop_in: patched(s.pop_in, p.pop_in), karaoke: patched(s.karaoke, p.karaoke),
+    }
+}
+
+priv fn patched<T: std.Clone>(old: Option<T>, patch: std.FieldPatch<T>) -> Option<T> {
+    match patch { .Unchanged => old.clone(), .Clear => .None, .Set(v) => .Some(v.clone()) }
+}
+
+priv fn as_value(comp: Composition) -> std.json.Value { std.json.Value.parse(comp.to_json()) ?? std.json.Value.Null }
+
+/// Collects where two values differ, as deep as they have the same shape.
+priv fn compare(a: std.json.Value, b: std.json.Value, at: str, mut out: Vec<Change>) {
+    if a.encode() == b.encode() { return }
+    match (a, b) {
+        (.List { items: x }, .List { items: y }) => {
+            for i in 0..std.num.max(x.len(), y.len()) {
+                if i < x.len() && i < y.len() {
+                    compare(x[i], y[i], "$at[$i]", mut out)
+                } else if i < x.len() {
+                    out.push(Change { at: "$at[$i]", from: .Some(x[i].encode()), to: .None })
+                } else {
+                    out.push(Change { at: "$at[$i]", from: .None, to: .Some(y[i].encode()) })
+                }
+            }
+        }
+        (.Object { keys, values: x }, .Object { values: y, .. }) if x.len() == y.len() => {
+            // Both sides come from the same types, so they list the same fields in the same order.
+            for i in 0..x.len() {
+                compare(x[i], y[i], if at.len() == 0 { keys[i].clone() } else { "$at.${keys[i]}" }, mut out)
+            }
+        }
+        _ => out.push(Change { at: at.clone(), from: .Some(a.encode()), to: .Some(b.encode()) }),
+    }
+}

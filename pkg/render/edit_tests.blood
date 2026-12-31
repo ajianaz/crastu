@@ -1,0 +1,67 @@
+namespace render
+
+priv fn changes(json: str) -> Vec<Change> fails { Invalid, EditError } {
+    apply_edits(caption_page(), edits_from_json(json)?)?.changes
+}
+
+/// Why the edits are refused; the number of the edit first.
+priv fn refusal_of(json: str) -> str {
+    try { let _ = changes(json)?; "accepted" } catch {
+        EditError { edit, reason } => if edit is .Some(i) { "$i: $reason" } else { reason },
+        e => e.message(),
+    }
+}
+
+test "edits change what they name and say what came of it" {
+    assert changes(r#"[
+        {"do":"set_style","layer":2,"style":{"font_size":90.0,"color":{"r":255,"g":255,"b":0,"a":255},"karaoke":null,"font":"Plex"}},
+        {"do":"set_title","layer":1,"text":"Halo"},
+        {"do":"set_times","layer":1,"duration":2.0},
+        {"do":"set_word","layer":2,"word":1,"text":"boleh"}
+    ]"#)? == [
+        Change { at: "layers[1].duration", from: .Some("3.0"), to: .Some("2.0") },
+        Change { at: "layers[1].kind.text", from: .Some("\"Perjalanan ke Jawa\""), to: .Some("\"Halo\"") },
+        Change { at: "layers[2].kind.words[1].text", from: .Some("\"perlu\""), to: .Some("\"boleh\"") },
+        Change { at: "layers[2].kind.style.font", from: .Some("null"), to: .Some("\"Plex\"") },
+        Change { at: "layers[2].kind.style.font_size", from: .Some("104.0"), to: .Some("90.0") },
+        Change { at: "layers[2].kind.style.color.b", from: .Some("255"), to: .Some("0") },
+        Change { at: "layers[2].kind.style.karaoke", from: .Some(r#"{"fill":{"r":255,"g":208,"b":40,"a":255}}"#), to: .Some("null") },
+    ]
+}
+
+test "words can be replaced as a whole" {
+    let c = changes(r#"[{"do":"set_words","layer":2,"words":[{"text":"Tak","start":0.0,"end":0.3},{"text":"perlu","start":0.3,"end":0.7}]}]"#)?
+    assert c.len() == 5
+    assert c[0] == Change { at: "layers[2].kind.words[1].end", from: .Some("0.6"), to: .Some("0.7") }
+    assert c[1].at == "layers[2].kind.words[2]" && c[1].to is .None
+}
+
+test "an edit that changes nothing says so" {
+    assert changes("[]")?.is_empty()
+    assert changes(r#"[{"do":"set_times","layer":0,"start":0.0}]"#)?.is_empty()
+}
+
+test "one bad edit refuses them all, with its number" {
+    let good = r#"{"do":"set_times","layer":0,"start":1.0}"#
+    assert refusal_of("[$good,{\"do\":\"set_times\",\"layer\":9}]") == "1: there is no layer 9"
+    assert refusal_of("[$good,{\"do\":\"set_title\",\"layer\":2,\"text\":\"x\"}]") == "1: layer 2 is not a title"
+    assert refusal_of("[{\"do\":\"set_word\",\"layer\":1,\"word\":0}]") == "0: layer 1 is not a caption"
+    assert refusal_of("[{\"do\":\"set_word\",\"layer\":2,\"word\":60}]") == "0: layer 2 has no word 60"
+}
+
+test "a result that is not sound is refused" {
+    assert refusal_of(r#"[{"do":"set_word","layer":2,"word":1,"text":"two words"}]"#).contains("word 1")
+    assert refusal_of(r#"[{"do":"set_word","layer":2,"word":1,"start":2.9}]"#).contains("out of order")
+    assert refusal_of(r#"[{"do":"set_times","layer":0,"duration":-1.0}]"#).contains("layer 0")
+}
+
+test "an unknown edit or field is refused" {
+    assert refusal_of(r#"[{"do":"explode","layer":0}]"#).contains("parse")
+    assert refusal_of(r#"[{"do":"set_times","layer":0,"colour":1}]"#).contains("parse")
+    assert refusal_of(r#"[{"do":"set_style","layer":2,"style":{"size":1}}]"#).contains("parse")
+}
+
+test "impossible sizes are refused, not drawn" {
+    assert refusal_of(r#"[{"do":"set_style","layer":2,"style":{"font_size":-5.0}}]"#).contains("font size")
+    assert refusal_of(r#"[{"do":"set_title","layer":1,"area":{"x":0.0,"y":0.0,"w":-1.0,"h":1.0}}]"#).contains("area")
+}

@@ -1,0 +1,59 @@
+/// How long a frame takes. `RENDER_SPEED=300 blood test --release pkg/render -k 'speed' --show-output`
+/// prints it; without the variable this only checks that the pictures draw.
+namespace render
+
+/// A film of two pictures in turn, copied out as `FileFrames` does. The asset is the size.
+priv layer Flicker(even: Picture, odd: Picture): Frames {
+    fn load(_kind: AssetKind, _asset: str, time: f64, mut out: Picture) fails { ports.Failure } {
+        let n = std.f64.round(time * 30.0).to_u64()
+        let from = if n % 2 == 0 { even } else { odd }
+        out.pixels.clear()
+        out.pixels.push_bytes(from.pixels)
+        out.width = from.width
+        out.height = from.height
+        out.opaque = true
+        out.name = "$n"
+    }
+}
+
+priv fn noise(width: u32, height: u32, seed: u64) -> Picture {
+    picture(width, height, { (x, y) -> Rgba => Rgba.rgb(((x + seed) ^ y).to_u8(), (x * 3 / 7).to_u8(), (y / 2 + seed).to_u8()) })
+}
+
+/// The golden page, for 60 seconds, over a film that is reframed from wide to tall.
+priv fn minute() -> Composition {
+    let words: Vec<WordTiming> = []
+    for i in 0u64..150 { words.push(WordTiming.new(["menunggu", "Anda", "Yogyakarta", "di"][i % 4], i.to_f64() * 0.4, i.to_f64() * 0.4 + 0.38)) }
+    let c = caption_page()
+    c.duration = 60.0
+    let crop: Vec<CropKey> = [crop_key(0.0, 0.0), crop_key(60.0, 0.5)]
+    c.layers[0] = Layer.new(0.0, 60.0, .Video { asset: "film", area: WHOLE, source_start: 0.0, crop })
+    c.layers[1].duration = 60.0
+    c.layers[2] = match c.layers[2].kind {
+        .Caption { style, .. } => Layer.new(0.0, 60.0, .Caption { words, style: style.clone() }),
+        _ => Layer.new(0.0, 60.0, .Solid { color: Rgba.rgb(0, 0, 0) }),
+    }
+    c
+}
+
+@timeout(ms: 120000)
+test "speed of a caption over a film" {
+    for (width, height) in [(1920u32, 1080u32), (3840, 2160)] {
+        let even = noise(width, height, 0)
+        let odd = noise(width, height, 3)
+        provide { std.sys.Host, std.tasks.PoolTasks, Flicker(even, odd) } {
+            let asked = std.num.parse_u64(std.sys.Env.var("RENDER_SPEED") ?? "") ?? 0
+            let f = inter()?
+            let c = minute()
+            let r = Rasterizer.new()
+            draw_frame(mut r, c, 0, f)?
+            let started = std.perf.now_ns()
+            for i in 0..std.num.max(asked, 1) { draw_frame(mut r, c, i * 7 % c.frames(), f)? }
+            let each = (std.perf.now_ns() - started) / std.num.max(asked, 1) / 1000
+            assert r.surface.pixel(0, 0).a == 255
+            if asked > 0 {
+                std.sys.Stdio.eprintln("source ${width}x$height, ${std.tasks.Tasks.width()} threads: $each us a frame, ${333333 / std.num.max(each, 1)} tenths of real time")
+            }
+        }
+    }
+}
