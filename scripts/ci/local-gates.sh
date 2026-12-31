@@ -44,12 +44,15 @@ ffmpeg=""
 for place in /usr/local/bin /usr/bin /opt/homebrew/bin /opt/local/bin; do
     if [ -x "$place/ffmpeg" ] && [ -x "$place/ffprobe" ]; then ffmpeg=$place; break; fi
 done
-if [ -n "$ffmpeg" ]; then run test blood test; else run test blood test --skip-tag ffmpeg; fi
+if [ -n "$ffmpeg" ]; then run test blood test --skip-tag pace; else run test blood test --skip-tag ffmpeg --skip-tag pace; fi
 run rules sh scripts/ci/rules.sh
 run messages sh scripts/ci/check-messages.sh
 if [ "$(uname -s)" = Darwin ] && [ -f scripts/bundle-mac.sh ]; then
     run bundle sh scripts/bundle-mac.sh --smoke
 fi
+wait
+# It measures time, so nothing else of the gate may run next to it.
+if [ -n "$ffmpeg" ]; then run pace blood test apps/crastu --tag pace; fi
 wait
 bad=0
 for name in $steps; do
@@ -64,5 +67,5 @@ for name in $steps; do
 done
 [ "$bad" = 0 ] || exit 1
 [ "$(uname -s)" = Darwin ] || echo "not run here: macOS shims and app bundle (the macos job runs them)"
-[ -n "$ffmpeg" ] || echo "SKIPPED: the tests tagged ffmpeg, there is no ffmpeg and ffprobe here"
+[ -n "$ffmpeg" ] || echo "SKIPPED: the tests tagged ffmpeg and pace, there is no ffmpeg and ffprobe here"
 echo "LOCAL GATES PASSED $sha"
