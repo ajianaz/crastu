@@ -3,6 +3,13 @@ namespace crastu.single
 
 const LOCK_FILE: str = "app.lock"
 
+/// A second Crastu puts this empty file there, and the first takes it away and opens its window. Only
+/// the user can write to the folder, and nothing is read from the file.
+const OPEN_FILE: str = "open.request"
+
+/// How long the second waits for that. The first looks twice a second.
+const ANSWER_MS: u64 = 3_000
+
 /// The right to run in a data folder, until `release` or the end of the process, however it ends.
 pub linear struct Claim {
     priv lock: Option<std.os.Fd>
@@ -15,7 +22,11 @@ pub fn claim(dir: Option<str>) -> Claim needs { std.sys.Fs } {
     let .Some(folder) = dir else { return Claim { lock: .None, taken: false } }
     match try open_lock(folder) {
         .Ok(lock) => match try std.sys.Fs.lock(lock, .ExclusiveNonBlocking) {
-            .Ok(_) => Claim { lock: .Some(move lock), taken: false }
+            .Ok(_) => {
+                // Left by one that gave up.
+                let _ = is_asked(folder)
+                Claim { lock: .Some(move lock), taken: false }
+            }
             .Err(e) => {
                 std.sys.close_quiet(move lock)
                 Claim { lock: .None, taken: e.kind is .WouldBlock }
@@ -29,6 +40,22 @@ fn open_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError
     store.make_data_dir(dir)?
     store.open_private(std.path.join(dir, LOCK_FILE))?
 }
+
+/// Asks the Crastu that runs in `dir` to open its window. False when it does not.
+pub fn ask(dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let path = std.path.join(dir, OPEN_FILE)
+    if (try std.sys.Fs.write(path, [])).is_err() { return false }
+    let start = std.sys.Clock.now()
+    while (std.sys.Clock.now() - start) / 1_000_000 < ANSWER_MS {
+        std.sys.Clock.sleep(std.time.millis(50))
+        if (try std.sys.Fs.exists(path)) == .Ok(false) { return true }
+    }
+    // Taken away in the last moment counts too.
+    !is_asked(dir)
+}
+
+/// Whether another Crastu asked since the last call.
+pub fn is_asked(dir: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.remove(std.path.join(dir, OPEN_FILE))).is_ok() }
 
 pub fn Claim.release(move c: Claim) needs { std.sys.Fs } {
     let Claim { lock, .. } = move c

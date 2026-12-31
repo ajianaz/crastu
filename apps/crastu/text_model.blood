@@ -2,9 +2,6 @@
 /// key, and never waiting for a slow name lookup.
 namespace crastu.text_model
 
-/// The key's name in `ports.Secrets`.
-pub const KEY_NAME: str = "cleanup.key"
-
 /// How long a looked up address is used. Longer than the longest recording, because it is looked up
 /// when a recording starts.
 const FRESH_NS: u64 = 600_000_000_000
@@ -14,8 +11,8 @@ enum Kind { Anthropic, OpenAi }
 
 struct Chosen { kind: Kind, host: str, endpoint: cleanup.Endpoint }
 
-/// `.None` unless everything is set.
-fn chosen() -> Option<Chosen> needs { crastu.prefs.Prefs, ports.Secrets } {
+/// `.None` unless everything is set. The key is asked for last, so without a provider no dialog comes.
+fn chosen(wait: bool) -> Option<Chosen> needs { crastu.prefs.Prefs, crastu.secrets.CleanupKey } {
     let kind: Kind = match crastu.prefs.text(crastu.prefs.CLEANUP_PROVIDER_KEY) {
         .Some("anthropic") => .Anthropic
         .Some("openai") => .OpenAi
@@ -23,16 +20,16 @@ fn chosen() -> Option<Chosen> needs { crastu.prefs.Prefs, ports.Secrets } {
     }
     let .Some(base_url) = crastu.prefs.text(crastu.prefs.CLEANUP_URL_KEY) else { return .None }
     let .Some(model) = crastu.prefs.text(crastu.prefs.CLEANUP_MODEL_KEY) else { return .None }
-    let .Ok(.Some(key)) = try ports.Secrets.get(KEY_NAME) else { return .None }
-    if key.is_empty() { return .None }
     let .Ok(url) = try std.url.parse(base_url) else { return .None }
+    let .Some(key) = (if wait { crastu.secrets.CleanupKey.read() } else { crastu.secrets.CleanupKey.peek() }) else { return .None }
+    if key.is_empty() { return .None }
     .Some(Chosen { kind, host: std.text.ascii_lower_str(url.host), endpoint: cleanup.Endpoint { base_url, model, key: cleanup.Key.new(move key) } })
 }
 
 /// Cleans `raw`. There is always an answer: the rules' when there is no model or it fails.
 pub fn clean(raw: str, options: cleanup.Options) -> str
-    needs { crastu.prefs.Prefs, ports.Secrets, Addresses, http.Client, ports.NetGate, std.Log } {
-    let .Some(c) = chosen() else { return cleanup.clean(raw, options) }
+    needs { crastu.prefs.Prefs, crastu.secrets.CleanupKey, Addresses, http.Client, ports.NetGate, std.Log } {
+    let .Some(c) = chosen(false) else { return cleanup.clean(raw, options) }
     if !Addresses.is_known(c.host) {
         std.Log.info("cleanup used the rules: the address of the model is not known yet", [])
         return cleanup.clean(raw, options)
@@ -85,13 +82,15 @@ fn known(last: std.sync.Mutex<Option<Address>>, host: str) -> Option<Vec<str>> n
     }
 }
 
-/// Looks the address up each time something arrives in `starts`, which is when the key goes down.
+/// Reads the key, and looks the address up each time something arrives in `starts`, which is when the key goes down.
 /// Runs on a thread of its own until `starts` is closed. A lookup is a request too, so it asks the
 /// gate.
 pub fn keep_warm(starts: std.sync.Channel<u64>)
-    needs { crastu.prefs.Prefs, ports.Secrets, Addresses, ports.NetGate } {
+    needs { crastu.prefs.Prefs, crastu.secrets.CleanupKey, Addresses, ports.NetGate } {
+    // The key first, so that a dialog of the system comes at the start and not while the user speaks.
+    let _ = chosen(true)
     while (try starts.recv()) is .Ok(_) {
-        let .Some(c) = chosen() else { continue }
+        let .Some(c) = chosen(true) else { continue }
         if (try ports.NetGate.check("text cleanup", c.endpoint.base_url)).is_ok() { let _ = Addresses.look_up(c.host) }
     }
 }

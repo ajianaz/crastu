@@ -5,7 +5,8 @@
 # Usage: sh scripts/bundle-mac.sh [--smoke]     --smoke: also run the bundled program with --smoke
 # Environment:
 #   CRASTU_SIGN_ID  codesign identity. Without it the signature is ad hoc, and macOS asks for the
-#                   microphone and accessibility permissions again after every build.
+#                   microphone and accessibility permissions, and for access to the key in the
+#                   Keychain, again after every build.
 #   CRASTU_VERSION  CFBundleShortVersionString (default: VERSION in apps/crastu/start.blood)
 #   BLOOD           the compiler (default: blood on PATH)
 set -eu
