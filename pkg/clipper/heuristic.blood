@@ -1,0 +1,121 @@
+/// Marks without a model, for the criteria of the rubric. They see words and sounds, not meaning,
+/// so they stay near the middle unless something clear is there.
+namespace clipper
+
+priv const QUESTION_WORDS: [str; 18] = [
+    "what", "why", "how", "who", "when", "which", "did", "do", "have", "can",
+    "apa", "kenapa", "mengapa", "bagaimana", "gimana", "siapa", "kapan", "pernahkah",
+]
+priv const STRONG_WORDS: [str; 24] = [
+    "never", "always", "secret", "mistake", "truth", "nobody", "everyone", "worst", "best", "wrong", "stop", "imagine",
+    "jangan", "rahasia", "kesalahan", "ternyata", "bayangkan", "padahal", "sebenarnya", "semua", "terbaik", "terburuk",
+    "salah", "bohong",
+]
+/// A clip that begins with one of these leans on what came before.
+priv const LEANING_WORDS: [str; 30] = [
+    "and", "but", "so", "because", "or", "then", "also", "he", "she", "they", "it", "that", "this", "those", "which",
+    "dan", "tapi", "tetapi", "karena", "jadi", "terus", "lalu", "kemudian", "makanya", "itu", "dia", "mereka", "nah",
+    "atau", "sama",
+]
+priv const CLOSING_WORDS: [str; 16] = [
+    "so", "therefore", "finally", "result", "lesson", "point", "means", "because",
+    "jadi", "makanya", "intinya", "akhirnya", "hasilnya", "artinya", "kesimpulannya", "ternyata",
+]
+priv const FILLERS: [str; 14] = [
+    "um", "uh", "uhm", "erm", "hmm", "like", "basically", "ehm", "emm", "eee", "anu", "kayak", "gitu", "gitulah",
+]
+
+priv const OPENING_US: u64 = 4_000_000
+priv const ENDING_US: u64 = 6_000_000
+/// Laughter this soon after the last word belongs to it.
+priv const AFTER_US: u64 = 1_500_000
+priv const DEAD_AIR_US: u64 = 1_500_000
+
+/// A mark that moves with what is found, and the words for why.
+priv struct Tally { value: i64, why: Vec<str> }
+
+priv fn note(mut t: Tally, by: i64, why: str) {
+    t.value += by
+    t.why.push(why.clone())
+}
+
+/// Marks the words `first` to `last`.
+priv fn heuristic_score(rubric: Rubric, words: [ports.Word], first: u64, last: u64, facts: ports.Facts) -> Score {
+    let marks: Vec<Mark> = []
+    let why: Vec<str> = []
+    let clip = words[first..last + 1]
+    let middle = ((rubric.lowest + rubric.highest) / 2).to_i64()
+    for c in rubric.criteria {
+        let t = Tally { value: middle, why: [] }
+        match c.id {
+            "hook" => mark_hook(mut t, clip),
+            "clarity" => mark_clarity(mut t, clip),
+            "payoff" => mark_payoff(mut t, clip, facts),
+            "standalone" => mark_standalone(mut t, clip, first == 0 || ends_sentence(words[first - 1].text)),
+            _ => {}
+        }
+        let value = std.num.clamp(t.value, rubric.lowest.to_i64(), rubric.highest.to_i64()).to_u32()
+        marks.push(Mark { criterion: c.id.clone(), value })
+        why.append_move(move t.why)
+    }
+    let reason = if why.is_empty() { "Nothing stands out." } else { std.text.join(why, " ") }
+    // One mark per criterion, each on the scale.
+    let assert .Ok(score) = try score_of(rubric, .Heuristic, marks, move reason)
+    score
+}
+
+priv fn mark_hook(mut t: Tally, clip: [ports.Word]) {
+    let opening = [plain(w.text) for w in clip if less(w.start_us, clip[0].start_us) < OPENING_US]
+    let question = one_of(opening[0], QUESTION_WORDS)
+        || clip.any({ w => less(w.start_us, clip[0].start_us) < OPENING_US && asks(w.text) })
+    if question { note(mut t, 1, "It opens with a question.") }
+    if opening.any({ w => one_of(w, STRONG_WORDS) }) { note(mut t, 1, "The opening uses strong words.") }
+    if opening.any({ w => w != "" && std.text.is_ascii_digit(w.byte(0)) }) { note(mut t, 1, "The opening has a number.") }
+    if one_of(opening[0], FILLERS) { note(mut t, -1, "It opens with a filler.") }
+    if opening.len() < 5 { note(mut t, -1, "It starts slowly.") }
+}
+
+priv fn mark_clarity(mut t: Tally, clip: [ports.Word]) {
+    let fillers: u64 = 0
+    let dead: u64 = 0
+    for i in 0..clip.len {
+        if one_of(plain(clip[i].text), FILLERS) { fillers += 1 }
+        if i > 0 && less(clip[i].start_us, clip[i - 1].end_us) >= DEAD_AIR_US { dead += 1 }
+    }
+    // Without spaces, a "word" can be one character, and a pace in words means nothing.
+    let spaceless: u64 = 0
+    for w in clip { if is_spaceless(ends_of(w.text.trim()).0) { spaceless += 1 } }
+    let countable = spaceless * 2 < clip.len
+    let took = std.num.max(less(clip[clip.len - 1].end_us, clip[0].start_us), 1)
+    let per_minute = clip.len * 60_000_000 / took
+    if countable && per_minute >= 110 && per_minute <= 190 { note(mut t, 1, "It is spoken at an easy pace.") }
+    if countable && (per_minute < 70 || per_minute > 240) { note(mut t, -1, "The pace is hard to follow.") }
+    if fillers * 100 > clip.len * 6 { note(mut t, -1, "It has many fillers.") }
+    if dead > 1 { note(mut t, -1, "It has long silences.") }
+}
+
+priv fn mark_payoff(mut t: Tally, clip: [ports.Word], facts: ports.Facts) {
+    let end = clip[clip.len - 1].end_us
+    for s in facts.sounds {
+        let liked = s.kind == .Laughter || s.kind == .Applause
+        if liked && s.start_us <= end + AFTER_US && s.end_us + ENDING_US > end {
+            note(mut t, 2, "It ends on a reaction from the audience.")
+            break
+        }
+    }
+    if clip.any({ w => less(end, w.start_us) < ENDING_US && one_of(plain(w.text), CLOSING_WORDS) }) {
+        note(mut t, 1, "It ends with a conclusion.")
+    }
+    if asks(clip[clip.len - 1].text) { note(mut t, -1, "It ends on a question without the answer.") }
+    if !ends_sentence(clip[clip.len - 1].text) { note(mut t, -1, "It may stop in the middle of a sentence.") }
+}
+
+priv fn mark_standalone(mut t: Tally, clip: [ports.Word], after_sentence: bool) {
+    if one_of(plain(clip[0].text), LEANING_WORDS) {
+        note(mut t, -2, "Its first word refers to something before it.")
+    } else if after_sentence {
+        note(mut t, 1, "It begins with a new sentence.")
+    } else {
+        note(mut t, -1, "It may begin in the middle of a sentence.")
+    }
+}
