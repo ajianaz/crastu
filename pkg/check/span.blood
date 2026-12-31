@@ -1,0 +1,55 @@
+/// Joins what is seen frame by frame into stretches of time.
+namespace check
+
+/// One thing wrong in one frame: where, and how bad (more is worse).
+@derive(Copy)
+priv struct Hit { place: ports.Area, worst: f64 }
+
+@derive(Copy)
+priv struct Seen { start: f64, end: f64, place: ports.Area, worst: f64 }
+
+/// Hits at most `gap` seconds apart are one stretch. A stretch shorter than `least` is dropped.
+priv struct Tracker { gap: f64, least: f64, open: Option<Seen> = .None, done: Vec<Seen> = [] }
+
+/// `t` to `until` is how long this frame shows.
+priv fn track(mut tr: Tracker, t: f64, until: f64, hit: Option<Hit>) {
+    let .Some(h) = hit else { return }
+    if tr.open is .Some(s) && t - s.end <= tr.gap {
+        tr.open = .Some(Seen { start: s.start, end: until, place: union(s.place, h.place), worst: std.f64.max(s.worst, h.worst) })
+        return
+    }
+    close(mut tr)
+    tr.open = .Some(Seen { start: t, end: until, place: h.place, worst: h.worst })
+}
+
+priv fn close(mut tr: Tracker) {
+    if tr.open is .Some(s) && s.end - s.start >= tr.least - 1.0e-9 { tr.done.push(s) }
+    tr.open = .None
+}
+
+priv fn stretches(mut tr: Tracker) -> Vec<Seen> {
+    close(mut tr)
+    std.mem.take(mut tr.done)
+}
+
+/// The worse of two hits, over both places.
+priv fn worse(a: Option<Hit>, b: Hit) -> Hit {
+    match a { .Some(h) => Hit { place: union(h.place, b.place), worst: std.f64.max(h.worst, b.worst) }, .None => b }
+}
+
+priv fn union(a: ports.Area, b: ports.Area) -> ports.Area {
+    // Without rounding when nothing moved.
+    if a == b { return a }
+    let x = std.f32.min(a.x, b.x)
+    let y = std.f32.min(a.y, b.y)
+    ports.Area {
+        x, y, width: std.f32.max(a.x + a.width, b.x + b.width) - x, height: std.f32.max(a.y + a.height, b.y + b.height) - y,
+    }
+}
+
+/// The area two boxes share.
+priv fn shared(a: ports.Area, b: ports.Area) -> f64 {
+    let w = std.f32.min(a.x + a.width, b.x + b.width) - std.f32.max(a.x, b.x)
+    let h = std.f32.min(a.y + a.height, b.y + b.height) - std.f32.max(a.y, b.y)
+    if w > 0.0 && h > 0.0 { w.to_f64() * h.to_f64() } else { 0.0 }
+}

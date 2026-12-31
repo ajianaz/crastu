@@ -1,0 +1,251 @@
+/// Frozen and flashing pictures, on a grid of cells so that the size of the frames does not matter.
+namespace check
+
+/// Cells along each side; a third of it is a whole number.
+priv const SIDE: u64 = 48
+priv const CELLS: u64 = SIDE * SIDE
+/// Points read along each side of a cell.
+priv const POINTS: u64 = 4
+
+/// The mean of every cell.
+priv struct Grid {
+    /// Relative luminance after WCAG.
+    light: Vec<f32>
+    /// Brightness as the eye sees steps in it: the mean of the sRGB values.
+    tone: Vec<f32>
+    /// Saturated red after WCAG, and the CIE 1976 chromaticity.
+    red: Vec<bool>
+    u: Vec<f32>
+    v: Vec<f32>
+}
+
+/// Linear light of every sRGB byte.
+priv fn light_table() -> Vec<f32> { [color.from_srgb_u8(b.to_u8()) for b in 0u64..256] }
+
+priv fn read_grid(width: u32, height: u32, rgba: [u8], table: [f32]) -> Grid {
+    let g = Grid { light: Vec.with_capacity(CELLS), tone: Vec.with_capacity(CELLS), red: Vec.with_capacity(CELLS), u: Vec.with_capacity(CELLS), v: Vec.with_capacity(CELLS) }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let n = (POINTS * POINTS).to_f32()
+    for cy in 0..SIDE {
+        for cx in 0..SIDE {
+            let r: f32 = 0.0
+            let gr: f32 = 0.0
+            let b: f32 = 0.0
+            let tone: f32 = 0.0
+            for py in 0..POINTS {
+                let y = (2 * (cy * POINTS + py) + 1) * h / (2 * SIDE * POINTS)
+                for px in 0..POINTS {
+                    let i = (y * w + (2 * (cx * POINTS + px) + 1) * w / (2 * SIDE * POINTS)) * 4
+                    r = r + table[rgba[i].to_u64()]
+                    gr = gr + table[rgba[i + 1].to_u64()]
+                    b = b + table[rgba[i + 2].to_u64()]
+                    tone = tone + rgba[i].to_f32() + rgba[i + 1].to_f32() + rgba[i + 2].to_f32()
+                }
+            }
+            push_cell(mut g, r / n, gr / n, b / n)
+            g.tone.push(tone / (n * 765.0))
+        }
+    }
+    g
+}
+
+priv fn push_cell(mut g: Grid, r: f32, gr: f32, b: f32) {
+    let y: f32 = 0.2126 * r + 0.7152 * gr + 0.0722 * b
+    g.light.push(y)
+    let sum = r + gr + b
+    g.red.push(sum > 0.01 && r / sum >= 0.8)
+    let x: f32 = 0.4124 * r + 0.3576 * gr + 0.1805 * b
+    let z: f32 = 0.0193 * r + 0.1192 * gr + 0.9505 * b
+    let d = x + 15.0 * y + 3.0 * z
+    // Black has no colour: it counts as the white point.
+    g.u.push(if d > 1.0e-4 { 4.0 * x / d } else { 0.1978 })
+    g.v.push(if d > 1.0e-4 { 9.0 * y / d } else { 0.4683 })
+}
+
+// Frozen
+
+/// A cell that changed by more than this, 2.5 of 255, moved. Encoding noise stays under it.
+priv const MOVED: f32 = 0.01
+
+/// Compares every frame with the first one that looked the same, so a slow drift is not frozen.
+priv struct Stillness {
+    since: f64
+    reference: Vec<f32>
+    /// Cells that text covered since then; captions change over a frozen picture.
+    covered: Vec<bool>
+    tracker: Tracker
+}
+
+priv fn new_stillness(least: f64) -> Stillness {
+    Stillness { since: 0.0, reference: [], covered: Vec.filled(CELLS, false), tracker: Tracker { gap: 0.0, least } }
+}
+
+/// `moving` says whether a video plays now: a composition of stills is meant to stand still.
+priv fn see_stillness(mut s: Stillness, t: f64, until: f64, tone: [f32], text: [ports.Area], moving: bool) {
+    if !moving {
+        s.reference = []
+        close(mut s.tracker)
+        return
+    }
+    for a in text { cover(mut s.covered, a) }
+    let open: u64 = 0
+    let moved: u64 = 0
+    if s.reference.len() == CELLS {
+        for i in 0..CELLS {
+            if s.covered[i] { continue }
+            open += 1
+            if (tone[i] - s.reference[i]).abs() > MOVED { moved += 1 }
+        }
+    }
+    // Two cells are noise; under a quarter of the picture nothing can be said.
+    if open >= CELLS / 4 && moved <= 2 {
+        let whole = ports.Area { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
+        if s.tracker.open is .None { track(mut s.tracker, s.since, until, .Some(Hit { place: whole, worst: 0.0 })) }
+        if s.tracker.open is .Some(seen) { s.tracker.open = .Some(Seen { end: until, ..seen }) }
+        return
+    }
+    close(mut s.tracker)
+    s.since = t
+    s.reference = tone.to_vec()
+    s.covered = Vec.filled(CELLS, false)
+    for a in text { cover(mut s.covered, a) }
+}
+
+priv fn cover(mut cells: [bool], a: ports.Area) {
+    let side = SIDE.to_f32()
+    for y in cell_of(a.y * side)..cell_end((a.y + a.height) * side) {
+        for x in cell_of(a.x * side)..cell_end((a.x + a.width) * side) { cells[y * SIDE + x] = true }
+    }
+}
+
+priv fn cell_of(v: f32) -> u64 { std.f32.clamp(std.f32.floor(v), 0.0, SIDE.to_f32()).to_u64() }
+priv fn cell_end(v: f32) -> u64 { std.f32.clamp(std.f32.ceil(v), 0.0, SIDE.to_f32()).to_u64() }
+
+// Flashing
+
+@derive(Copy, Eq)
+priv enum Turn { Unknown, Up, Down }
+
+@derive(Copy)
+priv struct CellState {
+    turn: Turn = .Unknown
+    low: f32 = 2.0
+    high: f32 = -1.0
+    red: bool = false
+    u: f32 = 0.0
+    v: f32 = 0.0
+    started: bool = false
+    /// How many changes were counted, of light and of red.
+    lights: u64 = 0
+    reds: u64 = 0
+}
+
+/// WCAG 2.3.1. A flash is a pair of opposing changes of relative luminance by 10% or more where the
+/// darker state is under 0.80, or a pair of changes to or from a saturated red that move by more than
+/// 0.2 in the CIE 1976 diagram. More than `limit` of them within one second fail when they cover
+/// more than a quarter of any 10 degree field at the same time. As in WCAG's own estimate the field is
+/// a third of the picture wide and a third of it high.
+priv struct Flashes {
+    /// Changes that are one too many: a pair for each flash.
+    enough: u64
+    cells: Vec<CellState>
+    /// The times of the last `enough` changes of each cell, light and red.
+    light_times: Vec<f64>
+    red_times: Vec<f64>
+    tracker: Tracker
+}
+
+priv fn new_flashes(limit: u64) -> Flashes {
+    let enough = 2 * (std.num.min(limit, 100) + 1)
+    Flashes {
+        enough, cells: Vec.filled(CELLS, CellState {}), light_times: Vec.filled(CELLS * enough, 0.0),
+        red_times: Vec.filled(CELLS * enough, 0.0), tracker: Tracker { gap: 2.0, least: 0.0 },
+    }
+}
+
+priv fn see_flashes(mut f: Flashes, t: f64, until: f64, g: Grid) {
+    let n = f.enough
+    let flashing: Vec<bool> = Vec.filled(CELLS, false)
+    let count: u64 = 0
+    let since = t
+    for i in 0..CELLS {
+        let c = f.cells[i]
+        if light_turned(mut c, g.light[i]) {
+            f.light_times[i * n + c.lights % n] = t
+            c.lights += 1
+        }
+        if red_turned(mut c, g.red[i], g.u[i], g.v[i]) {
+            f.red_times[i * n + c.reds % n] = t
+            c.reds += 1
+        }
+        f.cells[i] = c
+        // The slot written next holds the oldest of the last `n` changes.
+        let oldest = t - 2.0
+        if c.lights >= n { oldest = std.f64.max(oldest, f.light_times[i * n + c.lights % n]) }
+        if c.reds >= n { oldest = std.f64.max(oldest, f.red_times[i * n + c.reds % n]) }
+        if t - oldest <= 1.0 {
+            flashing[i] = true
+            since = std.f64.min(since, oldest)
+            count += 1
+        }
+    }
+    let field = SIDE / 3
+    if count <= field * field / 4 { return }
+    if fullest_field(flashing) is .Some(place) { track(mut f.tracker, since, until, .Some(Hit { place, worst: 0.0 })) }
+}
+
+priv fn light_turned(mut c: CellState, y: f32) -> bool {
+    if !(c.turn is .Down) { c.high = std.f32.max(c.high, y) }
+    if !(c.turn is .Up) { c.low = std.f32.min(c.low, y) }
+    if !(c.turn is .Up) && y - c.low >= 0.1 && c.low < 0.8 {
+        c.turn = .Up
+        c.high = y
+        return true
+    }
+    if !(c.turn is .Down) && c.high - y >= 0.1 && y < 0.8 {
+        c.turn = .Down
+        c.low = y
+        return true
+    }
+    false
+}
+
+priv fn red_turned(mut c: CellState, red: bool, u: f32, v: f32) -> bool {
+    let far = (u - c.u) * (u - c.u) + (v - c.v) * (v - c.v) > 0.04
+    let turned = c.started && red != c.red && far
+    if turned || !c.started || red == c.red {
+        c.red = red
+        c.u = u
+        c.v = v
+        c.started = true
+    }
+    turned
+}
+
+/// A field with more than a quarter of its cells flashing, the fullest one.
+priv fn fullest_field(flashing: [bool]) -> Option<ports.Area> {
+    let field = SIDE / 3
+    let wide = SIDE + 1
+    let sums: Vec<u64> = Vec.filled(wide * wide, 0)
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let one: u64 = if flashing[y * SIDE + x] { 1 } else { 0 }
+            sums[(y + 1) * wide + x + 1] = one + sums[y * wide + x + 1] + sums[(y + 1) * wide + x] - sums[y * wide + x]
+        }
+    }
+    let most = field * field / 4
+    let found: Option<ports.Area> = .None
+    let side = SIDE.to_f32()
+    for y in 0..=SIDE - field {
+        for x in 0..=SIDE - field {
+            let sum = sums[(y + field) * wide + x + field] + sums[y * wide + x] - sums[y * wide + x + field] - sums[(y + field) * wide + x]
+            if sum > most {
+                most = sum
+                let third = field.to_f32() / side
+                found = .Some(ports.Area { x: x.to_f32() / side, y: y.to_f32() / side, width: third, height: third })
+            }
+        }
+    }
+    found
+}

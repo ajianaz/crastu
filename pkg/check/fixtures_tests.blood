@@ -1,0 +1,107 @@
+/// A seven-second vertical clip, drawn and sounded by the tests. Each test breaks one part of it.
+namespace check
+
+priv const RATE: u64 = 48000
+priv const FPS: u32 = 10
+priv const LENGTH: f64 = 7.0
+priv const FONT: render.FixedAdvance = render.FixedAdvance { advance: 0.5, line_height: 1.2 }
+priv const SPOKEN: [str; 10] = ["one", "small", "clip", "about", "saving", "money", "for", "a", "rainy", "day"]
+
+/// What a test may change.
+priv struct Clip {
+    comp: render.Composition
+    words: Vec<ports.Word>
+    faces: Vec<ports.FaceSpan>
+    voice: Vec<f32>
+    music: Vec<f32>
+    /// The whole mix is brought to this loudness.
+    lufs: f64 = -14.0
+}
+
+/// Word `i` runs from 0.3 to 0.7 seconds after `i` half seconds.
+priv fn spoken() -> Vec<ports.Word> {
+    [ports.Word { text: SPOKEN[i].clone(), start_us: i * 500_000 + 300_000, end_us: i * 500_000 + 700_000 } for i in 0..SPOKEN.len()]
+}
+
+priv fn captions(late: f64, top: f64) -> render.LayerKind {
+    render.LayerKind.Caption {
+        words: [render.WordTiming.new(w.text, to_seconds(w.start_us) + late, to_seconds(w.end_us) + late) for w in spoken()],
+        style: render.CaptionStyle { words_per_page: 3, area: render.Rect.new(0.2, top, 0.6, 0.1), ..render.CaptionStyle.new() },
+    }
+}
+
+priv fn video(start: f64, length: f64) -> render.Layer {
+    render.Layer.new(start, length, .Video { asset: "talk", area: render.Rect.new(0.0, 0.0, 1.0, 1.0), source_start: start })
+}
+
+/// Two shots with a cut at 3 seconds, captions in the middle and a face above them.
+priv fn clean() -> Clip {
+    let voice: Vec<f32> = []
+    let music: Vec<f32> = []
+    for i in 0..(LENGTH * RATE.to_f64()).to_u64() {
+        let t = i.to_f64() / RATE.to_f64()
+        let speaks = t >= 0.3 && t < 5.2
+        // Speech swells and fades with every word.
+        let v = if speaks { 0.3 * (0.6 + 0.4 * std.f64.sin(std.f64.TAU * 2.0 * t)) * std.f64.sin(std.f64.TAU * 310.0 * t) } else { 0.0 }
+        let m = 0.03 * std.f64.sin(std.f64.TAU * 220.0 * t)
+        for _ in 0..2 {
+            voice.push(v.to_f32())
+            music.push(m.to_f32())
+        }
+    }
+    Clip {
+        comp: render.Composition {
+            version: render.COMPOSITION_VERSION, width: 1080, height: 1920, fps: FPS, duration: LENGTH,
+            layers: [video(0.0, 3.0), video(3.0, 4.0), render.Layer.new(0.0, LENGTH, captions(0.0, 0.5))],
+        },
+        words: spoken(),
+        faces: [ports.FaceSpan { start_us: 0, end_us: 7_000_000, area: ports.Area { x: 0.35, y: 0.2, width: 0.3, height: 0.2 } }],
+        voice, music,
+    }
+}
+
+/// A dark picture with bands that move, `width` by `height`.
+priv fn moving(width: u64, height: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for y in 0..height {
+        for x in 0..width {
+            let v = (20 + (x + 2 * y + 9 * n) % 60).to_u8()
+            for c in [v, v, v, 255u8] { out.push(c) }
+        }
+    }
+    out
+}
+
+priv fn flat(width: u64, height: u64, c: render.Rgba) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for _ in 0..width * height { for v in [c.r, c.g, c.b, c.a] { out.push(v) } }
+    out
+}
+
+priv const W: u64 = 54
+priv const H: u64 = 96
+
+/// Checks a clip whose frame `n` is `picture(n)`, given in uneven pieces of sound.
+priv fn checked(clip: Clip, preset: Preset, picture: u64 -> Vec<u8>) -> Report {
+    let both: Vec<f32> = Vec.with_capacity(clip.voice.len())
+    for i in 0..clip.voice.len() { both.push(clip.voice[i] + clip.music[i]) }
+    let gain = if mix.measure_lufs(both, 48000, 2) is .Some(l) { mix.gain_to_target(l, clip.lufs) } else { 1.0 }
+    let c = Checker.new(Subject { composition: clip.comp.clone(), words: .Some(clip.words.clone()), faces: .Some(clip.faces.clone()) }, preset, 48000)
+    let at: u64 = 0
+    while at < both.len() {
+        let end = std.num.min(at + 9_998, both.len())
+        c.mix(scaled(both[at..end], gain))
+        c.voice(scaled(clip.voice[at..end], gain))
+        c.music(scaled(clip.music[at..end], gain))
+        at = end
+    }
+    for n in 0..(clip.comp.duration * FPS.to_f64()).to_u64() { c.frame(n * 100_000, W.to_u32(), H.to_u32(), picture(n), FONT) }
+    c.finish()
+}
+
+priv fn scaled(samples: [f32], gain: f32) -> Vec<f32> { [s * gain for s in samples] }
+
+priv fn check_moving(clip: Clip) -> Report { checked(clip, Preset.new(), { n => moving(W, H, n) }) }
+
+/// The rules of the findings, in the order of the report.
+priv fn rules(r: Report) -> str { std.text.join(["${f.rule}".replace("Rule.", "") for f in r.findings], " ") }
