@@ -1,0 +1,114 @@
+/// The layers against the real C code. Nothing here may show a prompt, post a key or touch the
+/// user's clipboard.
+namespace mac_input
+
+@target(os: "macos")
+extern service ProbeSys {
+    fn fill(clip: u64) -> i32 = "crastu_input_probe_fill"
+    fn hash(clip: u64) -> u64 = "crastu_input_probe_hash"
+    fn read(clip: u64, mut out: [u8], mut len: u64) -> i32 = "crastu_input_probe_read"
+}
+
+fn start_kind() -> Option<ports.FailureKind> needs { ports.Hotkey } {
+    try {
+        ports.Hotkey.start(.RightOption)?
+        Option<ports.FailureKind>.None
+    } catch { ports.Failure { kind, .. } => .Some(kind) }
+}
+
+@target(os: "linux")
+test "off macOS the layers link and say they are not supported" {
+    provide { Mac } {
+        assert start_kind() == .Some(.Unsupported)
+        assert ports.Hotkey.poll() is .None
+        ports.Hotkey.stop()
+        assert ports.Inserter.focused() is .None
+        let target = ports.FocusTarget { pid: 1, bundle_id: "", name: "" }
+        let r = try ports.Inserter.insert("x", target)
+        assert r is .Err(ports.Failure { kind: .Unsupported, .. })
+        assert ports.Permissions.status(.Microphone) == ports.PermissionStatus.Unknown
+    }
+}
+
+@target(os: "macos")
+test "every permission has a status" {
+    provide { Mac } {
+        assert ports.Permissions.status(.Microphone) != ports.PermissionStatus.Unknown
+        assert ports.Permissions.status(.Accessibility) != ports.PermissionStatus.Unknown
+        assert ports.Permissions.status(.InputMonitoring) != ports.PermissionStatus.Unknown
+    }
+}
+
+// A CI machine may have the permission already, so both answers are checked.
+@target(os: "macos") @timeout(ms: 10000)
+test "the hotkey starts exactly when Input Monitoring is granted" {
+    provide { Mac } {
+        assert ports.Hotkey.poll() is .None
+        if ports.Permissions.status(.InputMonitoring) == ports.PermissionStatus.Granted {
+            assert start_kind() is .None
+            // Starting again replaces the first tap.
+            assert start_kind() is .None
+        } else {
+            assert start_kind() == .Some(.Permission)
+        }
+        ports.Hotkey.stop()
+        ports.Hotkey.stop()
+        assert ports.Hotkey.poll() is .None
+    }
+}
+
+@target(os: "macos") @timeout(ms: 10000)
+test "a private pasteboard survives a promise that is read" {
+    provide { InputSys, ProbeSys } {
+        let clip = InputSys.clip_open(1)
+        assert clip != 0
+        assert ProbeSys.fill(clip) == OK
+        let before = ProbeSys.hash(clip)
+        assert promise_of(InputSys.clip_promise(clip, "halo 🙂")) == Promise.Written
+        assert InputSys.clip_reads(clip) == 0
+        let out: [u8; 64] = [0u8; 64]
+        let len: u64 = 0
+        assert ProbeSys.read(clip, mut out, mut len) == OK
+        assert std.bytes.to_str(out[0..len])? == "halo 🙂"
+        assert InputSys.clip_reads(clip) == 1
+        assert ProbeSys.hash(clip) != before
+        assert InputSys.clip_restore(clip) == OK
+        assert ProbeSys.hash(clip) == before
+        // Nothing is pending any more.
+        assert InputSys.clip_restore(clip) != OK
+        InputSys.clip_close(clip)
+    }
+}
+
+@target(os: "macos") @timeout(ms: 10000)
+test "a pasteboard somebody else changed is kept" {
+    provide { InputSys, ProbeSys } {
+        let clip = InputSys.clip_open(1)
+        assert promise_of(InputSys.clip_promise(clip, "ours")) == Promise.Written
+        assert ProbeSys.fill(clip) == OK
+        let theirs = ProbeSys.hash(clip)
+        assert InputSys.clip_restore(clip) == CHANGED
+        assert ProbeSys.hash(clip) == theirs
+        InputSys.clip_close(clip)
+    }
+}
+
+@target(os: "macos")
+test "the probe refuses the user's clipboard" {
+    provide { InputSys, ProbeSys } {
+        let clip = InputSys.clip_open(0)
+        assert ProbeSys.fill(clip) != OK
+        assert ProbeSys.hash(clip) == 0
+        InputSys.clip_close(clip)
+    }
+}
+
+@target(os: "macos")
+test "waiting takes the time it was given, with or without anything to serve" {
+    provide { InputSys } {
+        let from = InputSys.now_ms()
+        InputSys.spin(50)
+        let took = InputSys.now_ms() - from
+        assert took >= 49 && took < 1000
+    }
+}
