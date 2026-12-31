@@ -1,0 +1,66 @@
+namespace ingest
+
+/// `picture` with black rows above and below, and a mixed row where a bar ends inside one.
+priv fn boxed(picture: [u8], width: u64, height: u64, rows: f64) -> Vec<u8> {
+    let out = picture.to_vec()
+    for y in 0..height {
+        let from_edge = std.num.min(y, height - 1 - y).to_f64()
+        let shown = std.f64.clamp(from_edge + 1.0 - rows, 0.0, 1.0)
+        for x in 0..width { let i = y * width + x; out[i] = std.num.max((out[i].to_f64() * shown).to_u8(), 2) }
+    }
+    out
+}
+
+priv fn turned(luma: [u8], width: u64, height: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(luma.len())
+    for x in 0..width { for y in 0..height { out.push(luma[y * width + x]) } }
+    out
+}
+
+test "bars above and below, and at the sides" {
+    let b = BarFinder {}
+    let side = BarFinder {}
+    for i in 0..20 {
+        let picture = boxed(scene(i), W, H, 7.0)
+        watch_bars(mut b, 96, 54, picture)
+        watch_bars(mut side, 54, 96, turned(picture, W, H))
+    }
+    assert bars_of(b) == Bars { top: 7, bottom: 7 }
+    assert bars_of(side) == Bars { left: 7, right: 7 }
+}
+
+test "a picture that fills the frame has none, dark scenes or not" {
+    let b = BarFinder {}
+    for i in 0..60 { watch_bars(mut b, 96, 54, scene(i)) }
+    assert bars_of(b) == NO_BARS
+    // Bars for a tenth of the file only, as from a film clip in it.
+    for i in 0..540 { watch_bars(mut b, 96, 54, boxed(scene(i), W, H, 9.0)) }
+    assert bars_of(b) == NO_BARS
+    let night = BarFinder {}
+    for _ in 0..50 { watch_bars(mut night, 96, 54, flat(5)) }
+    assert bars_of(night) == NO_BARS && bars_of(BarFinder {}) == NO_BARS
+}
+
+test "a speaker in front of black is not a picture in bars" {
+    let b = BarFinder {}
+    for i in 0..50 {
+        let picture = flat(4)
+        // A round head that sways a little, and shoulders.
+        for y in 0..H { for x in 0..W {
+            let dx = x.to_f64() - 46.0 - (i % 5).to_f64()
+            let dy = y.to_f64() - 24.0
+            if dx * dx + dy * dy < 150.0 || (y > 40 && std.f64.abs(dx) < (y - 40).to_f64() * 2.0) { picture[y * W + x] = 150 }
+        } }
+        watch_bars(mut b, 96, 54, picture)
+    }
+    assert bars_of(b) == NO_BARS
+}
+
+test "a flash and black between shots do not hide bars" {
+    let b = BarFinder {}
+    for i in 0..300 { watch_bars(mut b, 96, 54, boxed(scene(i / 30), W, H, 7.0)) }
+    for _ in 0..3 { watch_bars(mut b, 96, 54, flat(250)) }
+    watch_bars(mut b, 96, 54, blend(flat(255), scene(1), 0.2))
+    for _ in 0..100 { watch_bars(mut b, 96, 54, flat(0)) }
+    assert bars_of(b) == Bars { top: 7, bottom: 7 }
+}

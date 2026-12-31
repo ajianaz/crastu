@@ -1,0 +1,93 @@
+/// The cut finder next to FFmpeg, on a film that FFmpeg makes and encodes. Without `ffmpeg` on the
+/// PATH these tests fail; a gate without it leaves out the tag.
+namespace ingest
+
+/// 27 seconds at 30 fps: a flash at 1 s, hard cuts at 3, 6 and 20 s, a dissolve from 9 to 10 s, a fade
+/// through black from 14 to 16 s, a slow pan and moving shapes, and a dissolve of 2 s from 23 s.
+priv const FILM: str = "testsrc2=s=640x360:r=30:d=3,drawbox=color=white:t=fill:enable='between(t,1,1.05)',format=yuv420p[a];
+mandelbrot=s=640x360:r=30:end_scale=0.05,trim=duration=3,format=yuv420p[b];
+smptehdbars=s=640x360:r=30:d=4,noise=alls=12:allf=t,format=yuv420p[c];
+testsrc=s=640x360:r=30:d=7,format=yuv420p,settb=1/30[d];
+gradients=s=640x360:r=30:d=6:seed=4:c0=0x204060:c1=0xe0c090,noise=alls=8:allf=t,format=yuv420p,settb=1/30[e];
+life=s=320x180:r=30:seed=7:mold=10,trim=duration=5,scale=640:360,boxblur=6,format=yuv420p[f];
+testsrc2=s=1280x360:r=30:d=6,crop=640:360:x='t*60':y=0,hue=h=120,format=yuv420p,settb=1/30[g];
+[a][b][c]concat=n=3,settb=1/30[abc];[abc][d]xfade=transition=fade:duration=1:offset=9[x];
+[x][e]xfade=transition=fadeblack:duration=2:offset=14,trim=duration=20[w];
+[w][f]concat=n=2,settb=1/30[v];[v][g]xfade=transition=fade:duration=2:offset=23,trim=duration=27[out]"
+
+priv fn ffmpeg(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let command = std.sys.command("ffmpeg")
+    for a in ["-hide_banner", "-loglevel", "error", "-y"] { std.sys.arg(mut command, a) }
+    for a in args { std.sys.arg(mut command, a) }
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(command)
+    ran is .Some(_)
+}
+
+@tag("ffmpeg")
+test "scores and cuts agree with FFmpeg" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-cuts")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let film = tmp.join("film.mp4")?
+        let raw = tmp.join("luma")?
+        let scores = tmp.join("scores")?
+        assert ffmpeg(["-filter_complex", FILM, "-map", "[out]", "-c:v", "libx264", "-crf", "23", film.clone()])
+        assert ffmpeg([
+            "-i", film, "-filter_complex",
+            "[0:v]scale=96:54:flags=area,format=gray,split[p][q];[q]select='gte(scene,0)',metadata=print:file=$scores[n]",
+            "-map", "[p]", "-f", "rawvideo", raw.clone(), "-map", "[n]", "-f", "null", "-",
+        ])
+        let theirs: Vec<f64> = []
+        for line in std.sys.Fs.read_text(scores)?.lines() {
+            if line.starts_with("lavfi.scene_score=") { theirs.push(std.num.parse_f64(line[18..line.len()])? * 100.0) }
+        }
+        let bytes = std.sys.Fs.read(raw)?
+        let size: u64 = 96 * 54
+        let count = bytes.len() / size
+        assert count == 810 && theirs.len() == count
+
+        let finder = CutFinder.new()
+        let before: f64 = 0.0
+        for i in 0..count {
+            let picture = bytes.view_of()[i * size..(i + 1) * size]
+            let difference: f64 = if i == 0 { 0.0 } else { mean_difference(bytes.view_of()[(i - 1) * size..i * size], picture) }
+            // FFmpeg prints six decimals.
+            assert std.f64.abs(cut_score(difference, before) - theirs[i]) < 0.001
+            before = difference
+            finder.push(i * 1_000_000 / 30, picture)
+        }
+        // The flash at 1 s is not there, and the slow changes are found somewhere in their middle.
+        let found = finder.finish()
+        let expected: Vec<u64> = [3_000_000, 6_000_000, 9_500_000, 15_000_000, 20_000_000, 24_000_000]
+        assert found.len() == expected.len()
+        for i in 0..found.len() { assert found[i] + 400_000 > expected[i] && found[i] < expected[i] + 400_000 }
+    }
+}
+
+@tag("ffmpeg")
+test "bars survive the encoder and are found to the pixel" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-bars")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let film = tmp.join("film.mp4")?
+        // 45 of 360 rows are black at the top and at the bottom.
+        assert ffmpeg([
+            "-f", "lavfi", "-i", "mandelbrot=s=640x270:r=30:end_scale=0.05,trim=duration=2,noise=alls=10:allf=t,pad=640:360:0:45:black,format=yuv420p",
+            "-c:v", "libx264", "-crf", "26", film.clone(),
+        ])
+        let small = seen(tmp.join("small")?, film, 96, 54)?
+        let large = seen(tmp.join("large")?, film, 640, 360)?
+        let .Some(picture) = picture_in(bars_of(small), 96, 54, exact_bars(large), 640, 360) else { assert false; return }
+        assert picture.x == 0.0 && picture.width == 1.0
+        assert std.f32.abs(picture.y - 0.125) < 0.003 && std.f32.abs(picture.height - 0.75) < 0.004
+    }
+}
+
+priv fn seen(raw: str, film: str, width: u32, height: u32) -> BarFinder needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    assert ffmpeg(["-i", film.clone(), "-vf", "scale=$width:$height:flags=area,format=gray", "-f", "rawvideo", raw.clone()])
+    let bytes = std.sys.Fs.read(raw)?
+    let size = width.to_u64() * height.to_u64()
+    let b = BarFinder {}
+    for i in 0..bytes.len() / size { watch_bars(mut b, width, height, bytes.view_of()[i * size..(i + 1) * size]) }
+    b
+}

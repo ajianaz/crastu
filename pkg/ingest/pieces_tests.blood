@@ -1,0 +1,73 @@
+namespace ingest
+
+/// Words of 300 ms, one every 400 ms from `at_us` on.
+priv fn said(text: str, at_us: u64) -> Vec<ports.Word> {
+    let words = text.split_whitespace()
+    [ports.Word { text: words[i].clone(), start_us: at_us + i * 400_000, end_us: at_us + i * 400_000 + 300_000 } for i in 0..words.len()]
+}
+
+priv fn text_of(words: [ports.Word]) -> str { std.text.join([w.text.clone() for w in words], " ") }
+
+test "words are joined at one that both pieces heard" {
+    // The first piece ends in the middle of `kemarin`, the second begins in the middle of `dana`.
+    let all = said("satu dua dana darurat itu harus ada ke", 0)
+    add_words(mut all, said("na Darurat, itu harus ada kemarin juga", 850_000), 0, 3_000_000)
+    assert text_of(all) == "satu dua dana darurat itu harus ada kemarin juga"
+}
+
+test "a word said again and again is neither lost nor doubled" {
+    let all = said("no no no no no no no no", 0)
+    add_words(mut all, said("no no no no no no no no", 30_000), 1_600_000, 3_200_000)
+    assert all.len() == 12
+    for i in 1..all.len() { assert all[i].start_us > all[i - 1].start_us }
+}
+
+test "pieces that heard different words are divided in the middle" {
+    let all = said("a b c d e f g h", 0)
+    add_words(mut all, said("s t u v w x", 0), 1_600_000, 3_200_000)
+    assert text_of(all) == "a b c d e f u v w x"
+    let nothing: Vec<ports.Word> = []
+    add_words(mut nothing, said("late", 5_000_000), 0, 1_000_000)
+    assert nothing[0].start_us == 5_000_000
+    // Nothing was heard after the shared part.
+    add_words(mut all, [], 3_000_000, 5_000_000)
+    assert text_of(all) == "a b c d e f u v w x"
+}
+
+test "a sound that goes on over the edge of a piece is one span" {
+    let all: Vec<ports.SoundSpan> = []
+    add_sounds(mut all, [
+        .{ kind: .Speech, start_us: 0, end_us: 5_000_000 }, .{ kind: .Music, start_us: 2_000_000, end_us: 9_000_000 },
+        .{ kind: .Laughter, start_us: 9_500_000, end_us: 9_900_000 },
+    ], 0, 0, 7_000_000)
+    // The next piece starts at 4 s and is asked from 7 s on.
+    add_sounds(mut all, [.{ kind: .Music, start_us: 0, end_us: 4_000_000 }, .{ kind: .Speech, start_us: 6_000_000, end_us: 7_000_000 }], 4_000_000, 7_000_000, 20_000_000)
+    assert all == [
+        .{ kind: .Speech, start_us: 0, end_us: 5_000_000 }, .{ kind: .Music, start_us: 2_000_000, end_us: 8_000_000 },
+        .{ kind: .Speech, start_us: 10_000_000, end_us: 11_000_000 },
+    ]
+}
+
+priv fn timed(times: [(u64, u64)]) -> Vec<(u64, u64)> {
+    let words = [ports.Word { text: "w", start_us: t.0, end_us: t.1 } for t in times]
+    give_length(mut words)
+    for i in 0..words.len() {
+        assert words[i].end_us > words[i].start_us
+        if i > 0 { assert words[i].start_us > words[i - 1].start_us }
+    }
+    [(w.start_us, w.end_us) for w in words]
+}
+
+test "a word without a length gets one, up to the next word" {
+    assert timed([(0, 100), (500, 500), (900_000, 900_000), (1_000_000, 1_000_500)]) == [(0, 100), (500, 200_500), (900_000, 1_000_000), (1_000_000, 1_000_500)]
+    // The end is before the start, and nothing follows.
+    assert timed([(700, 300)]) == [(700, 200_700)]
+    assert timed([]).is_empty()
+}
+
+test "words at one moment share the time they have" {
+    assert timed([(100, 100), (100, 100), (100, 100), (400, 900)]) == [(100, 200), (200, 300), (300, 400), (400, 900)]
+    assert timed([(100, 100), (100, 700), (5000, 5100)]) == [(100, 400), (400, 700), (5000, 5100)]
+    // No room at all: the next word makes way.
+    assert timed([(100, 100), (100, 100), (101, 200)]) == [(100, 101), (101, 102), (102, 200)]
+}

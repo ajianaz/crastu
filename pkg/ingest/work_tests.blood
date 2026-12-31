@@ -1,0 +1,402 @@
+/// The whole way: from a file through the queue to the facts.
+namespace ingest
+
+/// Until nothing is queued or running, at most a minute.
+priv fn wait_idle() needs { jobs.Queue, std.sys.Clock } {
+    for _ in 0..30_000 {
+        if jobs.Queue.active().is_empty() { return }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    assert false
+}
+
+/// The asset for `path` after everything that can be found is found.
+priv fn imported(path: str) -> Asset needs { jobs.Queue, sql.Db, std.sys.Clock } fails { ports.Failure, sql.Error } {
+    let _ = import(path, .None)?
+    wait_idle()
+    let .Some(a) = asset_at(path)? else { fail changed() }
+    a
+}
+
+priv fn done_for(a: Asset) -> Vec<ports.FactStage> needs { sql.Db } fails { sql.Error } {
+    if facts(a.fingerprint)? is .Some(f) { f.done.clone() } else { [] }
+}
+
+priv fn wait_until_probed(path: str) -> Option<Asset> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    for _ in 0..5_000 {
+        if asset_at(path)? is .Some(a) { if facts(a.fingerprint)? is .Some(_) { return .Some(a.clone()) } }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    .None
+}
+
+priv fn wait_for_readers(n: u64) needs { Booth, std.sys.Clock } {
+    for _ in 0..5_000 { if Booth.waiting() >= n { return }; std.sys.Clock.sleep(std.time.millis(2)) }
+    assert false
+}
+
+/// Until so many jobs for cuts have begun, and a moment more in which they could open the film.
+priv fn wait_for_cut_jobs(n: u64) needs { jobs.Queue, std.sys.Clock } {
+    for _ in 0..5_000 {
+        let begun: u64 = 0
+        for j in jobs.Queue.active() { if stage_of(j) == .Some(.Cuts) && j.status is .Running { .. } { begun += 1 } }
+        if begun >= n { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    std.sys.Clock.sleep(std.time.millis(100))
+}
+
+priv fn failures() -> Vec<str> needs { jobs.Queue } {
+    let out: Vec<str> = []
+    for job in jobs.Queue.changes(0).jobs { if job.status is .Failed { reason } { out.push(reason.clone()) } }
+    out
+}
+
+test "an hour of film is read once, then found again by its content" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, sql.sqlite.Memory,
+        jobs.Queue.Live, Cinema, Ears, Senses, Desk.Live, OtherWork, Ingester
+    } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        scope {
+            let work = fork { serve() }
+            defer std.tasks.Task.join_ok(move work)
+            let queue = fork { jobs.run_jobs(.{ cpu: 2, gpu: 2 }) }
+            defer std.tasks.Task.join_ok(move queue)
+            defer jobs.Queue.close()
+            defer Desk.close()
+            let (a, b) = (tmp.join("a.mp4")?, tmp.join("b.mp4")?)
+            std.sys.write_text(a, "film 3600")?
+            let first = imported(a)?
+            let .Some(f) = facts(first.fingerprint)? else { assert false; return }
+            // Nothing finds texts here, so that stage is not done; the others are.
+            assert f.done == [.Probe, .Cuts, .Words, .Sounds, .Faces]
+            assert f.cuts_us.len() == 359 && f.cuts_us[0] == SHOT_US && f.cuts_us[358] == 359 * SHOT_US
+            // Every word once and in order, although pieces cut some of them in two.
+            assert f.words.len() == 7200
+            for i in 0..f.words.len() {
+                assert f.words[i].text == "w$i" && f.words[i].end_us > f.words[i].start_us
+                assert f.words[i].start_us >= i * 500_000 && f.words[i].start_us <= i * 500_000 + 40_000
+            }
+            assert f.picture == .None
+            assert f.sounds == [.{ kind: .Speech, start_us: 0, end_us: 3600 * SECOND_US }]
+            assert f.faces.len() == 360 && f.faces[1].start_us == SHOT_US && f.faces[1].end_us == 2 * SHOT_US && f.faces[1].area.x == 0.6
+            // Never more than a piece in memory, and nothing left open.
+            assert Booth.heard().1 == PIECE && Booth.left_open() == 0
+
+            // Only the stage that nothing could do is tried again.
+            let heard = Booth.heard().0
+            let opened = Booth.opened()
+            assert imported(a)?.id == first.id
+            std.sys.Fs.rename(a, b)?
+            let renamed = imported(b)?
+            assert renamed.id == first.id && renamed.fingerprint == first.fingerprint
+            assert Booth.heard().0 == heard && Booth.opened() <= opened + 2
+            assert facts(renamed.fingerprint)? == .Some(f)
+        }
+    }
+}
+
+test "a cancel loses only the stage that runs, and the next import goes on from there" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, sql.sqlite.Memory,
+        jobs.Queue.Live, Cinema, Ears, Senses, Desk.Live, OtherWork, Ingester
+    } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        scope {
+            let work = fork { serve() }
+            defer std.tasks.Task.join_ok(move work)
+            let queue = fork { jobs.run_jobs(.{ cpu: 2, gpu: 2 }) }
+            defer std.tasks.Task.join_ok(move queue)
+            defer jobs.Queue.close()
+            defer Desk.close()
+            let a = tmp.join("a.mp4")?
+            std.sys.write_text(a, "film 200")?
+            Booth.hold(.Some(150))
+            let _ = import(a, .None)?
+            // The cuts or the words wait in the middle of the film.
+            wait_for_readers(1)
+            let .Some(asset) = asset_at(a)? else { assert false; return }
+            cancel(a)
+            Booth.hold(.None)
+            wait_idle()
+            assert done_for(asset)? == [.Probe]
+            let _ = imported(a)?
+            let .Some(f) = facts(asset.fingerprint)? else { assert false; return }
+            assert f.done == [.Probe, .Cuts, .Words, .Sounds, .Faces]
+            assert f.words.len() == 400 && f.cuts_us.len() == 19
+            assert Booth.left_open() == 0
+        }
+    }
+}
+
+test "a file that changes while it is read leaves no facts under the old name" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, sql.sqlite.Memory,
+        jobs.Queue.Live, Cinema, Ears, Senses, Desk.Live, OtherWork, Ingester
+    } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        scope {
+            let work = fork { serve() }
+            defer std.tasks.Task.join_ok(move work)
+            let queue = fork { jobs.run_jobs(.{ cpu: 2, gpu: 2 }) }
+            defer std.tasks.Task.join_ok(move queue)
+            defer jobs.Queue.close()
+            defer Desk.close()
+            let a = tmp.join("a.mp4")?
+            std.sys.write_text(a, "film 200")?
+            Booth.hold(.Some(150))
+            let _ = import(a, .None)?
+            let .Some(old) = wait_until_probed(a)? else { assert false; return }
+            std.sys.write_text(a, "film 30")?
+            Booth.hold(.None)
+            wait_idle()
+            let .Some(f) = facts(old.fingerprint)? else { assert false; return }
+            assert f.done == [.Probe]
+            let new = imported(a)?
+            assert new.fingerprint != old.fingerprint
+            let .Some(g) = facts(new.fingerprint)? else { assert false; return }
+            assert g.words.len() == 60 && done_for(old)? == [.Probe]
+        }
+    }
+}
+
+test "what one service cannot do does not stop the others" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, sql.sqlite.Memory,
+        jobs.Queue.Live, Cinema, Ears, Senses, Desk.Live, OtherWork, Ingester
+    } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        scope {
+            let work = fork { serve() }
+            defer std.tasks.Task.join_ok(move work)
+            let queue = fork { jobs.run_jobs(.{ cpu: 2, gpu: 2 }) }
+            defer std.tasks.Task.join_ok(move queue)
+            defer jobs.Queue.close()
+            defer Desk.close()
+            let (a, b, c, d) = (tmp.join("a")?, tmp.join("b")?, tmp.join("c")?, tmp.join("d")?)
+            std.sys.write_text(a, "film 30 silent")?
+            std.sys.write_text(b, "film 40 blind")?
+            std.sys.write_text(c, "film 50 boxed")?
+            std.sys.write_text(d, "film 60 unreadable")?
+            // No sound and no picture are answers: nothing was found.
+            assert done_for(imported(a)?)? == [.Probe, .Cuts, .Words, .Sounds, .Faces]
+            assert done_for(imported(b)?)? == [.Probe, .Cuts, .Words, .Sounds, .Faces, .Texts]
+            let _ = import(c, .Some("none"))?
+            wait_idle()
+            assert done_for(found(c)?)? == [.Probe, .Cuts, .Sounds, .Faces]
+            // 75 of 540 rows at the top and at the bottom, seen exactly although the small pictures have 54.
+            let .Some(f) = facts(found(c)?.fingerprint)? else { assert false; return }
+            let .Some(picture) = f.picture else { assert false; return }
+            assert picture.x == 0.0 && picture.width == 1.0
+            assert std.f32.abs(picture.y - 75.0 / 540.0) < 0.0001 && std.f32.abs(picture.height - 390.0 / 540.0) < 0.0001
+            assert f.cuts_us.len() == 4
+            // A stage that failed is made with the next import.
+            let _ = import(c, .Some("broken"))?
+            wait_idle()
+            assert failures() == ["The model is damaged"]
+            let _ = import(c, .None)?
+            wait_idle()
+            assert done_for(found(c)?)? == [.Probe, .Cuts, .Words, .Sounds, .Faces]
+            let _ = import(d, .None)?
+            wait_idle()
+            assert failures().contains("No layer can read this file")
+            assert facts(found(d)?.fingerprint)? == .None
+        }
+    }
+}
+
+test "other jobs go to the worker of the app, and asking twice is one job" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, sql.sqlite.Memory,
+        jobs.Queue.Live, Cinema, Ears, Senses, Desk.Live, OtherWork, Ingester
+    } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        scope {
+            let work = fork { serve() }
+            defer std.tasks.Task.join_ok(move work)
+            let queue = fork { jobs.run_jobs(.{ cpu: 2, gpu: 2 }) }
+            defer std.tasks.Task.join_ok(move queue)
+            defer jobs.Queue.close()
+            defer Desk.close()
+            let id = jobs.Queue.submit("model-download", .Cpu, "x")?
+            wait_idle()
+            let .Some(job) = jobs.Queue.job(id) else { assert false; return }
+            assert job.status == .Done { result: "other x" } && order_of(job) == .None && stage_of(job) == .None
+            let a = tmp.join("a")?
+            std.sys.write_text(a, "film 200")?
+            Booth.hold(.Some(150))
+            let _ = import(a, .None)?
+            let _ = wait_until_probed(a)?
+            let _ = import(a, .None)?
+            let _ = import(a, .None)?
+            Booth.hold(.None)
+            wait_idle()
+            let cuts: u64 = 0
+            for j in jobs.Queue.changes(0).jobs { if stage_of(j) == .Some(.Cuts) { cuts += 1 } }
+            assert cuts == 1
+        }
+    }
+}
+
+test "the format and the cuts are there before the whole file is read" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, sql.sqlite.Memory,
+        jobs.Queue.Live, Cinema, Ears, Senses, Desk.Live, OtherWork, Ingester
+    } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        scope {
+            let work = fork { serve() }
+            defer std.tasks.Task.join_ok(move work)
+            let queue = fork { jobs.run_jobs(.{ cpu: 2, gpu: 2 }) }
+            defer std.tasks.Task.join_ok(move queue)
+            defer jobs.Queue.close()
+            defer Desk.close()
+            let (a, b) = (tmp.join("a.mp4")?, tmp.join("b.mp4")?)
+            write_film(a, "film 60", 4)?
+            Booth.hold(.Some(30))
+            let _ = import(a, .None)?
+            wait_for_readers(1)
+            // One thread does the work, and it is at the film already.
+            let .Some(first) = asset_at(a)? else { assert false; return }
+            assert done_for(first)? == [.Probe] && !is_confirmed(first.fingerprint)?
+            Booth.hold(.None)
+            wait_idle()
+            // Then in the background, so that a copy shares the facts although the original is gone.
+            assert is_confirmed(first.fingerprint)?
+            std.sys.Fs.remove(a)?
+            write_film(b, "film 60", 4)?
+            let probed = Booth.log().filter { l => l == "probe" }.len()
+            assert imported(b)?.id == first.id
+            assert Booth.log().filter { l => l == "probe" }.len() == probed
+        }
+    }
+}
+
+test "cancelling one file does not stop its copy" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, sql.sqlite.Memory,
+        jobs.Queue.Live, Cinema, Ears, Senses, Desk.Live, OtherWork, Ingester
+    } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        scope {
+            let work = fork { serve() }
+            defer std.tasks.Task.join_ok(move work)
+            let more = fork { serve() }
+            defer std.tasks.Task.join_ok(move more)
+            let queue = fork { jobs.run_jobs(.{ cpu: 2, gpu: 2 }) }
+            defer std.tasks.Task.join_ok(move queue)
+            defer jobs.Queue.close()
+            defer Desk.close()
+            let (a, b) = (tmp.join("a.mp4")?, tmp.join("b.mp4")?)
+            std.sys.write_text(a, "film 200 silent")?
+            std.sys.write_text(b, "film 200 silent")?
+            Booth.hold(.Some(150))
+            let _ = import(a, .None)?
+            wait_for_readers(1)
+            let _ = import(b, .None)?
+            // The copy is known and its cuts wait for those of the original.
+            let copy = wait_until_probed(b)?
+            assert copy is .Some(_)
+            cancel(a)
+            Booth.hold(.None)
+            wait_idle()
+            let .Some(second) = asset_at(b)? else { assert false; return }
+            assert done_for(second)? == [.Probe, .Cuts, .Words, .Sounds, .Faces]
+            // Two copies at the same time are looked at once: the second waits, then takes what is there.
+            let (c, d) = (tmp.join("c.mp4")?, tmp.join("d.mp4")?)
+            std.sys.write_text(c, "film 300 silent")?
+            std.sys.write_text(d, "film 300 silent")?
+            let before = Booth.log().filter { l => l == "luma" }.len()
+            Booth.hold(.Some(250))
+            let _ = import(c, .None)?
+            let _ = import(d, .None)?
+            wait_for_readers(1)
+            wait_for_cut_jobs(2)
+            Booth.hold(.None)
+            wait_idle()
+            assert Booth.log().filter { l => l == "luma" }.len() == before + 1
+            // And one that is imported again costs nothing.
+            let looked = Booth.log().filter { l => l == "luma" }.len()
+            let _ = imported(a)?
+            assert Booth.log().filter { l => l == "luma" }.len() == looked
+        }
+    }
+}
+
+test "a file that does not say how long it is gets its faces all the same" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, sql.sqlite.Memory,
+        jobs.Queue.Live, Cinema, Ears, Senses, Desk.Live, OtherWork, Ingester
+    } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        scope {
+            let work = fork { serve() }
+            defer std.tasks.Task.join_ok(move work)
+            let queue = fork { jobs.run_jobs(.{ cpu: 2, gpu: 2 }) }
+            defer std.tasks.Task.join_ok(move queue)
+            defer jobs.Queue.close()
+            defer Desk.close()
+            let (a, b) = (tmp.join("a")?, tmp.join("b")?)
+            std.sys.write_text(a, "film 35 endless")?
+            let .Some(f) = facts(imported(a)?.fingerprint)? else { assert false; return }
+            assert f.info.duration_us == 35 * SECOND_US && f.faces.len() == 4 && f.faces[3].end_us == 35 * SECOND_US
+            // Nothing in it: nobody can tell where to look, so that is not done.
+            std.sys.write_text(b, "film 0 endless")?
+            assert done_for(imported(b)?)? == [.Probe, .Cuts, .Words, .Sounds]
+        }
+    }
+}
+
+/// A film whose file is big, so that its quick key does not tell everything.
+priv fn write_film(path: str, script: str, mib: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str("$script ")
+    while bytes.len() < mib * MIB { bytes.push(32) }
+    std.sys.Fs.write(path, bytes)?
+}
+
+test "closing while jobs come in never hangs" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, sql.sqlite.Memory, Cinema, Ears, Senses
+    } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        for round in 0..60 {
+            provide { jobs.Queue.Live, Desk.Live, OtherWork, Ingester } {
+                scope {
+                    let work = fork { serve() }
+                    defer std.tasks.Task.join_ok(move work)
+                    let queue = fork { jobs.run_jobs(.{ cpu: 4, gpu: 2 }) }
+                    defer std.tasks.Task.join_ok(move queue)
+                    for i in 0..6 {
+                        let path = tmp.join("$round-$i")?
+                        std.sys.write_text(path, "film 5 $round $i")?
+                        let _ = import(path, .None)?
+                    }
+                    // Every round gets a little further before it ends.
+                    for _ in 0..round * 40 { let _ = jobs.Queue.active() }
+                    for i in 0..6 { cancel(tmp.join("$round-$i")?) }
+                    jobs.Queue.close()
+                    Desk.close()
+                }
+            }
+        }
+    }
+}

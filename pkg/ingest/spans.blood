@@ -1,0 +1,117 @@
+/// Boxes found in single pictures, joined into spans of time.
+namespace ingest
+
+/// A moment to look at, and the time it stands for.
+@derive(Copy, Eq, Show)
+priv struct Look { at_us: u64, from_us: u64, to_us: u64, first_of_shot: bool }
+
+/// Looks at every shot at least once, and about every `every_us` in a long one.
+priv fn looks(cuts_us: [u64], duration_us: u64, every_us: u64) -> Vec<Look> {
+    let out: Vec<Look> = []
+    let start: u64 = 0
+    for i in 0..cuts_us.len() + 1 {
+        let end = if i < cuts_us.len() { std.num.min(cuts_us[i], duration_us) } else { duration_us }
+        if end <= start { continue }
+        let long = end - start
+        let n = std.num.max(long / every_us, 1)
+        for k in 0..n {
+            let from_us = start + long * k / n
+            let to_us = start + long * (k + 1) / n
+            out.push(Look { at_us: middle_us(from_us, to_us), from_us, to_us, first_of_shot: k == 0 })
+        }
+        start = end
+    }
+    out
+}
+
+/// The least share that two boxes have in common to be the same thing.
+priv const SAME_PLACE: f32 = 0.3
+/// In how many looks in a row a thing may be missed: a detector blinks.
+priv const BLINKS: u32 = 1
+
+priv struct Track { span: ports.TextSpan, seen: u32 = 1, missed: u32 = 0 }
+
+/// Follows boxes from one look to the next. Faces are texts without a text.
+priv struct Tracks { open: Vec<Track> = [], done: Vec<ports.TextSpan> = [] }
+
+priv fn follow(mut t: Tracks, look: Look, boxes: [ports.TextBox]) {
+    if look.first_of_shot { end_tracks(mut t) }
+    let before = t.open.len()
+    let taken: Vec<bool> = Vec.filled(before, false)
+    for b in boxes {
+        let .Some(area) = inside(b.area) else { continue }
+        let best: Option<u64> = .None
+        let most = SAME_PLACE
+        for i in 0..before {
+            if taken[i] || !same_text(t.open[i].span.text, b.text) { continue }
+            let shared = overlap(t.open[i].span.area, area)
+            if shared >= most { most = shared; best = .Some(i) }
+        }
+        match best {
+            .Some(i) => {
+                taken[i] = true
+                let track = t.open[i].clone()
+                track.span.area = nudged(track.span.area, area, track.seen)
+                track.span.end_us = look.to_us
+                track.seen += 1
+                track.missed = 0
+                t.open[i] = track
+            }
+            .None => t.open.push(Track { span: ports.TextSpan { text: b.text.trim(), start_us: look.from_us, end_us: look.to_us, area } }),
+        }
+    }
+    for i in 0..before { if !taken[i] { t.open[i].missed += 1 } }
+    let still: Vec<Track> = []
+    for track in t.open { if track.missed > BLINKS { t.done.push(track.span.clone()) } else { still.push(track.clone()) } }
+    t.open = still
+}
+
+/// The shot ends, and every span with it.
+priv fn end_tracks(mut t: Tracks) {
+    for track in t.open { t.done.push(track.span.clone()) }
+    t.open = []
+}
+
+/// Every span, sorted by start.
+priv fn finish_tracks(mut t: Tracks) -> Vec<ports.TextSpan> {
+    end_tracks(mut t)
+    let all = t.done.clone()
+    all.sort_by({ (a: ports.TextSpan, b: ports.TextSpan) -> Ordering => a.start_us.cmp(b.start_us) })
+    all
+}
+
+priv fn same_text(a: str, b: str) -> bool {
+    std.text.lower(std.text.join(a.split_whitespace(), " ")) == std.text.lower(std.text.join(b.split_whitespace(), " "))
+}
+
+/// The part of `a` that is in the picture, `.None` when nothing is.
+priv fn inside(a: ports.Area) -> Option<ports.Area> {
+    let x = unit(a.x)
+    let y = unit(a.y)
+    let width = unit(a.x + a.width) - x
+    let height = unit(a.y + a.height) - y
+    if width > 0.0 && height > 0.0 { .Some(ports.Area { x, y, width, height }) } else { .None }
+}
+
+/// Between 0 and 1; what is not a number is 0.
+priv fn unit(v: f32) -> f32 { if v >= 1.0 { 1.0 } else if v > 0.0 { v } else { 0.0 } }
+
+/// What two boxes have in common, as a share of what they cover together.
+priv fn overlap(a: ports.Area, b: ports.Area) -> f32 {
+    let width = std.num.min(a.x + a.width, b.x + b.width) - std.num.max(a.x, b.x)
+    let height = std.num.min(a.y + a.height, b.y + b.height) - std.num.max(a.y, b.y)
+    if !(width > 0.0 && height > 0.0) { return 0.0 }
+    let both = width * height
+    both / (a.width * a.height + b.width * b.height - both)
+}
+
+/// The mean of `seen` boxes, with one more.
+priv fn nudged(mean: ports.Area, next: ports.Area, seen: u32) -> ports.Area {
+    let part: f32 = 1.0 / (seen + 1).to_f32()
+    ports.Area {
+        x: mean.x + (next.x - mean.x) * part
+        y: mean.y + (next.y - mean.y) * part
+        width: mean.width + (next.width - mean.width) * part
+        height: mean.height + (next.height - mean.height) * part
+    }
+}

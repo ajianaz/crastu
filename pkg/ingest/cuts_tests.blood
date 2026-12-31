@@ -1,0 +1,165 @@
+namespace ingest
+
+priv const W: u64 = 96
+priv const H: u64 = 54
+/// Microseconds of a frame at 30 fps.
+priv const FRAME: u64 = 33_333
+
+/// A picture that depends on `seed`: coarse blocks in greys between 40 and 215.
+priv fn scene(seed: u64) -> Vec<u8> { moved(seed, 0) }
+
+/// The same picture moved to the left by `by` pixels.
+priv fn moved(seed: u64, by: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(W * H)
+    for y in 0..H { for x in 0..W { out.push((40 + std.hash.mix64(seed * 1000 + (x + by) / 12 * 31 + y / 9) % 176).to_u8()) } }
+    out
+}
+
+priv fn flat(level: u8) -> Vec<u8> { Vec.filled(W * H, level) }
+
+/// `share` of `b` over `a`.
+priv fn blend(a: [u8], b: [u8], share: f64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(a.len())
+    for i in 0..a.len() { out.push(std.f64.round(a[i].to_f64() * (1.0 - share) + b[i].to_f64() * share).to_u8()) }
+    out
+}
+
+/// A film being made, 30 frames a second.
+priv struct Film { frames: Vec<Vec<u8>> = [] }
+
+priv fn Film.hold(mut f: Film, picture: [u8], n: u64) { for _ in 0..n { f.frames.push(picture.to_vec()) } }
+
+priv fn Film.fade(mut f: Film, a: [u8], b: [u8], n: u64) {
+    for i in 0..n { f.frames.push(blend(a, b, (i + 1).to_f64() / (n + 1).to_f64())) }
+}
+
+/// The frames that begin a shot. `noise` is film grain, in grey levels either way.
+priv fn Film.cuts(f: Film, noise: u64 = 0) -> Vec<u64> {
+    let finder = CutFinder.new()
+    for i in 0..f.frames.len() {
+        let picture = f.frames[i].clone()
+        if noise > 0 {
+            for p in 0..picture.len() {
+                let off = std.hash.mix64(i * 1_000_003 + p) % (2 * noise + 1)
+                picture[p] = std.num.clamp(picture[p].to_u64() + off, noise, 255 + noise).to_u8() - noise.to_u8()
+            }
+        }
+        finder.push(i * FRAME, picture)
+    }
+    [at / FRAME for at in finder.finish()]
+}
+
+test "hard cuts are found on the first frame of the shot, with grain too" {
+    let f = Film {}
+    for i in 0..5 { f.hold(scene(i), 40) }
+    assert f.cuts() == [40, 80, 120, 160]
+    assert f.cuts(3) == [40, 80, 120, 160]
+}
+
+test "stillness and movement are not cuts" {
+    let still = Film {}
+    still.hold(scene(1), 100)
+    assert still.cuts(4).is_empty()
+    let pan = Film {}
+    for i in 0..200 { pan.frames.push(moved(2, i)) }
+    assert pan.cuts().is_empty()
+}
+
+test "a camera that is shaken makes no cuts, and a calm shot next to it does" {
+    for violence in [6u64, 12, 24] {
+        let f = Film {}
+        for i in 0..240 { f.frames.push(moved(2, std.hash.mix64(i * 7919 + violence) % violence)) }
+        assert f.cuts().is_empty()
+        f.hold(scene(3), 60)
+        assert f.cuts() == [240]
+        for i in 0..100 { f.frames.push(moved(4, std.hash.mix64(i * 7919 + violence) % violence)) }
+        assert f.cuts() == [240, 300]
+    }
+}
+
+test "a flash is not a cut, a cut hidden in a flash is" {
+    let f = Film {}
+    f.hold(scene(1), 40)
+    f.hold(flat(250), 2)
+    f.hold(scene(1), 40)
+    f.hold(blend(scene(1), flat(255), 0.7), 5)
+    f.hold(scene(1), 40)
+    assert f.cuts().is_empty()
+    f.hold(flat(250), 2)
+    f.hold(scene(2), 40)
+    assert f.cuts() == [129]
+}
+
+test "a strobe is not a row of cuts" {
+    let f = Film {}
+    f.hold(scene(1), 40)
+    for _ in 0..6 { f.hold(flat(250), 1); f.hold(scene(1), 3) }
+    f.hold(scene(1), 40)
+    assert f.cuts().is_empty()
+}
+
+test "a dissolve is one cut near its middle, short or long" {
+    for length in [10u64, 30, 60, 85] {
+        for noise in [0u64, 2] {
+            let f = Film {}
+            f.hold(scene(1), 60)
+            f.fade(scene(1), scene(2), length)
+            f.hold(scene(2), 60)
+            let found = f.cuts(noise)
+            assert found.len() == 1
+            let middle = 60 + length / 2
+            assert found[0] + 3 >= middle && found[0] <= middle + 3
+        }
+    }
+}
+
+test "a fade through black is one cut, at the first frame that shows the new shot" {
+    for length in [10u64, 30, 60] {
+        let f = Film {}
+        f.hold(scene(1), 60)
+        f.fade(scene(1), flat(2), length)
+        f.hold(flat(2), 20)
+        f.fade(flat(2), scene(2), length)
+        f.hold(scene(2), 80)
+        f.hold(scene(3), 40)
+        let found = f.cuts()
+        assert (length, found.clone()) == (length, [found[0], 160 + 2 * length])
+        assert found[0] >= 80 + length && found[0] < 80 + length + length / 3 + 2
+        assert found[1] == 160 + 2 * length
+    }
+}
+
+test "black at the start and at the end are not shots" {
+    let f = Film {}
+    f.hold(flat(0), 30)
+    f.fade(flat(0), scene(1), 20)
+    f.hold(scene(1), 60)
+    f.fade(scene(1), flat(0), 20)
+    f.hold(flat(0), 60)
+    assert f.cuts().is_empty()
+}
+
+test "a black frame between two shots goes with neither" {
+    let f = Film {}
+    f.hold(scene(1), 40)
+    f.hold(flat(0), 15)
+    f.hold(scene(2), 40)
+    assert f.cuts() == [55]
+}
+
+test "a shot of a few frames is not kept, the cut at its start is" {
+    let f = Film {}
+    f.hold(scene(1), 40)
+    f.hold(scene(2), 4)
+    f.hold(scene(3), 40)
+    let found = f.cuts()
+    assert found.len() == 1 && found[0] >= 40 && found[0] <= 44
+}
+
+test "a cut on the last frames counts, and an empty film has none" {
+    let f = Film {}
+    f.hold(scene(1), 40)
+    f.hold(scene(2), 2)
+    assert f.cuts() == [40]
+    assert Film {}.cuts().is_empty()
+}
