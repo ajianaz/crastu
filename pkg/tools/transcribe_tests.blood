@@ -1,0 +1,264 @@
+namespace tools
+
+/// Media whose files say in their text what they hold: `sound 60` is a minute of sound, of which
+/// second `n` is as loud as `n % 10`, with silence from second 20 to 20.2. `picture` has no sound.
+priv shareable service Reels {
+    /// The most samples that were asked for at once.
+    fn most() -> u64;
+    /// The readers that are still open.
+    fn open() -> i64;
+}
+
+priv struct Tape { left: u64, at: u64, most: u64, open: i64 }
+
+priv layer PlainReels: Reels, ports.Media needs { std.sys.Fs } {
+    let tape: std.sync.Mutex<Tape> = blank()
+
+    fn most() -> u64 { tape.with { mut t => t.most } }
+    fn open() -> i64 { tape.with { mut t => t.open } }
+
+    fn probe(path: str) -> ports.MediaInfo fails { ports.Failure } {
+        let seconds = length(path)?
+        ports.MediaInfo {
+            duration_us: (seconds ?? 5) * 1_000_000, video: .None,
+            audio: if seconds is .None { .None } else { .Some(ports.AudioInfo { codec: "aac", rate: 48_000, channels: 2 }) },
+        }
+    }
+    fn open_audio(path: str, rate: u32, channels: u32, _start_us: u64) -> u64 fails { ports.Failure } {
+        if rate != ports.SPEECH_RATE || channels != 1 { fail odd("the wrong format") }
+        let seconds = length(path)? ?? fail odd("no sound")
+        tape.with { mut t => { t.left = seconds * 16_000; t.at = 0; t.open += 1 } }
+        1
+    }
+    fn read_audio(_reader: u64, mut out: Vec<f32>, most: u64) -> u64 fails { ports.Failure } {
+        tape.with { mut t =>
+            t.most = std.num.max(t.most, most)
+            let n = std.num.min(std.num.min(t.left, most), 100_000)
+            for i in t.at..t.at + n { out.push(if i >= 320_000 && i < 323_200 { 0.0f32 } else { ((i / 16_000) % 10 + 1).to_f32() / 20.0 }) }
+            t.at += n
+            t.left -= n
+            n
+        }
+    }
+    fn close(_id: u64) { tape.with { mut t => t.open -= 1 } }
+
+    fn open_video(_path: str, _want: ports.VideoWant) -> u64 fails { ports.Failure } { fail odd("video") }
+    fn next_frame(_reader: u64, mut _pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } { fail odd("video") }
+    fn create(_path: str, _spec: ports.WriteSpec) -> u64 fails { ports.Failure } { fail odd("writing") }
+    fn write_frame(_writer: u64, _rgba: [u8]) fails { ports.Failure } { fail odd("writing") }
+    fn write_audio(_writer: u64, _samples: [f32]) fails { ports.Failure } { fail odd("writing") }
+    fn finish(_writer: u64) fails { ports.Failure } { fail odd("writing") }
+    fn open_copy(_source: str, _target: str, _max_height: u32) -> u64 fails { ports.Failure } { fail odd("copying") }
+    fn copy_step(_copy: u64) -> Option<f32> fails { ports.Failure } { fail odd("copying") }
+}
+
+priv fn blank() -> std.sync.Mutex<Tape> { std.sync.Mutex.new(Tape { left: 0, at: 0, most: 0, open: 0 }) }
+priv fn odd(what: str) -> ports.Failure { ports.Failure { kind: .Unsupported, message: "not expected: $what" } }
+
+/// The seconds of sound, `.None` for a picture.
+priv fn length(path: str) -> Option<u64> needs { std.sys.Fs } fails { ports.Failure } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail ports.Failure { kind: .Permission, message: "the system does not allow it" } }
+    if text == "picture" { return .None }
+    let n = text.strip_prefix("sound ") catch { _ => fail odd("another kind of file") }
+    (try std.num.parse_u64(n)).ok()
+}
+
+/// Says how long each piece was.
+priv layer Counting: ports.Transcriber {
+    fn warm_up() fails { ports.Failure } {}
+    fn transcribe(samples: [f32], options: ports.SpeechOptions) -> ports.Transcript fails { ports.Failure } {
+        ports.Transcript { text: " ${samples.len()}/${options.language ?? "?"} ", language: .Some("en"), took_ms: 1 }
+    }
+}
+
+priv layer NoWork: jobs.Worker {
+    fn run(job: jobs.Job) -> str fails { ports.Failure } { "below: ${job.kind}" }
+}
+
+/// `{"path": …}`
+priv fn at(path: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("path", json_text(path))
+    o.finish()
+}
+
+/// What the person is shown, or the error.
+priv fn shown(args: std.json.Value) -> str needs { agents.Toolbox } {
+    match try agents.Toolbox.prepare(TRANSCRIBE_FILE, args) { .Ok(v) => v.encode(), .Err(e) => e.text() }
+}
+
+/// The id of the job after a yes, or the error.
+priv fn send(args: std.json.Value) -> Result<core.Id<core.Job>, str> needs { agents.Toolbox } {
+    let done: Result<std.json.Value, agents.ToolError> = try {
+        .Ok(agents.Toolbox.call(TRANSCRIBE_FILE, agents.Toolbox.prepare(TRANSCRIBE_FILE, args)?)?)
+    } catch { e => .Err(e) }
+    match move done {
+        .Ok(v) => {
+            let .Object { values, .. } = v else { return .Err("no object") }
+            let .Str { value } = values[0] else { return .Err("no job") }
+            match try std.Uuid.parse(value) { .Ok(uuid) => .Ok(core.Id<core.Job> { uuid }), .Err(_) => .Err("no id") }
+        }
+        .Err(e) => .Err(e.text())
+    }
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(path, text)? }
+
+/// Waits until files are heard, at most five seconds.
+priv fn is_served(path: str) -> bool needs { agents.Toolbox, jobs.Queue, jobs.Worker, std.sys.Clock } {
+    for _ in 0..5000 {
+        if work(path).is_ok() { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// Runs the job that is next in line, as `jobs.run_jobs` would.
+priv fn work(path: str) -> Result<str, str> needs { agents.Toolbox, jobs.Queue, jobs.Worker } {
+    let id = match send(at(path)) { .Ok(id) => id, .Err(e) => return .Err(e) }
+    run(id)
+}
+
+priv fn run(id: core.Id<core.Job>) -> Result<str, str> needs { jobs.Queue, jobs.Worker } {
+    let .Some(job) = jobs.Queue.job(id) else { return .Err("no job") }
+    match try jobs.Worker.run(job) { .Ok(text) => .Ok(text), .Err(f) => .Err(f.message) }
+}
+
+test "the person sees where the path really leads" {
+    provide { std.sys.Host, jobs.Queue.Live, NoTools, TranscribeFile } {
+        let dir = std.r#test.TempDir.with_prefix("tr")?
+        defer dir.close()?
+        let home = std.sys.Fs.resolve(dir.path())?
+        write("$home/talk.m4a", "sound 5")?
+        std.sys.Fs.symlink("$home/talk.m4a", "$home/holiday.jpg")?
+        std.sys.Fs.create_dir("$home/deep")?
+        for given in ["$home/talk.m4a", "$home/holiday.jpg", "$home//deep/../talk.m4a", "$home/./holiday.jpg"] {
+            assert shown(at(given)) == at("$home/talk.m4a").encode()
+        }
+        // One that is not there is asked about like any other.
+        assert shown(at("$home/none.m4a")) == at("$home/none.m4a").encode()
+        for given in ["talk.m4a", "~/talk.m4a", "", "file:///talk.m4a", "/a\0b"] {
+            assert shown(at(given)) == "invalid arguments: `path` has to be a full path, starting with /"
+        }
+        assert shown(at("/${std.text.repeat("a", 400)}")) == "invalid arguments: `path` is too long to be shown"
+        assert shown(value_of("{}")) == "invalid arguments: `path` is required"
+        assert shown(value_of(r#"{"path":"/a","mode":"quiet"}"#)) != at("/a").encode()
+        assert jobs.Queue.active().is_empty()
+    }
+}
+
+test "missing, forbidden, swapped and odd files all get the same answer" {
+    provide { std.sys.Host, jobs.Queue.Live, NoTools, TranscribeFile } {
+        let dir = std.r#test.TempDir.with_prefix("tr")?
+        defer dir.close()?
+        let home = std.sys.Fs.resolve(dir.path())?
+        write("$home/talk.m4a", "sound 5")?
+        write("$home/other.m4a", "sound 6")?
+        std.sys.Fs.symlink("$home/nowhere", "$home/dangling")?
+        std.sys.Fs.symlink("$home/loop", "$home/loop")?
+        for path in ["$home/none.m4a", "$home/dangling", "$home/loop", "$home", "/dev/null", "$home/talk.m4a/x"] {
+            assert send(at(path)) == .Err(UNUSABLE)
+        }
+        // Without the question before it.
+        assert (try agents.Toolbox.call(TRANSCRIBE_FILE, at("$home/talk.m4a"))) == .Err(.Failed { message: UNUSABLE })
+        // Another file, and a link to one, in the place of the one that was shown.
+        let agreed = agents.Toolbox.prepare(TRANSCRIBE_FILE, at("$home/talk.m4a"))?
+        std.sys.Fs.rename("$home/other.m4a", "$home/talk.m4a")?
+        assert (try agents.Toolbox.call(TRANSCRIBE_FILE, agreed)) == .Err(.Failed { message: UNUSABLE })
+        let again = agents.Toolbox.prepare(TRANSCRIBE_FILE, at("$home/talk.m4a"))?
+        std.sys.Fs.rename("$home/talk.m4a", "$home/moved.m4a")?
+        std.sys.Fs.symlink("$home/moved.m4a", "$home/talk.m4a")?
+        assert (try agents.Toolbox.call(TRANSCRIBE_FILE, again)) == .Err(.Failed { message: UNUSABLE })
+        assert jobs.Queue.active().is_empty()
+        // One yes is for one job.
+        let once = agents.Toolbox.prepare(TRANSCRIBE_FILE, at("$home/moved.m4a"))?
+        let _ = agents.Toolbox.call(TRANSCRIBE_FILE, once)?
+        assert (try agents.Toolbox.call(TRANSCRIBE_FILE, once)) == .Err(.Failed { message: UNUSABLE })
+        assert jobs.Queue.active().len() == 1
+    }
+}
+
+test "a long file is heard in pieces that end in a quiet moment" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, jobs.Queue.Live,
+        NoTools, TranscribeFile, SpeechLine, PlainReels, NoWork, Transcribing,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("tr")?
+        defer dir.close()?
+        let home = std.sys.Fs.resolve(dir.path())?
+        write("$home/long.m4a", "sound 60")?
+        write("$home/short.m4a", "sound 5")?
+        write("$home/empty.m4a", "sound 0")?
+        write("$home/photo.mov", "picture")?
+        scope {
+            let speech = fork { provide { Counting } { serve_speech() } }
+            defer std.tasks.Task.join_ok(move speech)
+            defer FileSpeech.close()
+            // The thread may need a moment to be there.
+            assert is_served("$home/short.m4a")
+            assert work("$home/short.m4a") == .Ok(r#"{"text":"80000/?","language":"en","seconds":5,"cut":false}"#)
+            assert work("$home/empty.m4a") == .Ok(r#"{"text":"","language":null,"seconds":0,"cut":false}"#)
+            assert work("$home/photo.mov") == .Err("the file has no sound")
+            let .Ok(long) = work("$home/long.m4a") else { assert false; return }
+            let heard = std.json.decode<FileText>(long)?
+            let pieces = heard.text.split(" ")
+            // The first cut is in the silence, and nothing is lost or heard twice.
+            assert pieces.len() == 3 && pieces[0].starts_with("32")
+            let sum: u64 = 0
+            for p in pieces { sum += std.num.parse_u64(p.split("/")[0])? }
+            assert sum == 960_000 && heard.seconds == 60
+            assert pieces[1].ends_with("/en")
+            assert Reels.most() <= MAX_PIECE && Reels.open() == 0
+        }
+    }
+}
+
+test "a job that is cancelled or finds another file stops" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, jobs.Queue.Live,
+        NoTools, TranscribeFile, SpeechLine, PlainReels, NoWork, Transcribing,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("tr")?
+        defer dir.close()?
+        let home = std.sys.Fs.resolve(dir.path())?
+        write("$home/a.m4a", "sound 60")?
+        write("$home/b.m4a", "sound 60")?
+        // Nobody serves speech.
+        assert work("$home/a.m4a") == .Err("no speech model is ready for files")
+        let .Ok(id) = send(at("$home/a.m4a")) else { assert false; return }
+        std.sys.Fs.rename("$home/b.m4a", "$home/a.m4a")?
+        assert run(id) == .Err(UNUSABLE)
+        let .Ok(late) = send(at("$home/a.m4a")) else { assert false; return }
+        assert jobs.Queue.cancel(late)
+        assert run(late) == .Ok("")
+        assert Reels.open() == 0
+        // Other kinds go to the worker below.
+        assert run(jobs.Queue.submit("model-download", .Cpu, "x")?) == .Ok("below: model-download")
+        assert run(jobs.Queue.submit(TRANSCRIBE_JOB, .Gpu, "x")?) == .Err(UNUSABLE)
+    }
+}
+
+test "the first language stays, and scripts without spaces get none" {
+    let out = FileText { text: "", language: .None, seconds: 0, cut: false }
+    add_words(mut out, ports.Transcript { text: " 你好 ", language: .Some("zh"), took_ms: 0 })
+    add_words(mut out, ports.Transcript { text: "  ", language: .Some("en"), took_ms: 0 })
+    add_words(mut out, ports.Transcript { text: "世界", language: .Some("en"), took_ms: 0 })
+    assert out.text == "你好世界" && out.language == .Some("zh") && !out.cut
+    add_words(mut out, ports.Transcript { text: std.text.repeat("a", MAX_TRANSCRIPT), language: .None, took_ms: 0 })
+    assert out.cut && out.text == "你好世界"
+}
+
+test "a build without media says so" {
+    provide { NoMedia } { assert (try ports.Media.probe("/a")) == .Err(no_media()) }
+}
+
+test "tools that ask say what the agent gets, within what the window shows, and look at their arguments first" {
+    provide { std.sys.Host, sql.sqlite.Memory, jobs.Queue.Live, NoTools, HistorySearch, TranscribeFile } {
+        let all = agents.Toolbox.specs()
+        assert all.len() == 2
+        for t in all {
+            assert t.asks && t.risk == agents.Risk.Read && t.description.len() <= 400 && t.description.contains("The agent gets")
+            assert (try agents.Toolbox.prepare(t.name, value_of(r#"{"odd":1}"#))) is .Err(_)
+        }
+    }
+}

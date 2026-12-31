@@ -37,6 +37,19 @@ Two parts stay outside Blood because nothing else exists: thin Objective-C shims
 | [docs/DECISIONS.md](docs/DECISIONS.md) | Decision log |
 | [docs/research/](docs/research/) | Research notes by topic (auto-clipper, MCP, media pipeline, speech, Rust ecosystem), each with a prior-art table and sources |
 
+## What an agent can see
+
+An AI agent reaches Crastu only while "Let agents connect to this app" is on. Most tools that only read answer without asking. These two give away private text, so Crastu shows a window and asks every single time; no setting turns that off, and without the app running they are refused:
+
+- `dictation_history_search`: the full text of the dictations that match, with the app they went to, the language and the time. At most 50 entries per call, and never a deleted one.
+- `transcribe_file`: the full text of one sound or video file. The window shows the path the file really has, after links. The agent also learns whether the file is there and usable, once you have said yes. The file itself is not handed over. This build cannot read media files yet, so the job ends by saying so.
+
+What you allow goes to the agent, and from there to the service the agent runs on. Crastu cannot take it back, and Offline does not cover it: it stops Crastu's own requests, not the agent's.
+
+## Offline
+
+With Offline on (Settings, Privacy, or `CRASTU_OFFLINE=1` for the app, the agent host and the model tool), Crastu opens no connection. Dictation goes on with what is on disk. Each request that would have gone out is refused by name, such as "Offline: text cleanup from api.example refused".
+
 ## Development
 
 You need Clang, git and Linux x64 or a Mac with Apple Silicon and macOS 15 or later.

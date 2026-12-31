@@ -27,6 +27,9 @@ layer GateRefusals: agents.Refusals needs { core.NetSwitch } {
     fn drain() -> Vec<agents.Refusal> { [agents.Refusal { what: r.what.clone(), host: r.host.clone() } for r in core.NetSwitch.take_refusals()] }
 }
 
+/// Every tool that agents get, in the app and without it.
+layer Tools = { agents.CoreTools, tools.HistorySearch, tools.TranscribeFile }
+
 /// Answers agents until the switch goes off. Runs on a thread of its own with its own connection to
 /// the database. Returns why it could not, or `.None` when it was told to end.
 pub fn run(dir: str, socket: str, version: str) -> Option<str> needs {
@@ -36,7 +39,7 @@ pub fn run(dir: str, socket: str, version: str) -> Option<str> needs {
     try {
         let path = store.database_file(dir)?
         provide {
-            sql.sqlite.Open(path, .{}), agents.SqlStore, QueueJobs, agents.CoreTools, crastu.approvals.Asked, GateRefusals,
+            sql.sqlite.Open(path, .{}), agents.SqlStore, QueueJobs, Tools, crastu.approvals.Asked, GateRefusals,
         } {
             let host = agents.Host.new()?
             end_other(dir, socket)
@@ -141,9 +144,11 @@ fn carry_out(args: [str], version: str) needs {
             let path = store.database_file(dir)?
             let lock = crastu.single.claim_as(dir, crastu.single.HOST_LOCK)
             defer lock.release()
+            let (settings, readable) = crastu.prefs.load(.Some(dir.clone()))
+            // Nobody can be asked here, so a tool that asks is refused and no job ever starts.
             provide {
-                sql.sqlite.Open(path, .{}), agents.SqlStore, agents.NoJobs, agents.CoreTools,
-                agents.DenyAsk, agents.NoRefusals,
+                sql.sqlite.Open(path, .{}), agents.SqlStore, jobs.Queue.Live, agents.NoJobs, Tools, agents.DenyAsk,
+                core.NetGate(crastu.prefs.starts_offline(settings, readable)), GateRefusals,
             } {
                 agents.run_host(agents.default_socket_path()?, version)?
             }

@@ -1,0 +1,223 @@
+/// `transcribe_file`: a sound or video file as text, as a job.
+///
+/// The path comes from an agent. Its links are resolved once, before the person is asked, and that
+/// path is the one that is opened. The person is asked about a file that is not there too, so the
+/// question tells the agent nothing. After a yes, a file that is missing, one that may not be read,
+/// one that is no regular file and one that is not the file from before the question get the same
+/// answer.
+namespace tools
+
+pub const TRANSCRIBE_FILE: str = "transcribe_file"
+/// The kind of the job.
+pub const TRANSCRIBE_JOB: str = "transcribe-file"
+
+priv const ABOUT_FILE: str = "Write down what is said in this sound or video file. The agent gets the full text, and learns whether the file is there. The file stays on this computer. It runs as a job: job_status has the progress, and the text at the end."
+
+priv const FILE_SCHEMA: str = r#"{"type":"object","additionalProperties":false,"required":["path"],"properties":{
+"path":{"type":"string","description":"The full path of the file, starting with /."}}}"#
+
+/// The one answer for every file that cannot be used.
+priv const UNUSABLE: str = "the file cannot be used"
+
+/// The approval card shows this many characters of a value, and the person has to see the whole path.
+priv const MAX_PATH: u64 = 400
+
+/// A regular file as it was before the person was asked, and the input of the job.
+@derive(Eq, std.Json)
+priv struct Agreed { path: str, dev: u64, low: u64, high: u64 }
+
+/// How many files can wait for an answer. The oldest is dropped, and then refused.
+priv const MAX_ASKED: u64 = 64
+
+priv fn path_arg(args: std.json.Value) -> str fails { agents.ToolError } {
+    only(args, ["path"])?
+    text_arg(args, "path")? ?? fail bad("`path` is required")
+}
+
+/// The path without links, dots and double slashes. For one that leads nowhere, or to a place that
+/// is too long to show, the path as it was given, which no file is noted for.
+priv fn resolved(given: str) -> str needs { std.sys.Fs } fails { agents.ToolError } {
+    if !given.starts_with("/") || given.contains("\0") { fail bad("`path` has to be a full path, starting with /") }
+    let count: u64 = 0
+    for _ in given.chars() { count += 1 }
+    if count > MAX_PATH { fail bad("`path` is too long to be shown") }
+    let real = std.sys.Fs.resolve(given) catch { std.sys.IoError { .. } => return given.clone() }
+    if real.len() > MAX_PATH { given.clone() } else { real }
+}
+
+priv fn unusable() -> ports.Failure { ports.Failure { kind: .Unsupported, message: UNUSABLE } }
+
+/// The file as `stat` has it, when it is a regular one that can be told from others.
+priv fn known(path: str, stat: std.sys.Stat) -> Option<Agreed> {
+    if !(stat.kind is .File) { return .None }
+    let .Some(id) = stat.file_id() else { return .None }
+    .Some(Agreed { path: path.clone(), dev: id.dev, low: id.low, high: id.high })
+}
+
+/// Notes the file for the call that follows the yes.
+priv fn remember(asked: std.sync.Mutex<Vec<Agreed>>, path: str) needs { std.sys.Fs } {
+    let found: Option<Agreed> = match try std.sys.Fs.lstat(path) { .Ok(stat) => known(path, stat), .Err(_) => .None }
+    asked.with { mut a =>
+        a.retain { f => f.path != path }
+        if found is .Some(f) { a.push(f.clone()) }
+        if a.len() > MAX_ASKED { let _ = a.try_remove(0) }
+    }
+}
+
+priv fn take(asked: std.sync.Mutex<Vec<Agreed>>, path: str) -> Option<Agreed> {
+    asked.with { mut a => match a.find_index({ f => f.path == path }) { .Some(i) => a.try_remove(i), .None => .None } }
+}
+
+/// Fails unless `f.path` is still the file that was agreed to, and may be read. A link that was put
+/// anywhere into the path leads to another file, which has another identity.
+priv fn check_same(f: Agreed) needs { std.sys.Fs } fails { ports.Failure } {
+    let now = try {
+        // Does not wait for a pipe.
+        let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(f.path), .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        known(f.path, std.sys.Fs.stat_fd(fd)?)
+    } catch { std.sys.IoError { .. } => .None }
+    if now != Option.Some(f.clone()) { fail unusable() }
+}
+
+priv fn new_asked() -> std.sync.Mutex<Vec<Agreed>> { std.sync.Mutex.new<Vec<Agreed>>([]) }
+
+/// Adds the tool to the tools below it. `Transcribing` has to do the work.
+pub layer TranscribeFile: agents.Toolbox needs { agents.Toolbox, jobs.Queue, std.sys.Fs } {
+    let asked: std.sync.Mutex<Vec<Agreed>> = new_asked()
+
+    fn specs() -> Vec<agents.ToolSpec> {
+        let all = agents.Toolbox.specs()
+        all.push(agents.ToolSpec {
+            name: TRANSCRIBE_FILE, description: ABOUT_FILE, risk: .Read, input_schema: value_of(FILE_SCHEMA), asks: true,
+        })
+        all
+    }
+    fn prepare(name: str, args: std.json.Value) -> std.json.Value fails { agents.ToolError } {
+        if name != TRANSCRIBE_FILE { return agents.Toolbox.prepare(name, args)? }
+        let path = resolved(path_arg(args)?)?
+        remember(asked, path)
+        let shown = std.json.object()
+        shown.push("path", json_text(path))
+        shown.finish()
+    }
+    fn call(name: str, args: std.json.Value) -> std.json.Value fails { agents.ToolError } {
+        if name != TRANSCRIBE_FILE { return agents.Toolbox.call(name, args)? }
+        let path = path_arg(args)?
+        let job = try {
+            // Also refuses a path that did not go through `prepare`.
+            let file = take(asked, path) ?? fail unusable()
+            check_same(file)?
+            jobs.Queue.submit(TRANSCRIBE_JOB, .Gpu, std.json.encode(file))?
+        } catch { ports.Failure { message, .. } => fail .Failed { message } }
+        let answer = std.json.object()
+        answer.push("job", json_text(job.uuid.text()))
+        answer.finish()
+    }
+}
+
+// The job
+
+/// The most text of one file, in bytes. About forty hours of speech.
+priv const MAX_TRANSCRIPT: u64 = 2_000_000
+
+/// The result of the job. `cut` is true when the text goes on.
+@derive(std.Json)
+priv struct FileText { text: str, language: Option<str>, seconds: u64, cut: bool }
+
+/// Does the transcribe jobs, and hands every other kind to the worker below.
+pub layer Transcribing: jobs.Worker needs { jobs.Worker, jobs.Queue, ports.Media, FileSpeech, std.sys.Fs } {
+    fn run(job: jobs.Job) -> str fails { ports.Failure } {
+        if job.kind != TRANSCRIBE_JOB { return jobs.Worker.run(job)? }
+        let file = std.json.decode<Agreed>(job.input) catch { _ => fail unusable() }
+        transcribe(job.id, file)?
+    }
+}
+
+priv fn transcribe(id: core.Id<core.Job>, file: Agreed) -> str
+    needs { jobs.Queue, ports.Media, FileSpeech, std.sys.Fs } fails { ports.Failure } {
+    jobs.Queue.progress(id, 0.0, "Opening the file")
+    check_same(file)?
+    let info = as_unusable(try ports.Media.probe(file.path))?
+    if info.audio is .None { fail ports.Failure { kind: .Unsupported, message: "the file has no sound" } }
+    let sound = as_unusable(try ports.Media.open_audio(file.path, ports.SPEECH_RATE, 1, 0))?
+    defer ports.Media.close(sound)
+    // `Media` takes a path. Whoever swapped the file while it was opened is found out here.
+    check_same(file)?
+
+    let samples: Vec<f32> = []
+    let done: u64 = 0
+    let total = info.duration_us * ports.SPEECH_RATE.to_u64() / 1_000_000
+    let out = FileText { text: "", language: .None, seconds: 0, cut: false }
+    let ended = false
+    while !ended && !out.cut {
+        while !ended && samples.len() < MAX_PIECE {
+            let before = samples.len()
+            let _ = ports.Media.read_audio(sound, mut samples, MAX_PIECE - before)?
+            ended = samples.len() == before
+        }
+        if jobs.Queue.is_cancelled(id) { return "" }
+        let rest: Vec<f32> = if ended { [] } else { samples.view_of()[cut_at(samples)..samples.len()].to_vec() }
+        samples.truncate(samples.len() - rest.len())
+        done += samples.len()
+        if !samples.is_empty() { add_words(mut out, FileSpeech.hear(std.mem.replace(mut samples, move rest), out.language)?) }
+        let share = if total == 0 { 0.0f64 } else { std.num.min(done.to_f64() / total.to_f64(), 0.99) }
+        jobs.Queue.progress(id, share.to_f32(), "Transcribing")
+    }
+    out.seconds = done / ports.SPEECH_RATE.to_u64()
+    std.json.encode(out)
+}
+
+/// Not being allowed to read a file looks like not finding it.
+priv fn as_unusable<T>(move r: Result<T, ports.Failure>) -> T fails { ports.Failure } {
+    match move r {
+        .Ok(v) => v
+        .Err(f) => if f.kind is .Permission { fail unusable() } else { fail f }
+    }
+}
+
+/// The first language that is heard stays, so that a file does not change its language on the way.
+priv fn add_words(mut out: FileText, t: ports.Transcript) {
+    let words = t.text.trim()
+    if words.is_empty() { return }
+    if out.language is .None { out.language = t.language.clone() }
+    if out.text.len() + words.len() > MAX_TRANSCRIPT {
+        out.cut = true
+        return
+    }
+    if !out.text.is_empty() { out.text.push(between(out.language)) }
+    out.text.push(words)
+}
+
+/// Nothing in scripts that put no spaces between words.
+priv fn between(language: Option<str>) -> str {
+    match language { .Some("zh" | "yue" | "ja" | "th" | "lo" | "km" | "my") => "", _ => " " }
+}
+
+// Pieces
+
+/// 28 seconds, what a recogniser takes at once.
+priv const MAX_PIECE: u64 = 448_000
+/// A cut falls into the last 8 seconds of a piece.
+priv const SEARCH: u64 = 128_000
+/// 100 ms.
+priv const WINDOW: u64 = 1_600
+
+/// Where to cut a full piece: the middle of the quietest 100 ms near its end, so that no word is
+/// torn. What comes after it starts the next piece.
+priv fn cut_at(samples: [f32]) -> u64 {
+    let best = samples.len()
+    if samples.len() < MAX_PIECE { return best }
+    let lowest: f64 = std.f64.INFINITY
+    let at = samples.len() - SEARCH
+    while at + WINDOW <= samples.len() {
+        let energy: f64 = 0.0
+        for s in samples[at..at + WINDOW] { energy += s.to_f64() * s.to_f64() }
+        if energy <= lowest {
+            lowest = energy
+            best = at + WINDOW / 2
+        }
+        at += WINDOW
+    }
+    best
+}
