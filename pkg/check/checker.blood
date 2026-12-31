@@ -14,7 +14,7 @@ pub struct Checker {
 
 /// `rate` is the sample rate of all sound given.
 pub fn Checker.new(move subject: Subject, preset: Preset, rate: u32) -> Checker {
-    let layers = text_layers(subject.composition, preset)
+    let layers = text_layers(subject.composition, subject.words, preset)
     Checker {
         subject, preset: preset.clone(),
         heard: Heard { mix: new_meter(rate), voice: new_meter(rate), music: new_meter(rate), peak: new_peak_meter(preset.true_peak) },
@@ -49,8 +49,9 @@ pub fn Checker.frame<L: render.TextLayout>(mut c: Checker, at_us: u64, width: u3
     for list in shown { for s in list { boxes.push(s.area) } }
     let no_faces: Vec<ports.FaceSpan> = []
     let faces: [ports.FaceSpan] = if c.subject.faces is .Some(f) { f } else { no_faces }
+    let below = source_texts(c.subject, t)
     let view = View { width, height, rgba, table: c.light }
-    for k in 0..c.layers.len() { see_text(mut c.layers[k], shown[k], boxes, c.preset, faces, t, until, view) }
+    for k in 0..c.layers.len() { see_text(mut c.layers[k], shown[k], boxes, c.preset, faces, below, t, until, view) }
     let grid = read_grid(width, height, rgba, c.light)
     see_stillness(mut c.still, t, until, grid.tone, boxes, moving)
     see_flashes(mut c.flashes, t, until, grid)
@@ -62,7 +63,7 @@ pub fn Checker.finish(move c: Checker) -> Report {
     finish_peak(mut c.heard.peak)
     check_sound(c.heard, c.preset, c.subject.words, c.subject.composition, mut report)
     if c.frames == 0 {
-        for rule in [Rule.Frozen, Rule.Flashing, Rule.TextOffFrame, Rule.TextUnderInterface, Rule.TextOverFace, Rule.TextContrast] {
+        for rule in [Rule.Frozen, Rule.Flashing, Rule.TextOffFrame, Rule.TextUnderInterface, Rule.TextOverFace, Rule.TextOverText, Rule.TextContrast, Rule.CaptionJoins] {
             skip(mut report, rule, "the picture of the clip")
         }
     } else {
@@ -75,11 +76,17 @@ pub fn Checker.finish(move c: Checker) -> Report {
         }
         for l in mut c.layers { text_findings(mut l, c.preset, mut report.findings) }
         if c.subject.faces is .None && !c.layers.is_empty() { skip(mut report, .TextOverFace, "where the faces are") }
+        if !all_have(c.subject, .Texts) && !c.layers.is_empty() { skip(mut report, .TextOverText, "the texts in the source") }
     }
     if c.subject.words is .Some(words) {
         check_words(c.subject.composition, words, c.preset, mut report)
     } else {
         for rule in [Rule.TextOffWord, Rule.EndsInWord] { skip(mut report, rule, "the times of the words") }
+    }
+    check_source(c.subject, c.preset, mut report)
+    for k in 0..c.subject.composition.layers.len() {
+        let l = c.subject.composition.layers[k]
+        if l.kind is .Caption { words, style } { check_pauses(words, style, l, k, c.preset, mut report) }
     }
     sort_findings(mut report.findings)
     report

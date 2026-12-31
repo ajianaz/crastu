@@ -1,0 +1,113 @@
+namespace check
+
+/// Moves the clip's cut of the source, so that it starts `by` seconds later in it. Picture, sound and
+/// captions of the clip stay as they are.
+priv fn moved(by: f64) -> Clip {
+    let clip = clean()
+    for k in 0u64..2 {
+        clip.comp.layers[k].kind = .Video { asset: "talk", area: render.Rect.new(0.0, 0.0, 1.0, 1.0), source_start: 100.0 + k.to_f64() * 3.0 + by }
+    }
+    clip
+}
+
+/// The findings of the source rules alone.
+priv fn sourced(clip: Clip) -> Report {
+    let r = Report { findings: [], skipped: [] }
+    let s = Subject { composition: clip.comp.clone(), words: .None, faces: .None, sources: [Source { asset: "talk", facts: clip.facts.clone() }] }
+    check_source(s, Preset.new(), mut r)
+    r
+}
+
+test "a clip that starts or ends in the middle of a sentence" {
+    // The source goes on: the clip's last word is not the last of its sentence.
+    let clip = clean()
+    clip.facts.words[10].text = "day"
+    clip.facts.words[11].start_us = 107_100_000
+    clip.facts.words[11].text = "and"
+    // 1.9 s of pause ends a sentence, even in a transcript with marks.
+    assert rules(check_moving(clip)) == ""
+    clip.facts.words[11].start_us = 107_000_000
+    clip.facts.words[10].end_us = 106_000_000
+    let late = check_moving(clip)
+    assert rules(late) == "EndsInSentence" && late.findings[0].severity is .P1 && late.findings[0].end_us == 7_000_000
+    // The sentence began before the clip.
+    let early = clean()
+    early.facts.words[0].text = "well"
+    early.facts.words[0].end_us = 100_000_000
+    let r = check_moving(early)
+    assert rules(r) == "StartsInSentence" && r.findings[0].severity is .P2 && r.findings[0].start_us == 300_000
+}
+
+test "a transcript without marks is judged by its pauses" {
+    let clip = clean()
+    for w in mut clip.facts.words { w.text = w.text.replace(".", "") }
+    // 1.8 s before the first word and 2.3 s after the last.
+    assert rules(sourced(clip)) == ""
+    clip.facts.words[0].end_us = 99_700_000
+    assert rules(sourced(clip)) == "StartsInSentence"
+}
+
+test "a clip that starts in the middle of a word" {
+    // "small" runs from 0.8 to 1.2 seconds.
+    let r = sourced(moved(1.0))
+    assert rules(r) == "StartsInWord" && blocks(r.findings)
+    assert r.findings[0].fix.contains("0.25 s earlier")
+}
+
+test "marks that end a sentence and dots that do not" {
+    for yes in ["day.", "day!", "day?\"", "(day.)", "day.”", "wait…", "dll."] { assert has_stop(yes) }
+    for no in ["day", "Dr.", "J.", "Bpk.", "3.5", "day,", "", "\""] { assert !has_stop(no) }
+}
+
+test "frames of another shot at the edges, by the cuts of the source" {
+    // Cuts exactly at the edges, as in the clean clip, and in the middle are fine.
+    let clip = clean()
+    clip.facts.cuts_us = [100_300_000, 106_800_000]
+    let r = check_moving(clip)
+    assert rules(r) == "StrayShot StrayShot"
+    assert r.findings[0].severity is .P1 && r.findings[0].start_us == 0 && r.findings[0].end_us == 300_000
+    assert r.findings[1].start_us == 6_800_000 && r.findings[1].fix.contains("0.20 s earlier")
+    clip.facts.cuts_us = [100_600_000, 106_400_000]
+    assert rules(sourced(clip)) == ""
+    // A cut of the source that the clip does not show.
+    clip.facts.cuts_us = [103_100_000]
+    clip.comp.layers[0].duration = 0.2
+    clip.comp.layers[1].start = 0.2
+    clip.comp.layers[1].duration = 6.8
+    clip.facts.cuts_us = [100_250_000, 102_990_000]
+    assert rules(sourced(clip)) == ""
+}
+
+test "black bars of the source, kept, cropped and covered" {
+    let clip = clean()
+    // A wide picture inside a 9:16 file: bars of 30% above and below.
+    clip.facts.picture = .Some(ports.Area { x: 0.0, y: 0.3, width: 1.0, height: 0.4 })
+    let r = sourced(clip)
+    assert rules(r) == "BlackBars BlackBars"
+    assert r.findings[0].severity is .P2 && r.findings[0].layer == Option.Some(0u64)
+    assert r.findings[0].place == Option.Some(ports.Area { x: 0.0, y: 0.0, width: 1.0, height: 1.0 })
+    // Zoomed in until the bars are outside the frame.
+    let zoomed = clip.comp.clone()
+    for k in 0u64..2 { clip.comp.layers[k].kind = .Video { asset: "talk", area: render.Rect.new(-0.75, -0.75, 2.5, 2.5), source_start: 100.0 + k.to_f64() * 3.0 } }
+    assert rules(sourced(clip)) == ""
+    // Behind an image that fills the frame.
+    clip.comp = move zoomed
+    clip.comp.layers.push(render.Layer.new(0.0, LENGTH, .Image { asset: "a", area: render.Rect.new(0.0, 0.0, 1.0, 1.0) }))
+    assert rules(sourced(clip)) == ""
+    clip.comp.layers[3].opacity = 0.5
+    assert rules(sourced(clip)) == "BlackBars BlackBars"
+}
+
+test "text over text of the source, where and when the clip shows it" {
+    let clip = clean()
+    // The captions stand in the middle of the picture; the first shows from 0.3 seconds.
+    clip.facts.texts = [ports.TextSpan { text: "BREAKING", start_us: 101_000_000, end_us: 102_000_000, area: ports.Area { x: 0.3, y: 0.5, width: 0.4, height: 0.1 } }]
+    let r = check_moving(clip)
+    assert rules(r) == "TextOverText"
+    assert r.findings[0].severity is .P1 && r.findings[0].start_us == 1_000_000 && r.findings[0].end_us == 2_000_000
+    // Cropped so that the source's text is out of the way.
+    for k in 0u64..2 { clip.comp.layers[k].kind = .Video { asset: "talk", area: render.Rect.new(0.0, 0.2, 1.0, 1.0), source_start: 100.0 + k.to_f64() * 3.0 } }
+    assert rules(check_moving(clip)) == ""
+    clip.facts.done = [.Cuts, .Words]
+    assert check_moving(clip).skipped == [Skipped { rule: .TextOverText, missing: "the texts in the source" }]
+}

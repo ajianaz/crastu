@@ -1,0 +1,247 @@
+/// The rules that need what is known about the source file: where the clip was cut out of it, and
+/// what its picture already holds.
+namespace check
+
+/// The facts of one video asset of the composition, in the source's own time.
+pub struct Source { pub asset: str, pub facts: ports.Facts }
+
+
+priv fn has(facts: ports.Facts, stage: ports.FactStage) -> bool { facts.done.contains(stage) }
+
+/// Whether every video of the clip has facts with this stage.
+priv fn all_have(s: Subject, stage: ports.FactStage) -> bool {
+    let any = false
+    for l in s.composition.layers {
+        if l.kind is .Video { asset, .. } {
+            any = true
+            if facts_of(s, asset) is .Some(k) && has(s.sources[k].facts, stage) { continue }
+            return false
+        }
+    }
+    any
+}
+
+priv fn facts_of(s: Subject, asset: str) -> Option<u64> {
+    for k in 0..s.sources.len() { if s.sources[k].asset == asset { return .Some(k) } }
+    .None
+}
+
+/// Clip time of a source time in layer `l`.
+priv fn clip_time(l: render.Layer, source_start: f64, us: u64) -> f64 { to_seconds(us) - source_start + l.start }
+
+/// A box of the source where the clip shows it, whole even where it leaves the picture.
+priv fn placed(a: ports.Area, on: render.Rect) -> ports.Area {
+    ports.Area {
+        x: (on.x + a.x.to_f64() * on.w).to_f32(), y: (on.y + a.y.to_f64() * on.h).to_f32(),
+        width: (a.width.to_f64() * on.w).to_f32(), height: (a.height.to_f64() * on.h).to_f32(),
+    }
+}
+
+priv fn time_finding(severity: Severity, rule: Rule, start: f64, end: f64, move message: str, fix: str) -> Finding {
+    Finding { severity, rule, start_us: to_us(start), end_us: to_us(end), place: .None, layer: .None, message, fix: fix.clone() }
+}
+
+priv fn check_source(s: Subject, p: Preset, mut report: Report) {
+    if all_have(s, .Cuts) {
+        check_stray_shots(s, p, mut report)
+        check_bars(s, mut report)
+    } else {
+        for rule in [Rule.StrayShot, Rule.BlackBars] { skip(mut report, rule, "the cuts of the source") }
+    }
+    if all_have(s, .Words) {
+        check_edges(s, p, mut report)
+    } else {
+        for rule in [Rule.StartsInWord, Rule.StartsInSentence, Rule.EndsInSentence] { skip(mut report, rule, "the words of the source around the clip") }
+    }
+}
+
+// Another shot at the edges
+
+priv fn check_stray_shots(s: Subject, p: Preset, mut report: Report) {
+    let end = s.composition.duration
+    // Less than half a frame cannot be seen.
+    let least = 0.5 / std.num.max(s.composition.fps, 1).to_f64()
+    let at_start = 0.0
+    let at_end = end
+    for l in s.composition.layers {
+        let .Video { asset, source_start, .. } = l.kind else { continue }
+        let .Some(k) = facts_of(s, asset) else { continue }
+        for us in s.sources[k].facts.cuts_us {
+            let t = clip_time(l, source_start, us)
+            if t <= l.start + least || t >= l.start + l.duration - least { continue }
+            if t > least && t < p.edge { at_start = std.f64.max(at_start, t) }
+            if t < end - least && t > end - p.edge { at_end = std.f64.min(at_end, t) }
+        }
+    }
+    if at_start > 0.0 {
+        report.findings.push(time_finding(.P1, .StrayShot, 0.0, at_start, "The clip begins with ${hundredths(at_start)} s of another shot.", "Start the clip ${hundredths(at_start)} s later, at the cut."))
+    }
+    if at_end < end {
+        report.findings.push(time_finding(.P1, .StrayShot, at_end, end, "The clip ends with ${hundredths(end - at_end)} s of another shot.", "End the clip ${hundredths(end - at_end)} s earlier, at the cut."))
+    }
+}
+
+// Black bars
+
+priv fn check_bars(s: Subject, mut report: Report) {
+    let layers: [render.Layer] = s.composition.layers
+    for i in 0..layers.len() {
+        let .Video { asset, area, .. } = layers[i].kind else { continue }
+        let .Some(k) = facts_of(s, asset) else { continue }
+        let .Some(picture) = s.sources[k].facts.picture else { continue }
+        let bars: Option<ports.Area> = .None
+        for bar in bars_of(placed(picture, area), area) {
+            if is_covered(layers, i, bar) { continue }
+            bars = .Some(match bars { .Some(b) => union(b, bar), .None => bar })
+        }
+        if bars is .Some(place) {
+            report.findings.push(Finding {
+                place: .Some(place), layer: .Some(i),
+                ..time_finding(.P2, .BlackBars, layers[i].start, layers[i].start + layers[i].duration, "The black bars of the source are in the picture.", "Zoom in until the picture fills the frame.")
+            })
+        }
+    }
+}
+
+/// The parts of the frame, over 1% wide or high, that show the video `on` outside its `picture`.
+priv fn bars_of(picture: ports.Area, on: render.Rect) -> Vec<ports.Area> {
+    let x0 = std.f64.max(on.x, 0.0)
+    let y0 = std.f64.max(on.y, 0.0)
+    let x1 = std.f64.min(on.x + on.w, 1.0)
+    let y1 = std.f64.min(on.y + on.h, 1.0)
+    let left = picture.x.to_f64()
+    let top = picture.y.to_f64()
+    let right = left + picture.width.to_f64()
+    let bottom = top + picture.height.to_f64()
+    let out: Vec<ports.Area> = []
+    for (ax, ay, bx, by) in [(x0, y0, x1, std.f64.min(top, y1)), (x0, std.f64.max(bottom, y0), x1, y1), (x0, y0, std.f64.min(left, x1), y1), (std.f64.max(right, x0), y0, x1, y1)] {
+        if bx - ax > 0.01 && by - ay > 0.01 {
+            out.push(ports.Area { x: ax.to_f32(), y: ay.to_f32(), width: (bx - ax).to_f32(), height: (by - ay).to_f32() })
+        }
+    }
+    out
+}
+
+/// Whether one opaque layer above hides `bar` for as long as layer `i` shows.
+priv fn is_covered(layers: [render.Layer], i: u64, bar: ports.Area) -> bool {
+    for k in i + 1..layers.len() {
+        let l = layers[k]
+        if l.opacity < 1.0 || l.start > layers[i].start || l.start + l.duration < layers[i].start + layers[i].duration { continue }
+        let r = match l.kind {
+            .Solid { color } => if color.a == 255 { render.Rect.new(0.0, 0.0, 1.0, 1.0) } else { continue },
+            .Video { area, .. } | .Image { area, .. } => area,
+            .Title { .. } | .Caption { .. } => continue,
+        }
+        let whole = ports.Area { x: r.x.to_f32(), y: r.y.to_f32(), width: r.w.to_f32(), height: r.h.to_f32() }
+        if shared(whole, bar) >= bar.width.to_f64() * bar.height.to_f64() * 0.99 { return true }
+    }
+    false
+}
+
+/// The texts the source shows at `t`, where the clip shows them.
+priv fn source_texts(s: Subject, t: f64) -> Vec<ports.Area> {
+    let out: Vec<ports.Area> = []
+    for l in s.composition.layers {
+        if !l.is_active(t) { continue }
+        let .Video { asset, area, source_start } = l.kind else { continue }
+        let .Some(k) = facts_of(s, asset) else { continue }
+        for x in s.sources[k].facts.texts {
+            if t >= clip_time(l, source_start, x.start_us) && t < clip_time(l, source_start, x.end_us) { out.push(placed(x.area, area)) }
+        }
+    }
+    out
+}
+
+// Sentences at the edges
+
+priv fn check_edges(s: Subject, p: Preset, mut report: Report) {
+    let end = s.composition.duration
+    // The topmost video at each edge is the one people see and hear.
+    let first: Option<u64> = .None
+    let last: Option<u64> = .None
+    for i in 0..s.composition.layers.len() {
+        let l = s.composition.layers[i]
+        if !(l.kind is .Video) { continue }
+        if l.is_active(0.0) { first = .Some(i) }
+        if l.is_active(end - 0.001) { last = .Some(i) }
+    }
+    if first is .Some(i) { check_first_word(s, i, p, mut report) }
+    if last is .Some(i) { check_last_word(s, i, p, mut report) }
+}
+
+priv fn check_first_word(s: Subject, layer: u64, p: Preset, mut report: Report) {
+    let l = s.composition.layers[layer]
+    let .Video { asset, source_start, .. } = l.kind else { return }
+    let .Some(k) = facts_of(s, asset) else { return }
+    let words: [ports.Word] = s.sources[k].facts.words
+    for i in 0..words.len() {
+        let from = clip_time(l, source_start, words[i].start_us)
+        let to = clip_time(l, source_start, words[i].end_us)
+        // Word times are good to a few hundredths of a second.
+        if to <= 0.05 { continue }
+        if from >= s.composition.duration { return }
+        if from < -0.05 {
+            report.findings.push(time_finding(.P0, .StartsInWord, 0.0, to, "The clip starts in the middle of a word.", "Start it ${hundredths(0.05 - from)} s earlier, or after this word."))
+        } else if i > 0 && !ends_sentence(words, i - 1, p) {
+            report.findings.push(time_finding(.P2, .StartsInSentence, from, to, "The clip starts in the middle of a sentence.", "Start it where the sentence begins, or at the next one."))
+        }
+        return
+    }
+}
+
+priv fn check_last_word(s: Subject, layer: u64, p: Preset, mut report: Report) {
+    let l = s.composition.layers[layer]
+    let .Video { asset, source_start, .. } = l.kind else { return }
+    let .Some(k) = facts_of(s, asset) else { return }
+    let words: [ports.Word] = s.sources[k].facts.words
+    let end = s.composition.duration
+    let last: Option<u64> = .None
+    for i in 0..words.len() { if clip_time(l, source_start, words[i].start_us) < end - 0.02 { last = .Some(i) } }
+    let .Some(i) = last else { return }
+    let from = clip_time(l, source_start, words[i].start_us)
+    let to = clip_time(l, source_start, words[i].end_us)
+    // A word cut in two is the worse problem and has its own rule; words before the clip are not in it.
+    if to > end + 0.05 || to <= 0.05 || ends_sentence(words, i, p) { return }
+    report.findings.push(time_finding(.P1, .EndsInSentence, from, end, "The clip ends in the middle of a sentence.", "End it where the sentence ends, or after the one before."))
+}
+
+/// Whether a sentence ends with word `i`: a mark says so, or a pause, or nothing follows. In a
+/// transcript with marks a pause has to be twice as long, because people also pause inside sentences.
+priv fn ends_sentence(words: [ports.Word], i: u64, p: Preset) -> bool {
+    if i + 1 >= words.len() || has_stop(words[i].text) { return true }
+    let pause = to_seconds(words[i + 1].start_us) - to_seconds(words[i].end_us)
+    let marked = false
+    for k in std.u64.saturating_sub(i, 100)..std.num.min(i + 100, words.len()) { if has_stop(words[k].text) { marked = true } }
+    pause >= if marked { 2.0 * p.sentence_pause } else { p.sentence_pause }
+}
+
+/// Words that end with a dot and not with a sentence, English and Indonesian.
+priv const SHORTENED: [str; 22] = [
+    "dr", "mr", "mrs", "ms", "prof", "st", "jr", "sr", "vs", "no", "eg", "ie", "inc", "ltd", "drs", "ir", "bpk", "sdr", "jl",
+    "yth", "tn", "ny",
+]
+
+/// Whether a word carries the mark that ends a sentence, also inside closing quotes and brackets.
+priv fn has_stop(text: str) -> bool {
+    let last: u32 = 0
+    for c in text.chars() {
+        let u: u32 = c
+        // Quotes and brackets that close: " ' ) ] and the curly ones.
+        if u == 0x22 || u == 0x27 || u == 0x29 || u == 0x5D || u == 0x201D || u == 0x2019 || u == 0xBB { continue }
+        last = u
+    }
+    // ! ? the ellipsis and the full stops of Chinese and Japanese.
+    if last == 0x21 || last == 0x3F || last == 0x2026 || last == 0x3002 || last == 0xFF01 || last == 0xFF1F { return true }
+    if last != 0x2E { return false }
+    let word = bare(text)
+    // One letter is an initial.
+    if word.len() <= 1 { return false }
+    for s in SHORTENED { if word == s { return false } }
+    true
+}
+
+/// Two decimals: at the edges of a clip hundredths count.
+priv fn hundredths(v: f64) -> str {
+    let n = std.f64.round(std.f64.max(v, 0.0) * 100.0).to_u64()
+    "${n / 100}.${n / 10 % 10}${n % 10}"
+}

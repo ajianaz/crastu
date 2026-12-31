@@ -14,6 +14,7 @@ priv struct Clip {
     faces: Vec<ports.FaceSpan>
     voice: Vec<f32>
     music: Vec<f32>
+    facts: ports.Facts
     /// The whole mix is brought to this loudness.
     lufs: f64 = -14.0
 }
@@ -31,7 +32,23 @@ priv fn captions(late: f64, top: f64) -> render.LayerKind {
 }
 
 priv fn video(start: f64, length: f64) -> render.Layer {
-    render.Layer.new(start, length, .Video { asset: "talk", area: render.Rect.new(0.0, 0.0, 1.0, 1.0), source_start: start })
+    render.Layer.new(start, length, .Video { asset: "talk", area: render.Rect.new(0.0, 0.0, 1.0, 1.0), source_start: 100.0 + start })
+}
+
+/// The file the clip is cut out of from 100 seconds on. The sentence of the clip stands between two
+/// others, and what else there is lies outside the clip.
+priv fn source_facts() -> ports.Facts {
+    let words: Vec<ports.Word> = [ports.Word { text: "before.", start_us: 98_000_000, end_us: 98_500_000 }]
+    for w in spoken() {
+        words.push(ports.Word { text: if w.text == "day" { "day." } else { w.text.clone() }, start_us: w.start_us + 100_000_000, end_us: w.end_us + 100_000_000 })
+    }
+    words.push(ports.Word { text: "After", start_us: 107_500_000, end_us: 107_900_000 })
+    ports.Facts {
+        version: ports.FACTS_VERSION, fingerprint: "f", done: [.Probe, .Cuts, .Words, .Faces, .Texts],
+        info: ports.MediaInfo { duration_us: 200_000_000, video: .None, audio: .None }, picture: .None,
+        cuts_us: [50_000_000, 100_000_000, 104_000_000, 107_000_000, 150_000_000], words: move words, sounds: [], faces: [],
+        texts: [ports.TextSpan { text: "LIVE", start_us: 0, end_us: 90_000_000, area: ports.Area { x: 0.0, y: 0.0, width: 1.0, height: 1.0 } }],
+    }
 }
 
 /// Two shots with a cut at 3 seconds, captions in the middle and a face above them.
@@ -56,7 +73,7 @@ priv fn clean() -> Clip {
         },
         words: spoken(),
         faces: [ports.FaceSpan { start_us: 0, end_us: 7_000_000, area: ports.Area { x: 0.35, y: 0.2, width: 0.3, height: 0.2 } }],
-        voice, music,
+        voice, music, facts: source_facts(),
     }
 }
 
@@ -86,7 +103,7 @@ priv fn checked(clip: Clip, preset: Preset, picture: u64 -> Vec<u8>) -> Report {
     let both: Vec<f32> = Vec.with_capacity(clip.voice.len())
     for i in 0..clip.voice.len() { both.push(clip.voice[i] + clip.music[i]) }
     let gain = if mix.measure_lufs(both, 48000, 2) is .Some(l) { mix.gain_to_target(l, clip.lufs) } else { 1.0 }
-    let c = Checker.new(Subject { composition: clip.comp.clone(), words: .Some(clip.words.clone()), faces: .Some(clip.faces.clone()) }, preset, 48000)
+    let c = Checker.new(Subject { composition: clip.comp.clone(), words: .Some(clip.words.clone()), faces: .Some(clip.faces.clone()), sources: [Source { asset: "talk", facts: clip.facts.clone() }] }, preset, 48000)
     let at: u64 = 0
     while at < both.len() {
         let end = std.num.min(at + 9_998, both.len())
