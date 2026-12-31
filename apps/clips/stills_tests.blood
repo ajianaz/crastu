@@ -60,8 +60,7 @@ test "the source on screen comes first, and only so many pictures are kept" {
             let .Some((at, clip)) = clip_without(b) else { break }
             assert at == (if i < 40 { 3 } else { (i - 40) / 40 })
             made.push(clip.clone())
-            b.drawing = .Some(Drawing { job: core.Id { uuid: std.Uuid.nil() }, ticket: i, clip: clip.clone(), view: view_of_clip(b.films[at].links.lookup(clip).unwrap_or(Link { number: 0, by_hand: false, start_us: 0, end_us: 0, words: .None, title: "", layout: .OneFace }), .Tall) })
-            take_still(mut b, i, .Some(Picture { number: 0, width: 1, height: 1, pixels: [0, 0, 0, 255] }))
+            draw_now(mut b, i, at, clip)
         }
         assert made.len() == MOST_STILLS && Board.still_numbers().len() == MOST_STILLS
         drop_old_stills(mut b, .Tall)
@@ -105,5 +104,51 @@ test "a picture waits while another job waits or a clip plays" {
         take_still(mut b, d.ticket, .None)
         next_still(mut b)?
         assert b.drawing is .Some(e) && e.clip == "0-1" && Board.still_numbers().is_empty()
+    }
+}
+
+/// As if the job for it had ended at once.
+priv fn draw_now(mut b: Book, ticket: u64, at: u64, clip: str) needs { Board } {
+    let assert .Some(link) = b.films[at].links.lookup(clip)
+    b.drawing = .Some(Drawing { job: core.Id { uuid: std.Uuid.nil() }, ticket, clip: clip.clone(), view: view_of_clip(b.films[at], link, .Tall) })
+    take_still(mut b, ticket, .Some(Picture { number: 0, width: 1, height: 1, pixels: [0, 0, 0, 255] }))
+}
+
+/// Draws until nothing is missing, at most `most` times.
+priv fn draw_all(mut b: Book, most: u64) -> u64 needs { Board } {
+    for i in 0..most {
+        drop_old_stills(mut b, .Tall)
+        let .Some((at, clip)) = clip_without(b) else { return i }
+        draw_now(mut b, b.still_count, at, clip)
+    }
+    most
+}
+
+test "films that are away take no room from the one that is there" {
+    provide { Board.Live } {
+        let b = many_films(4, 30)
+        for i in 0..3u64 { b.films[i].gone = true }
+        assert draw_all(mut b, 300) == 30 && Board.still_numbers().len() == 30
+        // Also when one that is away is on screen, and when they come back.
+        b.on_page = .Some("f1")
+        assert draw_all(mut b, 300) == 0
+        for i in 0..3u64 { b.films[i].gone = false }
+        assert draw_all(mut b, 300) >= 60 && Board.still_numbers().len() == MOST_STILLS
+        assert draw_all(mut b, 300) == 0
+    }
+}
+
+test "a picture is made again when the reading finds the faces, unless it shows everything" {
+    provide { Board.Live } {
+        let b = many_films(1, 3)
+        let facts = read_facts()
+        facts.done = [.Probe, .Cuts, .Words]
+        b.films[0].facts = .Some(facts.clone())
+        let assert .Some(whole) = b.films[0].links.lookup("0-1")
+        b.films[0].links.insert("0-1", Link { layout: .Whole, ..whole })
+        assert draw_all(mut b, 10) == 3 && draw_all(mut b, 10) == 0
+        facts.done.push(.Faces)
+        b.films[0].facts = .Some(facts)
+        assert draw_all(mut b, 10) == 2 && draw_all(mut b, 10) == 0
     }
 }
