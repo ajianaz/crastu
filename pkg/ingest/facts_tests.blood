@@ -1,0 +1,84 @@
+namespace ingest
+
+priv const INFO: str = r#"{"duration_us":5000000,"video":null,"audio":{"codec":"aac","rate":48000,"channels":2}}"#
+
+/// A content nobody imported.
+priv fn some_content() needs { sql.Db } fails { sql.Error, store.NewerSchema } {
+    let _ = store.migrate(facts_schema())?
+    let _ = sql"INSERT INTO contents (fingerprint, quick) VALUES ('f', 'f')".exec()?
+}
+
+test "facts come back as they were kept, stage by stage" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        some_content()?
+        assert facts("f")? == .None
+        assert save_stage("f", .Words, std.json.encode<Vec<ports.Word>>([.{ text: "dana \"darurat\"", start_us: 1, end_us: 2 }]))?
+        // Without the format nothing makes sense yet.
+        assert facts("f")? == .None
+        assert save_stage("f", .Probe, INFO)?
+        let .Some(f) = facts("f")? else { assert false; return }
+        assert f.done == [.Probe, .Words] && f.info.duration_us == 5_000_000
+        assert f.words[0].text == "dana \"darurat\"" && f.version == ports.FACTS_VERSION
+        assert save_stage("f", .Words, "[]")?
+        assert (facts("f")?).unwrap_or(f).words.is_empty()
+    }
+}
+
+test "another version and unreadable rows count as not done, the others stay" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        some_content()?
+        for s in STAGES { assert save_stage("f", s, match s { .Probe => INFO, .Cuts => r#"{"cuts_us":[],"picture":null}"#, _ => "[]" })? }
+        let _ = sql"UPDATE facts SET version = version + 1 WHERE stage = 'cuts'".exec()?
+        let _ = sql"UPDATE facts SET data = '[{' WHERE stage = 'faces'".exec()?
+        let .Some(f) = facts("f")? else { assert false; return }
+        assert f.done == [.Probe, .Words, .Sounds, .Texts]
+        let _ = sql"UPDATE facts SET data = 'x' WHERE stage = 'probe'".exec()?
+        assert facts("f")? == .None
+    }
+}
+
+test "forgetting a file deletes its facts from the disk, unless a copy needs them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let (a, b, dir) = (tmp.join("a")?, tmp.join("b")?, tmp.join("db")?)
+        write_big(a, 3, "one")?
+        write_big(b, 3, "one")?
+        let path = store.database_file(dir)?
+        provide { sql.sqlite.Open(path, .{}) } {
+            let _ = store.migrate(facts_schema())?
+            let first = found(a)?
+            let second = found(b)?
+            assert save_stage(first.fingerprint, .Words, "[\"zanzibar\"]")?
+            assert forget(first.id)? && !forget(first.id)?
+            assert in_files(dir, "zanzibar")?
+            assert forget(second.id)?
+            assert !in_files(dir, "zanzibar")?
+            assert assets()?.is_empty()
+        }
+    }
+}
+
+priv fn in_files(dir: str, word: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let want = std.bytes.of_str(word)
+    for entry in std.sys.Fs.list(dir)? {
+        let bytes = std.sys.Fs.read(std.path.join(dir, entry.name))?
+        for i in want.len()..bytes.len() + 1 { if bytes[i - want.len()..i] == want.view_of() { return true } }
+    }
+    false
+}
+
+test "an asset has the size and time its file had before it was read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("a")?
+        std.sys.write_text(path, "film")?
+        let before = std.sys.Fs.stat(path)?
+        let a = found(path)?
+        assert a.bytes() == before.len && a.modified_ns() == before.modified.ns
+        let .Some(kept) = asset(a.id)? else { assert false; return }
+        assert kept.bytes() == a.bytes() && kept.modified_ns() == a.modified_ns()
+    }
+}

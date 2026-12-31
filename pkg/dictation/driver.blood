@@ -4,7 +4,9 @@ namespace dictation
 ///
 /// `app` is the bundle id of the app the text is for. Id 0 is no recording: it wakes the worker, so
 /// that it looks again at how it should work (`serve_while`).
-pub struct Job { pub id: u64, pub samples: Vec<f32>, pub app: str = "" }
+/// `again`: the user asks once more for a recording that got no text, so nothing in it may be left out as
+/// silence.
+pub struct Job { pub id: u64, pub samples: Vec<f32>, pub app: str = "", pub again: bool = false }
 
 pub fn Job.wake() -> Job { Job { id: 0, samples: [] } }
 
@@ -40,7 +42,22 @@ pub struct Driver {
     /// Finished recordings that the worker has not been given yet.
     priv clips: Vec<Clip>
     priv lost_samples: u64
+    /// When the key of the recording in progress went down, and when its microphone was asked to start.
+    priv pressed_ms: u64
+    priv started_ms: u64
+    /// From the key down to the first sample, once there is one.
+    priv first_sample_ms: Option<u64>
+    /// When the microphone last gave sound. `.None` until the first turn after its start, because starting
+    /// can take seconds of its own turn.
+    priv heard_ms: Option<u64>
+    /// What the key's clock said when the driver's clock was 0.
+    priv key_clock_ms: Option<u64>
+    priv ended: Vec<Ended>
+    /// When a tapped recording ended by itself.
+    priv ended_alone_ms: Option<u64>
     priv paste_asked: bool
+    priv undo_asked: bool
+    priv again_asked: bool
     /// Where to paste instead of the app in front.
     priv paste_into: Option<ports.FocusTarget>
     /// The app of the recording in progress.
@@ -49,6 +66,21 @@ pub struct Driver {
     priv focus_before: Option<ports.FocusTarget>
     priv stopped: bool
 }
+
+/// One recording that is over, for the log: numbers only.
+@derive(Copy, Eq, Show)
+pub struct Ended {
+    /// From the key down to the first sample. `.None` when the recording was over before that was known.
+    pub first_sample_ms: Option<u64>
+    pub length_ms: u64
+}
+
+/// A microphone that gives no sound for this long is lost. The macOS layer looks for another device for
+/// two seconds.
+pub const MIC_SILENT_MS: u64 = 3_000
+
+/// The tap that was to end a recording can come this long after it ended by itself. It starts nothing.
+const LATE_TAP_MS: u64 = 3_000
 
 /// The hotkey needs a permission that the user may grant at any moment, so it is tried again.
 pub const KEY_RETRY_MS: u64 = 2_000
@@ -65,7 +97,16 @@ pub fn Driver.new(key: ports.HotkeyKey, limits: Limits = Limits {}) -> Driver {
         live: []
         clips: []
         lost_samples: 0
+        pressed_ms: 0
+        started_ms: 0
+        first_sample_ms: .None
+        heard_ms: .None
+        key_clock_ms: .None
+        ended: []
+        ended_alone_ms: .None
         paste_asked: false
+        undo_asked: false
+        again_asked: false
         paste_into: .None
         live_app: ""
         focus_before: .None
@@ -102,6 +143,32 @@ pub fn Driver.last_text(d: Driver) -> Option<str> { d.machine.last_text() }
 
 /// Texts and where they went since the last call, for the history.
 pub fn Driver.take_news(mut d: Driver) -> Vec<News> { d.machine.take_news() }
+
+/// Recordings that are over since the last call, for the log.
+pub fn Driver.take_ended(mut d: Driver) -> Vec<Ended> { std.mem.take(mut d.ended) }
+
+/// Tells what the key's clock said when the driver's clock was 0. Without it the time to the first sample
+/// starts when the key event was read, which can be one turn late.
+pub fn Driver.set_key_clock(mut d: Driver, ms: u64) { d.key_clock_ms = .Some(ms) }
+
+/// Whether a recording that another key ended can be brought back now.
+pub fn Driver.offers_undo(d: Driver) -> bool { d.machine.offers_undo() }
+
+/// The length of the last recording that got no text, while its sound is kept.
+pub fn Driver.spare_ms(d: Driver) -> Option<u64> { d.machine.spare_ms() }
+
+/// Inserts the text of the recording that another key ended, with the next turn.
+pub fn Driver.undo(mut d: Driver) { d.undo_asked = true }
+
+/// Transcribes the recording without a text once more, with the next turn. The text goes to the history,
+/// and `paste_last` pastes it.
+pub fn Driver.transcribe_again(mut d: Driver) { d.again_asked = true }
+
+/// Forgets the sound of the recording without a text.
+pub fn Driver.forget_spare(mut d: Driver) {
+    d.machine.drop_spare()
+    d.tidy_clips()
+}
 
 pub fn Driver.is_recording(d: Driver) -> bool { d.machine.is_recording() }
 
@@ -142,6 +209,8 @@ pub fn Driver.turn(mut d: Driver, now_ms: u64, move replies: Vec<Reply>) -> Vec<
         for reply in move replies {
             if move reply is .Transcribed { id, result, raw } { d.handle(now_ms, .Transcribed { id, result: move result, raw: move raw }, mut jobs) }
         }
+        // The recording that the end cut short goes to the worker now.
+        d.handle(now_ms, .Tick { level: 0.0 }, mut jobs)
         return jobs
     }
     for reply in move replies {
@@ -157,13 +226,19 @@ pub fn Driver.turn(mut d: Driver, now_ms: u64, move replies: Vec<Reply>) -> Vec<
         let into = std.mem.replace(mut d.paste_into, .None)
         d.handle(now_ms, .PasteLast { target: if into is .Some(_) { move into } else { ports.Inserter.focused() } }, mut jobs)
     }
+    if std.mem.replace(mut d.undo_asked, false) { d.handle(now_ms, .Undo, mut jobs) }
+    if std.mem.replace(mut d.again_asked, false) { d.handle(now_ms, .Again, mut jobs) }
     let level: f32 = 0.0
+    let recorded = d.machine.is_recording()
     if d.machine.is_recording() {
-        let _ = ports.Mic.drain(mut d.live)
+        let got = ports.Mic.drain(mut d.live)
         level = ports.Mic.level()
+        d.note_sound(now_ms, got)
+        if since(now_ms, d.heard_ms ?? now_ms) >= MIC_SILENT_MS { d.handle(now_ms, .MicLost, mut jobs) }
     }
     d.focus_before = .None
     d.handle(now_ms, .Tick { level }, mut jobs)
+    if recorded && !d.hold && !d.machine.is_recording() { d.ended_alone_ms = .Some(now_ms) }
     // What the key did during an insertion is taken now, while the focus can still be compared.
     let before = std.mem.replace(mut d.focus_before, .None)
     if before is .Some(_) { d.take_keys(now_ms, before, mut jobs) }
@@ -177,7 +252,7 @@ priv fn Driver.take_keys(mut d: Driver, now_ms: u64, before: Option<ports.FocusT
 {
     while d.key_ready {
         let .Some(edge) = ports.Hotkey.poll() else { break }
-        let .Some(event) = d.meaning(edge) else { continue }
+        let .Some(event) = d.meaning(now_ms, edge) else { continue }
         match event {
             .Down { at_ms } => {
                 let now = ports.Inserter.focused()
@@ -186,24 +261,28 @@ priv fn Driver.take_keys(mut d: Driver, now_ms: u64, before: Option<ports.FocusT
                     let reason = ports.Failure { kind: .Internal, message: "Was still inserting. Press the key again" }
                     d.handle(now_ms, .Trouble { reason: move reason }, mut jobs)
                 } else {
+                    if !d.machine.is_recording() { d.pressed_ms = d.time_of(now_ms, at_ms) }
                     if !d.machine.is_recording() { d.live_app = if now is .Some(app) { app.bundle_id.clone() } else { "" } }
                     d.handle(now_ms, .Down { at_ms, target: move now }, mut jobs)
                 }
             }
             .Up { at_ms } => d.handle(now_ms, .Up { at_ms }, mut jobs)
-            .Cancelled { .. } => d.handle(now_ms, .Cancelled, mut jobs)
+            .Cancelled { at_ms } => d.handle(now_ms, .Cancelled { at_ms }, mut jobs)
         }
     }
 }
 
 /// What an edge of the key means. While the key is tapped, the first press starts and the second
 /// ends a recording, and letting go means nothing.
-priv fn Driver.meaning(mut d: Driver, edge: ports.HotkeyEvent) -> Option<ports.HotkeyEvent> {
+priv fn Driver.meaning(mut d: Driver, now_ms: u64, edge: ports.HotkeyEvent) -> Option<ports.HotkeyEvent> {
     if d.hold { return .Some(edge) }
     match edge {
         .Down { at_ms } => if d.machine.is_recording() {
             d.press = .Ending
             .Some(.Up { at_ms })
+        } else if std.mem.replace(mut d.ended_alone_ms, .None) is .Some(ended) && since(now_ms, ended) < LATE_TAP_MS {
+            d.press = .Ending
+            .None
         } else {
             d.press = .Starting { at_ms }
             .Some(edge)
@@ -222,15 +301,36 @@ priv fn Driver.meaning(mut d: Driver, edge: ports.HotkeyEvent) -> Option<ports.H
     }
 }
 
-/// Ends the flow for good: lets go of the microphone and the hotkey, and forgets the recording in
-/// progress and the kept texts. Nothing is inserted any more. Recordings that wait for their text are
-/// not forgotten: go on with `turn` and `take_news` while there are `pending` ones.
+/// The driver's time of a key event.
+priv fn Driver.time_of(d: Driver, now_ms: u64, at_ms: u64) -> u64 {
+    let .Some(zero) = d.key_clock_ms else { return now_ms }
+    // An event is never from the future, and not older than a stuck insertion.
+    std.num.max(std.num.min(since(at_ms, zero), now_ms), since(now_ms, 10_000))
+}
+
+/// Notes that the microphone gave `got` samples in this turn.
+priv fn Driver.note_sound(mut d: Driver, now_ms: u64, got: u64) {
+    if now_ms > d.started_ms && (got > 0 || d.heard_ms is .None) { d.heard_ms = .Some(now_ms) }
+    if got == 0 { return }
+    // Starting the microphone takes a part of its turn, so that turn's time is too early to count from.
+    if d.first_sample_ms is .Some(_) || now_ms == d.started_ms { return }
+    d.first_sample_ms = .Some(since(since(now_ms, length_ms(d.live.len())), d.pressed_ms))
+}
+
+/// Ends the flow for good: lets go of the microphone and the hotkey, and forgets the kept texts and the
+/// recording without a text. Nothing is inserted any more. Recordings that wait for their text are not
+/// forgotten, nor is one in progress that is long enough to matter: go on with `turn` and `take_news`
+/// while there are `pending` ones.
 pub fn Driver.stop(mut d: Driver) needs { ports.Hotkey, ports.Mic } {
-    if d.machine.is_recording() { ports.Mic.stop() }
+    if d.machine.is_recording() { d.close_mic() }
     if d.key_ready { ports.Hotkey.stop() }
     d.key_ready = false
-    d.live.clear()
-    d.machine.close()
+    let samples = std.mem.take(mut d.live)
+    if d.machine.close(samples.len()) is .Some(id) {
+        d.note_end(samples.len())
+        d.clips.push(Clip { id, samples: move samples, app: d.live_app.clone() })
+    }
+    d.tidy_clips()
     d.stopped = true
 }
 
@@ -269,19 +369,23 @@ priv fn Driver.handle(mut d: Driver, now_ms: u64, move event: Event, mut jobs: V
     while !todo.is_empty() {
         let next: Vec<Command> = []
         for command in move todo {
-            let answer = d.carry_out(move command, mut jobs)
+            let answer = d.carry_out(now_ms, move command, mut jobs)
             if move answer is .Some(e) { d.machine.step(now_ms, move e, mut next) }
         }
         todo = move next
     }
+    d.tidy_clips()
 }
 
-priv fn Driver.carry_out(mut d: Driver, move command: Command, mut jobs: Vec<Job>) -> Option<Event>
+priv fn Driver.carry_out(mut d: Driver, now_ms: u64, move command: Command, mut jobs: Vec<Job>) -> Option<Event>
     needs { ports.Mic, ports.Inserter }
 {
     match move command {
         .StartMic => {
             d.live.clear()
+            d.first_sample_ms = .None
+            d.started_ms = now_ms
+            d.heard_ms = .None
             let result: Result<(), ports.Failure> = try ports.Mic.start()
             match move result {
                 .Ok(_) => .None
@@ -289,23 +393,22 @@ priv fn Driver.carry_out(mut d: Driver, move command: Command, mut jobs: Vec<Job
             }
         }
         .StopMic { id } => {
-            d.close_mic()
-            let samples = std.mem.take(mut d.live)
-            let count = samples.len()
-            if count > 0 { d.clips.push(Clip { id, samples: move samples, app: d.live_app.clone() }) }
+            let count = d.close_clip(id)
             .Some(.Captured { id, samples: count })
+        }
+        .KeepMic { id } => {
+            let count = d.close_clip(id)
+            .Some(.PutAside { id, samples: count })
         }
         .DropMic => {
             d.close_mic()
             d.live.clear()
             .None
         }
-        .Transcribe { id } => {
-            if d.take_clip(id) is .Some(clip) { jobs.push(Job { id, samples: move clip.samples, app: move clip.app }) }
-            .None
-        }
-        .Forget { id } => {
-            let _ = d.take_clip(id)
+        .Transcribe { id, again } => {
+            if d.clips.find_index({ c => c.id == id }) is .Some(i) {
+                jobs.push(Job { id, samples: d.clips[i].samples.clone(), app: d.clips[i].app.clone(), again })
+            }
             .None
         }
         .Insert { id, text, target } => {
@@ -324,7 +427,21 @@ priv fn Driver.close_mic(mut d: Driver) needs { ports.Mic } {
     d.lost_samples += ports.Mic.dropped()
 }
 
-priv fn Driver.take_clip(mut d: Driver, id: u64) -> Option<Clip> {
-    let .Some(i) = d.clips.find_index({ c => c.id == id }) else { return .None }
-    d.clips.try_remove(i)
+/// Ends the recording in progress and keeps its sound as `id`. Returns how many samples there are.
+priv fn Driver.close_clip(mut d: Driver, id: u64) -> u64 needs { ports.Mic } {
+    d.close_mic()
+    let samples = std.mem.take(mut d.live)
+    let count = samples.len()
+    d.note_end(count)
+    if count > 0 { d.clips.push(Clip { id, samples: move samples, app: d.live_app.clone() }) }
+    count
+}
+
+priv fn Driver.note_end(mut d: Driver, samples: u64) {
+    d.ended.push(Ended { first_sample_ms: d.first_sample_ms, length_ms: length_ms(samples) })
+}
+
+/// Lets go of the sound that nobody needs any more.
+priv fn Driver.tidy_clips(mut d: Driver) {
+    if !d.clips.is_empty() { d.clips.retain { c => d.machine.needs_audio(c.id) } }
 }

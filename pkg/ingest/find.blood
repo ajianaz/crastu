@@ -1,0 +1,160 @@
+/// Which content a file has. Its quick key finds candidates, and only a full hash decides: files that
+/// merely share the key get facts of their own.
+namespace ingest
+
+@derive(sql.Row)
+priv struct ContentRow { fingerprint: str, full_hash: Option<str> }
+
+priv fn changed() -> ports.Failure { ports.Failure { kind: .Internal, message: "The file changed while it was read. Import it again" } }
+
+priv fn database(e: sql.Error) -> ports.Failure {
+    let busy = e is .Busy
+    ports.Failure { kind: if busy { .Timeout } else { .Internal }, message: if busy { "The database is in use" } else { "The facts could not be read or kept" } }
+}
+
+/// The asset for the file at `path`, new or known. `.None` when `go_on` says stop, which gets the
+/// share that is done of the one thing that takes long: reading the whole file. That is needed only
+/// when another content has the same quick key.
+priv fn find_asset(path: str, go_on: f32 -> bool) -> Option<Asset>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ports.Failure, sql.Error } {
+    let file = identity(path)?
+    let here = asset_at(path)?
+    if here is .Some(a) { if a.file == file { return .Some(a.clone()) } }
+    let quick = quick_key(path, file.size)?
+    if same_file(file, quick)? is .Some(a) {
+        // Renamed or moved on its disk, or another name for one file.
+        return keep_asset(path, file, Name { fingerprint: a.fingerprint, quick, claim: .Known })?
+    }
+    let first = keep_asset(path, file, Name { fingerprint: quick.clone(), quick: quick.clone(), claim: .First })?
+    if first is .Some(_) { return first }
+    let .Some(name) = named_by_all(path, file, quick, go_on)? else { return .None }
+    keep_asset(path, file, name)?
+}
+
+/// What a content is called and why a file may have that name.
+priv struct Name { fingerprint: str, quick: str, claim: Claim }
+
+priv enum Claim {
+    /// If no content has the quick key yet.
+    First
+    /// It is the content of this file already.
+    Known
+    /// It has this full hash.
+    Same { full: str }
+}
+
+/// The imported file that is this very file under another name.
+priv fn same_file(file: Identity, quick: str) -> Option<Asset> needs { sql.Db } fails { sql.Error } {
+    if file.inode == 0 { return .None }
+    let found = find_assets(sql"inode = ${file.inode.to_i64()} AND device = ${file.device.to_i64()} AND size = ${file.size}
+        AND modified_ns = ${file.modified_ns} AND fingerprint IN (SELECT fingerprint FROM contents WHERE quick = $quick)")?
+    only(found)
+}
+
+/// The content with the quick key and the full hash of the file, or a new one.
+priv fn named_by_all(path: str, file: Identity, quick: str, go_on: f32 -> bool) -> Option<Name>
+    needs { sql.Db, std.sys.Fs } fails { ports.Failure, sql.Error } {
+    let .Some(full) = full_hash(path, file.size, go_on)? else { return .None }
+    let fingerprint = "$quick-${full[0..16]}"
+    for c in sql"SELECT fingerprint, full_hash FROM contents WHERE quick = $quick".query_as<ContentRow>()? {
+        let theirs = match c.full_hash {
+            .Some(h) => h.clone()
+            .None => match confirm(c.fingerprint, go_on)? {
+                .Same { full: h } => h
+                .Unknown => ""
+                // Not known to be another content, so it must not become one.
+                .Stopped => return .None
+            }
+        }
+        if theirs == full { fingerprint = c.fingerprint.clone(); break }
+    }
+    .Some(Name { fingerprint, quick: quick.clone(), claim: .Same { full } })
+}
+
+priv enum Read {
+    Same { full: str }
+    /// None of the files is as it was: nobody can tell what the facts belong to, so nothing else may
+    /// use them.
+    Unknown
+    Stopped
+}
+
+/// Reads one of the files with this content as a whole and keeps the hash.
+priv fn confirm(fingerprint: str, go_on: f32 -> bool) -> Read needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    for a in find_assets(sql"fingerprint = $fingerprint")? {
+        if a.lost { continue }
+        let read: Read = try { unchanged_hash(a, go_on)? } catch { ports.Failure { .. } => .Unknown }
+        match read {
+            .Same { full } => { let _ = sql"UPDATE contents SET full_hash = $full WHERE fingerprint = $fingerprint".exec()? }
+            .Unknown => continue
+            .Stopped => {}
+        }
+        return read
+    }
+    .Unknown
+}
+
+priv fn unchanged_hash(a: Asset, go_on: f32 -> bool) -> Read needs { std.sys.Fs } fails { ports.Failure } {
+    if identity(a.path)? != a.file { return .Unknown }
+    let .Some(full) = full_hash(a.path, a.file.size, go_on)? else { return .Stopped }
+    if identity(a.path)? != a.file { .Unknown } else { .Same { full } }
+}
+
+priv fn is_confirmed(fingerprint: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM contents WHERE fingerprint = $fingerprint AND full_hash IS NOT NULL".scalar<i64>()? > 0
+}
+
+/// The asset at `path` from now on, in one step with its content. An id stays with its content: one
+/// whose file is not where it was, and which has this content, was renamed or moved. A file that was
+/// written over keeps its id too, but one that was put in the place of another is a new asset, and
+/// the old one is lost until its file turns up again. `.None` when the claim does not hold.
+priv fn keep_asset(path: str, file: Identity, name: Name) -> Option<Asset>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ports.Failure, sql.Error } {
+    if identity(path)? != file { fail changed() }
+    let here = asset_at(path)?
+    let stays: Option<core.Id<core.Asset>> = if here is .Some(a) {
+        if a.fingerprint == name.fingerprint { .Some(a.id) } else if moved_from(name.fingerprint)? is .Some(b) {
+            .Some(b)
+        } else if a.file.inode == file.inode && a.file.device == file.device { .Some(a.id) } else { .None }
+    } else {
+        moved_from(name.fingerprint)?
+    }
+    let id: core.Id<core.Asset> = if stays is .Some(known) { known } else {
+        core.new_id<core.Asset>() catch {
+            std.os.Errno { .. } => fail ports.Failure { kind: .Internal, message: "No random numbers for an id" }
+        }
+    }
+    let text = id.uuid.text()
+    let fingerprint = name.fingerprint.clone()
+    let kept = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let full: Option<str> = .None
+        match name.claim {
+            .First => if tx.scalar<i64>(sql"SELECT count(*) FROM contents WHERE quick = ${name.quick}")? > 0 { return false },
+            .Known => {}
+            .Same { full: f } => full = .Some(f.clone()),
+        }
+        let _ = tx.exec(sql"INSERT INTO contents (fingerprint, quick, full_hash) VALUES ($fingerprint, ${name.quick}, $full) ON CONFLICT DO NOTHING")?
+        let _ = tx.exec(sql"UPDATE assets SET lost = 1 WHERE path = $path AND id <> $text")?
+        let _ = tx.exec(sql"INSERT INTO assets (id, path, lost, fingerprint, size, modified_ns, device, inode)
+            VALUES ($text, $path, 0, $fingerprint, ${file.size}, ${file.modified_ns}, ${file.device.to_i64()}, ${file.inode.to_i64()})
+            ON CONFLICT(id) DO UPDATE SET path = excluded.path, lost = 0, fingerprint = excluded.fingerprint, size = excluded.size,
+                modified_ns = excluded.modified_ns, device = excluded.device, inode = excluded.inode")?
+        // The file may have had another content before.
+        drop_unused(tx)?
+        true
+    })?
+    if kept { .Some(Asset { id, path: path.clone(), fingerprint: name.fingerprint.clone(), lost: false, file }) } else { .None }
+}
+
+priv fn moved_from(fingerprint: str) -> Option<core.Id<core.Asset>> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    for a in find_assets(sql"fingerprint = $fingerprint")? {
+        if a.lost || is_elsewhere(a) { return .Some(a.id) }
+    }
+    .None
+}
+
+/// Whether the file is not at its path any more. One that cannot be looked at counts as still there.
+priv fn is_elsewhere(a: Asset) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists_os(std.path.OsPath.from_str(a.path)) ?? true) { return true }
+    try { identity(a.path)? != a.file } catch { ports.Failure { .. } => false }
+}

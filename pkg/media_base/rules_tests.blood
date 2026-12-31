@@ -1,0 +1,78 @@
+namespace media_base
+
+fn picture(width: u32, height: u32) -> ports.VideoInfo {
+    ports.VideoInfo {
+        codec: "h264", width, height, rotation: 0, fps_num: 30, fps_den: 1,
+        matrix: .Bt709, full_range: false, intra_only: false,
+    }
+}
+
+test "frames keep the shape of the picture" {
+    let info = picture(1920, 1080)
+    assert fit(info, 0) == Size { width: 1920, height: 1080 }
+    assert fit(info, 320) == Size { width: 320, height: 180 }
+    assert fit(info, 100) == Size { width: 100, height: 56 }
+    assert fit(picture(4000, 2), 100) == Size { width: 100, height: 1 }
+}
+
+test "a copy is even and no larger than its source" {
+    assert copy_size(picture(1920, 1080), 540) == Size { width: 960, height: 540 }
+    assert copy_size(picture(1920, 1080), 2000) == Size { width: 1920, height: 1080 }
+    assert copy_size(picture(1080, 1920), 541) == Size { width: 304, height: 540 }
+    assert copy_size(picture(101, 51), 100) == Size { width: 102, height: 50 }
+}
+
+test "rates are exact fractions" {
+    let ntsc = Rate { num: 30000, den: 1001 }
+    assert frame_rate(ntsc, 29.97003) == ntsc
+    assert frame_rate(Rate { num: 0, den: 0 }, 29.97003) == ntsc
+    assert frame_rate(Rate { num: 1200, den: 20 }, 60.0) == Rate { num: 60, den: 1 }
+    // A phone that names 240 and films at 30.
+    assert frame_rate(Rate { num: 240, den: 1 }, 29.98) == ntsc
+    assert frame_rate(Rate { num: 0, den: 0 }, 12.5) == Rate { num: 25, den: 2 }
+    assert frame_rate(Rate { num: 0, den: 0 }, 0.0) == Rate { num: 30, den: 1 }
+}
+
+fn refused(spec: ports.WriteSpec) -> bool {
+    try { check_spec(spec)?; false } catch { ports.Failure { .. } => true }
+}
+
+test "a writer refuses what it cannot write" {
+    let good = ports.WriteSpec {
+        width: 64, height: 48, fps_num: 30, fps_den: 1, codec: .H264 { bits_per_second: 100_000 }, audio_rate: 48000,
+    }
+    assert !refused(good)
+    assert !refused(ports.WriteSpec { audio_rate: 0, codec: .Intra, ..good })
+    assert refused(ports.WriteSpec { width: 63, ..good })
+    assert refused(ports.WriteSpec { height: 0, ..good })
+    assert refused(ports.WriteSpec { fps_den: 0, ..good })
+    assert refused(ports.WriteSpec { audio_rate: 96000, ..good })
+    assert refused(ports.WriteSpec { codec: .H264 { bits_per_second: 0 }, ..good })
+}
+
+test "the colour table keeps greys, white and the order of light" {
+    assert table_of(Colour { primaries: .Bt709, transfer: .Sdr }, 1.0).len() == 0
+    let steps = TABLE_STEPS
+    for primaries in [Primaries.Bt2020, Primaries.P3] {
+        for transfer in [Transfer.Sdr, Transfer.Hlg, Transfer.Pq] {
+            let table = table_of(Colour { primaries, transfer }, 1.0)
+            assert table.len() == steps * steps * steps * 3
+            let before: u16 = 0
+            for i in 0..steps {
+                let at = i * (steps * steps + steps + 1) * 3
+                // Grey stays grey, within a tenth of a step of 8 bits.
+                for c in 1..3 { assert close_to(table[at].to_u64(), table[at + c].to_u64(), 26) }
+                assert table[at] >= before
+                before = table[at]
+                if transfer == .Sdr { assert close_to(table[at].to_u64(), i * 65535 / (steps - 1), 26) }
+            }
+            assert table[0] == 0 && before >= 65500
+        }
+    }
+}
+
+test "a file that names no primaries has those of its matrix" {
+    assert colour_of(.None, .Sdr, .Bt709) == (Colour { primaries: .Bt709, transfer: .Sdr })
+    assert colour_of(.None, .Sdr, .Bt2020).primaries == .Bt2020 && colour_of(.None, .Hlg, .Bt709).primaries == .Bt2020
+    assert colour_of(.Some(.P3), .Sdr, .Bt709).primaries == .P3
+}
