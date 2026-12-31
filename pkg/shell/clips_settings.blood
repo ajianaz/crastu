@@ -1,0 +1,97 @@
+/// Settings, Clipper and Settings, Storage.
+namespace shell
+
+@derive(Eq)
+pub struct ClipperSettings {
+    pub about: str
+    pub agreement_title: str
+    pub facts: Vec<Line>
+    /// What the scorer has to reach before it may hide anything.
+    pub rule: str
+    pub hide: Switch
+    pub hide_about: str
+    /// Why the switch is off or does nothing.
+    pub why: Option<str>
+}
+
+@derive(Eq)
+pub struct StorageSettings {
+    pub about: str
+    pub facts: Vec<Line>
+    pub limit: Choices
+    pub clear: Button
+    pub clear_about: str
+    pub problem: Option<Notice>
+}
+
+priv const LIMITS: [u64; 4] = [5, 20, 50, 100]
+
+pub fn State.clipper_settings(s: State) -> ClipperSettings {
+    let c = s.clips.known.calibration
+    ClipperSettings {
+        about: "Every candidate gets a score with reasons. A score is advice: it sorts the list, and you decide."
+        agreement_title: "Does the scorer agree with you?"
+        facts: [
+            line("Agreement", match c.agreement { .Some(n) => "$n%", .None => "Not known yet" })
+            line("Your decisions", "${c.decisions()}: ${c.accepted} accepted, ${c.rejected} rejected")
+            line("Scorer", scorer_name(c.model))
+            line("Rubric", if c.rubric.is_empty() { "Not known yet" } else { c.rubric.clone() })
+        ]
+        rule: "Low scores can be hidden once you decided about at least ${c.needed_decisions} clips, with ${c.needed_of_each} accepted and ${c.needed_of_each} rejected among them, and the scorer agreed with at least ${c.needed_agreement}% of that. Another rubric or model starts again at zero."
+        hide: Switch {
+            label: "Hide low scores"
+            on: s.clips.hide_low && c.may_hide
+            enabled: c.may_hide
+            msg: .Clips(.SetHideLow(!s.clips.hide_low))
+        }
+        hide_about: "Hides candidates with a score under ${c.low_below} that you have not decided about. The list says how many are hidden and can show them."
+        why: if c.may_hide { .None } else { .Some(why_not(c, s.clips.hide_low)) }
+    }
+}
+
+priv fn scorer_name(model: Option<str>) -> str { match model { .Some(name) => clean(name, LABEL_MAX), .None => "Heuristic, without a language model" } }
+
+/// The first thing that is missing.
+priv fn why_not(c: Calibration, wanted: bool) -> str {
+    let head = if wanted { "Nothing is hidden for now: " } else { "Not possible yet: " }
+    let missing = if c.decisions() < c.needed_decisions { more(c.needed_decisions - c.decisions(), "decision") }
+        else if c.accepted < c.needed_of_each { more(c.needed_of_each - c.accepted, "accepted clip") }
+        else if c.rejected < c.needed_of_each { more(c.needed_of_each - c.rejected, "rejected clip") }
+        else {
+            match c.agreement {
+                .Some(n) if n < c.needed_agreement => "the scorer agrees with you on $n%, and ${c.needed_agreement}% is needed."
+                .Some(_) => "the Clipper has not allowed it for this scorer."
+                .None => "the agreement is not known."
+            }
+        }
+    "$head$missing"
+}
+
+priv fn more(n: u64, what: str) -> str { if n == 1 { "1 more $what is needed." } else { "$n more ${what}s are needed." } }
+
+priv fn measured(n: Option<u64>) -> str { match n { .Some(b) => bytes_text(b), .None => "Being measured" } }
+
+pub fn State.storage_settings(s: State) -> StorageSettings {
+    let u = s.clips.storage
+    let limit = s.clips.limit_gb ?? u.limit_gb
+    StorageSettings {
+        about: "Crastu keeps two kinds of working files. Both can be made again from your videos, which it never changes."
+        facts: [line("Proxies, for smooth playback", measured(u.proxies)), line("What is known about your videos", measured(u.facts))]
+        limit: Choices {
+            title: "Limit for proxies"
+            about: "When they need more, the ones you did not use for the longest time go first."
+            labels: ["$n GB" for n in LIMITS]
+            // Past the end for a limit from somewhere else: nothing is marked then.
+            selected: LIMITS.find_index({ n => n == limit }) ?? LIMITS.len()
+            msgs: [Msg.Clips(.SetLimit(n)) for n in LIMITS]
+        }
+        clear: Button { label: if u.clearing { "Clearing" } else { "Clear proxies" }, kind: .Danger, enabled: can_clear(u), msg: .Clips(.AskClearProxies) }
+        clear_about: if u.proxies == Option.Some(0) { "There are no proxies now." } else { "Frees the space at once. Large videos play less smoothly until their proxies are made again." }
+        problem: match u.problem {
+            .Some(why) => .Some(Notice { tone: .Danger, title: "The proxies could not be cleared.", text: clean(why, DETAIL_MAX) })
+            .None => .None
+        }
+    }
+}
+
+priv fn can_clear(u: StorageUse) -> bool { !u.clearing && (u.proxies ?? 0) > 0 }

@@ -1,0 +1,403 @@
+namespace shell
+
+priv layer Studio = { Fake, FakeClips }
+
+priv fn edit_clips(edit: |mut ClipsWorld| -> ()) needs { FakeClipsControl } {
+    let w = FakeClipsControl.clips_world()
+    edit(mut w)
+    FakeClipsControl.set_clips_world(w)
+}
+
+priv fn orders() -> Vec<str> needs { FakeClipsControl } { FakeClipsControl.clips_world().orders.clone() }
+
+priv fn candidate(id: str, score: u32, start_s: u64) -> Clip {
+    Clip {
+        id: id.clone(), title: "Title $id", start_ms: start_s * 1000, end_ms: start_s * 1000 + 48_000, score: .Some(score)
+        reason: "Strong hook.", rubric: "v1", criteria: [Criterion { name: "Hook", score: 4, out_of: 5, reason: "Starts with a claim." }]
+    }
+}
+
+/// A video that was read, with these candidates.
+priv fn video(id: str, clips: Vec<Clip>) -> Source {
+    let kinds: Vec<ports.FactStage> = [.Probe, .Cuts, .Words, .Sounds, .Faces, .Texts]
+    Source {
+        id: id.clone(), name: "$id.mp4", duration_ms: 3_504_000, clips: clips.clone()
+        finding: if clips.is_empty() { .Idle } else { .Done }
+        stages: [Stage { kind: k, state: .Done } for k in kinds]
+    }
+}
+
+priv fn open_studio() -> State needs { Studio } {
+    change() { mut w => w.settings.push(line("app.onboarded", "true")) }
+    let s = start()
+    let _ = exchange_clips(mut s)
+    send_clip(mut s, .Do(.Go(.Clip)))
+    s
+}
+
+/// A message, and the turn of the loop after it.
+priv fn send_clip(mut s: State, move msg: Msg) needs { Studio } {
+    let _ = update(mut s, move msg)
+    let _ = exchange_clips(mut s)
+}
+
+priv fn act(mut s: State, action: ClipAction) needs { Studio } { send_clip(mut s, .Do(.Clips(action))) }
+
+/// Three candidates of one video, the first one on screen.
+priv fn three() -> State needs { Studio } {
+    edit_clips() { mut w => w.known.sources = [video("a", [candidate("low", 30, 10), candidate("high", 91, 724), candidate("mid", 71, 100)])] }
+    let s = open_studio()
+    send_clip(mut s, .Clips(.SelectClip("high")))
+    s
+}
+
+priv fn cards(s: State) -> Vec<str> { [c.id.clone() for c in s.clips_page().cards] }
+
+priv fn shown_clip(s: State) -> ClipInspector {
+    let assert .Some(i) = s.clips_page().inspector
+    i
+}
+
+test "the Clipper is offered only by an app that has it" {
+    provide { Fake, FakeClips } {
+        change() { mut w => w.settings.push(line("app.onboarded", "true")) }
+        let s = start()
+        assert s.rail().len() == 2 && s.settings_sidebar().len() == 7 && found("clip", offered(s)).is_empty()
+        assert exchange_clips(mut s)
+        assert [i.label.clone() for i in s.rail()] == ["Dictate", "Clip", "Settings"] && s.settings_sidebar().len() == 9
+        assert found("add a video", offered(s)).len() == 1
+        assert !exchange_clips(mut s)
+    }
+}
+
+test "a video is added, read and searched" {
+    provide { Fake, FakeClips } {
+        let s = open_studio()
+        let assert .Some(start) = s.clips_page().start
+        assert start.title == "No video yet"
+        let fresh = video("new", [])
+        for t in mut fresh.stages { t.state = .Waiting }
+        edit_clips() { mut w => w.files = [fresh.clone()]; w.finds = [candidate("x", 80, 5)] }
+        let assert .Some(add) = start.action
+        send_clip(mut s, add.msg.clone())
+        assert s.clips.source == Option<str>.Some("new")
+        let page = s.clips_page()
+        assert !page.find.enabled && page.sources[0].label == "new.mp4, being read, 0%"
+        let assert .Some(r) = page.reading
+        assert [x.name.clone() for x in r.stages] == ["File", "Shots", "Words", "Sounds", "Faces", "Text in the picture"]
+        for _ in 0..12u64 { FakeClipsControl.step(0.5); let _ = exchange_clips(mut s) }
+        assert s.clips_page().reading is .None && s.clips_page().find.enabled
+        let assert .Some(next) = s.clips_page().start
+        assert next.title == "No candidates yet"
+        act(mut s, .Find)
+        let assert .Some(w) = s.clips_page().working
+        assert w.text == "Finding clips in new.mp4, 0%" && !s.clips_page().find.enabled
+        for _ in 0..2u64 { FakeClipsControl.step(0.5); let _ = exchange_clips(mut s) }
+        assert cards(s) == ["x"] && s.clips_page().find.label == "Find clips again"
+        assert s.clips_page().about == "1 candidate from new.mp4, sorted by score"
+    }
+}
+
+test "reading is cancelled and taken up again" {
+    provide { Fake, FakeClips } {
+        let fresh = video("new", [])
+        for t in mut fresh.stages { t.state = .Waiting }
+        edit_clips() { mut w => w.known.sources = [fresh.clone()] }
+        let s = open_studio()
+        FakeClipsControl.step(1.0)
+        FakeClipsControl.step(1.0)
+        let _ = exchange_clips(mut s)
+        act(mut s, .CancelReading)
+        let page = s.clips_page()
+        let assert .Some(r) = page.reading
+        assert r.title == "Some things could not be found out" && r.stages.len() == 5 && r.stages[0].status == "Cancelled"
+        // Without the words there is nothing to look in.
+        assert !page.find.enabled && page.notices.len() == 1
+        assert page.start is .None
+        act(mut s, .ReadAgain)
+        assert s.clips_page().sources[0].label.contains("being read")
+    }
+}
+
+test "what could not be found out is named, and clips are found without it" {
+    provide { Fake, FakeClips } {
+        let x = video("a", [])
+        x.stages[4].state = .Failed("the picture is too small")
+        edit_clips() { mut w => w.known.sources = [x.clone()] }
+        let s = open_studio()
+        let assert .Some(r) = s.clips_page().reading
+        assert r.stages.len() == 1 && r.stages[0].name == "Faces" && r.stages[0].status == "Failed: the picture is too small"
+        assert s.clips_page().find.enabled && s.clips_page().notices.is_empty()
+    }
+}
+
+test "the candidates are sorted by score, one without a score is last" {
+    provide { Fake, FakeClips } {
+        let open = candidate("new", 0, 1)
+        open.score = .None
+        edit_clips() { mut w => w.known.sources = [video("a", [open.clone(), candidate("low", 0, 10), candidate("high", 91, 20)])] }
+        let s = open_studio()
+        assert cards(s) == ["high", "low", "new"]
+        let c = s.clips_page().cards
+        assert c[0].is_high && c[0].range == "00:20 – 01:08" && c[2].score == "–" && c[2].reason == "Being scored"
+    }
+}
+
+test "the inspector says who scored it, with which rubric and why" {
+    provide { Fake, FakeClips } {
+        let s = three()
+        let i = shown_clip(s)
+        assert i.scorer == "Scored by heuristic, without a language model, with rubric v1. A score is advice."
+        assert i.criteria[0].score == "4 of 5" && i.criteria[0].reason == "Starts with a claim." && i.why_title == "Why this clip: 91 of 100"
+        edit_clips() { mut w => w.known.sources[0].clips[1].model = .Some("small\u{202E}-model") }
+        let _ = exchange_clips(mut s)
+        assert shown_clip(s).scorer.starts_with("Scored by small-model with rubric v1")
+    }
+}
+
+test "accept and reject are taken back by the same button and by undo" {
+    provide { Fake, FakeClips } {
+        let s = three()
+        assert s.clips_page().undo is .None
+        act(mut s, .Accept)
+        assert s.clips_page().cards[0].accepted && [b.label.clone() for b in shown_clip(s).decide] == ["Accepted", "Take back"]
+        // The second click of a double click lands on the same place, and does nothing there.
+        assert !shown_clip(s).decide[0].enabled
+        act(mut s, .Accept)
+        assert s.clips_page().cards[0].accepted
+        act(mut s, .TakeBack)
+        assert !s.clips_page().cards[0].accepted
+        act(mut s, .Reject)
+        send_clip(mut s, .Clips(.SelectClip("mid")))
+        act(mut s, .Accept)
+        assert [a.id.clone() for a in s.clips_page().accepted] == ["mid"]
+        let labels: Vec<str> = []
+        for _ in 0..4u64 {
+            if s.clips_page().undo is .Some(b) { labels.push(b.label.clone()) }
+            act(mut s, .Undo)
+        }
+        assert labels == ["Undo accept", "Undo reject", "Undo take back", "Undo accept"]
+        // Each undo shows the clip it changed.
+        assert s.clips.clip == Option<str>.Some("high") && s.clips_page().undo is .None
+        assert !s.clips_page().cards.any({ c => c.accepted || c.rejected })
+    }
+}
+
+test "a decision that something else changed is not undone" {
+    provide { Fake, FakeClips } {
+        let s = three()
+        act(mut s, .Accept)
+        edit_clips() { mut w => for c in mut w.known.sources[0].clips { c.decision = .Rejected } }
+        let _ = exchange_clips(mut s)
+        assert s.clips_page().undo is .None
+    }
+}
+
+test "the player plays one clip, and leaves with the page" {
+    provide { Fake, FakeClips } {
+        let s = three()
+        act(mut s, .PlayPause)
+        edit_clips() { mut w => w.playback.at_ms = 14_200; w.playback.picture = 7 }
+        assert exchange_clips(mut s)
+        let i = shown_clip(s)
+        assert i.playing && i.play.label == "Pause" && i.time == "00:14 / 00:48" && i.picture == 7
+        let assert .Some(l) = s.clips_page().line
+        assert l.playhead is .Some(_) && l.marks.len() == 3 && l.ticks[4] == "58:24"
+        send_clip(mut s, .Clips(.SetFormat(.Wide)))
+        assert last(orders()).contains("Wide") && shown_clip(s).shape == (16.0, 9.0)
+        send_clip(mut s, .Clips(.SelectClip("mid")))
+        assert last(orders()) == "ClipOrder.Pause" && !shown_clip(s).playing && shown_clip(s).time == "00:00 / 00:48"
+        act(mut s, .PlayPause)
+        send_clip(mut s, .Do(.Go(.Settings)))
+        assert last(orders()) == "ClipOrder.Pause"
+    }
+}
+
+test "the format and the captions are kept" {
+    provide { Fake, FakeClips } {
+        let s = open_studio()
+        send_clip(mut s, s.clips_page().format.msgs[1].clone())
+        send_clip(mut s, s.clips_page().captions.msgs[2].clone())
+        assert stored("clipper.format") == Option<str>.Some("1:1") && stored("clipper.captions") == Option<str>.Some("karaoke")
+        assert start().clips.format == ClipFormat.Square && start().clips.captions == CaptionLook.Karaoke
+    }
+}
+
+test "all accepted clips of every video are exported, once for each format" {
+    provide { Fake, FakeClips } {
+        let one = candidate("one", 80, 5)
+        one.decision = .Accepted
+        let two = candidate("two", 70, 5)
+        two.decision = .Accepted
+        edit_clips() { mut w => w.known.sources = [video("a", [one.clone()]), video("b", [two.clone(), candidate("three", 60, 90)])] }
+        let s = open_studio()
+        assert s.clips_page().export.label == "Export 2 clips"
+        act(mut s, .Export)
+        // Nothing changes under an export.
+        assert s.clips_page().export.label == "Cancel export" && !s.clips_page().format.enabled
+        send_clip(mut s, .Clips(.SelectClip("one")))
+        assert !shown_clip(s).decide[0].enabled && shown_clip(s).blocked is .Some(_)
+        for _ in 0..8u64 { FakeClipsControl.step(0.5); let _ = exchange_clips(mut s) }
+        assert !s.clips_page().export.enabled && s.clips_page().export_about == Option<str>.Some("All are exported as 9:16.")
+        let assert .Some(k) = shown_clip(s).check
+        assert k.status == "Exported as one.mp4. The check found nothing." && k.buttons[0].label == "Show the file"
+        send_clip(mut s, .Clips(.SetFormat(.Square)))
+        assert s.clips_page().export.label == "Export 2 clips" && s.clips_page().export.enabled
+        act(mut s, .Export)
+        act(mut s, .CancelExport)
+        assert s.clips_page().accepted[0].detail == "00:48, export cancelled" && s.clips_page().export.enabled
+    }
+}
+
+test "a P0 problem stops its clip until the user says so for that clip" {
+    provide { Fake, FakeClips } {
+        let list: Vec<Clip> = [candidate("one", 80, 5), candidate("two", 70, 60)]
+        for c in mut list { c.decision = .Accepted }
+        edit_clips() { mut w =>
+            w.known.sources = [video("a", list)]
+            w.problems = [
+                Problem { severity: .P0, at_ms: .Some(12_000), text: "The caption is under the buttons.", fix: "Move it up." }
+                Problem { severity: .P3, at_ms: .None, text: "It is a little quiet.", fix: "" }
+            ]
+        }
+        let s = open_studio()
+        // Not before the check had its say.
+        send_clip(mut s, .Clips(.ExportAnyway("one")))
+        assert orders().is_empty()
+        act(mut s, .Export)
+        for _ in 0..8u64 { FakeClipsControl.step(0.5); let _ = exchange_clips(mut s) }
+        assert s.clips_page().export_about == Option<str>.Some("2 clips need your decision.") && !s.clips_page().export.enabled
+        send_clip(mut s, .Clips(.SelectClip("one")))
+        let assert .Some(k) = shown_clip(s).check
+        assert k.tone == Tone.Danger && ["${p.badge.label} ${p.at} ${p.text} ${p.fix}" for p in k.problems] == [
+            "P0, breaks it at 00:12 The caption is under the buttons. Fix: Move it up.", "P3, polish all of it It is a little quiet. "
+        ]
+        send_clip(mut s, k.buttons[0].msg.clone())
+        assert last(orders()).contains("anyway: true") && last(orders()).contains("one") && !last(orders()).contains("two")
+        for _ in 0..4u64 { FakeClipsControl.step(0.5); let _ = exchange_clips(mut s) }
+        let assert .Some(after) = shown_clip(s).check
+        assert after.status == "Exported as one.mp4 because you said so, with a P0 problem." && after.problems.len() == 2
+        assert s.clips_page().cards[0].badge == Option.Some(Badge { label: "Exported anyway", tone: .Warn })
+        assert s.clips_page().cards[1].badge == Option.Some(Badge { label: "Stopped by the check", tone: .Danger })
+        // Another format is measured on its own.
+        send_clip(mut s, .Clips(.SetFormat(.Wide)))
+        assert s.clips_page().export.label == "Export 2 clips"
+        send_clip(mut s, .Clips(.ExportAnyway("two")))
+        assert last(orders()).contains("one")
+    }
+}
+
+test "a low score hides nothing before the scorer agrees with the user" {
+    provide { Fake, FakeClips } {
+        change() { mut w => w.settings.push(line("clipper.hide_low", "true")) }
+        let s = three()
+        assert cards(s).len() == 3 && s.clips_page().hidden is .None
+        let p = s.clipper_settings()
+        assert !p.hide.enabled && !p.hide.on && p.why == Option<str>.Some("Nothing is hidden for now: 30 more decisions are needed.")
+        send_clip(mut s, .Clips(.SetHideLow(true)))
+        edit_clips() { mut w => w.known.calibration = Calibration { agreement: .Some(71), accepted: 20, rejected: 20 } }
+        let _ = exchange_clips(mut s)
+        assert s.clipper_settings().why == Option<str>.Some("Nothing is hidden for now: the scorer agrees with you on 71%, and 80% is needed.")
+        assert cards(s).len() == 3
+        edit_clips() { mut w => w.known.calibration = Calibration { agreement: .Some(85), accepted: 20, rejected: 20, may_hide: true, rubric: "v1" } }
+        let _ = exchange_clips(mut s)
+        assert cards(s) == ["high", "mid"] && s.clipper_settings().hide.on
+        let assert .Some((text, show)) = s.clips_page().hidden
+        assert text == "1 candidate with a low score is hidden."
+        send_clip(mut s, show.msg.clone())
+        assert cards(s).len() == 3
+        let assert .Some((_, hide)) = s.clips_page().hidden
+        send_clip(mut s, hide.msg.clone())
+        assert cards(s).len() == 2
+        // One that the user decided about stays.
+        send_clip(mut s, .Clips(.SelectClip("low")))
+        act(mut s, .Reject)
+        assert cards(s).len() == 3
+        send_clip(mut s, .Clips(.SetHideLow(false)))
+        assert stored("clipper.hide_low") == Option<str>.Some("false")
+    }
+}
+
+test "a video with only low scores says that they are hidden" {
+    provide { Fake, FakeClips } {
+        edit_clips() { mut w =>
+            w.known.sources = [video("a", [candidate("low", 30, 10)])]
+            w.known.calibration = Calibration { agreement: .Some(85), accepted: 20, rejected: 20, may_hide: true, rubric: "v1" }
+        }
+        let s = open_studio()
+        send_clip(mut s, .Clips(.SetHideLow(true)))
+        let assert .Some(e) = s.clips_page().start
+        assert e.title == "Only low scores here" && s.clips_page().hidden is .Some(_)
+    }
+}
+
+test "what did not start and what failed is said" {
+    provide { Fake, FakeClips } {
+        let x = video("a", [])
+        x.finding = .Failed("the rubric could not be read")
+        edit_clips() { mut w => w.known.sources = [x.clone()]; w.broken = ["ChooseFiles"] }
+        let s = open_studio()
+        let n = s.clips_page().notices[0].clone()
+        assert n.text == "the rubric could not be read"
+        let assert .Some(again) = n.action
+        assert again.label == "Try again" && again.enabled
+        act(mut s, .AddVideo)
+        assert only_toast(s) == "ChooseFiles is broken."
+    }
+}
+
+test "the choices stay when the list changes, and go when they are gone" {
+    provide { Fake, FakeClips } {
+        let s = three()
+        edit_clips() { mut w => w.known.sources[0].clips[0].reason = "Other." }
+        let _ = exchange_clips(mut s)
+        assert s.clips.clip == Option<str>.Some("high")
+        edit_clips() { mut w => w.known.sources[0].clips = [candidate("other", 50, 1)] }
+        let _ = exchange_clips(mut s)
+        assert s.clips.clip is .None && s.clips.source == Option<str>.Some("a") && s.clips_page().inspector is .None
+    }
+}
+
+priv fn offers(s: State) -> Vec<str> { [e.label.clone() for e in offered(s).clips] }
+
+test "the palette offers what can be done now" {
+    provide { Fake, FakeClips } {
+        let s = three()
+        assert offers(s) == ["Add a video", "Find clips again", "Accept clip", "Reject clip", "Play clip", "Mark a clip by hand"]
+        send_clip(mut s, .Palette(.Open))
+        send_clip(mut s, .Palette(.Typed("accept")))
+        send_clip(mut s, .Palette(.Enter))
+        assert offers(s) == ["Add a video", "Find clips again", "Reject clip", "Take the clip back", "Undo accept", "Play clip", "Mark a clip by hand", "Export 1 clip"]
+    }
+}
+
+test "the proxies are cleared after a question" {
+    provide { Fake, FakeClips } {
+        edit_clips() { mut w => w.storage = StorageUse { proxies: .Some(12_400_000_000), facts: .Some(3_200_000) } }
+        let s = open_studio()
+        let p = s.storage_settings()
+        assert ["${l.label}: ${l.value}" for l in p.facts] == ["Proxies, for smooth playback: 12.4 GB", "What is known about your videos: 3.2 MB"]
+        assert p.limit.labels == ["5 GB", "20 GB", "50 GB", "100 GB"] && p.limit.selected == 1
+        send_clip(mut s, p.clear.msg.clone())
+        let assert .Some(d) = s.dialog()
+        assert d.text.starts_with("12.4 GB is freed.")
+        send_clip(mut s, .Cancel)
+        assert orders().is_empty()
+        edit_clips() { mut w => w.broken = ["clear_proxies"] }
+        send_clip(mut s, .Clips(.AskClearProxies))
+        send_clip(mut s, .Confirm)
+        assert s.storage_settings().problem is .Some(_)
+        edit_clips() { mut w => w.broken = [] }
+        send_clip(mut s, .Clips(.AskClearProxies))
+        send_clip(mut s, .Confirm)
+        assert s.storage_settings().problem is .None && !s.storage_settings().clear.enabled
+        send_clip(mut s, .Clips(.SetLimit(50)))
+        assert stored("storage.proxy_limit_gb") == Option<str>.Some("50") && start().storage_settings().limit.selected == 2
+    }
+}
+
+test "times and formats print plainly" {
+    assert clock(724_900) == "12:04" && clock(3_730_000) == "1:02:10" && clock(0) == "00:00"
+    assert short_name("webinar-budgeting-basics.mp4") == "webinar-bu…ics.mp4" && short_name("podcast-ep12.mp4") == "podcast-ep12.mp4"
+    assert share(0.404) == "40%" && share(1.7) == "100%" && share(-1.0) == "0%"
+}

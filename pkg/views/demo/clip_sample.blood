@@ -1,0 +1,120 @@
+/// Sample videos and candidates for the Clip page.
+namespace views.demo.clip_sample
+
+priv fn candidate(id: str, score: u32, start: u64, end: u64, title: str, reason: str) -> shell.Clip {
+    shell.Clip {
+        id: id.clone(), title: title.clone(), start_ms: start * 1000, end_ms: end * 1000, score: .Some(score), reason: reason.clone()
+        rubric: "2027-01", model: .Some("small-model")
+        transcript: "Banyak yang bilang tiga bulan cukup. Tapi kalau kamu freelancer, dana darurat itu minimal enam bulan, karena pemasukanmu tidak bisa ditebak."
+        criteria: [
+            shell.Criterion { name: "Hook", score: 5, out_of: 5, reason: "The first sentence contradicts what most people believe." }
+            shell.Criterion { name: "Payoff", score: 4, out_of: 5, reason: "Ends with a number to remember." }
+            shell.Criterion { name: "Stands alone", score: 4, out_of: 5, reason: "Needs nothing from before." }
+        ]
+    }
+}
+
+pub fn candidates() -> Vec<shell.Clip> {
+    [
+        candidate("c1", 91, 724, 772, "Six months of savings, not three", "Strong hook, clear payoff.")
+        candidate("c2", 86, 1297, 1351, "Gold is not an investment", "Two hosts disagree.")
+        candidate("c3", 82, 312, 358, "My first missed payment", "Personal story, laughter.")
+        candidate("c4", 78, 2020, 2065, "A realistic 50/30/20", "Practical; trim 6 s.")
+        candidate("c5", 71, 2462, 2504, "When pay-later is fine", "Weak ending.")
+        candidate("c6", 44, 3310, 3349, "One small daily habit", "Weak opening.")
+    ]
+}
+
+priv fn video(id: str, name: str, seconds: u64, clips: Vec<shell.Clip>) -> shell.Source {
+    let kinds: Vec<ports.FactStage> = [.Probe, .Cuts, .Words, .Sounds, .Faces, .Texts]
+    shell.Source {
+        id: id.clone(), name: name.clone(), duration_ms: seconds * 1000, clips: clips.clone()
+        finding: if clips.is_empty() { .Idle } else { .Done }
+        stages: [shell.Stage { kind: k, state: .Done } for k in kinds]
+        levels: [level(i) for i in 0..240u64]
+    }
+}
+
+/// The talk around the first candidate, a little less than half a second a word.
+priv fn talk() -> shell.ClipWords {
+    let text = "Oke, kita lanjut ke pertanyaan berikutnya. Berapa sih dana darurat yang ideal? Banyak yang bilang tiga bulan cukup. Tapi kalau kamu freelancer, dana darurat itu minimal enam bulan, karena pemasukanmu tidak bisa ditebak. Jadi mulai dari sekarang, sisihkan sepuluh persen. Nah, sekarang soal investasi. Emas itu bukan investasi."
+    let list: Vec<shell.ClipWord> = []
+    for w in text.split(" ") {
+        let at = 718_000 + list.len() * 450
+        list.push(shell.ClipWord { text: if w == "darurat" { "Darurat" } else { w.clone() }, heard: w.clone(), start_ms: at, end_ms: at + 430 })
+    }
+    shell.ClipWords { first: 4100, list, from: 4112, to: 4131 }
+}
+
+/// Something that looks like speech, without a random number.
+priv fn level(i: u64) -> f32 { ((i * 37 % 23).to_f32() / 23.0 * 0.6 + (i / 6 * 13 % 7).to_f32() / 7.0 * 0.4) }
+
+priv fn export(state: shell.ExportState, findings: Vec<shell.Problem>, anyway: bool) -> Option<shell.Export> {
+    .Some(shell.Export { format: .Tall, captions: .Bold, state: state.clone(), findings: findings.clone(), anyway })
+}
+
+pub fn problems() -> Vec<shell.Problem> {
+    [
+        shell.Problem { severity: .P0, at_ms: .Some(12_000), text: "The caption lies under the buttons of YouTube Shorts.", fix: "Move the captions up." }
+        shell.Problem { severity: .P1, at_ms: .Some(31_000), text: "The music is only 5 dB under the voice.", fix: "Lower the music by 7 dB." }
+        shell.Problem { severity: .P3, at_ms: .None, text: "The clip is 1.4 dB quieter than -14 LUFS.", fix: "Raise the gain." }
+    ]
+}
+
+/// The world of one picture. Any other name gets the ordinary page.
+pub fn furnish(picture: str, pictures: bool) needs { shell.FakeClipsControl } {
+    let main = video("v1", "podcast-ep12.mp4", 3504, candidates())
+    let fresh = video("v5", "interview-raw.mov", 2890, [])
+    let w = shell.ClipsWorld { files: [fresh.clone()], finds: candidates(), problems: problems(), storage: shell.StorageUse { proxies: .Some(12_400_000_000), facts: .Some(3_210_000) } }
+    for c in mut w.finds { c.id = "new-${c.id}" }
+    for t in mut w.files[0].stages { t.state = .Waiting }
+    w.known.calibration = shell.Calibration { agreement: .Some(71), accepted: 12, rejected: 11, rubric: "2027-01", model: .Some("small-model") }
+    main.clips[0].words = .Some(talk())
+    main.clips[5].near = true
+    main.clips[2].decision = .Accepted
+    main.clips[1].decision = .Accepted
+    main.clips[4].decision = .Rejected
+    if pictures { for i in 0..3u64 { main.clips[i].picture = i.to_u32() + 1 } }
+    match picture {
+        "clips-empty" => { shell.FakeClipsControl.set_clips_world(shell.ClipsWorld {}); return }
+        "clips-reading" => {
+            main = fresh.clone()
+            for t in mut main.stages { t.state = .Waiting }
+            main.stages[0].state = .Done
+            main.stages[1].state = .Done
+            main.stages[2].state = .Running(0.42)
+        }
+        "clips-gaps" => {
+            main.stages[4].state = .Failed("the model for faces is not installed")
+            main.stages[5].state = .Cancelled
+        }
+        "clips-finding" => { main.clips = []; main.finding = .Running(0.35) }
+        "clips-failed" => {
+            main.clips = []
+            main.finding = .Failed("The rubric could not be read.")
+        }
+        "clips-export" => {
+            main.clips[0].decision = .Accepted
+            main.clips[1].export = export(.Running(0.62), [], false)
+            main.clips[2].export = export(.Waiting, [], false)
+            main.clips[0].export = export(.Done("six-months-of-savings.mp4"), [], false)
+        }
+        "clips-stopped" | "clips-anyway" => {
+            main.clips[0].decision = .Accepted
+            main.clips[0].export = export(.Stopped, problems(), false)
+            main.clips[1].export = export(.Done("gold.mp4"), problems(), true)
+            main.clips[2].export = export(.Failed("the disk is full"), [], false)
+        }
+        "clips-little" => {
+            main.clips = []
+            main.finding = .TooLittle { speech_ms: 41_000, has_sound: true }
+        }
+        "clips-start" => { main.clips = []; w.known.text_model = .Elsewhere("api.example.org") }
+        "clips-hidden" | "clipper-settings-ready" => w.known.calibration = shell.Calibration { agreement: .Some(88), accepted: 21, rejected: 20, may_hide: true, rubric: "2027-01", model: .Some("small-model") }
+        _ => {}
+    }
+    w.known.sources = [
+        move main, video("v2", "podcast-ep11.mp4", 3662, []), video("v3", "webinar-budgeting-basics-for-freelancers.mp4", 5530, []), video("v4", "live-q-and-a.mp4", 2687, [])
+    ]
+    shell.FakeClipsControl.set_clips_world(w)
+}

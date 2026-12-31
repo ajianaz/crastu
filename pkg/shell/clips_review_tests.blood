@@ -1,0 +1,320 @@
+/// What a second click, a late snapshot or another scorer must not do.
+namespace shell
+
+priv fn trusted(model: Option<str>) -> Calibration {
+    Calibration { agreement: .Some(90), accepted: 20, rejected: 20, may_hide: true, rubric: "v1", model: model.clone() }
+}
+
+/// Orders that start with this word.
+priv fn sent_orders(word: str) -> u64 needs { FakeClipsControl } {
+    let n: u64 = 0
+    for o in orders() { if o.starts_with("ClipOrder.$word") { n += 1 } }
+    n
+}
+
+test "trust in one scorer hides nothing that another one scored, and nothing that was changed" {
+    provide { Fake, FakeClips } {
+        let own = candidate("own", 30, 1)
+        own.model = .Some("B")
+        let other = candidate("other", 30, 2)
+        other.model = .Some("A")
+        let old = own.clone()
+        old.id = "old"
+        old.rubric = "v0"
+        let moved = own.clone()
+        moved.id = "moved"
+        moved.changed = true
+        edit_clips() { mut w =>
+            w.known.sources = [video("a", [own.clone(), other.clone(), candidate("rules", 30, 3), old.clone(), moved.clone()])]
+            w.known.calibration = trusted(.Some("B"))
+        }
+        let s = open_studio()
+        send_clip(mut s, .Clips(.SetHideLow(true)))
+        assert cards(s).len() == 4 && !cards(s).contains("own")
+    }
+}
+
+test "text typed for a word is dropped with the word" {
+    provide { Fake, FakeClips } {
+        let s = worded()
+        word(mut s, .PointAt(101))
+        word(mut s, .Typed(Private { text: "XXX" }))
+        edit_clips() { mut w =>
+            let v = speech(TALK, 106, 109)
+            for _ in 0..3u64 { let _ = v.list.try_remove(0) }
+            v.first = 103
+            w.known.sources[0].clips[0].words = .Some(move v)
+        }
+        let _ = exchange_clips(mut s)
+        assert part(s).word.text == "You"
+        word(mut s, .Save)
+        assert orders().is_empty() && inside(s) == "You need six months"
+    }
+}
+
+test "a new video pauses the player and closes the form for the old one" {
+    provide { Fake, FakeClips } {
+        let s = three()
+        act(mut s, .PlayPause)
+        act(mut s, .MarkByHand)
+        assert s.clips_page().hand is .Some(_)
+        edit_clips() { mut w => let old = w.known.sources[0].clone(); w.known.sources = [video("new", []), move old] }
+        let _ = exchange_clips(mut s)
+        let _ = exchange_clips(mut s)
+        assert s.clips.source == Option<str>.Some("new") && last(orders()) == "ClipOrder.Pause" && s.clips_page().hand is .None
+    }
+}
+
+test "undo pauses the clip that plays" {
+    provide { Fake, FakeClips } {
+        let s = three()
+        act(mut s, .Accept)
+        send_clip(mut s, .Clips(.SelectClip("mid")))
+        act(mut s, .PlayPause)
+        act(mut s, .Undo)
+        assert s.clips.clip == Option<str>.Some("high") && sent_orders("Pause") == 1 && !s.clips.playback.playing
+    }
+}
+
+test "another source and a closed window pause the player" {
+    provide { Fake, FakeClips } {
+        edit_clips() { mut w => w.known.sources = [video("a", [candidate("one", 80, 5)]), video("b", [])] }
+        let s = open_studio()
+        send_clip(mut s, .Clips(.SelectClip("one")))
+        act(mut s, .PlayPause)
+        send_clip(mut s, .Clips(.SelectSource("b")))
+        assert sent_orders("Pause") == 1
+        send_clip(mut s, .Clips(.SelectClip("one")))
+        act(mut s, .PlayPause)
+        send_clip(mut s, .WindowClosed)
+        assert sent_orders("Pause") == 2
+        // Nothing plays, so there is nothing to pause.
+        send_clip(mut s, .WindowClosed)
+        assert sent_orders("Pause") == 2
+    }
+}
+
+test "undo stops at a clip that is being exported" {
+    provide { Fake, FakeClips } {
+        let s = three()
+        act(mut s, .Reject)
+        send_clip(mut s, .Clips(.SelectClip("mid")))
+        act(mut s, .Accept)
+        act(mut s, .Export)
+        assert s.clips_page().undo is .None
+        act(mut s, .Undo)
+        assert sent_orders("Decide") == 2
+        act(mut s, .CancelExport)
+        let assert .Some(b) = s.clips_page().undo
+        assert b.label == "Undo accept"
+        act(mut s, .Undo)
+        let assert .Some(next) = s.clips_page().undo
+        assert next.label == "Undo reject"
+    }
+}
+
+test "what is missing before low scores can be hidden is named" {
+    provide { Fake, FakeClips } {
+        let s = open_studio()
+        let says: Vec<str> = []
+        for (accepted, rejected, agreement) in [(3u64, 26u64, 95u32), (9, 31, 95), (36, 4, 95), (20, 20, 70), (20, 20, 95)] {
+            edit_clips() { mut w => w.known.calibration = Calibration { agreement: .Some(agreement), accepted, rejected } }
+            let _ = exchange_clips(mut s)
+            says.push((s.clipper_settings().why ?? "").replace("Not possible yet: ", ""))
+        }
+        assert says == [
+            "1 more decision is needed.", "1 more accepted clip is needed.", "6 more rejected clips are needed."
+            "the scorer agrees with you on 70%, and 80% is needed.", "the Clipper has not allowed it for this scorer."
+        ]
+        assert s.clipper_settings().rule.contains("with 10 accepted and 10 rejected among them")
+        assert s.clipper_settings().facts[1].value == "40: 20 accepted, 20 rejected"
+    }
+}
+
+test "a second click before the next snapshot sends nothing twice" {
+    provide { Fake, FakeClips } {
+        let s = three()
+        for a in [ClipAction.Accept, .Accept, .Export, .Export, .Find, .Find, .AddVideo, .AddVideo] { let _ = update(mut s, .Do(.Clips(a))) }
+        let _ = exchange_clips(mut s)
+        assert sent_orders("Decide") == 1 && sent_orders("Export") == 1 && sent_orders("FindClips") == 1 && sent_orders("ChooseFiles") == 1
+    }
+}
+
+test "two cuts in the same moment both count, and so do two corrections" {
+    provide { Fake, FakeClips } {
+        let s = worded()
+        for m in [WordMsg.SentenceBefore, .SentenceAfter, .PointAt(108), .Typed(Private { text: "6" }), .Save, .PointAt(109), .Typed(Private { text: "MONTHS" }), .Save] {
+            let _ = update(mut s, .Clips(.Words(m.clone())))
+        }
+        let _ = exchange_clips(mut s)
+        assert inside(s) == "Many say three months. You need 6 MONTHS now."
+        for _ in 0..4u64 { let _ = update(mut s, .Do(.Clips(.Undo))) }
+        let _ = exchange_clips(mut s)
+        assert inside(s) == "You need six months"
+    }
+}
+
+test "an order that did nothing is taken back" {
+    provide { Fake, FakeClips } {
+        edit_clips() { mut w => w.broken = ["Decide"] }
+        let s = three()
+        let _ = update(mut s, .Do(.Clips(.Accept)))
+        assert s.clips_page().cards[0].accepted
+        let _ = exchange_clips(mut s)
+        assert !s.clips_page().cards[0].accepted && only_toast(s) == "Decide is broken."
+    }
+}
+
+test "a clip by hand is never empty" {
+    let x = video("a", [])
+    assert hand_range(HandForm { start: "58:24", end: "58:25" }, x) is .None
+    assert hand_range(HandForm { start: "58:23", end: "58:25" }, x) == Option<(u64, u64)>.Some((3_503_000, 3_504_000))
+}
+
+test "a transcript cannot turn the text around" {
+    provide { Fake, FakeClips } {
+        let c = candidate("one", 80, 5)
+        c.transcript = "One\ntwo \u{202E}eerht\u{2066}"
+        edit_clips() { mut w => w.known.sources = [video("a", [c.clone()])] }
+        let s = open_studio()
+        send_clip(mut s, .Clips(.SelectClip("one")))
+        assert shown_clip(s).transcript == "One two eerht"
+    }
+}
+
+test "hidden low scores are shown for one source and until the setting changes" {
+    provide { Fake, FakeClips } {
+        edit_clips() { mut w =>
+            w.known.sources = [video("a", [candidate("one", 30, 5)]), video("b", [candidate("two", 30, 5)])]
+            w.known.calibration = trusted(.None)
+        }
+        let s = open_studio()
+        send_clip(mut s, .Clips(.SetHideLow(true)))
+        send_clip(mut s, .Clips(.ShowLow(true)))
+        assert cards(s) == ["one"]
+        send_clip(mut s, .Clips(.SelectSource("b")))
+        assert cards(s).is_empty()
+        send_clip(mut s, .Clips(.ShowLow(true)))
+        send_clip(mut s, .Clips(.SetHideLow(false)))
+        send_clip(mut s, .Clips(.SetHideLow(true)))
+        assert cards(s).is_empty()
+    }
+}
+
+test "another caption look needs a new export" {
+    provide { Fake, FakeClips } {
+        let s = three()
+        act(mut s, .Accept)
+        act(mut s, .Export)
+        for _ in 0..4u64 { FakeClipsControl.step(1.0); let _ = exchange_clips(mut s) }
+        assert !s.clips_page().export.enabled
+        send_clip(mut s, .Clips(.SetCaptions(.Karaoke)))
+        assert s.clips_page().export.label == "Export 1 clip" && s.clips_page().export.enabled
+    }
+}
+
+test "a cut is undone after the app sent fewer words" {
+    provide { Fake, FakeClips } {
+        let c = candidate("w", 80, 106)
+        c.words = .Some(speech(TALK, 102, 113))
+        edit_clips() { mut w => w.known.sources = [video("a", [c.clone()])] }
+        let s = open_studio()
+        send_clip(mut s, .Clips(.SelectClip("w")))
+        word(mut s, .PointAt(111))
+        word(mut s, .StartHere)
+        edit_clips() { mut w =>
+            let v = speech(TALK, 111, 113)
+            for _ in 0..6u64 { let _ = v.list.try_remove(0) }
+            v.first = 106
+            w.known.sources[0].clips[0].words = .Some(move v)
+        }
+        let _ = exchange_clips(mut s)
+        act(mut s, .Undo)
+        // The app knows the word, so the order goes out; the page waits for its answer.
+        assert last(orders()).contains("from: 102, to: 113") && inside(s) == "That is all."
+    }
+}
+
+/// The next of a fixed row of numbers that look random, below `n`.
+priv fn dice(mut seed: u64, n: u64) -> u64 {
+    seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+    seed / 65_536 % n
+}
+
+/// A part of the talk with a clip in it that need not fit.
+priv fn some_words(mut seed: u64) -> ClipWords {
+    let v = speech(TALK, 100, 100)
+    let first = 100 + dice(mut seed, 10)
+    for _ in 100..first { let _ = v.list.try_remove(0) }
+    v.list.truncate(dice(mut seed, 14))
+    v.first = first
+    v.from = 98 + dice(mut seed, 20)
+    v.to = v.from + dice(mut seed, 8)
+    v
+}
+
+test "no order and no window of words stops the page" {
+    let seed: u64 = 7
+    for _ in 0..40u64 {
+        provide { Fake, FakeClips } {
+            let c = candidate("w", 80, 106)
+            c.words = .Some(speech(TALK, 104, 110))
+            edit_clips() { mut w => w.known.sources = [video("a", [c.clone()])] }
+            let s = open_studio()
+            send_clip(mut s, .Clips(.SelectClip("w")))
+            for _ in 0..60u64 {
+                let n = 96 + dice(mut seed, 24)
+                match dice(mut seed, 12) {
+                    0 | 1 => { let v = some_words(mut seed); edit_clips() { mut w => w.known.sources[0].clips[0].words = .Some(v.clone()) } }
+                    2 => word(mut s, .StartHere)
+                    3 => word(mut s, .EndHere)
+                    4 => word(mut s, .SentenceBefore)
+                    5 => word(mut s, .SentenceAfter)
+                    6 => word(mut s, .Typed(Private { text: "x$n" }))
+                    7 => word(mut s, .Save)
+                    8 | 9 => act(mut s, .Undo)
+                    10 => apply_order(mut s.clips.known, .Cut { clip: "w", from: n, to: 96 + dice(mut seed, 24) })
+                    _ => word(mut s, .PointAt(n))
+                }
+                apply_order(mut s.clips.known, .Correct { clip: "w", word: 90 + dice(mut seed, 40), text: Private { text: "y" } })
+                let _ = s.clips_page()
+                let _ = exchange_clips(mut s)
+            }
+            assert s.clips.known.sources.len() == 1
+        }
+    }
+}
+
+test "a snapshot that has not seen an order does not take it back" {
+    provide { Fake, FakeClips } {
+        let s = three()
+        act(mut s, .Reject)
+        send_clip(mut s, .Clips(.SelectClip("mid")))
+        edit_clips() { mut w => w.is_slow = true }
+        act(mut s, .Accept)
+        edit_clips() { mut w => w.known.sources[0].name = "other.mp4" }
+        let _ = exchange_clips(mut s)
+        assert s.clips_page().about.contains("other.mp4") && s.clips_page().accepted.len() == 1
+        let assert .Some(b) = s.clips_page().undo
+        assert b.label == "Undo accept"
+        // Seen, and refused: now it is taken back.
+        edit_clips() { mut w => w.known.orders_seen = 99 }
+        let _ = exchange_clips(mut s)
+        assert s.clips_page().accepted.is_empty()
+    }
+}
+
+test "one file dialog is open at a time, also over several turns" {
+    provide { Fake, FakeClips } {
+        let s = open_studio()
+        edit_clips() { mut w => w.is_slow = true }
+        for _ in 0..3u64 { act(mut s, .AddVideo) }
+        assert FakeClipsControl.clips_world().held.len() == 1 && !s.clips_page().add.enabled
+        edit_clips() { mut w => w.known.orders_seen = 1; w.known.choosing = true }
+        act(mut s, .AddVideo)
+        assert FakeClipsControl.clips_world().held.len() == 1
+        edit_clips() { mut w => w.known.choosing = false }
+        let _ = exchange_clips(mut s)
+        assert s.clips_page().add.enabled
+    }
+}

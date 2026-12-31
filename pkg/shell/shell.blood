@@ -18,6 +18,7 @@ pub struct State {
     pub agents: AgentsState = AgentsState {}
     pub cleanup: CleanupState = CleanupState {}
     pub approvals: ApprovalsState = ApprovalsState {}
+    pub clips: ClipsState = ClipsState {}
     pub about: AboutInfo = AboutInfo {}
     /// Present while the palette is open.
     pub palette: Option<Palette> = .None
@@ -45,6 +46,7 @@ pub enum Msg {
     About { msg: AboutMsg }
     Cleanup { msg: CleanupMsg }
     Approvals { msg: ApprovalsMsg }
+    Clips { msg: ClipsMsg }
     /// The answer to the open question.
     Confirm
     Cancel
@@ -68,6 +70,7 @@ pub enum Question {
     DeleteEntry { id: str }
     DeleteAll
     RemoveKey
+    ClearProxies
 }
 
 /// Reads the settings and what the first screen shows.
@@ -76,6 +79,7 @@ pub fn start() -> State needs { ports.Permissions, Settings, Offline, Models, Ag
         appearance: load_appearance()
         shortcut: load_shortcut()
         cleanup: load_cleanup()
+        clips: load_clips()
         offline: Offline.is_on()
         offline_locked: Offline.is_locked()
         settings_readable: Settings.readable()
@@ -132,9 +136,10 @@ priv fn apply(mut s: State, move msg: Msg) needs { ports.Permissions, Settings, 
         .About { msg: m } => update_about(mut s, m)
         .Cleanup { msg: m } => update_cleanup(mut s, move m)
         .Approvals { msg: m } => update_approvals(mut s, m)
+        .Clips { msg: m } => update_clips(mut s, move m)
         .Confirm => if std.mem.replace(mut s.question, .None) is .Some(q) { confirm(mut s, q) }
         .Cancel => s.question = .None
-        .WindowClosed => forget_typed_key(mut s.cleanup)
+        .WindowClosed => { forget_typed_key(mut s.cleanup); pause(mut s.clips) }
         .DismissToast { id } => dismiss_toast(mut s.toasts, id)
         .Tick { elapsed_ms } => tick(mut s, elapsed_ms)
     }
@@ -172,6 +177,7 @@ priv fn run(mut s: State, command: Command) needs { Settings, Offline, Models, A
         .SetMotion { motion } => { s.appearance.motion = motion; save(mut s, MOTION_KEY, .Some(motion_word(motion))) }
         .SetHotkey { key } => { s.shortcut.key = key; save(mut s, HOTKEY_KEY, .Some(hotkey_word(key))) }
         .SetHold { on } => { s.shortcut.hold = on; save(mut s, HOLD_KEY, .Some("$on")) }
+        .Clips { action } => do_clip_action(mut s, action)
         .Perform { action } => try { Desktop.perform(action)? } catch {
             e => complain(mut s, "${action.label()} did not work: ${e.message}")
         }
@@ -186,13 +192,15 @@ priv fn go(mut s: State, to: Nav) needs { Offline, Models, Agents, History, Desk
     s.agents.issued = .None
     s.question = .None
     forget_typed_key(mut s.cleanup)
+    pause(mut s.clips)
     match to.page {
+        .Clip => ()
         .Dictation => refresh_history(mut s)
         .Settings => match to.settings {
             .Dictation | .Models => refresh_models(mut s)
             .Agents => refresh_agents(mut s)
             .About => s.about = Desktop.about()
-            .Appearance | .Shortcuts | .Privacy => ()
+            .Appearance | .Clipper | .Shortcuts | .Storage | .Privacy => ()
         }
     }
 }
@@ -220,6 +228,7 @@ priv fn confirm(mut s: State, q: Question) needs { Models, Agents, History } {
         .DeleteEntry { id } => delete_entry(mut s, id)
         .DeleteAll => delete_all(mut s)
         .RemoveKey => remove_key(mut s)
+        .ClearProxies => if can_clear(s.clips.storage) { s.clips.clear = true }
     }
 }
 
@@ -253,6 +262,10 @@ priv fn question_text(s: State, q: Question) -> (str, str, str) {
         .DeleteAll => {
             let what = match s.history.kept { .Some(1) => "the only dictation", .Some(n) => "all $n dictations", .None => "all dictations" }
             ("Delete $what?", "The text is deleted from this computer, also what the search or the filter hides now. This cannot be undone.", "Delete all")
+        }
+        .ClearProxies => {
+            let size = match s.clips.storage.proxies { .Some(n) => bytes_text(n), .None => "Their space" }
+            ("Clear the proxies?", "$size is freed. Your videos are not touched, and proxies are made again when they are needed.", "Clear proxies")
         }
         .RemoveKey => ("Remove the key?", "It is deleted from the system's key store. A server that asks for a key then refuses, and only the rules clean your text.", "Remove")
     }
