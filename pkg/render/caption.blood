@@ -4,47 +4,69 @@ namespace render
 
 /// The words shown at `t`: the last page whose first word has started, until `linger` seconds after
 /// its last word.
-priv fn page_at(words: [WordTiming], per_page: u64, linger: f64, t: f64) -> [WordTiming] from { words } {
-    let per = std.num.max(per_page, 1)
+priv fn page_at(words: [WordTiming], style: CaptionStyle, t: f64) -> [WordTiming] from { words } {
     let page = words[0..0]
     let at: u64 = 0
     while at < words.len() && finite(words[at].start) <= t {
-        let next = at + std.num.min(per, words.len() - at)
+        let next = page_end(words, at, style)
         page = words[at..next]
         at = next
     }
     let end = 0.0
     for w in page { end = std.f64.max(end, finite(w.end)) }
-    if t < end + std.f64.max(finite(linger), 0.0) { page } else { words[0..0] }
+    if t < end + std.f64.max(finite(style.linger), 0.0) { page } else { words[0..0] }
+}
+
+/// Where the page that starts at word `at` ends: when it is full, after a sentence, or before a pause.
+priv fn page_end(words: [WordTiming], at: u64, style: CaptionStyle) -> u64 {
+    let full = at + std.num.min(std.num.max(style.words_per_page, 1), words.len() - at)
+    for i in at + 1..full {
+        if style.break_at_sentences {
+            let before: Option<str> = if i - 1 > at { .Some(words[i - 2].text.clone()) } else { .None }
+            if ends_sentence(before, words[i - 1].text, words[i].text) { return i }
+        }
+        if finite(words[i].start) - finite(words[i - 1].end) > std.f64.max(finite(style.max_pause), 0.0) { return i }
+    }
+    full
 }
 
 priv fn draw_caption<L: TextLayout>(words: [WordTiming], style: CaptionStyle, t: f64, opacity: f64, frame: Rect, layout: L, mut ops: Vec<Op>) {
-    let page = page_at(words, style.words_per_page, style.linger, t)
-    // The page as one text, so it wraps and kerns as a sentence, and where each word starts in it.
+    let page = page_at(words, style, t)
+    // The page as one text, so it wraps and kerns as a sentence, and where each word is in it.
     let text = ""
-    let starts: Vec<u64> = []
+    let pieces: Vec<Piece> = []
+    let last_wide = false
     for w in page {
         let word = w.text.trim()
-        if text.len() > 0 && word.len() > 0 { text.push(" ") }
-        starts.push(text.len())
+        let (first, last) = edges_wide(word)
+        // Chinese and Japanese words stand side by side.
+        if text.len() > 0 && word.len() > 0 && !(last_wide && first) { text.push(" ") }
+        pieces.push(Piece { start: text.len(), end: text.len() + word.len(), breaks: false })
         text.push(word)
+        if word.len() > 0 { last_wide = last }
     }
+    let shown = pieces.filter { p => p.end > p.start }
     let font_size = std.f64.max(finite(style.font_size), 0.0)
-    let lines = lay_out(layout, text, font_size, to_pixels(style.area, frame))
+    let lines = lay_out(layout, style.font, text, shown, font_size, to_pixels(style.area, frame))
     let line: u64 = 0
+    let from: u64 = 0
+    let x = 0.0
     for i in 0..page.len() {
         let word = page[i].text.trim()
-        let at = starts[i]
+        let at = pieces[i].start
         while line < lines.len() && lines[line].end <= at { line += 1 }
         if word.len() == 0 || line == lines.len() { continue }
         let row = lines[line]
+        // Measured from the word before, so a long page takes no longer for every word.
+        if at == row.start { x = row.rect.x } else { x += layout.width(style.font, text[from..at], font_size) }
+        from = at
         let rect = Rect {
-            x: row.rect.x + layout.width(text[row.start..at], font_size),
-            w: layout.width(word, font_size),
+            x,
+            w: layout.width(style.font, word, font_size),
             ..row.rect
         }
         let run = TextRun {
-            text: move word, rect, font_size, color: style.color, scale: 1.0, opacity, clip: .None,
+            text: move word, font: style.font.clone(), rect, font_size, color: style.color, scale: 1.0, opacity, clip: .None,
         }
         draw_word(style, move run, t, finite(page[i].start), finite(page[i].end), mut ops)
     }
@@ -71,4 +93,15 @@ priv fn draw_word(style: CaptionStyle, move run: TextRun, t: f64, start: f64, en
         if t >= start { run.color = k.fill }
     }
     ops.push(.Text { run })
+}
+
+/// Whether the first and the last character of a word are Chinese or Japanese.
+priv fn edges_wide(word: str) -> (bool, bool) {
+    let first: Option<bool> = .None
+    let last = false
+    for c in word.chars() {
+        last = is_wide(c)
+        if first is .None { first = .Some(last) }
+    }
+    (first ?? false, last)
 }

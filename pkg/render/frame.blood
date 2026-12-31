@@ -2,13 +2,12 @@
 /// to a time gives the same frame as playing up to it.
 namespace render
 
-@derive(Copy, Eq, Show)
-pub enum AssetKind { Image, Video }
-
 /// A word or a line of text in the box it takes at normal size, drawn scaled about the box centre.
 @derive(Eq, Show)
 pub struct TextRun {
     pub text: str
+    /// A name for the layout, `.None` for its first font.
+    pub font: Option<str>
     pub rect: Rect
     pub font_size: f64
     pub color: Rgba
@@ -23,7 +22,8 @@ pub struct TextRun {
 pub enum Op {
     Fill { rect: Rect, color: Rgba, opacity: f64 }
     /// `source_time` is the asset time to show, 0 for an image.
-    Asset { kind: AssetKind, asset: str, rect: Rect, source_time: f64, opacity: f64 }
+    /// `crop` is the part to show, in fractions of the picture.
+    Asset { kind: AssetKind, asset: str, rect: Rect, crop: Rect, source_time: f64, opacity: f64 }
     Text { run: TextRun }
 }
 
@@ -40,11 +40,12 @@ pub fn render_at<L: TextLayout>(comp: Composition, t: f64, layout: L) -> Frame {
         let opacity = unit(finite(layer.opacity))
         match layer.kind {
             .Solid { color } => frame.ops.push(.Fill { rect: whole, color, opacity }),
-            .Image { asset, area } => frame.ops.push(.Asset {
-                kind: .Image, asset: asset.clone(), rect: to_pixels(area, whole), source_time: 0.0, opacity,
+            .Image { asset, area, crop } => frame.ops.push(.Asset {
+                kind: .Image, asset: asset.clone(), rect: to_pixels(area, whole),
+                crop: crop_at(crop, frame.t - layer.start), source_time: 0.0, opacity,
             }),
-            .Video { asset, area, source_start } => frame.ops.push(.Asset {
-                kind: .Video, asset: asset.clone(), rect: to_pixels(area, whole),
+            .Video { asset, area, source_start, crop } => frame.ops.push(.Asset {
+                kind: .Video, asset: asset.clone(), rect: to_pixels(area, whole), crop: crop_at(crop, frame.t - layer.start),
                 source_time: finite(source_start) + (frame.t - layer.start), opacity,
             }),
             .Title { .. } => draw_title(layer.kind, frame.t - layer.start, opacity, whole, layout, mut frame.ops),
@@ -62,12 +63,13 @@ priv fn to_pixels(area: Rect, frame: Rect) -> Rect {
 }
 
 priv fn draw_title<L: TextLayout>(title: LayerKind, elapsed: f64, opacity: f64, frame: Rect, layout: L, mut ops: Vec<Op>) {
-    let .Title { text, font_size: size, color, area, enter } = title else { return }
+    let .Title { text, font, font_size: size, color, area, enter } = title else { return }
     let (scale, progress): (f64, f64) = match enter { .Some(p) => p.at(elapsed), .None => (1.0, 1.0) }
     let font_size = std.f64.max(finite(size), 0.0)
-    for line in lay_out(layout, text, font_size, to_pixels(area, frame)) {
+    let box = to_pixels(area, frame)
+    for line in lay_out(layout, font, text, pieces_of(layout, font, text, font_size, box.w), font_size, box) {
         ops.push(.Text { run: TextRun {
-            text: text[line.start..line.end].clone(), rect: line.rect, font_size, color,
+            text: text[line.start..line.end].clone(), font: font.clone(), rect: line.rect, font_size, color,
             scale, opacity: opacity * unit(progress), clip: .None,
         } })
     }

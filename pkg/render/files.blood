@@ -1,0 +1,278 @@
+/// `Frames` from files: video through `ports.Media`, images decoded here.
+///
+/// A video reader goes forward cheaply and jumps expensively, so a reader that is a little behind the
+/// wanted moment reads on, and any other jump opens a new one. Which way a frame was reached makes no
+/// difference to its pixels. Open readers and decoded images together stay near `limit` bytes; the
+/// ones unused for longest go first.
+namespace render
+
+/// Finds the file behind an asset id.
+pub service Assets {
+    fn path(asset: str) -> str fails { ports.Failure };
+}
+
+/// Reading on is cheaper than a jump up to this far.
+priv const READ_ON_US: u64 = 2_000_000
+
+/// How far files round their times: Matroska to 1/1000 of a second, QuickTime often to 1/600.
+priv const ROUNDED_US: u64 = 1700
+
+/// A layer may start at a frame's own time, which lies this much before its even one at most.
+priv const SLACK_US: u64 = ROUNDED_US + 1
+
+/// Open readers, whatever their size.
+priv const MAX_READERS: u64 = 8
+
+pub layer FileFrames(limit: u64): Frames needs { ports.Media, Assets, std.sys.Fs } {
+    let shelf: std.sync.Mutex<Shelf> = new_shelf(limit)
+    defer clear_shelf(move shelf)
+
+    fn load(kind: AssetKind, asset: str, time: f64, mut out: Picture) fails { ports.Failure } {
+        shelf.with { mut s =>
+            if kind is .Image { load_image(mut s, asset, mut out)? } else { load_video(mut s, asset, time, mut out)? }
+        }
+    }
+}
+
+priv fn new_shelf(limit: u64) -> std.sync.Mutex<Shelf> { std.sync.Mutex.new(Shelf { limit }) }
+
+priv struct Shelf { limit: u64, turn: u64 = 0, clocks: Vec<Clock> = [], readers: Vec<Reader> = [], images: Vec<Still> = [] }
+
+priv struct Still { asset: str, picture: Picture, used: u64 }
+
+/// The even beat of a video: frame `n` starts `n * den / num` seconds after `origin`. Files round the
+/// times of their frames, and frames that were even no longer are; a clip that starts between two
+/// frames then shows some twice and others never. `num` 0: no beat is known.
+priv struct Clock { asset: str, num: f64, den: f64, origin: f64 }
+
+/// Reads the beat of `asset` from its rate and its first frame.
+priv fn read_clock(asset: str, path: str) -> Clock needs { ports.Media } fails { ports.Failure } {
+    let clock = Clock { asset: asset.clone(), num: 0.0, den: 1.0, origin: 0.0 }
+    let info = ports.Media.probe(path)?
+    let .Some(video) = info.video else { return clock }
+    if video.fps_num == 0 || video.fps_den == 0 { return clock }
+    clock.num = video.fps_num.to_f64()
+    clock.den = video.fps_den.to_f64()
+    if usual_rate(clock.num / clock.den) is .Some(r) {
+        clock.num = r.0.to_f64()
+        clock.den = r.1.to_f64()
+    }
+    let id = ports.Media.open_video(path, ports.VideoWant { format: .Rgba })?
+    defer ports.Media.close(id)
+    let first = Held {}
+    if ports.Media.next_frame(id, mut first.pixels)? is .Some(f) { clock.origin = f.at_us.to_f64() }
+    clock
+}
+
+/// The time a frame would have without rounding. One that is not near the beat keeps its own, as in
+/// videos without an even rate.
+priv fn even_time(c: Clock, at_us: u64) -> u64 {
+    if c.num == 0.0 { return at_us }
+    let step = c.den / c.num * 1.0e6
+    let n = std.f64.round((at_us.to_f64() - c.origin) / step)
+    let even = c.origin + n * step
+    if (even - at_us.to_f64()).abs() > std.f64.min(ROUNDED_US.to_f64(), step / 4.0) { at_us } else { std.f64.round(std.f64.max(even, 0.0)).to_u64() }
+}
+
+/// A decoded video frame.
+/// `own_us` is its time in the file, `at_us` the even one.
+priv struct Held { at_us: u64 = 0, own_us: u64 = 0, width: u32 = 0, height: u32 = 0, pixels: Vec<u8> = [] }
+
+/// An open video with the frame it shows and the one after, which says how long the first one stays.
+priv struct Reader {
+    asset: str
+    id: u64
+    now: Held
+    next: Held
+    ended: bool
+    /// `now` is right from here on.
+    from_us: u64
+    used: u64
+}
+
+priv fn load_video(mut s: Shelf, asset: str, time: f64, mut out: Picture) needs { ports.Media, Assets } fails { ports.Failure } {
+    let t = std.f64.round(std.f64.max(finite(time), 0.0) * 1.0e6).to_u64()
+    s.turn += 1
+    let clock = match (s.clocks.find_index { c => c.asset == asset }) {
+        .Some(i) => i,
+        .None => {
+            s.clocks.push(read_clock(asset, Assets.path(asset)?)?)
+            s.clocks.len() - 1
+        }
+    }
+    let at = match find_reader(s.readers, asset, t) {
+        .Some(i) => i,
+        .None => {
+            s.readers.push(open_reader(asset, s.clocks[clock], t)?)
+            s.readers.len() - 1
+        }
+    }
+    s.readers[at].used = s.turn
+    read_on(mut s.readers[at], s.clocks[clock], t) catch {
+        e => {
+            ports.Media.close(s.readers[at].id)
+            s.readers = without(move s.readers, at)
+            fail e
+        }
+    }
+    let r = s.readers[at]
+    let name = "$asset@${r.now.own_us}"
+    if out.name != name {
+        out.pixels.clear()
+        out.pixels.push_bytes(r.now.pixels)
+        out.width = r.now.width
+        out.height = r.now.height
+        out.opaque = true
+        out.name = name
+    }
+    tidy(mut s)
+}
+
+/// The reader of `asset` that is nearest behind `t`.
+priv fn find_reader(readers: [Reader], asset: str, t: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..readers.len() {
+        let r = readers[i]
+        if r.asset != asset || r.from_us > t { continue }
+        if !r.ended && t > r.next.at_us.saturating_add(READ_ON_US) { continue }
+        if best is .Some(b) && readers[b].now.at_us >= r.now.at_us { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+/// Opens `asset` at `t`. Past the end that gives nothing, so it goes back until it finds the last
+/// frame, which then stays.
+priv fn open_reader(asset: str, clock: Clock, t: u64) -> Reader needs { ports.Media, Assets } fails { ports.Failure } {
+    let path = Assets.path(asset)?
+    let start = t
+    let back: u64 = 1_000_000
+    while true {
+        let id = ports.Media.open_video(path, ports.VideoWant { format: .Rgba, start_us: start })?
+        errdefer ports.Media.close(id)
+        let r = Reader { asset: asset.clone(), id, now: Held {}, next: Held {}, ended: false, from_us: t, used: 0 }
+        if read_frame(id, clock, mut r.now)? {
+            read_next(mut r, clock)?
+            return r
+        }
+        ports.Media.close(id)
+        if start == 0 { break }
+        start = start.saturating_sub(back)
+        back = back.saturating_mul(4)
+    }
+    fail ports.Failure { kind: .Unsupported, message: "A video has no pictures" }
+}
+
+/// Goes forward to the frame shown at `t`.
+priv fn read_on(mut r: Reader, clock: Clock, t: u64) needs { ports.Media } fails { ports.Failure } {
+    while !r.ended && r.next.at_us <= t.saturating_add(SLACK_US) {
+        let shown = std.mem.replace(mut r.next, Held {})
+        r.next = std.mem.replace(mut r.now, move shown)
+        r.from_us = r.now.at_us.saturating_sub(SLACK_US)
+        read_next(mut r, clock)?
+    }
+}
+
+priv fn read_next(mut r: Reader, clock: Clock) needs { ports.Media } fails { ports.Failure } {
+    r.ended = !read_frame(r.id, clock, mut r.next)?
+    // Two frames near one beat: the second keeps its own time, or the first would never show.
+    if !r.ended && r.next.at_us <= r.now.at_us { r.next.at_us = std.num.max(r.next.own_us, r.now.at_us + 1) }
+}
+
+/// Reads the next frame into `into`; false at the end.
+priv fn read_frame(id: u64, clock: Clock, mut into: Held) -> bool needs { ports.Media } fails { ports.Failure } {
+    let .Some(info) = ports.Media.next_frame(id, mut into.pixels)? else { return false }
+    if into.pixels.len() != info.width.to_u64() * info.height.to_u64() * 4 {
+        fail ports.Failure { kind: .Internal, message: "A video frame has the wrong size" }
+    }
+    into.own_us = info.at_us
+    into.at_us = even_time(clock, info.at_us)
+    into.width = info.width
+    into.height = info.height
+    true
+}
+
+priv fn load_image(mut s: Shelf, asset: str, mut out: Picture) needs { ports.Media, Assets, std.sys.Fs } fails { ports.Failure } {
+    if out.name == asset { return }
+    s.turn += 1
+    let at = match (s.images.find_index { i => i.asset == asset }) {
+        .Some(i) => i,
+        .None => {
+            s.images.push(Still { asset: asset.clone(), picture: read_image(asset)?, used: 0 })
+            s.images.len() - 1
+        }
+    }
+    s.images[at].used = s.turn
+    let kept = s.images[at].picture
+    out.pixels.clear()
+    out.pixels.push_bytes(kept.pixels)
+    out.width = kept.width
+    out.height = kept.height
+    out.opaque = kept.opaque
+    out.name = asset.clone()
+    tidy(mut s)
+}
+
+priv fn read_image(asset: str) -> Picture needs { Assets, std.sys.Fs } fails { ports.Failure } {
+    let path = Assets.path(asset)?
+    let bytes = std.sys.Fs.read(path) catch {
+        _ => fail ports.Failure { kind: .Unsupported, message: "An image file cannot be read" }
+    }
+    let decoded = image.decode(bytes, image.Caps.default()) catch {
+        _ => fail ports.Failure { kind: .Unsupported, message: "An image is damaged or of an unknown kind" }
+    }
+    let p = Picture { width: decoded.w, height: decoded.h, pixels: decoded.pixels.clone(), name: asset.clone() }
+    let i: u64 = 0
+    while i + 4 <= p.pixels.len() {
+        let a = p.pixels[i + 3].to_u32()
+        if a != 255 {
+            p.opaque = false
+            for c in 0u64..3 { p.pixels[i + c] = ((p.pixels[i + c].to_u32() * a + 127) / 255).to_u8() }
+        }
+        i += 4
+    }
+    p
+}
+
+/// Drops what was unused for longest until the rest fits. What was used just now stays, however big.
+priv fn tidy(mut s: Shelf) needs { ports.Media } {
+    while s.readers.len() > MAX_READERS || held_bytes(s) > s.limit {
+        let reader = oldest(s.readers.map { r => r.used })
+        let still = oldest(s.images.map { i => i.used })
+        let reader_age = if reader is .Some(i) { s.readers[i].used } else { std.u64.MAX }
+        let still_age = if still is .Some(i) { s.images[i].used } else { std.u64.MAX }
+        if std.num.min(reader_age, still_age) >= s.turn { return }
+        if reader_age < still_age && reader is .Some(i) {
+            ports.Media.close(s.readers[i].id)
+            s.readers = without(move s.readers, i)
+        } else if still is .Some(i) {
+            s.images = without(move s.images, i)
+        }
+    }
+}
+
+priv fn held_bytes(s: Shelf) -> u64 {
+    let sum: u64 = 0
+    for r in s.readers { sum += r.now.pixels.len() + r.next.pixels.len() }
+    for i in s.images { sum += i.picture.pixels.len() }
+    sum
+}
+
+/// `items` without the one at `at`; the order does not matter.
+priv fn without<T>(move items: Vec<T>, at: u64) -> Vec<T> {
+    let last = items.len() - 1
+    items.swap(at, last)
+    items.truncate(last)
+    items
+}
+
+priv fn oldest(used: [u64]) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..used.len() { if best is .None || used[i] < used[best ?? 0] { best = .Some(i) } }
+    best
+}
+
+priv fn clear_shelf(move shelf: std.sync.Mutex<Shelf>) needs { ports.Media } {
+    let s = std.sync.Mutex.into_inner(move shelf)
+    for r in s.readers { ports.Media.close(r.id) }
+}
