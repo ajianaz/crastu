@@ -174,3 +174,27 @@ test "an id stays with its content when files take each other's place" {
         assert assets()?.len() == 3
     }
 }
+
+test "a file that was only touched keeps its id when a copy is imported" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let (a, b) = (tmp.join("a")?, tmp.join("b")?)
+        write_big(a, 3, "one")?
+        let first = found(a)?
+        learn(first)?
+        // Known to be this content, so that a copy shares its facts.
+        assert confirm(first.fingerprint) { _ => true }? is .Same { .. }
+        std.sys.Fs.set_times(a, .Omit, .At { value: std.time.Timestamp { ns: 1_000_000_000_000_000_000 } })?
+        write_big(b, 3, "one")?
+        // The second file that is read as a whole is the touched one. Stopping there adds nothing.
+        let ends: u64 = 0
+        assert find_asset(b) { done => if done == 1.0 { ends += 1 }; ends < 1 || done == 1.0 && ends < 2 }? == .None
+        assert assets()?.len() == 1
+        let copy = found(b)?
+        assert copy.id != first.id && copy.fingerprint == first.fingerprint
+        assert found(a)?.id == first.id && is_known(first)?
+        assert assets()?.len() == 2
+    }
+}

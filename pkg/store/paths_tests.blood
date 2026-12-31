@@ -97,3 +97,26 @@ test "the data folder may be a bare name" {
         assert std.sys.Fs.exists("data")?
     }
 }
+
+test "files that come and go while the database is made ready are no error" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-store")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = database_file(tmp.path())?
+        let done = std.sync.Atomic.new<bool>(false)
+        scope {
+            // As another program does that opens and closes the database.
+            let other = fork {
+                while !done.load(.Acquire) {
+                    std.sys.write_text("$path-wal", "") ?? ()
+                    std.sys.Fs.remove("$path-wal") ?? ()
+                }
+            }
+            let failed: u64 = 0
+            for _ in 0..20_000 { if (try database_file(tmp.path())) is .Err(_) { failed += 1 } }
+            done.store(true, .Release)
+            other.join_ok()
+            assert failed == 0
+        }
+    }
+}
