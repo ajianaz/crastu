@@ -1,0 +1,41 @@
+/// Agents and the page work on the same clips.
+namespace clips
+
+priv fn by_agent(dir: str, film: str) needs {
+    Stage, Board, Choices, shell.Clips, jobs.Queue, core.NetSwitch, std.sys.Fs, std.sys.Clock, std.sys.Random
+} {
+    let p = Page {}
+    let read = chosen_film(mut p, film)
+    let source = read.sources[0].id.clone()
+    let went: Result<(), str> = try {
+        provide { sql.sqlite.Open(std.path.join(dir, "crastu.db"), .{ busy_ms: 5_000 }), AgentClips } {
+            // The tools know a film by its id.
+            let asset = ingest.assets()?[0].id.uuid.text()
+            let job = clipper.Clips.suggest(asset, "the story about day 7")?
+            for _ in 0..4000 {
+                if jobs.Queue.job(core.Id<core.Job> { uuid: job }) is .Some(j) { if j.status.is_finished() { break } }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            // As soon as the job is done they are there, for the agent and on the page.
+            let list = clipper.Clips.list(asset, true)?.clips
+            assert !list.is_empty()
+            let shown = until(p) { x => x.sources[0].clips.len() == list.len() }
+            assert shown.sources[0].finding is .Idle
+            assert clipper.Clips.decide(list[0].id, true, .Agent)? is .Done { .. }
+            let _ = until(p) { x => x.sources[0].clips.any({ c => c.decision is .Accepted }) }
+            // The user has the last word.
+            let mine = shell.Clips.snapshot().sources[0].clips.clone()
+            for c in mine { if c.decision is .Accepted { ask(mut p, .Decide { clip: c.id.clone(), decision: .Rejected }) } }
+            let _ = settle(p)
+            assert clipper.Clips.decide(list[0].id, true, .Agent)? is .UsersClip
+            assert clipper.Clips.move_ends(list[1].id, list[1].first_word, list[1].last_word - 1, .Agent)? is .Done { .. }
+            let _ = until(p) { x => x.sources[0].clips.len() == list.len() + 1 && x.sources[0].id == source }
+        }
+        .Ok(())
+    } catch { ports.Failure { message, .. } => .Err(message), _ => .Err("the database failed") }
+    assert went is .Ok(_)
+}
+
+test "clips of an agent appear on the page" {
+    provide { Machine, StageLive } { check_film("film 170", false, { film => .ByAgent { film: film.clone() } }, []) }
+}

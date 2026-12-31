@@ -1,0 +1,109 @@
+/// The model, Offline, and files that are not as they should be.
+namespace clips
+
+priv fn with_model(film: str) needs { Stage, shell.Clips, std.sys.Clock } {
+    let p = Page {}
+    Stage.set(.Model { url: .Some("https://Models.Example/v1") })
+    let s = searched(mut p, film)
+    assert s.text_model == .Elsewhere { host: "models.example" }
+    let c = s.sources[0].clips[0].clone()
+    assert c.model == .Some("judge-1") && c.score == .Some(100) && c.reason == "The judge likes it."
+    assert Stage.props().asked > 0 && s.calibration.model == c.model && s.calibration.rubric == c.rubric
+    assert shell.Clips.take_problem() is .None
+    // Taking the model away changes who is judged, not what was scored.
+    Stage.set(.Model { url: .None })
+    let rules = until(p) { x => x.text_model is .None }
+    assert rules.calibration.model is .None && rules.sources[0].clips[0].model == .Some("judge-1")
+}
+
+test "a model scores the clips and has its own calibration" {
+    provide { Machine, StageLive } { check_film("film 170", false, { film => .WithModel { film: film.clone() } }, []) }
+}
+
+priv fn without_key(film: str) needs { Stage, shell.Clips, std.sys.Clock } {
+    let p = Page {}
+    Stage.set(.Model { url: .Some("https://models.example/v1") })
+    Stage.set(.Key { there: false })
+    let s = searched(mut p, film)
+    assert !s.sources[0].clips.any({ c => c.model is .Some(_) })
+    assert shell.Clips.take_problem() == .Some("The language model did not score every clip, so fixed rules did: The saved key is for another server.")
+}
+
+test "without the key fixed rules score, and the user hears why" {
+    provide { Machine, StageLive } { check_film("film 170", false, { film => .WithoutKey { film: film.clone() } }, []) }
+}
+
+priv fn offline(film: str) needs { Stage, shell.Clips, core.NetSwitch, std.sys.Clock } {
+    let p = Page {}
+    Stage.set(.Model { url: .Some("https://models.example/v1") })
+    let s = searched(mut p, film)
+    assert s.text_model is .None && s.calibration.model is .None && !s.sources[0].clips.any({ c => c.model is .Some(_) })
+    // Nothing even tried.
+    assert core.NetSwitch.take_refusals().is_empty() && Stage.props().asked == 0
+    core.NetSwitch.set_offline(false)
+    let _ = until(p) { x => x.text_model is .Elsewhere { .. } }
+}
+
+test "offline fixed rules score and nothing is asked" {
+    provide { Machine, StageLive } { check_film("film 170", true, { film => .Offline { film: film.clone() } }, []) }
+}
+
+priv fn vanishes(film: str) needs { Stage, shell.Clips, std.sys.Fs, std.sys.Clock } {
+    let p = Page {}
+    let found = searched(mut p, film)
+    let clip = found.sources[0].clips[0].id.clone()
+    std.sys.Fs.rename(film, "$film.away") ?? ()
+    ask(mut p, .Export { clips: [clip.clone()], format: .Tall, captions: .Bold, anyway: false })
+    let failed = until(p) { x => export_state(x, clip) is .Some(.Failed { .. }) }
+    assert export_state(failed, clip) == .Some(.Failed { reason: NO_FILE })
+    ask(mut p, .Play { clip: clip.clone(), format: .Tall, captions: .Bold })
+    let _ = settle(p)
+    assert shell.Clips.take_problem() == .Some(NO_FILE) && !shell.Clips.playback().playing
+    let gone = until(p) { x => x.sources[0].gone }
+    assert !gone.sources[0].clips.is_empty()
+    std.sys.Fs.rename("$film.away", film) ?? ()
+    let _ = until(p) { x => !x.sources[0].gone }
+    // Another film in its place: this one stays gone, the other is new.
+    std.sys.write_text("$film.new", "film 60") ?? ()
+    std.sys.Fs.rename("$film.new", film) ?? ()
+    Stage.set(.Files { paths: [film.clone()] })
+    ask(mut p, .ChooseFiles)
+    let two = until(p) { x => x.sources.len() == 2 && x.sources[1].gone && x.sources[0].duration_ms == 60_000 }
+    assert !two.sources[0].gone && two.sources[1].duration_ms == 170_000 && !two.sources[1].clips.is_empty()
+}
+
+test "a film that goes away is shown as gone and can come back" {
+    provide { Machine, StageLive } { check_film("film 170", false, { film => .Vanishes { film: film.clone() } }, []) }
+}
+
+priv fn bad_file(film: str) needs { Stage, shell.Clips, std.sys.Clock } {
+    let p = Page {}
+    Stage.set(.Files { paths: [film.clone(), "/nowhere/else.mp4"] })
+    ask(mut p, .ChooseFiles)
+    let s = until(p) { x => x.sources.len() == 2 && x.sources.all({ y => stage_state(y, .Probe) is .Failed { .. } }) }
+    for x in s.sources { assert x.name != "" && !x.stages.any({ t => t.state is .Waiting | .Running { .. } }) }
+    ask(mut p, .Decide { clip: "no such clip", decision: .Accepted })
+    let _ = settle(p)
+    assert shell.Clips.take_problem() == .Some(NO_CLIP)
+}
+
+test "a file that cannot be read says so" {
+    provide { Machine, StageLive } { check_film("a letter", false, { film => .BadFile { film: film.clone() } }, []) }
+}
+
+priv fn hardly_speaks(film: str) needs { Stage, shell.Clips, std.sys.Clock } {
+    let p = Page {}
+    Stage.set(.Said { words: ["Hello", "there."] })
+    let s = chosen_film(mut p, film)
+    ask(mut p, .FindClips { source: s.sources[0].id.clone(), brief: shell.Private { text: "" }, length: .Auto })
+    let _ = until(p) { x => x.sources[0].finding == .TooLittle { speech_ms: 600, has_sound: true } }
+}
+
+priv fn still_hardly() needs { shell.Clips, std.sys.Clock } {
+    let s = until(Page {}) { x => !x.sources.is_empty() }
+    assert s.sources[0].finding == .TooLittle { speech_ms: 600, has_sound: true }
+}
+
+test "too little speech is said as that, also after a restart" {
+    provide { Machine, StageLive } { check_film("film 50", false, { film => .HardlySpeaks { film: film.clone() } }, [.StillHardly]) }
+}

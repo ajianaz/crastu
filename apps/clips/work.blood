@@ -1,0 +1,190 @@
+/// The worker: the one thread that opens the database for the page. It does what the page ordered,
+/// follows the jobs, and leaves a new snapshot whenever something changed.
+namespace clips
+
+/// Where things are.
+pub struct Place {
+    /// The data folder of Crastu.
+    pub data: str
+    /// Where exported clips go. See `clips_folder`.
+    pub exports: str
+}
+
+/// `Movies/Crastu` in the home folder, where videos go on a Mac; `Videos` elsewhere.
+pub fn clips_folder(home: str, os: std.os.Os) -> str {
+    std.path.join(std.path.join(home, if os == .MacOs { "Movies" } else { "Videos" }), "Crastu")
+}
+
+/// Nobody waits for this thread, so it can wait for another one that writes.
+priv const BUSY_MS: u64 = 5_000
+/// Between two looks at the jobs. A moving bar needs no more.
+priv const LOOK_MS: u64 = 200
+priv const AROUND_NS: u64 = 2_000_000_000
+priv const MEASURE_NS: u64 = 60_000_000_000
+priv const RETRY_MS: u64 = 1_000
+priv const NO_DATABASE: str = "The database cannot be used, so nothing was changed."
+
+/// Works until `Board.close`, and has then stored everything the user did. Fork it once, next to
+/// `ask_files`.
+pub fn work(place: Place) needs {
+    Board, Choices, FileShow, Films, proxy.Proxies, core.NetSwitch, jobs.Queue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log
+} {
+    let b = Book {}
+    let said = false
+    while true {
+        let ended = try {
+            store.make_data_dir(place.data)?
+            provide { sql.sqlite.Open(store.database_file(place.data)?, .{ busy_ms: BUSY_MS }) } {
+                let _ = store.migrate(ingest.facts_schema())?
+                let _ = store.migrate(clipper.clips_schema())?
+                let _ = store.migrate(kept_schema())?
+                said = false
+                serve(mut b, place)?
+                true
+            }
+        } catch {
+            // `sql.Error` may name the statement, so only its kind is told.
+            std.sys.IoError { kind, .. } => no_luck(mut said, kind.message())
+            store.NewerSchema { .. } => no_luck(mut said, "it is from a newer version of Crastu")
+            e => no_luck(mut said, if e is sql.Error.Busy { "it is busy" } else { "a statement failed" })
+        }
+        if ended { return }
+        if without_database(mut b) { return }
+    }
+}
+
+/// Says it once per outage. Always false: the worker goes on.
+priv fn no_luck(mut said: bool, why: str) -> bool needs { std.Log } {
+    if !said { std.Log.log(.Warn, "clips", "the database does not work", [.Str("why", why)]) }
+    said = true
+    false
+}
+
+/// The part of `work` with a database. Returns when the board is closed.
+priv fn serve(mut b: Book, place: Place) needs {
+    Board, Choices, FileShow, Films, proxy.Proxies, core.NetSwitch, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock, std.Log
+} fails { sql.Error } {
+    if !b.ready { end_old_exports()?; b.ready = true }
+    b.model = model_now()
+    b.calibration = calibration_for(b.model)?
+    reload_films(mut b)?
+    while !b.later.is_empty() {
+        let t = b.later[0].clone()
+        do_task(mut b, t)?
+        let _ = b.later.try_remove(0)
+    }
+    while true {
+        let next = Board.next(LOOK_MS)
+        // Everything that waits is done before the page hears of it: it shows its own orders meanwhile.
+        while move next is .Some(t) {
+            do_task(mut b, t)?
+            next = Board.next(0)
+        }
+        if Board.is_closed() { return stop_work(mut b)? }
+        follow_model(mut b)?
+        follow_queue(mut b)?
+        next_export(mut b, place.exports)?
+        let now = std.sys.Clock.now()
+        if b.looked_at is .None || now - (b.looked_at ?? 0) >= AROUND_NS {
+            b.looked_at = .Some(now)
+            look_around(mut b)?
+            keep_limit()
+        }
+        if b.measured_at is .None || now - (b.measured_at ?? 0) >= MEASURE_NS {
+            b.measured_at = .Some(now)
+            measure(false)?
+        }
+        Board.publish(snapshot_of(b))
+    }
+}
+
+/// Quitting. What was asked for is stored; what runs is stopped.
+priv fn stop_work(mut b: Book) needs { Board, proxy.Proxies, jobs.Queue, sql.Db } fails { sql.Error } {
+    for f in mut b.films { end_search(mut f) }
+    cancel_exports(mut b)?
+    proxy.Proxies.let_go(b.hold)
+    b.hold = 0
+}
+
+priv fn do_task(mut b: Book, t: Task) needs {
+    Board, FileShow, Films, proxy.Proxies, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock, std.Log
+} fails { sql.Error } {
+    match t {
+        .Order { number, order } => {
+            try { carry_out(mut b, number, order)? } catch {
+                ports.Failure { message, .. } => Board.say(sentence(message))
+                e => {
+                    std.Log.log(.Warn, "clips", "an order could not be stored", [])
+                    Board.say(if e is .Busy { "The database is busy, so nothing was changed." } else { NO_DATABASE })
+                }
+            }
+            b.orders_seen = std.num.max(b.orders_seen, number)
+        }
+        .Chosen { paths, failed } => {
+            b.choosing = false
+            if failed is .Some(why) { Board.say("The file dialog could not be opened: ${sentence(why)}") }
+            for p in paths {
+                try { read_file(mut b, p)? } catch { ports.Failure { message, .. } => Board.say(sentence(message)), e => fail e }
+            }
+        }
+        .Searched { ticket, source, by, suggestions } => take_search(mut b, ticket, source, by, suggestions)?
+        .Exported { ticket, result } => take_export(mut b, ticket, result)?
+        .Changed { source } => if film_with(b, source) is .Some(at) { reload_clips(mut b, at)? } else { reload_films(mut b)? }
+        .ClearProxies => {
+            let _ = proxy.Proxies.clear()
+            // One that is wanted again is made again.
+            for f in mut b.films { f.proxied = false }
+            measure(true)?
+        }
+    }
+}
+
+/// The user can choose another model or go offline at any time.
+priv fn follow_model(mut b: Book) needs { Choices, core.NetSwitch, sql.Db } fails { sql.Error } {
+    let now = model_now()
+    if now == b.model { return }
+    b.model = move now
+    b.calibration = calibration_for(b.model)?
+}
+
+priv fn keep_limit() needs { Choices, proxy.Proxies } {
+    let .Some(gb) = Choices.proxy_limit_gb() else { return }
+    let s = proxy.Proxies.settings()
+    if s.folder_bytes == gb * 1_000_000_000 { return }
+    s.folder_bytes = gb * 1_000_000_000
+    proxy.Proxies.change(s)
+}
+
+priv fn measure(cleared: bool) needs { Board, proxy.Proxies, sql.Db } fails { sql.Error } {
+    let bytes = facts_bytes()?
+    Board.put_usage(shell.StorageUse {
+        proxies: .Some(proxy.Proxies.usage().bytes), facts: .Some(bytes), limit_gb: proxy.Proxies.settings().folder_bytes / 1_000_000_000
+    }, cleared)
+}
+
+/// Answers for a while without a database. True when the board was closed.
+priv fn without_database(mut b: Book) -> bool needs { Board, Films, std.sys.Clock } {
+    let until = std.sys.Clock.now() + RETRY_MS * 1_000_000
+    while std.sys.Clock.now() < until {
+        let .Some(t) = Board.next(50) else {
+            if Board.is_closed() { return true }
+            continue
+        }
+        match t {
+            .Order { number, order } => {
+                if order is .Pause { Films.pause() }
+                Board.told_player(number)
+                Board.say(NO_DATABASE)
+                b.orders_seen = std.num.max(b.orders_seen, number)
+            }
+            .Chosen { .. } => { b.choosing = false; Board.say(NO_DATABASE) }
+            // Results are not lost: they wait for the database.
+            .Searched { ticket, source, by, suggestions } => b.later.push(.Searched { ticket, source, by, suggestions })
+            .Exported { ticket, result } => b.later.push(.Exported { ticket, result })
+            .Changed { .. } => ()
+            .ClearProxies => Board.put_usage(shell.StorageUse { problem: .Some(NO_DATABASE) }, true)
+        }
+        Board.publish(snapshot_of(b))
+    }
+    false
+}

@@ -84,6 +84,7 @@ Call it once per turn of the loop, after `exchange`. Until the first call the wi
 - **`Play`** comes again with another format or look while a clip plays: go on from the same time in the new one. The shell sends `Pause` when another clip, source or page comes on screen and with `.WindowClosed`.
 - **Pictures** are images of the main window: `sh.upload_image(..)` and `sh.replace_image(..)`, or on a Mac `ui.ImageId.external(slot)`. The number is the `raw` of the `ui.ImageId`. Cut them to `s.clips.format`: the views stretch them over a box of 9:16, 1:1 or 16:9. They are gone when the window closes, so give 0 until they are made again.
 - **`Calibration.may_hide`** is the engine's answer, not the shell's: agreement and decisions are for the rubric and model in use, with `accepted` and `rejected` counted apart. Only clips that this rubric and model scored, and that were not changed since, can count as low. The shell hides nothing without it, whatever is stored.
+- **`Source.gone`** when the file is not where it was. Its clips stay; the page says that they cannot be played or exported and offers to choose the file again.
 - **`Source.stages`** has every stage from the start, `.Waiting` first. Finding clips needs `.Words`; the others may fail.
 
 | Key | Value |

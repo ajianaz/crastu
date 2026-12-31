@@ -1,0 +1,273 @@
+/// The world of the tests: films that are a line of text, `film SECONDS [silent] [large]`, a fake for
+/// everything that is a machine or the app, and the real packages between them. The threads are those
+/// of the app.
+namespace clips
+
+priv struct Props {
+    said: Vec<str> = []
+    /// What the file dialog answers.
+    files: Vec<str> = []
+    /// Stages and exports wait while they are held.
+    hold_reading: bool = false
+    hold_making: bool = false
+    /// What the next film becomes.
+    finding: Option<shell.Severity> = .None
+    fails: bool = false
+    shown: Vec<str> = []
+    made: Vec<str> = []
+    pieces: Vec<Piece> = []
+    playing: Playing = Playing {}
+    model: Option<str> = .None
+    key: bool = true
+    reels: Map<u64, (u64, u64)> = Map.new()
+    next: u64 = 0
+    limit: Option<u64> = .None
+    /// Questions to the model.
+    asked: u64 = 0
+}
+
+priv shareable service Stage {
+    fn props() -> Props;
+    fn set(change: Change);
+    fn open_reel(seconds: u64) -> u64;
+    /// The place before and the length, in the unit of the reader.
+    fn turn(reel: u64, by: u64) -> (u64, u64);
+    fn drop_reel(reel: u64);
+}
+
+@derive(Eq)
+priv enum Change {
+    Said { words: Vec<str> }
+    Files { paths: Vec<str> }
+    HoldReading { on: bool }
+    HoldMaking { on: bool }
+    Finding { severity: Option<shell.Severity> }
+    Fails { on: bool }
+    Shown { path: str }
+    Made { path: str, piece: Piece }
+    Now { playing: Playing, piece: Option<Piece> }
+    Model { url: Option<str> }
+    Key { there: bool }
+    Limit { gb: Option<u64> }
+    Asked
+}
+
+priv fn new_props() -> std.sync.Mutex<Props> { std.sync.Mutex.new(Props {}) }
+
+priv layer StageLive: Stage {
+    let all: std.sync.Mutex<Props> = new_props()
+    fn props() -> Props { all.with { mut p => p.clone() } }
+    fn set(change: Change) {
+        all.with { mut p =>
+            match change {
+                .Said { words } => p.said = words.clone()
+                .Files { paths } => p.files = paths.clone()
+                .HoldReading { on } => p.hold_reading = on
+                .HoldMaking { on } => p.hold_making = on
+                .Finding { severity } => p.finding = severity
+                .Fails { on } => p.fails = on
+                .Shown { path } => p.shown.push(path.clone())
+                .Made { path, piece } => { p.made.push(path.clone()); p.pieces.push(piece.clone()) }
+                .Now { playing, piece } => { p.playing = playing.clone(); if piece is .Some(x) { p.pieces.push(x.clone()) } }
+                .Model { url } => p.model = url.clone()
+                .Key { there } => p.key = there
+                .Limit { gb } => p.limit = gb
+                .Asked => p.asked += 1
+            }
+        }
+    }
+    fn open_reel(seconds: u64) -> u64 { all.with { mut p => p.next += 1; p.reels.insert(p.next, (0, seconds)); p.next } }
+    fn turn(reel: u64, by: u64) -> (u64, u64) {
+        all.with { mut p =>
+            let (at, seconds) = p.reels.lookup(reel) ?? (0, 0)
+            p.reels.insert(reel, (at + by, seconds))
+            (at, seconds)
+        }
+    }
+    fn drop_reel(reel: u64) { all.with { mut p => let _ = p.reels.remove(reel) } }
+}
+
+priv fn no_layer(what: str) -> ports.Failure { ports.Failure { kind: .Unsupported, message: "$what is not here" } }
+
+priv fn film_text(path: str) -> str needs { std.sys.Fs } fails { ports.Failure } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = read else { fail ports.Failure { kind: .Internal, message: "The file could not be read" } }
+    if !text.starts_with("film ") { fail no_layer("A reader for this file") }
+    text
+}
+
+priv fn film_seconds(text: str) -> u64 { std.num.parse_u64(text.trim().split(" ")[1]) ?? 0 }
+
+priv fn wait_while_held() needs { Stage, std.sys.Clock } { while Stage.props().hold_reading { std.sys.Clock.sleep(std.time.millis(2)) } }
+
+priv layer FakeMedia: ports.Media needs { Stage, std.sys.Fs, std.sys.Clock } {
+    fn probe(path: str) -> ports.MediaInfo fails { ports.Failure } {
+        let text = film_text(path)?
+        let side: u32 = if text.contains("large") { 2160 } else { 1080 }
+        ports.MediaInfo {
+            duration_us: film_seconds(text) * 1_000_000
+            video: .Some(ports.VideoInfo {
+                codec: "h264", width: side * 16 / 9, height: side, rotation: 0, fps_num: 2, fps_den: 1, matrix: .Bt709, full_range: false, intra_only: text.contains("copy"),
+            })
+            audio: if text.contains("silent") { .None } else { .Some(ports.AudioInfo { codec: "aac", rate: 48000, channels: 2 }) }
+        }
+    }
+    fn open_video(path: str, _want: ports.VideoWant) -> u64 fails { ports.Failure } { Stage.open_reel(film_seconds(film_text(path)?)) }
+    fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
+        wait_while_held()
+        let (at, seconds) = Stage.turn(reader, 1)
+        if at >= seconds * 2 { return .None }
+        pixels = Vec.filled(96 * 54 * 4, 90)
+        .Some(ports.FrameInfo { at_us: at * 500_000, width: 96, height: 54 })
+    }
+    fn open_audio(path: str, _rate: u32, _channels: u32, _start_us: u64) -> u64 fails { ports.Failure } { Stage.open_reel(film_seconds(film_text(path)?)) }
+    fn read_audio(reader: u64, mut out: Vec<f32>, most: u64) -> u64 fails { ports.Failure } {
+        wait_while_held()
+        let (at, seconds) = Stage.turn(reader, most)
+        let total = seconds * 16_000
+        let n = std.num.min(most, total - std.num.min(at, total))
+        for _ in 0..n { out.push(0.5) }
+        n
+    }
+    fn close(id: u64) { Stage.drop_reel(id) }
+    fn create(_path: str, _spec: ports.WriteSpec) -> u64 fails { ports.Failure } { fail no_layer("Writing") }
+    fn write_frame(_writer: u64, _rgba: [u8]) fails { ports.Failure } { fail no_layer("Writing") }
+    fn write_audio(_writer: u64, _samples: [f32]) fails { ports.Failure } { fail no_layer("Writing") }
+    fn finish(_writer: u64) fails { ports.Failure } { fail no_layer("Writing") }
+    fn open_copy(source: str, target: str, _max_height: u32) -> u64 fails { ports.Failure } {
+        let seconds = film_seconds(film_text(source)?)
+        std.sys.write_text(target, "film $seconds copy") catch { _ => fail no_layer("A disk") }
+        Stage.open_reel(seconds)
+    }
+    fn copy_step(_copy: u64) -> Option<f32> fails { ports.Failure } { .None }
+}
+
+/// Hears what the test had said, a word every 400 ms and a pause after a sentence.
+priv layer FakeSenses: ports.WordFinder, ports.SoundSense, ports.PictureSense needs { Stage } {
+    fn words(samples: [f32], _options: ports.SpeechOptions) -> Vec<ports.Word> fails { ports.Failure } {
+        let out: Vec<ports.Word> = []
+        let at: u64 = 0
+        for w in Stage.props().said {
+            if at + 300_000 > samples.len() * 1000 / 16 { break }
+            out.push(ports.Word { text: w.clone(), start_us: at, end_us: at + 300_000 })
+            at += if ends_sentence(w) { 1_100_000 } else { 400_000 }
+        }
+        out
+    }
+    fn sounds(_samples: [f32]) -> Vec<ports.SoundSpan> fails { ports.Failure } { [] }
+    fn faces(_width: u32, _height: u32, _rgba: [u8]) -> Vec<ports.Area> fails { ports.Failure } { [] }
+    fn texts(_width: u32, _height: u32, _rgba: [u8]) -> Vec<ports.TextBox> fails { ports.Failure } { fail no_layer("A text finder") }
+}
+
+priv layer FakeApp: FileDialog, FileShow, Choices needs { Stage, std.sys.Clock } {
+    fn choose() -> Vec<str> fails { ports.Failure } { Stage.props().files }
+    fn show(path: str) fails { ports.Failure } { Stage.set(.Shown { path: path.clone() }) }
+    fn chosen() -> Chosen { match Stage.props().model { .Some(base_url) => .Model { base_url, model: "judge-1" }, .None => .None } }
+    /// Slow while exports are held.
+    fn prepare() fails { ports.Failure } {
+        while Stage.props().hold_making { std.sys.Clock.sleep(std.time.millis(2)) }
+        if !Stage.props().key { fail ports.Failure { kind: .Permission, message: "The saved key is for another server" } }
+    }
+    fn reply(_instructions: str, _input: str) -> str fails { ports.Failure } {
+        Stage.set(.Asked)
+        judge_says(5)
+    }
+    fn proxy_limit_gb() -> Option<u64> { Stage.props().limit }
+}
+
+/// Writes the name of the clip as its film.
+priv layer FakeFilms: Films needs { Stage, jobs.Queue, std.sys.Fs, std.sys.Clock } {
+    fn make(piece: Piece, folder: str, name: str, anyway: bool, job: core.Id<core.Job>) -> Made fails { ports.Failure } {
+        if !report(job, .Rendering { part: 0.5 }) { return .Cancelled }
+        while Stage.props().hold_making { if !report(job, .Rendering { part: 0.5 }) { return .Cancelled }; std.sys.Clock.sleep(std.time.millis(2)) }
+        let p = Stage.props()
+        if p.fails { fail ports.Failure { kind: .Device, message: "The encoder is gone" } }
+        let findings: Vec<shell.Problem> = if p.finding is .Some(severity) { [.{ severity, at_ms: .Some(1200), text: "The clip ends in a word.", fix: "Move the end." }] } else { [] }
+        if p.finding is .Some(.P0) && !anyway { return .Stopped { findings } }
+        let path = std.path.join(folder, "$name.mp4")
+        std.sys.write_text(path, name) catch { _ => fail ports.Failure { kind: .Internal, message: "The disk is full" } }
+        Stage.set(.Made { path: path.clone(), piece: piece.clone() })
+        .Written { path, findings }
+    }
+    fn play(clip: str, piece: Piece) { Stage.set(.Now { playing: Playing { clip: .Some(clip.clone()), playing: true }, piece: .Some(piece.clone()) }) }
+    fn pause() {
+        let now = Stage.props().playing
+        now.playing = false
+        Stage.set(.Now { playing: now, piece: .None })
+    }
+    fn now() -> Playing { Stage.props().playing }
+}
+
+priv layer NoOthers: jobs.Worker { fn run(_job: jobs.Job) -> str fails { ports.Failure } { fail no_layer("Such a job") } }
+
+priv layer BigDisk: proxy.Disk { fn free_bytes(_dir: str) -> Option<u64> { .Some(1_000_000_000_000) } }
+
+@derive(std.Json)
+priv struct Judged { marks: Vec<clipper.Mark>, reason: str }
+
+/// Marks a clip with `mark` everywhere.
+priv fn judge_says(mark: u32) -> str {
+    std.json.encode(Judged { marks: [clipper.Mark { criterion: c.id.clone(), value: mark } for c in clipper.current_rubric().criteria], reason: "The judge likes it." })
+}
+
+priv layer Machine = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks, std.Log.Null }
+
+/// `n` sentences of ten words, about five seconds each.
+priv fn talk(n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..n { for w in "Why does the team tell a story about day".split(" ") { out.push(w.clone()) }; out.push("$i.") }
+    out
+}
+
+/// The page, as the shell uses it: numbers its orders and waits for what it wants to see.
+@derive(Copy)
+priv struct Page { number: u64 = 0 }
+
+priv fn ask(mut p: Page, o: shell.ClipOrder) needs { shell.Clips } {
+    p.number += 1
+    shell.Clips.order(p.number, o)
+}
+
+/// Until the worker has everything that was ordered, at most 20 seconds.
+priv fn settle(p: Page) -> shell.ClipsSnapshot needs { shell.Clips, std.sys.Clock } {
+    for _ in 0..4000 {
+        let s = shell.Clips.snapshot()
+        if s.orders_seen >= p.number { return s }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    assert false
+    shell.Clips.snapshot()
+}
+
+/// Until the page shows what `is_so` looks for, at most 20 seconds.
+priv fn until(p: Page, is_so: shell.ClipsSnapshot -> bool) -> shell.ClipsSnapshot needs { shell.Clips, std.sys.Clock } {
+    for _ in 0..4000 {
+        let s = shell.Clips.snapshot()
+        if s.orders_seen >= p.number && is_so(s) { return s }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    assert false
+    shell.Clips.snapshot()
+}
+
+priv fn is_read(s: shell.ClipsSnapshot) -> bool {
+    !s.sources.is_empty() && s.sources.all({ x => x.stages.all({ t => !(t.state is .Waiting | .Running { .. }) }) }) && s.sources.any({ x => stage_state(x, .Words) is .Done })
+}
+
+priv fn stage_state(x: shell.Source, kind: ports.FactStage) -> shell.StageState {
+    for t in x.stages { if t.kind == kind { return t.state.clone() } }
+    .Waiting
+}
+
+priv fn has_clips(s: shell.ClipsSnapshot) -> bool { !s.sources.is_empty() && s.sources[0].finding is .Done && !s.sources[0].clips.is_empty() }
+
+priv fn clip_named(s: shell.ClipsSnapshot, id: str) -> shell.Clip {
+    for x in s.sources { for c in x.clips { if c.id == id { return c.clone() } } }
+    assert false
+    s.sources[0].clips[0].clone()
+}
+
+priv fn export_state(s: shell.ClipsSnapshot, id: str) -> Option<shell.ExportState> {
+    for x in s.sources { for c in x.clips { if c.id == id { if c.export is .Some(e) { return .Some(e.state.clone()) } } } }
+    .None
+}

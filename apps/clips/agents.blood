@@ -1,0 +1,52 @@
+/// The clips for agents. They go through the same functions as those of the page, on the agent's own
+/// connection to the database, and the page hears of every change.
+namespace clips
+
+pub layer AgentClips: clipper.Clips needs { Board, Choices, core.NetSwitch, jobs.Queue, sql.Db, std.sys.Clock } {
+    fn suggest(source: str, wish: str) -> std.Uuid fails { ports.Failure } {
+        let f = facts_for(source)?
+        if !f.done.contains(.Words) { fail trouble("The words of this video have not been read yet") }
+        let (decided, liked) = try { (clipper.decided_spans(f.fingerprint)?, clipper.preferences()?) } catch { e => fail unread(e) }
+        begin_search(.Agent, f, options_for(.Auto, wish, decided, liked), liked)?.job.uuid
+    }
+    fn list(source: str, all: bool) -> clipper.ClipList fails { ports.Failure } {
+        let f = facts_for(source)?
+        clipper.list_clips(f.fingerprint, scorer_of(model_now()), all) catch { e => fail unread(e) }
+    }
+    fn decide(clip: i64, accepted: bool, by: clipper.Decider) -> clipper.Outcome fails { ports.Failure } {
+        let done = clipper.decide(clip, accepted, by) catch { e => fail unread(e) }
+        tell_source(clip)
+        done
+    }
+    fn move_ends(clip: i64, first_word: u64, last_word: u64, by: clipper.Decider) -> clipper.Outcome fails { ports.Failure } {
+        let .Some(source) = source_of(clip)? else { return .NoClip }
+        let known = facts_for(source)?
+        let done = clipper.move_clip(clip, first_word, last_word, known, by) catch { e => fail unread(e) }
+        Board.tell(.Changed { source })
+        done
+    }
+}
+
+priv fn unread(e: sql.Error) -> ports.Failure {
+    ports.Failure { kind: if e is .Busy { .Timeout } else { .Internal }, message: if e is .Busy { "The database is in use" } else { "The clips could not be read or kept" } }
+}
+
+/// `source` is the id of an imported file, as the other tools have it, or the name of its content.
+priv fn facts_for(source: str) -> ports.Facts needs { sql.Db } fails { ports.Failure } {
+    let fingerprint = source.clone()
+    if (try core.parse_id<core.Asset>(source)) is .Ok(id) {
+        let found = ingest.asset(id) catch { e => fail unread(e) }
+        if found is .Some(a) { fingerprint = a.fingerprint.clone() }
+    }
+    let known = ingest.facts(fingerprint) catch { e => fail unread(e) }
+    known ?? fail trouble("There is no such video, or it has not been read yet")
+}
+
+/// The clipper names a clip by its number alone.
+priv fn source_of(clip: i64) -> Option<str> needs { sql.Db } fails { ports.Failure } {
+    sql"SELECT source FROM clips WHERE id = $clip".scalar_opt<str>() catch { e => fail unread(e) }
+}
+
+priv fn tell_source(clip: i64) needs { Board, sql.Db } {
+    if (try source_of(clip)) is .Ok(.Some(source)) { Board.tell(.Changed { source }) }
+}

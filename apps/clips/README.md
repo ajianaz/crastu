@@ -1,0 +1,45 @@
+# clips
+
+What is behind the Clip page and Settings, Storage: the real `shell.Clips` and `shell.Storage`. The features know nothing of each other, so this package joins `ingest`, `clipper`, `proxy` and `jobs`. It has no windows, opens no connection and does not depend on `ui`.
+
+## For the app
+
+One database file for everything, opened again by each thread that needs it.
+
+| Provide | What it is |
+|---|---|
+| `Board.Live` | What the threads share |
+| `PageClips`, `PageStorage` | The page's services, for the interface's thread |
+| `ClipJobs`, over the app's `jobs.Worker` | Runs the searches and exports. `ingest.Ingester` goes over it, and `proxy.make` belongs in a worker too |
+| `AgentClips`, on an agent's connection | `clipper.Clips` for `clipper.ClipTools` |
+
+| The app fills | How |
+|---|---|
+| `FileDialog.choose` | `ui.desktop.open_files` with `allows_multiple`. It may be called off the main thread |
+| `FileShow.show` | `ui.desktop.reveal_file` |
+| `Choices` | The model from the settings, its key and address, and `storage.proxy_limit_gb`. `reply` is `provider.TextModel.reply` with `PURPOSE` and `TIMEOUT_MS` |
+| `Films` | Makes and plays films |
+| `proxy.Proxies`, `core.NetSwitch`, `jobs.Queue`, `ingest.Desk` | As everywhere |
+
+Threads: fork `work(place)` once, `ask_files()` once, `ingest.serve()` and `jobs.run_jobs` as those packages say. `clips_folder(home, os)` is where exports go. To quit: `Board.close()`, wait for `work` (it stores what the user did last), then close the queue and the `ingest.Desk`. `ask_files` can be left behind when a dialog is open.
+
+## How it works
+
+- **The interface never waits.** `order` puts the order in a line and returns. `work` is the only one that opens the database for the page; it does what waits and then leaves a whole new snapshot. The lock is held only to swap or copy one.
+- **Searches and exports are jobs**, whose input is a number. What was said and what the user wrote stays in memory: the queue is stored.
+- **A source is a content**, not a file: two copies of a film are one source, or their clips would be there twice. While a file is being found it has a name of its own, which it keeps until Crastu ends.
+- **A clip keeps its name** when another search finds it again. The clipper deletes clips nobody touched and gives new numbers, so `clip_names` maps them.
+- **What the user worked on stays.** The clipper keeps clips that were decided or moved. A layout, a corrected word or an export counts here too: such a clip is moved to its own words, which says that to the clipper.
+- **Taking a decision back** is stored here, because the clipper has no such step. Until the next decision its figures for agreement still count the old one.
+- **After a restart** nothing goes on by itself: a reading shows what is missing as cancelled and can be read again, a search is as if it had not begun, exports that waited or ran are cancelled.
+- **Offline, or without a model**, fixed rules score and `text_model` is `.None`. The gate is not even asked, so its log has no refusals for it. When a model is set but cannot be asked, the rules score and the page says why.
+- **Exports** run one after the other. A change to a clip stops its export or makes the last one out of date.
+
+## Not here yet
+
+- `Source.levels` stays empty: no stage measures how loud a source is over its length.
+- `facts_bytes` reads the table of `ingest`, which has no function for its size.
+
+## Tests
+
+`crastu_tests.blood` starts the threads as the app does, over a real database and queue. Only the machine is made up: a film is a line of text (`stage_tests.blood`). Each act is a test of its own, and a second act on the same folder is a restart.

@@ -1,0 +1,61 @@
+/// Proxies and what is said about them.
+namespace clips
+
+priv fn proxied(film: str) needs { Stage, shell.Clips, shell.Storage, jobs.Queue, std.sys.Clock } {
+    let p = Page {}
+    Stage.set(.Limit { gb: .Some(5) })
+    let clip = searched(mut p, film).sources[0].clips[0].id.clone()
+    // A large film gets a proxy once it is read.
+    for _ in 0..2400 {
+        if jobs.Queue.changes(0).jobs.any({ j => j.kind == proxy.KIND && j.status.is_finished() }) { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    ask(mut p, .Play { clip: clip.clone(), format: .Tall, captions: .Bold })
+    let _ = settle(p)
+    let assert .Some(shown) = last_of(Stage.props().pieces)
+    assert shown.path == film && shown.proxy is .Some(_)
+    // The export never reads it.
+    ask(mut p, .Export { clips: [clip.clone()], format: .Tall, captions: .Bold, anyway: false })
+    let _ = until(p) { x => export_state(x, clip) is .Some(.Done { .. }) }
+    let assert .Some(made) = last_of(Stage.props().pieces)
+    assert made.proxy is .None && made.path == film
+    // The one that plays stays; without it all are cleared.
+    shell.Storage.clear_proxies()
+    assert shell.Storage.usage().clearing
+    let used = cleared()
+    assert used.limit_gb == 5 && used.facts is .Some(n) && n > 1000 && used.proxies is .Some(b) && b > 0
+}
+
+priv fn cleared() -> shell.StorageUse needs { shell.Storage, std.sys.Clock } {
+    for _ in 0..2000 {
+        let u = shell.Storage.usage()
+        if !u.clearing { return u }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    shell.Storage.usage()
+}
+
+priv fn last_of(v: Vec<Piece>) -> Option<Piece> { if v.is_empty() { .None } else { .Some(v[v.len() - 1].clone()) } }
+
+test "a large film is played from its proxy and exported from the original" {
+    provide { Machine, StageLive } { check_film("film 170 large", false, { film => .Proxied { film: film.clone() } }, []) }
+}
+
+test "the page never waits for the worker" {
+    // Nobody works here at all.
+    provide { Machine, StageLive, jobs.Queue.Live, FakeFilms, Board.Live, PageClips, PageStorage } {
+        let p = Page {}
+        let before = std.sys.Clock.now()
+        for _ in 0..200 {
+            ask(mut p, .Decide { clip: "a", decision: .Accepted })
+            ask(mut p, .Play { clip: "a", format: .Tall, captions: .Bold })
+            assert shell.Clips.playback() == shell.Playback { clip: .Some("a"), playing: true }
+            ask(mut p, .Pause)
+            assert !shell.Clips.playback().playing
+        }
+        shell.Storage.clear_proxies()
+        assert shell.Storage.usage().clearing && shell.Clips.snapshot().orders_seen == 0 && shell.Clips.snapshot().text_model is .NotKnown
+        assert std.sys.Clock.now() - before < 2_000_000_000
+        Board.close()
+    }
+}

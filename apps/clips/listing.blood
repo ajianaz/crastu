@@ -1,0 +1,95 @@
+/// The clips of a film as the page shows them.
+namespace clips
+
+/// Reads the clips of a film again: those of the clipper, those by hand, and what the user did to them.
+priv fn reload_clips(mut b: Book, at: u64) needs { sql.Db } fails { sql.Error } {
+    let .Some(source) = b.films[at].fingerprint.clone() else { return }
+    let words: Vec<ports.Word> = if b.films[at].facts is .Some(f) { f.words.clone() } else { [] }
+    let found = clipper.list_clips(source, scorer_of(b.model), true)?.clips
+    let names = names_for(source, found)?
+    let texts = texts_of(source, words)?
+    let exports = exports_of(source)?
+    let clips: Vec<shell.Clip> = []
+    let links: Map<str, Link> = Map.new()
+    for c in found {
+        let .Some(known) = names.lookup(c.id) else { continue }
+        let layout = layout_of(known.layout)
+        let title = title_of(c.text)
+        let from_to: (u64, u64) = (c.first_word, c.last_word)
+        clips.push(shell.Clip {
+            id: known.name.clone(), title: title.clone(), start_ms: c.span.start_us / 1000, end_ms: c.span.end_us / 1000,
+            score: .Some(c.score.total), reason: reason_for(c), criteria: criteria_of(c.score), rubric: rubric_name(c.score.rubric),
+            model: match c.score.scorer { .Model { name } => .Some(name.clone()), .Heuristic => .None },
+            transcript: c.text.clone(), words: words_around(words, texts, c.first_word, c.last_word),
+            changed: c.moved || known.layout is .Some(_) || has_text(texts, from_to), near: c.below_line, layout,
+            decision: if known.reopened { shell.Decision.Open } else { match c.state { .Open => .Open, .Accepted => .Accepted, .Rejected => .Rejected } },
+            export: export_for(exports, known.name),
+        })
+        links.insert(known.name.clone(), Link {
+            number: c.id, by_hand: false, start_us: c.span.start_us, end_us: c.span.end_us, words: .Some(from_to), title, layout
+        })
+    }
+    for m in marks_of(source)? {
+        let name = mark_name(m.id)
+        let (start_us, end_us) = (m.start_us.to_u64(), m.end_us.to_u64())
+        let layout = layout_of(m.layout)
+        let from_to: Option<(u64, u64)> = if m.first_word is .Some(a) && m.last_word is .Some(z) && z.to_u64() < words.len() { .Some((a.to_u64(), z.to_u64())) } else { .None }
+        let text = if from_to is .Some((a, z)) { said(words, a, z) } else { "" }
+        let title = if text == "" { "Clip at ${time_of(start_us)}" } else { title_of(text) }
+        clips.push(shell.Clip {
+            id: name.clone(), title: title.clone(), start_ms: start_us / 1000, end_ms: end_us / 1000, score: .None, reason: "", rubric: "",
+            transcript: move text, words: if from_to is .Some((a, z)) { words_around(words, texts, a, z) } else { .None },
+            changed: m.changed || m.layout is .Some(_) || (if from_to is .Some(w) { has_text(texts, w) } else { false }), by_hand: true, layout,
+            decision: decision_of(m.state), export: export_for(exports, name),
+        })
+        links.insert(name, Link { number: m.id, by_hand: true, start_us, end_us, words: from_to, title, layout })
+    }
+    b.films[at].clips = move clips
+    b.films[at].links = move links
+}
+
+priv fn has_text(texts: Map<u64, str>, words: (u64, u64)) -> bool {
+    for w in texts.keys_view() { if w >= words.0 && w <= words.1 { return true } }
+    false
+}
+
+priv fn reason_for(c: clipper.Clip) -> str {
+    if c.lift_reason == "" { c.score.reason.clone() } else if c.score.reason == "" { c.lift_reason.clone() } else { "${sentence(c.score.reason)} ${c.lift_reason}" }
+}
+
+/// The names and questions are those of the rubric that was used. Of another version only the marks are known.
+priv fn criteria_of(s: clipper.Score) -> Vec<shell.Criterion> {
+    let rubric = clipper.current_rubric()
+    let out: Vec<shell.Criterion> = []
+    for m in s.marks {
+        let known = rubric.criteria.find({ c => c.id == m.criterion && s.rubric == rubric.version })
+        out.push(shell.Criterion {
+            name: capital(m.criterion), score: m.value, out_of: rubric.highest, reason: match known { .Some(c) => c.question.clone(), .None => "" }
+        })
+    }
+    out
+}
+
+priv fn capital(word: str) -> str { if word == "" { "" } else { "${std.text.upper(word[0..word.floor_char_boundary(1)])}${word[word.floor_char_boundary(1)..word.len()]}" } }
+
+priv fn export_for(all: Map<str, ExportRow>, name: str) -> Option<shell.Export> {
+    let .Some(r) = all.lookup(name) else { return .None }
+    .Some(shell.Export {
+        format: format_of(r.format), captions: look_of(r.captions), anyway: r.anyway, findings: findings_of(r.findings)
+        state: match r.state {
+            "done" => .Done { file: name_of(r.detail) }
+            "stopped" => .Stopped
+            "failed" => .Failed { reason: r.detail.clone() }
+            "cancelled" => .Cancelled
+            _ => .Waiting
+        }
+    })
+}
+
+/// `12:04`, or `1:02:10` from an hour on.
+priv fn time_of(us: u64) -> str {
+    let s = us / 1_000_000
+    if s >= 3600 { "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}" } else { "${two(s / 60)}:${two(s % 60)}" }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }

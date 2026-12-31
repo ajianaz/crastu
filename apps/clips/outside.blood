@@ -1,0 +1,109 @@
+/// What this package needs from the app and from the part that makes films.
+namespace clips
+
+/// The system's dialog for choosing films.
+pub shareable service FileDialog {
+    /// Waits for the user, on a thread of its own. Empty when they chose nothing.
+    fn choose() -> Vec<str> fails { ports.Failure };
+}
+
+/// The system's file manager.
+pub shareable service FileShow {
+    fn show(path: str) fails { ports.Failure };
+}
+
+/// The language model that the user chose for the scores.
+pub enum Chosen {
+    None
+    /// `base_url` and `model` as in `provider.Endpoint`.
+    Model { base_url: str, model: str }
+    /// The app cannot tell, for example while it still reads its settings.
+    NotKnown
+}
+
+/// The user's settings, as far as clips need them.
+pub shareable service Choices {
+    /// Asked often, so it answers from memory.
+    fn chosen() -> Chosen;
+    /// Before the first question of a search: gets the key and the address of the server. May take
+    /// long. Fails with a sentence for the user, for example when the key belongs to another server.
+    fn prepare() fails { ports.Failure };
+    /// Asks that model, as `provider.TextModel.reply`. The app has the network and the offline gate; give
+    /// `PURPOSE` and `TIMEOUT_MS` to its `provider.Endpoint`.
+    fn reply(instructions: str, input: str) -> str fails { ports.Failure };
+    /// `.None` for the limit that the proxies have by themselves.
+    fn proxy_limit_gb() -> Option<u64>;
+}
+
+/// What the offline gate calls the requests.
+pub const PURPOSE: str = "clip scoring"
+/// A model reads a whole transcript when the user has a wish.
+pub const TIMEOUT_MS: u64 = 60_000
+
+/// One clip to show or to write. No `Show`: it holds what was said.
+@derive(Eq)
+pub struct Piece {
+    /// The original.
+    pub path: str
+    /// A copy that is easy to seek in, for the player only.
+    pub proxy: Option<str> = .None
+    /// What is known about the source.
+    pub facts: ports.Facts
+    /// In the source, with the air around the words.
+    pub start_us: u64
+    pub end_us: u64
+    /// What the captions show instead of a word, by its number in `facts.words`. Empty hides it.
+    pub corrections: Map<u64, str>
+    pub layout: shell.ClipLayout
+    pub format: shell.ClipFormat
+    pub captions: shell.CaptionLook
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step { Rendering { part: f32 }, Checking }
+
+@derive(Eq)
+pub enum Made {
+    /// `findings` the worst first.
+    Written { path: str, findings: Vec<shell.Problem> }
+    /// A P0 finding and no `anyway`. There is no file.
+    Stopped { findings: Vec<shell.Problem> }
+    Cancelled
+}
+
+/// Makes and plays films. `apps/film` does it.
+pub shareable service Films {
+    /// Renders, checks and writes a file into `folder`, named after `name` and never over another one.
+    /// Waits until it is done. Tells `job` how far it is with `report`, and stops when that says so.
+    /// Leaves no file behind unless it is `Written`.
+    fn make(piece: Piece, folder: str, name: str, anyway: bool, job: core.Id<core.Job>) -> Made fails { ports.Failure };
+    /// Returns at once. The clip that was played last goes on where it was.
+    fn play(clip: str, piece: Piece);
+    fn pause();
+    /// What the player does now. Answers from memory.
+    fn now() -> Playing;
+}
+
+@derive(Eq)
+pub struct Playing {
+    pub clip: Option<str> = .None
+    pub playing: bool = false
+    /// In the clip.
+    pub at_ms: u64 = 0
+    /// As `shell.Playback.picture`.
+    pub picture: u32 = 0
+    /// Why it cannot be played, as a whole sentence without a path.
+    pub failed: Option<str> = .None
+}
+
+/// The words a job says for `Step.Checking`.
+priv const CHECKING: str = "Checking"
+
+/// For `Films.make`: says how far it is and returns whether to go on.
+pub fn report(job: core.Id<core.Job>, step: Step) -> bool needs { jobs.Queue } {
+    match step {
+        .Rendering { part } => jobs.Queue.progress(job, part, "Rendering")
+        .Checking => jobs.Queue.progress(job, 1.0, CHECKING)
+    }
+    !jobs.Queue.is_cancelled(job)
+}

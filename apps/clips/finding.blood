@@ -1,0 +1,142 @@
+/// Looking for clips: the order, the job, and what becomes of its result.
+namespace clips
+
+/// Jobs of this package. The input is a `Ticket`; what it stands for is with the `Board`.
+pub const FIND: str = "clips-find"
+pub const EXPORT: str = "clips-export"
+
+@derive(Copy, std.Json)
+priv struct Ticket { ticket: u64 }
+
+priv fn ticket_of(j: jobs.Job) -> u64 { if (try std.json.decode<Ticket>(j.input)) is .Ok(t) { t.ticket } else { 0 } }
+
+/// Below this a wish for a short clip leaves too little choice.
+priv const SHORTEST_US: u64 = 15_000_000
+
+priv fn options_for(length: shell.ClipLength, brief: str, decided: Vec<clipper.Span>, liked: clipper.Preferences) -> clipper.SuggestOptions {
+    let o = clipper.SuggestOptions { wish: brief.trim(), decided: decided.clone() }
+    if length is .Upto { seconds } {
+        o.longest_us = std.num.max(seconds.to_u64(), 1) * 1_000_000
+        o.shortest_us = std.num.min(SHORTEST_US, o.longest_us / 3 * 2)
+        o.target_us = std.num.min(o.target_us, o.longest_us)
+    }
+    liked.applied(o)
+}
+
+priv fn find_clips(mut b: Book, at: u64, brief: str, length: shell.ClipLength) needs { Board, jobs.Queue, sql.Db } fails { sql.Error, ports.Failure } {
+    let facts = facts_at(b, at)?
+    if !facts.done.contains(.Words) { fail trouble("The words of this video have not been read yet.") }
+    end_search(mut b.films[at])
+    let liked = clipper.preferences()?
+    let options = options_for(length, brief, clipper.decided_spans(facts.fingerprint)?, liked)
+    b.films[at].search = .Some(begin_search(.User, facts, options, liked)?)
+    b.films[at].finding = .Running { part: 0.0 }
+}
+
+/// For the page and for agents.
+priv fn begin_search(by: clipper.Decider, facts: ports.Facts, options: clipper.SuggestOptions, liked: clipper.Preferences) -> Search
+    needs { Board, jobs.Queue } fails { ports.Failure } {
+    let ticket = Board.deposit(.Search { source: facts.fingerprint.clone(), by, facts: facts.clone(), options: options.clone(), liked: liked.clone() })
+    let job = jobs.Queue.submit(FIND, .Cpu, std.json.encode(Ticket { ticket })) catch { f => { let _ = Board.take_load(ticket); fail f } }
+    Search { job, ticket }
+}
+
+priv fn end_search(mut f: Film) needs { Board, jobs.Queue } {
+    if f.search is .Some(s) {
+        let _ = jobs.Queue.cancel(s.job)
+        // Unless the job has it already.
+        let _ = Board.take_load(s.ticket)
+    }
+    f.search = .None
+    f.finding = .Idle
+}
+
+/// Stores what a search found. What the user cancelled is dropped.
+priv fn take_search(mut b: Book, ticket: u64, source: str, by: clipper.Decider, found: clipper.Suggestions)
+    needs { Board, sql.Db, std.sys.Clock } fails { sql.Error } {
+    defer Board.put_saved(ticket)
+    let at = film_with(b, source)
+    if by is .User {
+        let .Some(i) = at else { return }
+        if !(b.films[i].search is .Some(s) && s.ticket == ticket) { return }
+        b.films[i].search = .None
+        clipper.save_clips(source, found.candidates, .User)?
+        let result: shell.Finding = .Done
+        if found.candidates.is_empty() && b.films[i].facts is .Some(f) && speech_ms(f) < SHORTEST_US / 1000 {
+            result = .TooLittle { speech_ms: speech_ms(f), has_sound: f.info.audio is .Some(_) }
+        }
+        keep_search(source, result)?
+        b.films[i].finding = result
+        if found.model_failure is .Some(why) { Board.say("The language model did not score every clip, so fixed rules did: ${sentence(why.message)}") }
+    } else { clipper.save_clips(source, found.candidates, .Agent)? }
+    if at is .Some(i) { reload_clips(mut b, i)? }
+}
+
+/// The part of `follow_queue` for jobs of this package.
+priv fn hear_work(mut b: Book, j: jobs.Job) needs { sql.Db } fails { sql.Error } {
+    if j.kind == EXPORT { return hear_export(mut b, j)? }
+    if j.kind != FIND { return }
+    for f in mut b.films {
+        let .Some(s) = f.search else { continue }
+        if s.job != j.id { continue }
+        match j.status {
+            .Queued => ()
+            .Running { progress, .. } => f.finding = .Running { part: progress }
+            // The clips come as a task of their own, before the job ends.
+            .Done { .. } => ()
+            .Failed { reason } => { f.search = .None; f.finding = .Failed { reason: sentence(reason) } }
+            .Cancelled | .Interrupted => { f.search = .None; f.finding = .Idle }
+        }
+    }
+}
+
+/// The user's model. Counts its answers, and asks no more once the user has cancelled.
+priv layer Counted(job: core.Id<core.Job>, move name: str, of: u64): provider.TextModel needs { Choices, jobs.Queue } {
+    let count: std.sync.Mutex<u64> = zero()
+    fn model() -> str { name.clone() }
+    fn reply(instructions: str, input: str) -> str fails { ports.Failure } {
+        if jobs.Queue.is_cancelled(job) { fail ports.Failure { kind: .Internal, message: "The search was cancelled" } }
+        let answer = try Choices.reply(instructions, input)
+        let n = count.with { mut c => c += 1; c }
+        jobs.Queue.progress(job, std.num.min(n.to_f32() / of.to_f32(), 0.99), "Scoring")
+        answer?
+    }
+}
+
+priv fn zero() -> std.sync.Mutex<u64> { std.sync.Mutex.new(0) }
+
+priv fn search(job: core.Id<core.Job>, facts: ports.Facts, options: clipper.SuggestOptions, liked: clipper.Preferences) -> clipper.Suggestions
+    needs { Choices, core.NetSwitch, jobs.Queue } fails { ports.Failure } {
+    let .Some(name) = model_now().name else { return clipper.Suggestions { candidates: clipper.suggest(facts, options)?, model_failure: .None } }
+    Choices.prepare() catch { f => return clipper.Suggestions { candidates: clipper.suggest(facts, options)?, model_failure: .Some(f) } }
+    let of = (options.limit + options.extra).to_u64() + 1
+    provide { Counted(job, name, of) } { clipper.suggest_with_model(facts, options, liked)? }
+}
+
+/// Runs the jobs of this package and passes the others on. Provide it over the worker of the app.
+pub layer ClipJobs: jobs.Worker needs { jobs.Worker, Board, Choices, Films, core.NetSwitch, jobs.Queue, std.sys.Clock } {
+    fn run(job: jobs.Job) -> str fails { ports.Failure } {
+        if job.kind == FIND { run_search(job)? } else if job.kind == EXPORT { run_export(job) } else { jobs.Worker.run(job)? }
+    }
+}
+
+priv const DONE: str = r#"{"state":"done"}"#
+
+priv fn run_search(job: jobs.Job) -> str
+    needs { Board, Choices, core.NetSwitch, jobs.Queue, std.sys.Clock } fails { ports.Failure } {
+    let ticket = ticket_of(job)
+    let .Some(.Search { source, by, facts, options, liked }) = Board.take_load(ticket) else { return DONE }
+    let found = search(job.id, facts, options, liked)?
+    if jobs.Queue.is_cancelled(job.id) { return DONE }
+    Board.tell(.Searched { ticket, source, by, suggestions: found })
+    // An agent asks for the clips as soon as the job is done.
+    while !Board.is_saved(ticket) && !Board.is_closed() { std.sys.Clock.sleep(std.time.millis(5)) }
+    DONE
+}
+
+priv fn run_export(job: jobs.Job) -> str needs { Board, Films } {
+    let ticket = ticket_of(job)
+    let .Some(.Export { piece, folder, name, anyway }) = Board.take_load(ticket) else { return DONE }
+    Board.tell(.Exported { ticket, result: try Films.make(piece, folder, name, anyway, job.id) })
+    DONE
+}

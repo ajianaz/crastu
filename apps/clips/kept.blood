@@ -1,0 +1,229 @@
+/// What the user did to clips and no feature keeps: corrected words, layouts, clips by hand, exports
+/// and which sources were searched. What was said is in here: nothing shows or logs it.
+namespace clips
+
+/// The tables. They stand next to those of `ingest` and `clipper` in one database.
+pub fn kept_schema() -> store.Schema {
+    store.Schema { part: "clips", steps: [[
+        // A clip that another search finds again gets another number from the clipper. Its name stays.
+        "CREATE TABLE clip_names (
+            name TEXT PRIMARY KEY,
+            source TEXT NOT NULL,
+            clip INTEGER NOT NULL UNIQUE,
+            layout TEXT,
+            -- The user took the decision back, which the clipper has no word for.
+            reopened INTEGER NOT NULL DEFAULT 0
+        )",
+        // For every clip that has the word. `heard` tells whether the word is still that one.
+        "CREATE TABLE clip_texts (
+            source TEXT NOT NULL, word INTEGER NOT NULL, heard TEXT NOT NULL, text TEXT NOT NULL,
+            PRIMARY KEY (source, word)
+        )",
+        // `first_word` and `last_word` are missing where nothing is said.
+        "CREATE TABLE clip_marks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source TEXT NOT NULL,
+            start_us INTEGER NOT NULL,
+            end_us INTEGER NOT NULL,
+            first_word INTEGER,
+            last_word INTEGER,
+            changed INTEGER NOT NULL DEFAULT 0,
+            layout TEXT,
+            state TEXT NOT NULL DEFAULT 'open'
+        )",
+        "CREATE INDEX clip_marks_by_source ON clip_marks (source)",
+        "CREATE TABLE clip_exports (
+            name TEXT PRIMARY KEY,
+            source TEXT NOT NULL,
+            format TEXT NOT NULL,
+            captions TEXT NOT NULL,
+            anyway INTEGER NOT NULL,
+            state TEXT NOT NULL,
+            -- The whole path, or why it failed.
+            detail TEXT NOT NULL,
+            findings TEXT NOT NULL
+        )",
+        // Sources that were searched to the end.
+        "CREATE TABLE clip_searches (source TEXT PRIMARY KEY, speech_ms INTEGER, has_sound INTEGER NOT NULL)",
+        // The files as they were before their content was read.
+        "CREATE TABLE clip_stamps (path TEXT PRIMARY KEY, bytes INTEGER NOT NULL, modified_ns INTEGER NOT NULL)",
+    ]] }
+}
+
+// Words for the database.
+
+priv fn layout_word(l: shell.ClipLayout) -> str { match l { .OneFace => "one", .TwoFaces => "two", .Whole => "whole" } }
+priv fn layout_of(word: Option<str>) -> shell.ClipLayout { match word { .Some("two") => .TwoFaces, .Some("whole") => .Whole, _ => .OneFace } }
+priv fn format_word(f: shell.ClipFormat) -> str { match f { .Tall => "tall", .Square => "square", .Wide => "wide" } }
+priv fn format_of(word: str) -> shell.ClipFormat { match word { "square" => .Square, "wide" => .Wide, _ => .Tall } }
+priv fn look_word(c: shell.CaptionLook) -> str { match c { .Bold => "bold", .Highlight => "highlight", .Karaoke => "karaoke", .Off => "off" } }
+priv fn look_of(word: str) -> shell.CaptionLook { match word { "highlight" => .Highlight, "karaoke" => .Karaoke, "off" => .Off, _ => .Bold } }
+priv fn decision_word(d: shell.Decision) -> str { match d { .Open => "open", .Accepted => "accepted", .Rejected => "rejected" } }
+priv fn decision_of(word: str) -> shell.Decision { match word { "accepted" => .Accepted, "rejected" => .Rejected, _ => .Open } }
+
+// Names
+
+@derive(sql.Row)
+priv struct NameRow { name: str, clip: i64, layout: Option<str>, reopened: bool }
+
+/// The names of the clips of `source`, by the number the clipper has for them. New ones get one: the
+/// name of the clip that had the same words and is gone, if there was one.
+priv fn names_for(source: str, clips: [clipper.Clip]) -> Map<i64, NameRow> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, NameRow> = Map.new()
+    let gone: Map<str, bool> = Map.new()
+    let there: Set<i64> = Set.new()
+    for c in clips { let _ = there.insert(c.id) }
+    let read = sql"SELECT name, clip, layout, reopened FROM clip_names WHERE source = $source"
+    for r in read.query_as<NameRow>()? {
+        if there.contains(r.clip) { out.insert(r.clip, r.clone()) } else { gone.insert(r.name.clone(), true) }
+    }
+    let new: Vec<(str, i64)> = []
+    for c in clips {
+        if out.contains(c.id) { continue }
+        let name = "$source:${c.first_word}-${c.last_word}"
+        // An agent's version of a clip can have the words of another one.
+        if gone.remove(name) is .None && (out.values_view().any({ r => r.name == name }) || new.any({ n => n.0 == name })) { name = "$name-${c.id}" }
+        new.push((name, c.id))
+    }
+    if new.is_empty() { return out }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for (name, clip) in new {
+            let _ = tx.exec(sql"INSERT INTO clip_names (name, source, clip) VALUES ($name, $source, $clip)
+                ON CONFLICT(name) DO UPDATE SET clip = excluded.clip, reopened = 0")?
+        }
+    })?
+    for r in read.query_as<NameRow>()? { if there.contains(r.clip) { out.insert(r.clip, r.clone()) } }
+    out
+}
+
+// Corrections
+
+@derive(sql.Row)
+priv struct TextRow { word: i64, heard: str, text: str }
+
+/// What the captions show instead of a word, by its number. One that is another word by now is left out.
+priv fn texts_of(source: str, words: [ports.Word]) -> Map<u64, str> needs { sql.Db } fails { sql.Error } {
+    let out: Map<u64, str> = Map.new()
+    for r in sql"SELECT word, heard, text FROM clip_texts WHERE source = $source".query_as<TextRow>()? {
+        let at = r.word.to_u64()
+        if at < words.len && words[at].text == r.heard { out.insert(at, r.text.clone()) }
+    }
+    out
+}
+
+/// The word as it was heard is no correction.
+priv fn keep_text(source: str, word: u64, heard: str, text: str) needs { sql.Db } fails { sql.Error } {
+    let at = word.to_i64()
+    if text == heard {
+        let _ = sql"DELETE FROM clip_texts WHERE source = $source AND word = $at".exec()?
+    } else {
+        let _ = sql"INSERT INTO clip_texts (source, word, heard, text) VALUES ($source, $at, $heard, $text)
+            ON CONFLICT(source, word) DO UPDATE SET heard = excluded.heard, text = excluded.text".exec()?
+    }
+}
+
+// Clips by hand
+
+@derive(sql.Row)
+priv struct MarkRow {
+    id: i64, start_us: i64, end_us: i64, first_word: Option<i64>, last_word: Option<i64>, changed: bool, layout: Option<str>, state: str
+}
+
+priv const MARK_PREFIX: str = "hand-"
+
+priv fn mark_name(id: i64) -> str { "$MARK_PREFIX$id" }
+
+priv fn marks_of(source: str) -> Vec<MarkRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, start_us, end_us, first_word, last_word, changed, layout, state FROM clip_marks WHERE source = $source ORDER BY id".query_as<MarkRow>()?
+}
+
+priv fn add_mark(source: str, start_us: u64, end_us: u64, words: Option<(u64, u64)>) needs { sql.Db } fails { sql.Error } {
+    let (first, last): (Option<i64>, Option<i64>) = if words is .Some((a, b)) { (.Some(a.to_i64()), .Some(b.to_i64())) } else { (.None, .None) }
+    let _ = sql"INSERT INTO clip_marks (source, start_us, end_us, first_word, last_word)
+        VALUES ($source, ${start_us.to_i64()}, ${end_us.to_i64()}, $first, $last)".exec()?
+}
+
+// Exports
+
+@derive(sql.Row)
+priv struct ExportRow { name: str, format: str, captions: str, anyway: bool, state: str, detail: str, findings: str }
+
+/// A finding as it is stored. `shell.Problem` is for the page and has no JSON.
+@derive(std.Json)
+priv struct StoredFinding { severity: u32, at_ms: Option<u64> = .None, text: str, fix: str }
+
+priv fn findings_json(all: [shell.Problem]) -> str {
+    std.json.encode([StoredFinding {
+        severity: match p.severity { .P0 => 0, .P1 => 1, .P2 => 2, .P3 => 3 }, at_ms: p.at_ms, text: p.text.clone(), fix: p.fix.clone()
+    } for p in all])
+}
+
+priv fn findings_of(json: str) -> Vec<shell.Problem> {
+    let read = std.json.decode<Vec<StoredFinding>>(json) ?? return []
+    [shell.Problem {
+        severity: match f.severity { 0 => .P0, 1 => .P1, 2 => .P2, _ => .P3 }, at_ms: f.at_ms, text: f.text.clone(), fix: f.fix.clone()
+    } for f in read]
+}
+
+/// Every finished or waiting export of `source`, by the name of its clip.
+priv fn exports_of(source: str) -> Map<str, ExportRow> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, ExportRow> = Map.new()
+    for r in sql"SELECT name, format, captions, anyway, state, detail, findings FROM clip_exports WHERE source = $source".query_as<ExportRow>()? {
+        out.insert(r.name.clone(), r.clone())
+    }
+    out
+}
+
+priv fn keep_export(source: str, r: ExportRow) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO clip_exports (name, source, format, captions, anyway, state, detail, findings)
+        VALUES (${r.name}, $source, ${r.format}, ${r.captions}, ${r.anyway}, ${r.state}, ${r.detail}, ${r.findings})
+        ON CONFLICT(name) DO UPDATE SET format = excluded.format, captions = excluded.captions, anyway = excluded.anyway,
+            state = excluded.state, detail = excluded.detail, findings = excluded.findings".exec()?
+}
+
+/// The clip changed, so its file shows something else.
+priv fn drop_export(name: str) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM clip_exports WHERE name = $name".exec()? }
+
+/// For the start: nothing that waited or ran goes on by itself.
+priv fn end_old_exports() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE clip_exports SET state = 'cancelled', detail = '' WHERE state = 'waiting'".exec()?
+}
+
+// Searches
+
+@derive(Copy, sql.Row)
+priv struct SearchRow { speech_ms: Option<i64>, has_sound: bool }
+
+priv fn search_of(source: str) -> shell.Finding needs { sql.Db } fails { sql.Error } {
+    match sql"SELECT speech_ms, has_sound FROM clip_searches WHERE source = $source".query_opt<SearchRow>()? {
+        .None => .Idle
+        .Some(r) => match r.speech_ms { .Some(ms) => .TooLittle { speech_ms: ms.to_u64(), has_sound: r.has_sound }, .None => .Done }
+    }
+}
+
+priv fn keep_search(source: str, found: shell.Finding) needs { sql.Db } fails { sql.Error } {
+    let (speech, sound): (Option<i64>, bool) = match found { .TooLittle { speech_ms, has_sound } => (.Some(speech_ms.to_i64()), has_sound), _ => (.None, true) }
+    let _ = sql"INSERT INTO clip_searches (source, speech_ms, has_sound) VALUES ($source, $speech, $sound)
+        ON CONFLICT(source) DO UPDATE SET speech_ms = excluded.speech_ms, has_sound = excluded.has_sound".exec()?
+}
+
+// Stamps
+
+@derive(Copy, sql.Row)
+priv struct StampRow { bytes: i64, modified_ns: i64 }
+
+priv fn keep_stamp(path: str, s: proxy.Stamp) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO clip_stamps (path, bytes, modified_ns) VALUES ($path, ${s.bytes.to_i64()}, ${s.modified_ns})
+        ON CONFLICT(path) DO UPDATE SET bytes = excluded.bytes, modified_ns = excluded.modified_ns".exec()?
+}
+
+priv fn stamp_at(path: str) -> Option<proxy.Stamp> needs { sql.Db } fails { sql.Error } {
+    let .Some(r) = sql"SELECT bytes, modified_ns FROM clip_stamps WHERE path = $path".query_opt<StampRow>()? else { return .None }
+    .Some(proxy.Stamp { bytes: r.bytes.to_u64(), modified_ns: r.modified_ns })
+}
+
+/// What the readings of all films take in the database.
+priv fn facts_bytes() -> u64 needs { sql.Db } fails { sql.Error } {
+    // The table is the one of `ingest`, which has no function for it yet; a test holds on to its shape.
+    sql"SELECT coalesce(sum(length(CAST(data AS BLOB))), 0) FROM facts".scalar<i64>()?.to_u64()
+}

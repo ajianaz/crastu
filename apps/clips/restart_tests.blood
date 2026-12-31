@@ -1,0 +1,120 @@
+/// Crastu is closed in the middle of each step and started again.
+namespace clips
+
+/// Everything the user can do to clips.
+priv fn works(film: str) needs { Stage, shell.Clips, std.sys.Clock } {
+    let p = Page {}
+    let clips = searched(mut p, film).sources[0].clips.clone()
+    assert clips.len() >= 4
+    let source = shell.Clips.snapshot().sources[0].id.clone()
+    let ids = [c.id.clone() for c in clips]
+    let assert .Some(w) = clips[1].words.clone()
+    ask(mut p, .Decide { clip: ids[0].clone(), decision: .Rejected })
+    ask(mut p, .Cut { clip: ids[1].clone(), from: w.from, to: w.to - 1 })
+    ask(mut p, .Correct { clip: ids[1].clone(), word: w.from, text: shell.Private { text: "ZANZIBAR" } })
+    ask(mut p, .SetLayout { clip: ids[2].clone(), layout: .TwoFaces })
+    ask(mut p, .Decide { clip: ids[3].clone(), decision: .Accepted })
+    ask(mut p, .Decide { clip: ids[3].clone(), decision: .Open })
+    ask(mut p, .MarkClip { source, from_ms: 1_000, to_ms: 5_000 })
+    ask(mut p, .Export { clips: [ids[2].clone()], format: .Square, captions: .Karaoke, anyway: false })
+    let s = until(p) { x => export_state(x, ids[2]) is .Some(.Done { .. }) }
+    Stage.set(.Said { words: [std.json.encode(view_of(s))] })
+}
+
+/// The clips as far as a restart must not change them.
+@derive(Eq, std.Json)
+priv struct Kept { id: str, start_ms: u64, end_ms: u64, decision: str, changed: bool, by_hand: bool, layout: str, words: str, export: str }
+
+priv fn view_of(s: shell.ClipsSnapshot) -> Vec<Kept> {
+    [Kept {
+        id: c.id.clone(), start_ms: c.start_ms, end_ms: c.end_ms, decision: decision_word(c.decision), changed: c.changed, by_hand: c.by_hand, layout: layout_word(c.layout)
+        words: match c.words { .Some(w) => std.text.join([x.text.clone() for x in w.list], " "), .None => "" }
+        export: match c.export { .Some(e) => "${format_word(e.format)} ${look_word(e.captions)} ${e.state is .Done { .. }}", .None => "" }
+    } for c in s.sources[0].clips]
+}
+
+priv fn work_is_kept() needs { Stage, shell.Clips, std.sys.Clock } {
+    let before = std.json.decode<Vec<Kept>>(Stage.props().said[0]) ?? []
+    let s = until(Page {}) { x => !x.sources.is_empty() }
+    assert view_of(s) == before && before.len() > 4
+    assert before.any({ k => k.words.contains("ZANZIBAR") && k.changed }) && before.any({ k => k.layout == "two" && k.export == "square karaoke true" })
+    assert before.any({ k => k.by_hand }) && s.sources[0].finding is .Done
+    assert s.calibration.rejected == 1
+    // Another search leaves what the user worked on.
+    let p = Page {}
+    ask(mut p, .FindClips { source: s.sources[0].id.clone(), brief: shell.Private { text: "" }, length: .Auto })
+    let again = view_of(until(p, has_clips))
+    for k in before { if k.changed || k.by_hand || k.decision != "open" { assert again.contains(k) } }
+}
+
+test "what the user did to clips is there after a restart and another search" {
+    provide { Machine, StageLive } { check_film("film 170", false, { film => .Work { film: film.clone() } }, [.WorkIsKept]) }
+}
+
+priv fn stop_reading(film: str) needs { Stage, shell.Clips, std.sys.Clock } {
+    let p = Page {}
+    Stage.set(.Said { words: talk(30) })
+    Stage.set(.HoldReading { on: true })
+    Stage.set(.Files { paths: [film.clone()] })
+    ask(mut p, .ChooseFiles)
+    let s = until(p) { x => !x.sources.is_empty() && stage_state(x.sources[0], .Probe) is .Done && stage_state(x.sources[0], .Cuts) is .Running { .. } }
+    assert s.sources[0].stages.len() == 6 && stage_state(s.sources[0], .Faces) is .Waiting
+}
+
+priv fn read_on() needs { Stage, shell.Clips, std.sys.Clock } {
+    let p = Page {}
+    let s = until(p) { x => !x.sources.is_empty() }
+    assert stage_state(s.sources[0], .Probe) is .Done && stage_state(s.sources[0], .Words) is .Cancelled
+    ask(mut p, .FindClips { source: s.sources[0].id.clone(), brief: shell.Private { text: "" }, length: .Auto })
+    let _ = settle(p)
+    assert shell.Clips.take_problem() == .Some("The words of this video have not been read yet.")
+    // Stopped by hand, and read again.
+    Stage.set(.HoldReading { on: true })
+    ask(mut p, .ReadAgain { source: s.sources[0].id.clone() })
+    let _ = until(p) { x => stage_state(x.sources[0], .Cuts) is .Running { .. } }
+    ask(mut p, .CancelReading { source: s.sources[0].id.clone() })
+    let stopped = settle(p)
+    assert !stopped.sources[0].stages.any({ t => t.state is .Waiting | .Running { .. } })
+    Stage.set(.HoldReading { on: false })
+    ask(mut p, .ReadAgain { source: s.sources[0].id.clone() })
+    let done = until(p, is_read)
+    assert done.sources.len() == 1 && stage_state(done.sources[0], .Texts) is .Failed { .. } && stage_state(done.sources[0], .Faces) is .Done
+}
+
+test "a reading that was cut off goes on when the user wants it" {
+    provide { Machine, StageLive } { check_film("film 170", false, { film => .StopReading { film: film.clone() } }, [.ReadOn]) }
+}
+
+/// The model takes its time.
+priv fn stop_finding(film: str) needs { Stage, shell.Clips, std.sys.Clock } {
+    let p = Page {}
+    let s = chosen_film(mut p, film)
+    Stage.set(.Model { url: .Some("https://models.example/v1") })
+    Stage.set(.HoldMaking { on: true })
+    ask(mut p, .FindClips { source: s.sources[0].id.clone(), brief: shell.Private { text: "" }, length: .Auto })
+    assert settle(p).sources[0].finding is .Running { .. }
+}
+
+/// The search is not there; exports that are cut off come next.
+priv fn stop_exporting() needs { Stage, shell.Clips, std.sys.Clock } {
+    let p = Page {}
+    let s = until(p) { x => !x.sources.is_empty() }
+    assert s.sources[0].finding is .Idle && s.sources[0].clips.is_empty()
+    Stage.set(.Model { url: .None })
+    ask(mut p, .FindClips { source: s.sources[0].id.clone(), brief: shell.Private { text: "" }, length: .Auto })
+    let clips = until(p, has_clips).sources[0].clips.clone()
+    Stage.set(.HoldMaking { on: true })
+    ask(mut p, .Export { clips: [clips[0].id.clone(), clips[1].id.clone()], format: .Tall, captions: .Bold, anyway: false })
+    let _ = until(p) { x => export_state(x, clips[0].id) is .Some(.Running { .. }) && export_state(x, clips[1].id) is .Some(.Waiting) }
+}
+
+priv fn nothing_runs() needs { Stage, shell.Clips, std.sys.Clock } {
+    let s = until(Page {}) { x => !x.sources.is_empty() }
+    let cancelled: u64 = 0
+    for c in s.sources[0].clips { if c.export is .Some(e) { assert e.state is .Cancelled; cancelled += 1 } }
+    assert cancelled == 2 && Stage.props().made.is_empty()
+}
+
+test "a search and exports that were cut off do not go on by themselves" {
+    provide { Machine, StageLive } { check_film("film 170", false, { film => .StopFinding { film: film.clone() } }, [.StopExporting, .NothingRuns]) }
+}

@@ -1,0 +1,153 @@
+/// The page over the real worker, queue, reading, clipper and database.
+namespace clips
+
+/// A film on the page, read, with the clips that were found in it.
+priv fn searched(mut p: Page, film: str) -> shell.ClipsSnapshot needs { Stage, shell.Clips, std.sys.Clock } {
+    let s = chosen_film(mut p, film)
+    ask(mut p, .FindClips { source: s.sources[0].id.clone(), brief: shell.Private { text: "" }, length: .Auto })
+    until(p, has_clips)
+}
+
+priv fn chosen_film(mut p: Page, film: str) -> shell.ClipsSnapshot needs { Stage, shell.Clips, std.sys.Clock } {
+    if Stage.props().said.is_empty() { Stage.set(.Said { words: talk(30) }) }
+    Stage.set(.Files { paths: [film.clone()] })
+    ask(mut p, .ChooseFiles)
+    until(p, is_read)
+}
+
+/// From choosing a file to the exported clip.
+priv fn whole_way(film: str) needs { Stage, shell.Clips, std.sys.Fs, std.sys.Clock } {
+    let p = Page {}
+    let found = searched(mut p, film)
+    assert found.sources.len() == 1 && found.sources[0].name == "talk.mp4" && found.sources[0].duration_ms == 170_000
+    let clip = found.sources[0].clips[0].clone()
+    assert clip.score is .Some(_) && clip.model is .None && clip.words is .Some(_) && clip.criteria.len() == 4 && clip.criteria[0].name == "Hook"
+    // The same words, or no clip would ever count as scored by the one that is judged.
+    assert clip.rubric == found.calibration.rubric && clip.model == found.calibration.model && found.text_model is .None
+    ask(mut p, .Decide { clip: clip.id.clone(), decision: .Accepted })
+    ask(mut p, .Export { clips: [clip.id.clone()], format: .Tall, captions: .Bold, anyway: false })
+    let done = until(p) { x => export_state(x, clip.id) is .Some(.Done { .. }) }
+    assert clip_named(done, clip.id).decision is .Accepted && done.calibration.accepted == 1
+    ask(mut p, .ShowFile { clip: clip.id.clone() })
+    let _ = settle(p)
+    let props = Stage.props()
+    assert props.made.len() == 1 && props.shown == props.made && is_file(props.made[0])
+    assert shell.Clips.take_problem() is .None
+}
+
+test "from choosing a film to the exported clip" {
+    provide { Machine, StageLive } { check_film("film 170", false, { film => .WholeWay { film: film.clone() } }, []) }
+}
+
+/// Orders come faster than the work: each builds on the one before.
+priv fn quick_user(film: str) needs { Stage, shell.Clips, std.sys.Clock } {
+    let p = Page {}
+    let found = searched(mut p, film)
+    let source = found.sources[0].id.clone()
+    let clip = found.sources[0].clips[0].clone()
+    let assert .Some(w) = clip.words.clone()
+    for d in [shell.Decision.Accepted, .Rejected, .Open, .Accepted, .Open] { ask(mut p, .Decide { clip: clip.id.clone(), decision: d }) }
+    for _ in 0..3 { ask(mut p, .Cut { clip: clip.id.clone(), from: w.from + 1, to: w.to }); ask(mut p, .Cut { clip: clip.id.clone(), from: w.from, to: w.to }) }
+    // Pausing right after playing must not be overtaken.
+    ask(mut p, .Play { clip: clip.id.clone(), format: .Tall, captions: .Off })
+    assert shell.Clips.playback().playing && shell.Clips.playback().clip == .Some(clip.id.clone())
+    ask(mut p, .Pause)
+    assert !shell.Clips.playback().playing
+    ask(mut p, .Export { clips: [clip.id.clone()], format: .Tall, captions: .Off, anyway: false })
+    ask(mut p, .CancelExport)
+    for _ in 0..3 {
+        ask(mut p, .FindClips { source: source.clone(), brief: shell.Private { text: "story" }, length: .Upto { seconds: 30 } })
+        ask(mut p, .CancelFinding { source: source.clone() })
+    }
+    let now = settle(p)
+    let c = clip_named(now, clip.id)
+    assert c.decision is .Open && c.start_ms == clip.start_ms && c.end_ms == clip.end_ms && !c.changed
+    assert !shell.Clips.playback().playing && now.sources[0].finding is .Idle
+    assert !(export_state(now, clip.id) is .Some(.Done { .. } | .Running { .. } | .Waiting))
+    // The same clip has the same name after another search.
+    ask(mut p, .FindClips { source: source.clone(), brief: shell.Private { text: "" }, length: .Auto })
+    let again = until(p, has_clips)
+    for x in found.sources[0].clips { assert again.sources[0].clips.any({ y => y.id == x.id && y.start_ms == x.start_ms }) }
+    assert shell.Clips.take_problem() is .None
+}
+
+test "a quick user gets what was asked for last" {
+    provide { Machine, StageLive } { check_film("film 170", false, { film => .QuickUser { film: film.clone() } }, []) }
+}
+
+/// A clip that the user marks, with words and without.
+priv fn by_hand(film: str) needs { Stage, shell.Clips, std.sys.Clock } {
+    let p = Page {}
+    // Nineteen seconds of every minute, and then nobody speaks.
+    Stage.set(.Said { words: talk(4) })
+    let s = chosen_film(mut p, film)
+    let source = s.sources[0].id.clone()
+    ask(mut p, .MarkClip { source: source.clone(), from_ms: 4_800, to_ms: 9_000 })
+    ask(mut p, .MarkClip { source: source.clone(), from_ms: 30_000, to_ms: 35_000 })
+    ask(mut p, .MarkClip { source: source.clone(), from_ms: 9_000, to_ms: 9_000 })
+    let two = settle(p)
+    assert shell.Clips.take_problem() is .Some(_) && two.sources[0].clips.len() == 2
+    let (spoken, still) = (two.sources[0].clips[0].clone(), two.sources[0].clips[1].clone())
+    assert spoken.by_hand && spoken.score is .None && spoken.start_ms == 4_800 && spoken.end_ms == 9_000 && !spoken.changed
+    assert still.by_hand && still.words is .None && still.title == "Clip at 00:30"
+    let assert .Some(w) = spoken.words.clone()
+    ask(mut p, .Cut { clip: spoken.id.clone(), from: w.from + 1, to: w.to })
+    ask(mut p, .Decide { clip: spoken.id.clone(), decision: .Accepted })
+    ask(mut p, .Export { clips: [spoken.id.clone(), still.id.clone()], format: .Wide, captions: .Bold, anyway: false })
+    let done = until(p) { x => export_state(x, still.id) is .Some(.Done { .. }) }
+    let c = clip_named(done, spoken.id)
+    assert c.changed && c.start_ms > spoken.start_ms && c.decision is .Accepted && c.export is .Some(_)
+    // They say nothing about the scorer.
+    assert done.calibration.accepted == 0 && Stage.props().made.len() == 2
+}
+
+test "clips by hand are cut, decided and exported like others" {
+    provide { Machine, StageLive } { check_film("film 170", false, { film => .ByHand { film: film.clone() } }, []) }
+}
+
+/// What a P0 finding stops, `anyway` writes. A change makes the export out of date.
+priv fn stopped(film: str) needs { Stage, shell.Clips, std.sys.Clock } {
+    let p = Page {}
+    let clip = searched(mut p, film).sources[0].clips[0].id.clone()
+    Stage.set(.Finding { severity: .Some(.P0) })
+    ask(mut p, .Export { clips: [clip.clone()], format: .Tall, captions: .Bold, anyway: false })
+    let s = until(p) { x => export_state(x, clip) is .Some(.Stopped) }
+    let assert .Some(e) = clip_named(s, clip).export.clone()
+    assert e.findings.len() == 1 && e.findings[0].severity is .P0 && e.findings[0].at_ms == .Some(1200) && Stage.props().made.is_empty()
+    ask(mut p, .Export { clips: [clip.clone()], format: .Tall, captions: .Bold, anyway: true })
+    let done = until(p) { x => export_state(x, clip) is .Some(.Done { .. }) }
+    let assert .Some(f) = clip_named(done, clip).export.clone()
+    assert f.anyway && f.findings.len() == 1
+    ask(mut p, .SetLayout { clip: clip.clone(), layout: .Whole })
+    let changed = clip_named(settle(p), clip)
+    assert changed.export is .None && changed.layout is .Whole && changed.changed
+    Stage.set(.Fails { on: true })
+    ask(mut p, .Export { clips: [clip.clone()], format: .Tall, captions: .Bold, anyway: false })
+    let failed = until(p) { x => export_state(x, clip) is .Some(.Failed { .. }) }
+    assert export_state(failed, clip) == .Some(.Failed { reason: "The encoder is gone." })
+}
+
+test "the check stops an export unless the user wants it anyway" {
+    provide { Machine, StageLive } { check_film("film 170", false, { film => .Stopped { film: film.clone() } }, []) }
+}
+
+/// Two files with one content are one source.
+priv fn copies(a: str, b: str) needs { Stage, shell.Clips, std.sys.Clock } {
+    let p = Page {}
+    let first = searched(mut p, a)
+    Stage.set(.Files { paths: [b.clone()] })
+    ask(mut p, .ChooseFiles)
+    let s = until(p) { x => x.sources.len() == 1 && x.sources[0].name == "copy.mp4" && is_read(x) }
+    assert s.sources[0].clips.len() == first.sources[0].clips.len()
+}
+
+test "a copy of a film is no second source" {
+    provide { Machine, StageLive } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-clips")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let (a, b) = (tmp.join("talk.mp4")?, tmp.join("copy.mp4")?)
+        std.sys.write_text(a, "film 170")?
+        std.sys.write_text(b, "film 170")?
+        run_crastu(tmp.path(), false, .Copies { a, b })
+    }
+}

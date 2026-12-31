@@ -1,0 +1,125 @@
+/// Crastu without its windows: the threads of this package as the app has them.
+namespace clips
+
+/// What a test does while Crastu runs.
+priv enum Act {
+    WholeWay { film: str }
+    QuickUser { film: str }
+    Work { film: str }
+    WorkIsKept
+    StopReading { film: str }
+    ReadOn
+    StopFinding { film: str }
+    StopExporting
+    NothingRuns
+    WithModel { film: str }
+    WithoutKey { film: str }
+    Offline { film: str }
+    Vanishes { film: str }
+    BadFile { film: str }
+    Stopped { film: str }
+    ByHand { film: str }
+    ByAgent { film: str }
+    Copies { a: str, b: str }
+    Proxied { film: str }
+    HardlySpeaks { film: str }
+    StillHardly
+}
+
+/// Crastu from its start to its end, over the data in `dir`.
+priv fn run_crastu(dir: str, offline: bool, act: Act) needs {
+    Stage, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log
+} {
+    let path = std.path.join(dir, "crastu.db")
+    provide {
+        FakeMedia, FakeSenses, jobs.Queue.Live, core.NetGate(offline),
+        ingest.Desk.Live, Board.Live, FakeApp, FakeFilms, PageClips, PageStorage, BigDisk,
+    } {
+        let owner: Option<jobs.Owner> = if act is .Proxied { .. } { jobs.own_jobs(dir) ?? .None } else { .None }
+        if owner is .Some(o) {
+            provide { proxy.Proxies.Folder(proxy.owned_folder(o, std.path.join(dir, "proxies")), proxy.Settings {}) } { run_threads(dir, path, act) }
+        } else {
+            provide { proxy.Proxies.Off } { run_threads(dir, path, act) }
+        }
+        if move owner is .Some(o) { o.release() }
+    }
+}
+
+priv fn run_threads(dir: str, path: str, act: Act) needs {
+    Stage, Board, Choices, FileDialog, FileShow, Films, proxy.Proxies, ports.Media, ports.WordFinder, ports.PictureSense, ports.SoundSense, ingest.Desk,
+    shell.Clips, shell.Storage, jobs.Queue, core.NetSwitch,
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log
+} {
+    scope {
+        let reader = fork { read_films(path) }
+        let queue = fork { provide { NoOthers, ProxyJobs, ClipJobs, ingest.Ingester } { jobs.run_jobs(.{ cpu: 2, gpu: 1 }) } }
+        let worker = fork { work(Place { data: dir.clone(), exports: std.path.join(dir, "out") }) }
+        let dialog = fork { ask_files() }
+        play_act(dir, act)
+        Board.close()
+        // What still runs is cut off, as when the app is closed.
+        for j in jobs.Queue.active() { let _ = jobs.Queue.cancel(j.id) }
+        Stage.set(.HoldReading { on: false })
+        std.tasks.Task.join_ok(move worker)
+        Stage.set(.HoldMaking { on: false })
+        std.tasks.Task.join_ok(move dialog)
+        jobs.Queue.close()
+        ingest.Desk.close()
+        std.tasks.Task.join_ok(move queue)
+        std.tasks.Task.join_ok(move reader)
+    }
+}
+
+/// As the app does it.
+priv layer ProxyJobs: jobs.Worker needs { jobs.Worker, proxy.Proxies, ports.Media, jobs.Queue, std.sys.Fs, std.sys.Clock } {
+    fn run(job: jobs.Job) -> str fails { ports.Failure } { if job.kind == proxy.KIND { proxy.make(job)? } else { jobs.Worker.run(job)? } }
+}
+
+
+priv fn read_films(path: str) needs {
+    ingest.Desk, jobs.Queue, ports.Media, ports.WordFinder, ports.PictureSense, ports.SoundSense, std.sys.Fs, std.sys.Clock, std.sys.Random
+} {
+    let went: Result<(), sql.Error> = try { provide { sql.sqlite.Open(path, .{ busy_ms: 5_000 }) } { let _ = store.migrate(ingest.facts_schema())?; ingest.serve() }; .Ok(()) } catch { store.NewerSchema { .. } => .Err(.Decode), e => .Err(e) }
+    assert went is .Ok(_)
+}
+
+priv fn play_act(dir: str, act: Act) needs {
+    Stage, Board, Choices, shell.Clips, shell.Storage, jobs.Queue, core.NetSwitch, std.sys.Fs, std.sys.Clock, std.sys.Random
+} {
+    match act {
+        .WholeWay { film } => whole_way(film)
+        .QuickUser { film } => quick_user(film)
+        .Work { film } => works(film)
+        .WorkIsKept => work_is_kept()
+        .StopReading { film } => stop_reading(film)
+        .ReadOn => read_on()
+        .StopFinding { film } => stop_finding(film)
+        .StopExporting => stop_exporting()
+        .NothingRuns => nothing_runs()
+        .WithModel { film } => with_model(film)
+        .WithoutKey { film } => without_key(film)
+        .Offline { film } => offline(film)
+        .Vanishes { film } => vanishes(film)
+        .BadFile { film } => bad_file(film)
+        .Stopped { film } => stopped(film)
+        .ByHand { film } => by_hand(film)
+        .ByAgent { film } => by_agent(dir, film)
+        .Copies { a, b } => copies(a, b)
+        .Proxied { film } => proxied(film)
+        .HardlySpeaks { film } => hardly_speaks(film)
+        .StillHardly => still_hardly()
+    }
+}
+
+/// Runs one act over fresh data with one film of `seconds`, and more over what it left.
+priv fn check_film(text: str, offline: bool, first: str -> Act, then: [Act]) needs {
+    Stage, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log
+} {
+    let assert .Ok(tmp) = try std.r#test.TempDir.with_prefix("crastu-clips")
+    let film = tmp.join("talk.mp4") ?? ""
+    std.sys.write_text(film, text) ?? ()
+    let dir = tmp.path().clone()
+    run_crastu(dir, offline, first(film))
+    for act in then { run_crastu(dir, offline, act) }
+    std.r#test.TempDir.close(move tmp) ?? ()
+}
