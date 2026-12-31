@@ -1,0 +1,110 @@
+/// Long sound in pieces: the recogniser hears a minute at a time, so an hour of film needs no more
+/// memory than that. Neighbouring pieces share a few seconds, because a word at the edge of a piece
+/// is cut in two; what was found in the shared part is joined here.
+namespace ingest
+
+/// Samples at `ports.SPEECH_RATE` in a piece, and how many of them the next piece hears again.
+priv const PIECE: u64 = 60 * 16_000
+priv const SHARED: u64 = 6 * 16_000
+
+priv const SECOND_US: u64 = 1_000_000
+
+priv fn sample_us(sample: u64) -> u64 { sample * SECOND_US / ports.SPEECH_RATE.to_u64() }
+
+/// The samples of the current piece and where it starts.
+priv struct Piece { samples: Vec<f32> = [], first: u64 = 0 }
+
+priv fn piece_start(p: Piece) -> u64 { sample_us(p.first) }
+priv fn piece_end(p: Piece) -> u64 { sample_us(p.first + p.samples.len()) }
+
+/// Makes room for the next piece and keeps the part both share.
+priv fn advance_piece(mut p: Piece) {
+    let gone = p.samples.len() - std.num.min(SHARED, p.samples.len())
+    p.samples = p.samples.view_of()[gone..p.samples.len()].to_vec()
+    p.first += gone
+}
+
+/// How far apart two pieces may place the same word.
+priv const SAME_WORD_US: u64 = 400_000
+
+priv fn middle_us(start: u64, end: u64) -> u64 { start + (std.num.max(end, start) - start) / 2 }
+
+priv fn apart(a: u64, b: u64) -> u64 { std.num.max(a, b) - std.num.min(a, b) }
+
+/// Letters and digits in lower case: a piece may end a sentence where the next one goes on.
+priv fn spoken(text: str) -> str {
+    let out = std.text.lower(text)
+    std.text.trim_bytes(out) { b => b < 0x80 && !std.text.is_ascii_alnum(b) }
+}
+
+/// Adds the words of the next piece, whose times start at 0 at `from_us`; both pieces heard
+/// `from_us..to_us`. They are joined at a word that both heard, as near to the middle of the shared
+/// part as there is one, so none is lost or doubled. Without such a word the middle
+/// divides them.
+priv fn add_words(mut all: Vec<ports.Word>, move next: Vec<ports.Word>, from_us: u64, to_us: u64) {
+    let middle = middle_us(from_us, to_us)
+    let fresh: Vec<ports.Word> = []
+    for w in next {
+        if spoken(w.text).is_empty() && w.text.trim().is_empty() { continue }
+        fresh.push(ports.Word { text: w.text.clone(), start_us: w.start_us + from_us, end_us: std.num.max(w.end_us, w.start_us) + from_us })
+    }
+    let keep: Option<(u64, u64)> = .None
+    let nearest = std.u64.MAX
+    for i in 0..all.len() {
+        if all[i].end_us < from_us { continue }
+        let text = spoken(all[i].text)
+        let twin: Option<u64> = .None
+        for j in 0..fresh.len() {
+            if apart(all[i].start_us, fresh[j].start_us) > SAME_WORD_US || spoken(fresh[j].text) != text { continue }
+            if twin is .Some(t) { if apart(all[i].start_us, fresh[t].start_us) <= apart(all[i].start_us, fresh[j].start_us) { continue } }
+            twin = .Some(j)
+        }
+        if twin is .Some(j) {
+            let off = apart(middle_us(all[i].start_us, all[i].end_us), middle)
+            if off < nearest { nearest = off; keep = .Some((i + 1, j + 1)) }
+        }
+    }
+    let first: u64 = match keep {
+        .Some((kept, rest)) => { all.truncate(kept); rest }
+        // Only one of them heard anything there.
+        .None => if fresh.is_empty() || fresh[0].start_us >= to_us {
+            0
+        } else if all.is_empty() || all[all.len() - 1].end_us <= from_us {
+            0
+        } else {
+            all.retain { w => middle_us(w.start_us, w.end_us) < middle }
+            let rest: u64 = 0
+            while rest < fresh.len() && middle_us(fresh[rest].start_us, fresh[rest].end_us) < middle { rest += 1 }
+            rest
+        }
+    }
+    for w in first..fresh.len() {
+        let word = fresh[w].clone()
+        // The pieces place words a little differently; the order stays.
+        if !all.is_empty() { word.start_us = std.num.max(word.start_us, all[all.len() - 1].start_us) }
+        word.end_us = std.num.max(word.end_us, word.start_us)
+        all.push(word)
+    }
+}
+
+/// How far apart two spans of one sound may be and still be one.
+priv const SAME_SOUND_US: u64 = 50_000
+
+/// Adds what a piece that starts at `piece_us` heard between `from_us` and `to_us`, the part it is
+/// asked about. A sound that goes on from the piece before stays one span.
+priv fn add_sounds(mut all: Vec<ports.SoundSpan>, spans: [ports.SoundSpan], piece_us: u64, from_us: u64, to_us: u64) {
+    for s in spans {
+        let start_us = std.num.max(s.start_us + piece_us, from_us)
+        let end_us = std.num.min(s.end_us + piece_us, to_us)
+        if end_us <= start_us { continue }
+        let earlier: Option<u64> = .None
+        for i in 0..all.len() {
+            if all[i].kind == s.kind && all[i].start_us <= start_us && all[i].end_us + SAME_SOUND_US >= start_us { earlier = .Some(i) }
+        }
+        match earlier {
+            .Some(i) => all[i].end_us = std.num.max(all[i].end_us, end_us),
+            .None => all.push(ports.SoundSpan { kind: s.kind, start_us, end_us }),
+        }
+    }
+    all.sort_by({ (a: ports.SoundSpan, b: ports.SoundSpan) -> Ordering => a.start_us.cmp(b.start_us) })
+}

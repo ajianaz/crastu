@@ -1,0 +1,245 @@
+/// Finds where shots begin, from small luma pictures. A hard cut is a jump in the difference between
+/// neighbouring frames, scored as FFmpeg's `select` and `scdet` filters do. A flash comes back to the
+/// picture it interrupted and is no cut. A dissolve or a fade is a steady change from one picture to
+/// another, and black between two shots belongs to neither.
+namespace ingest
+
+/// The width of the pictures, enough for a difference of whole areas and little to compare.
+pub const CUT_WIDTH: u32 = 96
+
+/// The least score of a hard cut, on the scale of `scdet` (0 to 100), whose default this is.
+pub const CUT_SCORE: f64 = 10.0
+
+/// How long a flash may last.
+priv const FLASH_US: u64 = 250_000
+/// A shot shorter than this belongs to the one before.
+priv const MIN_SHOT_US: u64 = 300_000
+/// How far back a slow change may start.
+priv const FADE_US: u64 = 3_000_000
+/// The least difference, in grey levels, between the pictures at both ends of a slow change.
+priv const FADE_DIFFERENCE: f64 = 16.0
+/// Half-way through a dissolve the picture is a blend of both ends. Movement never is: it shows the one
+/// or the other at every place. The most by which the picture there may differ from the blend, as a
+/// share of the difference between the ends.
+priv const FADE_BLEND: f64 = 0.25
+/// From how many places in the frames that are kept a slow change is looked for.
+priv const FADE_STARTS: u64 = 6
+/// A slow change is over when it went on over the last moment at less than this share of its pace.
+priv const SETTLED: f64 = 0.4
+/// And when what moves in the new shot over a moment is below this share of the whole change.
+priv const MOVING: f64 = 0.25
+priv const MOMENT_US: u64 = 200_000
+/// The change over a moment, in grey levels, that a still picture stays below.
+priv const STILL: f64 = 2.0
+/// The least share of the whole change that the jump of a hard cut makes at once.
+priv const HARD_SHARE: f64 = 0.5
+/// The least share of its difference to the picture before a jump that a flash gives back.
+priv const FLASH_LEFT: f64 = 0.35
+/// A picture this dark, this bright and this even shows nothing.
+priv const BLACK: f64 = 20.0
+priv const WHITE: f64 = 235.0
+priv const EVEN: f64 = 3.0
+
+priv struct Shown { at_us: u64, luma: Vec<u8> }
+
+/// A jump that is a cut unless the picture before it comes back.
+priv struct Jump { before: Vec<u8>, size: f64, at_us: u64 }
+
+/// What the shot has shown so far.
+@derive(Copy, Eq)
+priv enum Scene {
+    /// Nothing yet: the file may begin black.
+    Nothing
+    Picture
+    /// Black or white after a picture.
+    Blank
+}
+
+/// Give it every frame in order with `push`, then ask for `finish`.
+pub struct CutFinder {
+    priv cuts: Vec<u64> = []
+    /// The last frames of this shot, at most `FADE_US`.
+    priv recent: std.VecDeque<Shown> = std.VecDeque.new()
+    priv difference: f64 = 0.0
+    priv jump: Option<Jump> = .None
+    priv scene: Scene = .Nothing
+    /// The frame in which a picture came out of black: its fade-in is not another cut.
+    priv rising: bool = false
+}
+
+pub fn CutFinder.new() -> CutFinder { CutFinder {} }
+
+/// The next frame. All have the same size.
+pub fn CutFinder.push(mut c: CutFinder, at_us: u64, luma: [u8]) {
+    let last = c.recent.back()
+    let difference: f64 = if last is .Some(l) { mean_difference(l.luma, luma) } else { 0.0 }
+    let score = cut_score(difference, c.difference)
+    let jumped = score >= CUT_SCORE
+    let before: Vec<u8> = if last is .Some(l) { l.luma.clone() } else { [] }
+    c.difference = difference
+    if std.mem.take(mut c.jump) is .Some(jump) {
+        if mean_difference(jump.before, luma) < std.num.max(jump.size * FLASH_LEFT, STILL) {
+            // The picture is back: a flash. What was collected since the jump is not part of the shot.
+            while c.recent.back() is .Some(f) { if f.at_us < jump.at_us { break } else { let _ = c.recent.pop_back() } }
+            c.difference = 0.0
+        } else if at_us - jump.at_us > FLASH_US {
+            // One step of many is the start of a fast fade, which `find_slow_change` looks at.
+            let whole = mean_difference(jump.before, luma)
+            c.settle(jump.at_us, jump.size >= whole * HARD_SHARE)
+        } else {
+            // Two shots can meet in more than one step.
+            jump.size = std.num.max(jump.size, difference)
+            c.jump = .Some(move jump)
+        }
+    } else if jumped {
+        c.jump = .Some(Jump { before: move before, size: difference, at_us })
+    }
+    c.recent.push_back(Shown { at_us, luma: luma.to_vec() })
+    while c.recent.front() is .Some(f) { if f.at_us + FADE_US >= at_us { break } else { let _ = c.recent.pop_front() } }
+    if c.jump is .None {
+        c.look(at_us, is_blank(luma))
+        c.find_slow_change()
+    }
+}
+
+/// Every cut, sorted. A jump at the very end counts: nothing came back.
+pub fn CutFinder.finish(mut c: CutFinder) -> Vec<u64> {
+    if std.mem.take(mut c.jump) is .Some(jump) { c.settle(jump.at_us, true) }
+    c.cuts.clone()
+}
+
+/// FFmpeg's scene score times 100: the difference to the last frame, or how much more or less it is
+/// than the one before when that is smaller, so that steady movement scores low.
+pub fn cut_score(difference: f64, before: f64) -> f64 {
+    std.f64.clamp(std.num.min(difference, std.f64.abs(difference - before)), 0.0, 100.0)
+}
+
+/// The mean absolute difference of two pictures of one size, in grey levels.
+pub fn mean_difference(a: [u8], b: [u8]) -> f64 {
+    let n = std.num.min(a.len(), b.len())
+    if n == 0 { return 0.0 }
+    let sum: u64 = 0
+    for i in 0..n { sum += std.num.max(a[i], b[i]).to_u64() - std.num.min(a[i], b[i]).to_u64() }
+    sum.to_f64() / n.to_f64()
+}
+
+/// The picture did not come back after the jump at `at_us`: looks at the frames since then, with a
+/// cut at the first of them when it was `hard`.
+priv fn CutFinder.settle(mut c: CutFinder, at_us: u64, hard: bool) {
+    let since: Vec<(u64, bool)> = []
+    for i in 0..c.recent.len() { if c.recent.get(i) is .Some(f) { if f.at_us >= at_us { since.push((f.at_us, is_blank(f.luma))) } } }
+    if hard {
+        c.keep_from(at_us)
+        if !since.is_empty() && !since[0].1 { c.cut(at_us) }
+    }
+    for (at, blank) in since { c.look(at, blank) }
+}
+
+priv fn CutFinder.cut(mut c: CutFinder, at_us: u64) {
+    let had = c.scene
+    c.scene = .Picture
+    c.rising = false
+    if had == .Nothing { return }
+    let last = if c.cuts.is_empty() { 0 } else { c.cuts[c.cuts.len() - 1] }
+    if at_us >= last + MIN_SHOT_US { c.cuts.push(at_us) }
+}
+
+/// Follows black and white pictures: a new shot starts with the first frame that shows something.
+priv fn CutFinder.look(mut c: CutFinder, at_us: u64, blank: bool) {
+    match c.scene {
+        .Nothing => if !blank {
+            c.scene = .Picture
+            c.rising = c.recent.len() > 1
+        },
+        .Picture => if blank { c.scene = .Blank },
+        .Blank => if !blank {
+            c.cut(at_us)
+            c.rising = true
+            c.keep_from(at_us)
+        },
+    }
+}
+
+/// Forgets the frames before `at_us`, so that they are not compared with the new shot.
+priv fn CutFinder.keep_from(mut c: CutFinder, at_us: u64) {
+    while c.recent.front() is .Some(f) { if f.at_us >= at_us { break } else { let _ = c.recent.pop_front() } }
+}
+
+/// Looks for a steady change that has just ended, and cuts where the picture got nearer to the new
+/// one than to the old.
+priv fn CutFinder.find_slow_change(mut c: CutFinder) {
+    if c.scene != .Picture || c.recent.len() < FADE_STARTS + 2 { return }
+    let now = c.recent.len() - 1
+    let .Some(new) = c.recent.get(now) else { return }
+    let end = new.at_us
+    let moment = now
+    while moment > 0 && c.at(moment) + MOMENT_US > new.at_us { moment -= 1 }
+    if c.rising {
+        // What came out of black goes on rising for a while.
+        if new.at_us >= c.at(0) + 2 * MOMENT_US && c.has_settled(0, moment, now) { c.rising = false; c.keep_from(end) }
+        return
+    }
+    // The change may have started anywhere in the frames that are kept, so try later starts too.
+    let step = std.num.max(now / (FADE_STARTS + 2), 1)
+    let at_us: u64 = 0
+    for tries in 0..FADE_STARTS {
+        let from = tries * step
+        let .Some(old) = c.recent.get(from) else { return }
+        let far = mean_difference(old.luma, new.luma)
+        if far < FADE_DIFFERENCE { return }
+        if c.has_settled(from, moment, now) {
+            let half = c.half_way(from, now, far)
+            let .Some(middle) = c.recent.get(half) else { return }
+            if half > from + 1 && blend_error(old.luma, new.luma, middle.luma, far) < far * FADE_BLEND { at_us = middle.at_us; break }
+        }
+    }
+    if at_us == 0 { return }
+    c.keep_from(end)
+    c.cut(at_us)
+}
+
+priv fn CutFinder.at(c: CutFinder, i: u64) -> u64 { if c.recent.get(i) is .Some(f) { f.at_us } else { 0 } }
+
+/// Whether the picture got further from the one at `from` between `moment` and `now` much slower than
+/// before. Things that move in the new shot do not count, as they are not on the way anywhere, unless
+/// the whole change is no more than such movement.
+priv fn CutFinder.has_settled(c: CutFinder, from: u64, moment: u64, now: u64) -> bool {
+    let .Some(old) = c.recent.get(from) else { return false }
+    let .Some(shortly) = c.recent.get(moment) else { return false }
+    let .Some(new) = c.recent.get(now) else { return false }
+    let far = mean_difference(old.luma, new.luma)
+    let pace = far * (new.at_us - shortly.at_us).to_f64() / std.num.max(new.at_us - old.at_us, 1).to_f64()
+    far - mean_difference(old.luma, shortly.luma) <= pace * SETTLED
+        && mean_difference(shortly.luma, new.luma) - std.num.min(c.difference, STILL) < far * MOVING
+}
+
+/// The first frame after `from` that is nearer to the one at `now` than to the one at `from`.
+priv fn CutFinder.half_way(c: CutFinder, from: u64, now: u64, far: f64) -> u64 {
+    let .Some(new) = c.recent.get(now) else { return now }
+    let i = from
+    while i < now {
+        if c.recent.get(i) is .Some(f) { if mean_difference(f.luma, new.luma) < far / 2.0 { return i } }
+        i += 1
+    }
+    now
+}
+
+/// How much `middle` differs from the blend of `old` and `new` that is as far from `new`.
+priv fn blend_error(old: [u8], new: [u8], middle: [u8], far: f64) -> f64 {
+    let share = mean_difference(middle, new) / far
+    let sum: f64 = 0.0
+    for i in 0..middle.len() { sum += std.f64.abs(old[i].to_f64() * share + new[i].to_f64() * (1.0 - share) - middle[i].to_f64()) }
+    sum / middle.len().to_f64()
+}
+
+/// Whether a picture is evenly black or white.
+priv fn is_blank(luma: [u8]) -> bool {
+    if luma.is_empty() { return true }
+    let sum: u64 = 0
+    for p in luma { sum += p.to_u64() }
+    let mean = sum.to_f64() / luma.len().to_f64()
+    if mean > BLACK && mean < WHITE { return false }
+    let off: f64 = 0.0
+    for p in luma { off += std.f64.abs(p.to_f64() - mean) }
+    off / luma.len().to_f64() < EVEN
+}

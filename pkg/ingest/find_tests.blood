@@ -1,0 +1,130 @@
+namespace ingest
+
+priv fn found(path: str) -> Asset needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ports.Failure, sql.Error } {
+    let .Some(a) = find_asset(path) { _ => true }? else { fail changed() }
+    a
+}
+
+/// Something is known about it.
+priv fn learn(a: Asset) needs { sql.Db } fails { sql.Error } { assert save_stage(a.fingerprint, .Cuts, "[7]")? }
+
+priv fn is_known(a: Asset) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM facts WHERE fingerprint = ${a.fingerprint}".scalar<i64>()? == 1
+}
+
+priv fn rename(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.rename(from, to)? }
+
+test "a renamed or moved file keeps its id and its facts, a copy shares the facts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let (a, b, c, d) = (tmp.join("a.mp4")?, tmp.join("b.mp4")?, tmp.join("c.mp4")?, tmp.join("d.mp4")?)
+        write_big(a, 4, "one")?
+        let first = found(a)?
+        learn(first)?
+        assert found(a)? == first
+
+        rename(a, b)?
+        let renamed = found(b)?
+        assert renamed.id == first.id && renamed.fingerprint == first.fingerprint && is_known(renamed)?
+        assert assets()?.len() == 1
+
+        // A copy is another file: only reading both shows that they are the same.
+        write_big(c, 4, "one")?
+        let copy = found(c)?
+        assert copy.id != first.id && copy.fingerprint == first.fingerprint
+        assert is_confirmed(copy.fingerprint)?
+
+        // Moved to another disk: a copy whose original is gone.
+        write_big(d, 4, "one")?
+        std.sys.Fs.remove(c)?
+        assert found(d)?.id == copy.id
+        assert assets()?.len() == 2
+    }
+}
+
+test "files that only share the quick key share nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let (a, b, c) = (tmp.join("a")?, tmp.join("b")?, tmp.join("c")?)
+        write_big(a, 4, "one")?
+        write_big(b, 4, "two")?
+        let first = found(a)?
+        learn(first)?
+        let other = found(b)?
+        assert other.fingerprint != first.fingerprint && !is_known(other)?
+        // Each is found again, also under another name.
+        assert found(a)? == first && found(b)? == other
+        write_big(c, 4, "two")?
+        assert found(c)?.fingerprint == other.fingerprint
+    }
+}
+
+test "facts that cannot be confirmed are not given to another file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let (a, b) = (tmp.join("a")?, tmp.join("b")?)
+        write_big(a, 4, "one")?
+        learn(found(a)?)?
+        // The original is gone before it was read as a whole.
+        std.sys.Fs.remove(a)?
+        write_big(b, 4, "one")?
+        assert !is_known(found(b)?)?
+    }
+}
+
+test "a file with new content gets new facts, and the old ones go" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = tmp.join("a")?
+        write_big(a, 3, "one")?
+        let first = found(a)?
+        learn(first)?
+        write_big(a, 4, "one")?
+        let second = found(a)?
+        assert second.id == first.id && second.fingerprint != first.fingerprint
+        assert !is_known(second)? && !is_known(first)?
+        // Nothing is kept for a content that is gone.
+        assert !save_stage(first.fingerprint, .Cuts, "[1]")?
+    }
+}
+
+test "stopping while a file is read leaves nothing behind" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let (a, b) = (tmp.join("a")?, tmp.join("b")?)
+        write_big(a, 4, "one")?
+        write_big(b, 4, "two")?
+        let _ = found(a)?
+        assert find_asset(b) { done => done < 0.5 }? == .None
+        assert assets()?.len() == 1
+        let missing: Option<Asset> = try found(tmp.join("missing")?)
+        assert missing == .None
+    }
+}
+
+test "a file that changes while it is read is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let (a, b) = (tmp.join("a")?, tmp.join("b")?)
+        write_big(a, 4, "one")?
+        write_big(b, 4, "two")?
+        let _ = found(a)?
+        let got = try { let _ = find_asset(b) { _ => (try std.sys.write_text(b, "new")) is .Ok(_) }?; "" } catch {
+            ports.Failure { message, .. } => message, _ => ?
+        }
+        assert got == changed().message
+        assert assets()?.len() == 1
+    }
+}

@@ -1,0 +1,64 @@
+/// Names files by their content. The quick key is there at once, the full hash takes as long as
+/// reading the file.
+namespace ingest
+
+priv const MIB: u64 = 1024 * 1024
+
+/// Tells whether a file is still the one that was looked at, without reading it.
+@derive(Copy, Eq)
+priv struct Identity { size: u64, modified_ns: i64, device: u64, inode: u64 }
+
+/// Follows a link: the media is what the link names.
+priv fn identity(path: str) -> Identity needs { std.sys.Fs } fails { ports.Failure } {
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { e => fail unreadable(e.kind) }
+    if !(s.kind is .File) { fail ports.Failure { kind: .Unsupported, message: "This is not a file" } }
+    Identity { size: s.len, modified_ns: s.modified.ns, device: s.dev, inode: s.inode }
+}
+
+priv fn unreadable(kind: std.sys.IoKind) -> ports.Failure {
+    let why = kind.message()
+    ports.Failure { kind: if kind is .Denied { .Permission } else { .Internal }, message: "The file could not be read: $why" }
+}
+
+/// The size and the first and the last MiB. Files with the same key are only probably the same.
+priv fn quick_key(path: str, size: u64) -> str needs { std.sys.Fs } fails { ports.Failure } {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("$size:"))
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail unreadable(e.kind) }
+    defer std.sys.close_quiet(move fd)
+    let block = std.bytes.Bytes.new()
+    let _ = read_block(fd, 0, std.num.min(size, MIB), mut block)?
+    h.update(block.view_of())
+    if size > MIB {
+        let from = std.num.max(size - MIB, MIB)
+        let _ = read_block(fd, from, size - from, mut block)?
+        h.update(block.view_of())
+    }
+    short_hex(h.finish())
+}
+
+/// The hash of everything, or `.None` when `go_on`, which gets the share that is done, says stop.
+priv fn full_hash(path: str, size: u64, go_on: f32 -> bool) -> Option<str> needs { std.sys.Fs } fails { ports.Failure } {
+    let h = std.hash.Blake3.new()
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail unreadable(e.kind) }
+    defer std.sys.close_quiet(move fd)
+    let block = std.bytes.Bytes.with_capacity(MIB)
+    let at: u64 = 0
+    while true {
+        let n = read_block(fd, at, MIB, mut block)?
+        if n == 0 { break }
+        h.update(block.view_of())
+        at += n
+        if !go_on((at.to_f64() / std.num.max(size, 1).to_f64()).to_f32()) { return .None }
+    }
+    .Some(std.enc.hex_32(h.finish()))
+}
+
+/// Fills `block` with up to `len` bytes from `at`, fewer only at the end of the file.
+priv fn read_block(fd: std.os.Fd, at: u64, len: u64, mut block: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { ports.Failure } {
+    block.clear()
+    std.sys.Fs.read_at(fd, at, len, mut block) catch { e => fail unreadable(e.kind) }
+}
+
+/// 128 bits are plenty for a name.
+priv fn short_hex(hash: [u8; 32]) -> str { std.enc.hex_str(hash[0..16]) }

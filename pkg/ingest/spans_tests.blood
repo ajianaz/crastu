@@ -1,0 +1,59 @@
+namespace ingest
+
+priv fn at(x: f32, y: f32) -> ports.Area { ports.Area { x, y, width: 0.2, height: 0.3 } }
+
+priv fn face(area: ports.Area) -> ports.TextBox { ports.TextBox { text: "", area } }
+
+/// Looks of one second.
+priv fn second(i: u64, first_of_shot: bool) -> Look { Look { at_us: i * 1000 + 500, from_us: i * 1000, to_us: (i + 1) * 1000, first_of_shot } }
+
+test "every shot is looked at, a long one often" {
+    let all = looks([1_000_000, 1_200_000, 9_000_000], 10_000_000, 2_000_000)
+    assert [l.at_us for l in all] == [500_000, 1_100_000, 2_500_000, 5_100_000, 7_700_000, 9_500_000]
+    assert [l.first_of_shot for l in all] == [true, true, true, false, false, true]
+    for i in 1..all.len() { assert all[i].from_us == all[i - 1].to_us }
+    assert all[5].to_us == 10_000_000
+    assert looks([], 0, 1).is_empty()
+    // A cut past the end, from a file whose length is a little wrong.
+    assert looks([5, 20], 10, 100).len() == 2
+}
+
+test "a face that stays is one span, one that is missed once too" {
+    let t = Tracks {}
+    follow(mut t, second(0, true), [face(at(0.1, 0.1)), face(at(0.7, 0.1))])
+    follow(mut t, second(1, false), [face(at(0.72, 0.1)), face(at(0.12, 0.1))])
+    follow(mut t, second(2, false), [face(at(0.1, 0.1))])
+    follow(mut t, second(3, false), [face(at(0.1, 0.1)), face(at(0.7, 0.1))])
+    follow(mut t, second(4, false), [])
+    follow(mut t, second(5, false), [])
+    follow(mut t, second(6, false), [face(at(0.1, 0.1))])
+    let all = finish_tracks(mut t)
+    assert [(s.start_us, s.end_us) for s in all] == [(0u64, 4000u64), (0, 4000), (6000, 7000)]
+}
+
+test "a cut or another place begins a new span" {
+    let t = Tracks {}
+    follow(mut t, second(0, true), [face(at(0.1, 0.1))])
+    follow(mut t, second(1, false), [face(at(0.6, 0.1))])
+    follow(mut t, second(2, true), [face(at(0.6, 0.1))])
+    assert [(s.start_us, s.end_us) for s in finish_tracks(mut t)] == [(0u64, 1000u64), (1000, 2000), (2000, 3000)]
+}
+
+test "texts are followed by what they say" {
+    let t = Tracks {}
+    follow(mut t, second(0, true), [.{ text: " Dana  darurat", area: at(0.1, 0.1) }])
+    follow(mut t, second(1, false), [.{ text: "dana darurat ", area: at(0.1, 0.1) }])
+    follow(mut t, second(2, false), [.{ text: "Enam bulan", area: at(0.1, 0.1) }])
+    assert [s.text.clone() for s in finish_tracks(mut t)] == ["Dana  darurat", "Enam bulan"]
+}
+
+test "boxes outside the picture are cut to it or dropped" {
+    let t = Tracks {}
+    follow(mut t, second(0, true), [
+        face(.{ x: -0.1, y: 0.5, width: 0.3, height: 0.9 }), face(.{ x: 1.2, y: 0.0, width: 0.1, height: 0.1 }),
+        face(.{ x: std.f32.NAN, y: 0.0, width: std.f32.NAN, height: 0.1 }),
+    ])
+    let all = finish_tracks(mut t)
+    assert all.len() == 1
+    assert all[0].area.x == 0.0 && all[0].area.y == 0.5 && all[0].area.height == 0.5 && all[0].area.width > 0.19
+}

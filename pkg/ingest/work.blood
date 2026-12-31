@@ -1,0 +1,211 @@
+/// Ingest as jobs. `import` finds out which content a file has, and then every stage that is not done
+/// is a job of its own, so it can be watched and cancelled and is kept as soon as it ends.
+///
+/// The queue calls `jobs.Worker` from many threads, but a database connection and a recogniser belong
+/// to one. So `Ingester` hands the job to a `Desk`, and `serve`, on a thread with those layers, takes
+/// it from there. Fork `serve` more than once, each with layers of its own, to run stages at the same
+/// time.
+namespace ingest
+
+/// What all kinds of jobs here begin with. The input is an `Order` as JSON.
+pub const KIND_PREFIX: str = "ingest-"
+priv const FIND: str = "ingest-find"
+priv const HASH: str = "ingest-hash"
+
+/// The input of a job.
+@derive(Eq, std.Json)
+pub struct Order {
+    pub path: str
+    /// BCP 47, `.None` to let the recogniser find out.
+    pub language: Option<str> = .None
+    /// Empty until the file was found.
+    pub asset: str = ""
+    pub fingerprint: str = ""
+}
+
+/// Reads the file at `path`, as far as that is not done. Poll `jobs.Queue` for the jobs whose `Order`
+/// has this path.
+pub fn import(path: str, language: Option<str>) -> core.Id<core.Job> needs { jobs.Queue } fails { ports.Failure } {
+    let order = Order { path: path.clone(), language: language.clone() }
+    if running(FIND, order) is .Some(id) { return id }
+    jobs.Queue.submit(FIND, .Cpu, std.json.encode(order))?
+}
+
+/// Stops reading the file at `path`. What is done stays.
+pub fn cancel(path: str) needs { jobs.Queue } {
+    for job in jobs.Queue.active() { if order_of(job) is .Some(o) { if o.path == path { let _ = jobs.Queue.cancel(job.id) } } }
+}
+
+/// The order of a job of this package, `.None` for any other job.
+pub fn order_of(job: jobs.Job) -> Option<Order> {
+    if !job.kind.starts_with(KIND_PREFIX) { return .None }
+    (try std.json.decode<Order>(job.input)).ok()
+}
+
+/// The stage a job runs, `.None` for one that finds or hashes a file.
+pub fn stage_of(job: jobs.Job) -> Option<ports.FactStage> {
+    if !job.kind.starts_with(KIND_PREFIX) { return .None }
+    stage_named(job.kind[KIND_PREFIX.len()..job.kind.len()])
+}
+
+priv fn running(kind: str, order: Order) -> Option<core.Id<core.Job>> needs { jobs.Queue } {
+    for job in jobs.Queue.active() {
+        if job.kind != kind || jobs.Queue.is_cancelled(job.id) { continue }
+        if order_of(job) is .Some(o) {
+            let same = if order.fingerprint.is_empty() { o.path == order.path } else { o.fingerprint == order.fingerprint }
+            if same { return .Some(job.id) }
+        }
+    }
+    .None
+}
+
+/// Between the threads of the queue and those that `serve`.
+pub shareable service Desk {
+    /// Ends `serve` after the stage it is at, and refuses every job.
+    fn close();
+    /// Waits until a job is done or given up.
+    priv fn ask(job: jobs.Job) -> str fails { ports.Failure };
+    /// Waits for a job. `.None` when closed.
+    priv fn take() -> Option<jobs.Job>;
+    priv fn answer(id: core.Id<core.Job>, result: Result<str, ports.Failure>);
+}
+
+priv struct Trays { taken: Set<core.Id<core.Job>> = Set.new(), answers: Map<core.Id<core.Job>, Result<str, ports.Failure>> = Map.new(), closed: bool = false }
+
+pub layer Desk.Live: Desk needs { jobs.Queue, std.sys.Clock } {
+    let trays: std.sync.Mutex<Trays> = empty_trays()
+    let line: std.sync.Channel<jobs.Job> = new_line()
+    defer release_line(move line)
+
+    fn close() {
+        trays.with { mut t => t.closed = true }
+        line.close()
+    }
+    fn ask(job: jobs.Job) -> str fails { ports.Failure } {
+        let _ = line.send(job.clone())
+        wait_for_answer(trays, job.id)?
+    }
+    fn take() -> Option<jobs.Job> {
+        let job = line.recv() catch { std.sync.ChannelClosed {} => return .None }
+        let closed = trays.with { mut t => let _ = t.taken.insert(job.id); t.closed }
+        if closed { .None } else { .Some(job) }
+    }
+    fn answer(id: core.Id<core.Job>, result: Result<str, ports.Failure>) {
+        trays.with { mut t => let _ = t.taken.remove(id); t.answers.insert(id, result.clone()) }
+    }
+}
+
+priv fn empty_trays() -> std.sync.Mutex<Trays> { std.sync.Mutex.new(Trays {}) }
+priv fn new_line() -> std.sync.Channel<jobs.Job> { std.sync.Channel.unbounded() }
+priv fn release_line(move line: std.sync.Channel<jobs.Job>) { std.sync.Channel.release(move line) }
+
+priv fn wait_for_answer(trays: std.sync.Mutex<Trays>, id: core.Id<core.Job>) -> str needs { jobs.Queue, std.sys.Clock } fails { ports.Failure } {
+    while true {
+        let (answer, taken, closed) = trays.with { mut t => (t.answers.remove(id), t.taken.contains(id), t.closed) }
+        match answer {
+            .Some(.Ok(result)) => return result,
+            .Some(.Err(e)) => fail e,
+            // A job at work is waited for: it stops at its next step when it is cancelled.
+            .None => if !taken && (closed || jobs.Queue.is_cancelled(id)) {
+                fail ports.Failure { kind: .Internal, message: "Reading files has ended" }
+            },
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    ""
+}
+
+/// Runs the jobs of this package and passes the others on. Provide it over the worker of the app.
+pub layer Ingester: jobs.Worker needs { jobs.Worker, Desk } {
+    fn run(job: jobs.Job) -> str fails { ports.Failure } {
+        if job.kind.starts_with(KIND_PREFIX) { Desk.ask(job)? } else { jobs.Worker.run(job)? }
+    }
+}
+
+/// Does the work until `Desk.close`.
+pub fn serve() needs {
+    Desk, jobs.Queue, ports.Media, ports.WordFinder, ports.PictureSense, ports.SoundSense, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random
+} {
+    while Desk.take() is .Some(job) {
+        let result: Result<str, ports.Failure> = try { .Ok(do_job(job)?) } catch {
+            ports.Failure { kind, message } => .Err(ports.Failure { kind, message }), e => .Err(database(e))
+        }
+        Desk.answer(job.id, result)
+    }
+}
+
+/// What a job returns. The facts are in the database, not here: results are kept and shown.
+priv const DONE: str = r#"{"state":"done"}"#
+priv const UNSUPPORTED: str = r#"{"state":"unsupported"}"#
+
+priv fn do_job(job: jobs.Job) -> str needs {
+    jobs.Queue, ports.Media, ports.WordFinder, ports.PictureSense, ports.SoundSense, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random
+} fails { ports.Failure, sql.Error } {
+    let r = Run { job: job.id }
+    let .Some(order) = order_of(job) else { fail ports.Failure { kind: .Internal, message: "The job has no order" } }
+    if jobs.Queue.is_cancelled(job.id) { return DONE }
+    if job.kind == FIND {
+        let .Some(a) = find_asset(order.path) { share => go_on(r, (share * 1000.0).to_u64(), 1000) }? else { return DONE }
+        order.asset = a.id.uuid.text()
+        order.fingerprint = a.fingerprint.clone()
+        if !is_confirmed(a.fingerprint)? { submit_once(r, HASH, order)? }
+        submit_missing(r, order, [.Probe])?
+        return std.json.encode(order)
+    }
+    if job.kind == HASH {
+        let _ = confirm(order.fingerprint) { share => go_on(r, (share * 1000.0).to_u64(), 1000) }?
+        return DONE
+    }
+    let .Some(stage) = stage_of(job) else { fail ports.Failure { kind: .Internal, message: "There is no such stage" } }
+    run_stage(r, stage, order)?
+}
+
+priv fn run_stage(r: Run, stage: ports.FactStage, order: Order) -> str needs {
+    jobs.Queue, ports.Media, ports.WordFinder, ports.PictureSense, ports.SoundSense, sql.Db, std.sys.Fs
+} fails { ports.Failure, sql.Error } {
+    check_unchanged(order)?
+    let found: Option<str> = try { find_facts(r, stage, order.path, facts(order.fingerprint)?, order.language)? } catch {
+        ports.Failure { kind, message } => {
+            // Without a format there is nothing to go on with, so that is a failure to show.
+            if !(kind is .Unsupported) || stage == .Probe { fail ports.Failure { kind, message } }
+            submit_missing(r, order, after(stage))?
+            return UNSUPPORTED
+        }
+        _ => ?
+    }
+    let .Some(data) = found else { return DONE }
+    // What was read while the file changed belongs to no content.
+    check_unchanged(order)?
+    let _ = save_stage(order.fingerprint, stage, data)?
+    submit_missing(r, order, after(stage))?
+    DONE
+}
+
+/// The stages that wait for `stage`. Faces and texts are looked for shot by shot.
+priv fn after(stage: ports.FactStage) -> Vec<ports.FactStage> {
+    match stage { .Probe => [.Cuts, .Words, .Sounds], .Cuts => [.Faces, .Texts], .Words | .Sounds | .Faces | .Texts => [] }
+}
+
+/// Submits the stages that are not done, and what waits for those that are.
+priv fn submit_missing(r: Run, order: Order, stages: Vec<ports.FactStage>) needs { jobs.Queue, sql.Db } fails { ports.Failure, sql.Error } {
+    let done: Vec<ports.FactStage> = if facts(order.fingerprint)? is .Some(f) { f.done.clone() } else { [] }
+    let waiting = std.VecDeque.new<ports.FactStage>()
+    for s in stages { waiting.push_back(s) }
+    while waiting.pop_front() is .Some(s) {
+        if done.contains(s) { for next in after(s) { waiting.push_back(next) } } else { submit_once(r, "$KIND_PREFIX${stage_name(s)}", order)? }
+    }
+}
+
+/// Not when the same is running for this content, or when the job that asks was cancelled.
+priv fn submit_once(r: Run, kind: str, order: Order) needs { jobs.Queue } fails { ports.Failure } {
+    if jobs.Queue.is_cancelled(r.job) || running(kind, order) is .Some(_) { return }
+    let gate: jobs.Gate = match kind { "ingest-words" | "ingest-sounds" | "ingest-faces" | "ingest-texts" => .Gpu, _ => .Cpu }
+    let id = jobs.Queue.submit(kind, gate, std.json.encode(order))?
+    // `cancel` may have gone through the jobs just before this one was there.
+    if jobs.Queue.is_cancelled(r.job) { let _ = jobs.Queue.cancel(id) }
+}
+
+priv fn check_unchanged(order: Order) needs { sql.Db, std.sys.Fs } fails { ports.Failure, sql.Error } {
+    let .Some(a) = asset_at(order.path)? else { fail ports.Failure { kind: .Internal, message: "The file is not imported any more" } }
+    if a.fingerprint != order.fingerprint || identity(order.path)? != a.file { fail changed() }
+}

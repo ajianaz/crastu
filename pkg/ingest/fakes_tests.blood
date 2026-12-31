@@ -1,0 +1,164 @@
+/// Films that exist only as a line of text in their file: `film SECONDS [silent] [blind] [unreadable]`.
+/// The picture changes every 10 seconds, and somebody says a word every half second.
+namespace ingest
+
+priv const SHOT_US: u64 = 10_000_000
+/// Two pictures a second are enough to tell shots apart.
+priv const PICTURE_US: u64 = 500_000
+/// A word is heard for 300 ms of its half second.
+priv const WORD_EVERY: u64 = 8_000
+priv const WORD_LONG: u64 = 4_800
+
+@derive(Copy)
+priv struct Reel {
+    seconds: u64
+    at: u64
+    luma: bool
+}
+
+priv struct Projector {
+    reels: Map<u64, Reel> = Map.new()
+    next: u64 = 0
+    /// How often a file was opened or probed, and the pieces of sound that were heard.
+    opened: u64 = 0
+    heard: u64 = 0
+    longest: u64 = 0
+    /// Reading waits at this second of the film until it is let go.
+    hold_at: Option<u64> = .None
+}
+
+/// What the tests see and set.
+priv shareable service Booth {
+    fn opened() -> u64;
+    /// Readers that were not closed.
+    fn left_open() -> u64;
+    fn heard() -> (u64, u64);
+    fn hold(second: Option<u64>);
+    /// Runs before every read of sound, for what happens to a file in the meantime.
+    fn note_heard(samples: u64) -> u64;
+}
+
+priv fn new_projector() -> std.sync.Mutex<Projector> { std.sync.Mutex.new(Projector {}) }
+
+priv layer Cinema: ports.Media, Booth needs { std.sys.Fs, std.sys.Clock } {
+    let state: std.sync.Mutex<Projector> = new_projector()
+
+    fn probe(path: str) -> ports.MediaInfo fails { ports.Failure } {
+        state.with { mut p => p.opened += 1 }
+        let script = script_of(path)?
+        ports.MediaInfo {
+            duration_us: seconds_of(script) * SECOND_US
+            video: if script.contains("blind") { .None } else { .Some(ports.VideoInfo {
+                codec: "h264", width: 1920, height: 1080, rotation: 0, fps_num: 2, fps_den: 1, matrix: .Bt709, full_range: false, intra_only: false,
+            }) }
+            audio: if script.contains("silent") { .None } else { .Some(ports.AudioInfo { codec: "aac", rate: 48000, channels: 2 }) }
+        }
+    }
+    fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } {
+        load(state, Reel { seconds: seconds_of(script_of(path)?), at: want.start_us / PICTURE_US, luma: want.format is .Luma })
+    }
+    fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
+        let r = turn(state, reader, 1)?
+        let at_us = r.at * PICTURE_US
+        if at_us >= r.seconds * SECOND_US { return .None }
+        wait_at(state, at_us / SECOND_US)
+        let shot = at_us / SHOT_US
+        if r.luma {
+            pixels = scene(shot)
+            return .Some(ports.FrameInfo { at_us, width: 96, height: 54 })
+        }
+        pixels = Vec.filled(4 * 4, (shot % 250).to_u8())
+        .Some(ports.FrameInfo { at_us, width: 2, height: 2 })
+    }
+    fn open_audio(path: str, rate: u32, channels: u32, start_us: u64) -> u64 fails { ports.Failure } {
+        assert rate == ports.SPEECH_RATE && channels == 1 && start_us == 0
+        load(state, Reel { seconds: seconds_of(script_of(path)?), at: 0, luma: false })
+    }
+    fn read_audio(reader: u64, mut out: Vec<f32>, most: u64) -> u64 fails { ports.Failure } {
+        let r = turn(state, reader, most)?
+        let total = r.seconds * 16_000
+        let n = std.num.min(most, total - std.num.min(r.at, total))
+        if n > 0 { wait_at(state, r.at / 16_000) }
+        for i in r.at..r.at + n { out.push(if i % WORD_EVERY < WORD_LONG { (i / WORD_EVERY + 1).to_f32() / 100_000.0 } else { 0.0 }) }
+        n
+    }
+    fn close(id: u64) { state.with { mut p => let _ = p.reels.remove(id) } }
+
+    fn create(_path: str, _spec: ports.WriteSpec) -> u64 fails { ports.Failure } { fail changed() }
+    fn write_frame(_writer: u64, _rgba: [u8]) fails { ports.Failure } { fail changed() }
+    fn write_audio(_writer: u64, _samples: [f32]) fails { ports.Failure } { fail changed() }
+    fn finish(_writer: u64) fails { ports.Failure } { fail changed() }
+    fn open_copy(_source: str, _target: str, _max_height: u32) -> u64 fails { ports.Failure } { fail changed() }
+    fn copy_step(_copy: u64) -> Option<f32> fails { ports.Failure } { fail changed() }
+
+    fn opened() -> u64 { state.with { mut p => p.opened } }
+    fn left_open() -> u64 { state.with { mut p => p.reels.len() } }
+    fn heard() -> (u64, u64) { state.with { mut p => (p.heard, p.longest) } }
+    fn hold(second: Option<u64>) { state.with { mut p => p.hold_at = second } }
+    fn note_heard(samples: u64) -> u64 { state.with { mut p => p.heard += 1; p.longest = std.num.max(p.longest, samples); p.heard } }
+}
+
+priv fn script_of(path: str) -> str needs { std.sys.Fs } fails { ports.Failure } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(script) = text else { fail changed() }
+    if script.contains("unreadable") { fail ports.Failure { kind: .Unsupported, message: "No layer can read this file" } }
+    script
+}
+
+priv fn seconds_of(script: str) -> u64 { std.num.parse_u64(script.split(" ")[1]) ?? 0 }
+
+priv fn load(state: std.sync.Mutex<Projector>, reel: Reel) -> u64 {
+    state.with { mut p => p.next += 1; p.opened += 1; p.reels.insert(p.next, reel); p.next }
+}
+
+/// The reel before it moves on by `by`.
+priv fn turn(state: std.sync.Mutex<Projector>, reader: u64, by: u64) -> Reel fails { ports.Failure } {
+    let reel = state.with { mut p =>
+        let found = p.reels.get_cloned(reader)
+        let _ = p.reels.modify(reader) { mut r => r.at += by }
+        found
+    }
+    reel ?? fail ports.Failure { kind: .Internal, message: "the reader is closed" }
+}
+
+priv fn wait_at(state: std.sync.Mutex<Projector>, second: u64) needs { std.sys.Clock } {
+    while (state.with { mut p => p.hold_at == .Some(second) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+/// Hears whole words as `w0`, `w1`, and rubbish where a piece cuts one in two. Its times are off by a
+/// little, differently in every piece.
+priv layer Ears: ports.WordFinder needs { Booth } {
+    fn words(samples: [f32], options: ports.SpeechOptions) -> Vec<ports.Word> fails { ports.Failure } {
+        if options.language == .Some("none") { fail ports.Failure { kind: .Unsupported, message: "No word finder" } }
+        if options.language == .Some("broken") { fail ports.Failure { kind: .Model, message: "The model is damaged" } }
+        let off = Booth.note_heard(samples.len()) % 3 * 20_000
+        let out: Vec<ports.Word> = []
+        let at: u64 = 0
+        while at < samples.len() {
+            let level = samples[at]
+            let from = at
+            while at < samples.len() && samples[at] == level { at += 1 }
+            if level == 0.0 { continue }
+            let n = std.f64.round(level.to_f64() * 100_000.0).to_u64() - 1
+            out.push(ports.Word { text: if at - from == WORD_LONG { "w$n" } else { "krk" }, start_us: sample_us(from) + off, end_us: sample_us(at) + off })
+        }
+        out
+    }
+}
+
+/// Hears speech wherever there is a sound.
+priv layer Senses: ports.SoundSense, ports.PictureSense {
+    fn sounds(samples: [f32]) -> Vec<ports.SoundSpan> fails { ports.Failure } {
+        [.{ kind: .Speech, start_us: 0, end_us: sample_us(samples.len()) }]
+    }
+    /// One face, on the left in even shots and on the right in odd ones.
+    fn faces(_width: u32, _height: u32, rgba: [u8]) -> Vec<ports.Area> fails { ports.Failure } {
+        [.{ x: if rgba[0] % 2 == 0 { 0.1 } else { 0.6 }, y: 0.2, width: 0.2, height: 0.3 }]
+    }
+    fn texts(_width: u32, _height: u32, _rgba: [u8]) -> Vec<ports.TextBox> fails { ports.Failure } {
+        fail ports.Failure { kind: .Unsupported, message: "No text finder" }
+    }
+}
+
+/// The worker below `Ingester`, for the jobs of others.
+priv layer OtherWork: jobs.Worker { fn run(job: jobs.Job) -> str fails { ports.Failure } { "other ${job.input}" } }
