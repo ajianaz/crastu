@@ -123,7 +123,23 @@ pub fn Composition.from_json(json: str) -> Composition fails { Invalid } {
 
 pub fn Composition.to_json(c: Composition) -> str { std.json.encode<Composition>(c) }
 
-/// Frames a second as a reduced fraction.
+/// The rates videos have.
+priv const RATES: [(u32, u32); 12] = [
+    (24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1), (48, 1), (50, 1), (60000, 1001), (60, 1), (100, 1),
+    (120000, 1001), (120, 1),
+]
+
+/// The usual rate that `rate` stands for: what a file says of itself is often an average, a little off.
+priv fn usual_rate(rate: f64) -> Option<(u32, u32)> {
+    for r in RATES { if (r.0.to_f64() / r.1.to_f64() / rate - 1.0).abs() < 3.0e-4 { return .Some(r) } }
+    .None
+}
+
+/// The largest number in a rate. It keeps the count of sound samples within 64 bits.
+priv const MAX_RATE: u32 = 1_000_000
+
+/// Frames a second as a reduced fraction. One with larger numbers than files can hold is an average;
+/// it counts as the usual rate next to it, or is rounded to thousandths.
 pub fn Composition.rate(c: Composition) -> (u32, u32) {
     let a = c.fps
     let b = c.fps_den
@@ -132,26 +148,32 @@ pub fn Composition.rate(c: Composition) -> (u32, u32) {
         a = b
         b = rest
     }
-    if a == 0 { (c.fps, c.fps_den) } else { (c.fps / a, c.fps_den / a) }
+    if a == 0 || c.fps_den == 0 { return (c.fps, c.fps_den) }
+    if c.fps / a <= MAX_RATE { return (c.fps / a, c.fps_den / a) }
+    let rate = c.fps.to_f64() / c.fps_den.to_f64()
+    usual_rate(rate) ?? (std.f64.round(rate * 1000.0).to_u32(), 1000)
 }
 
 /// The time of frame `index`.
 pub fn Composition.frame_time(c: Composition, index: u64) -> f64 {
-    if c.fps == 0 { 0.0 } else { index.to_f64() * c.fps_den.to_f64() / c.fps.to_f64() }
+    let (num, den) = c.rate()
+    if num == 0 { 0.0 } else { index.to_f64() * den.to_f64() / num.to_f64() }
 }
 
 /// The frame on screen at `t` seconds; at the end and after it, the last one.
 pub fn Composition.frame_at(c: Composition, t: f64) -> u64 {
     // A little over, because the time of a frame is rounded.
-    if c.fps_den == 0 { return 0 }
-    let n = std.f64.floor(std.f64.max(finite(t), 0.0) * c.fps.to_f64() / c.fps_den.to_f64() + 1.0e-6).to_u64()
+    let (num, den) = c.rate()
+    if den == 0 { return 0 }
+    let n = std.f64.floor(std.f64.max(finite(t), 0.0) * num.to_f64() / den.to_f64() + 1.0e-6).to_u64()
     std.num.min(n, c.frames().saturating_sub(1))
 }
 
 /// How many frames the composition is long.
 pub fn Composition.frames(c: Composition) -> u64 {
-    if c.fps_den == 0 { return 0 }
-    std.f64.ceil(std.f64.max(finite(c.duration), 0.0) * c.fps.to_f64() / c.fps_den.to_f64() - 1.0e-6).to_u64()
+    let (num, den) = c.rate()
+    if den == 0 { return 0 }
+    std.f64.ceil(std.f64.max(finite(c.duration), 0.0) * num.to_f64() / den.to_f64() - 1.0e-6).to_u64()
 }
 
 /// What an editor should refuse. Rendering is safe without it: bad numbers count as 0 there.
@@ -159,9 +181,8 @@ pub fn Composition.validate(c: Composition) fails { Invalid } {
     if c.version == 0 || c.version > COMPOSITION_VERSION { fail Invalid.Version { version: c.version } }
     if c.width == 0 || c.height == 0 { fail Invalid.EmptyFrame }
     if c.width > MAX_SIDE || c.height > MAX_SIDE { fail Invalid.TooLarge }
-    // The upper limit of the numbers keeps the count of sound samples within 64 bits.
     let (num, den) = c.rate()
-    if den == 0 || num < den || num > 1_000_000 || num / den > 1000 { fail Invalid.BadFps }
+    if den == 0 || num < den || num > MAX_RATE || num / den > 1000 { fail Invalid.BadFps }
     if !is_time(c.duration) { fail Invalid.BadNumber { at: "composition duration" } }
     if c.duration > MAX_DURATION { fail Invalid.TooMuch { at: "composition duration" } }
     if c.layers.len() > MAX_LAYERS { fail Invalid.TooMuch { at: "the list of layers" } }

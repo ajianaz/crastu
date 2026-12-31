@@ -14,11 +14,11 @@ pub service Assets {
 /// Reading on is cheaper than a jump up to this far.
 priv const READ_ON_US: u64 = 2_000_000
 
-/// A layer may start at the rounded time of a frame, a little before its true one.
-priv const SLACK_US: u64 = 1000
-
 /// How far files round their times: Matroska to 1/1000 of a second, QuickTime often to 1/600.
-priv const ROUNDED_US: f64 = 1700.0
+priv const ROUNDED_US: u64 = 1700
+
+/// A layer may start at a frame's own time, which lies this much before its even one at most.
+priv const SLACK_US: u64 = ROUNDED_US + 1
 
 /// Open readers, whatever their size.
 priv const MAX_READERS: u64 = 8
@@ -45,12 +45,6 @@ priv struct Still { asset: str, picture: Picture, used: u64 }
 /// frames then shows some twice and others never. `num` 0: no beat is known.
 priv struct Clock { asset: str, num: f64, den: f64, origin: f64 }
 
-/// The rates videos have. What a file says of its rate can be a little off.
-priv const RATES: [(f64, f64); 12] = [
-    (24000.0, 1001.0), (24.0, 1.0), (25.0, 1.0), (30000.0, 1001.0), (30.0, 1.0), (48.0, 1.0), (50.0, 1.0), (60000.0, 1001.0),
-    (60.0, 1.0), (100.0, 1.0), (120000.0, 1001.0), (120.0, 1.0),
-]
-
 /// Reads the beat of `asset` from its rate and its first frame.
 priv fn read_clock(asset: str, path: str) -> Clock needs { ports.Media } fails { ports.Failure } {
     let clock = Clock { asset: asset.clone(), num: 0.0, den: 1.0, origin: 0.0 }
@@ -59,12 +53,9 @@ priv fn read_clock(asset: str, path: str) -> Clock needs { ports.Media } fails {
     if video.fps_num == 0 || video.fps_den == 0 { return clock }
     clock.num = video.fps_num.to_f64()
     clock.den = video.fps_den.to_f64()
-    let rate = clock.num / clock.den
-    for r in RATES {
-        if (r.0 / r.1 / rate - 1.0).abs() < 3.0e-4 {
-            clock.num = r.0
-            clock.den = r.1
-        }
+    if usual_rate(clock.num / clock.den) is .Some(r) {
+        clock.num = r.0.to_f64()
+        clock.den = r.1.to_f64()
     }
     let id = ports.Media.open_video(path, ports.VideoWant { format: .Rgba })?
     defer ports.Media.close(id)
@@ -80,11 +71,12 @@ priv fn even_time(c: Clock, at_us: u64) -> u64 {
     let step = c.den / c.num * 1.0e6
     let n = std.f64.round((at_us.to_f64() - c.origin) / step)
     let even = c.origin + n * step
-    if (even - at_us.to_f64()).abs() > std.f64.min(ROUNDED_US, step / 4.0) { at_us } else { std.f64.round(std.f64.max(even, 0.0)).to_u64() }
+    if (even - at_us.to_f64()).abs() > std.f64.min(ROUNDED_US.to_f64(), step / 4.0) { at_us } else { std.f64.round(std.f64.max(even, 0.0)).to_u64() }
 }
 
 /// A decoded video frame.
-priv struct Held { at_us: u64 = 0, width: u32 = 0, height: u32 = 0, pixels: Vec<u8> = [] }
+/// `own_us` is its time in the file, `at_us` the even one.
+priv struct Held { at_us: u64 = 0, own_us: u64 = 0, width: u32 = 0, height: u32 = 0, pixels: Vec<u8> = [] }
 
 /// An open video with the frame it shows and the one after, which says how long the first one stays.
 priv struct Reader {
@@ -124,7 +116,7 @@ priv fn load_video(mut s: Shelf, asset: str, time: f64, mut out: Picture) needs 
         }
     }
     let r = s.readers[at]
-    let name = "$asset@${r.now.at_us}"
+    let name = "$asset@${r.now.own_us}"
     if out.name != name {
         out.pixels.clear()
         out.pixels.push_bytes(r.now.pixels)
@@ -153,15 +145,14 @@ priv fn find_reader(readers: [Reader], asset: str, t: u64) -> Option<u64> {
 /// frame, which then stays.
 priv fn open_reader(asset: str, clock: Clock, t: u64) -> Reader needs { ports.Media, Assets } fails { ports.Failure } {
     let path = Assets.path(asset)?
-    // A little early: by its rounded time a frame may seem to have started already.
-    let start = t.saturating_sub(2 * ROUNDED_US.to_u64())
+    let start = t
     let back: u64 = 1_000_000
     while true {
         let id = ports.Media.open_video(path, ports.VideoWant { format: .Rgba, start_us: start })?
         errdefer ports.Media.close(id)
         let r = Reader { asset: asset.clone(), id, now: Held {}, next: Held {}, ended: false, from_us: t, used: 0 }
         if read_frame(id, clock, mut r.now)? {
-            r.ended = !read_frame(id, clock, mut r.next)?
+            read_next(mut r, clock)?
             return r
         }
         ports.Media.close(id)
@@ -178,8 +169,14 @@ priv fn read_on(mut r: Reader, clock: Clock, t: u64) needs { ports.Media } fails
         let shown = std.mem.replace(mut r.next, Held {})
         r.next = std.mem.replace(mut r.now, move shown)
         r.from_us = r.now.at_us.saturating_sub(SLACK_US)
-        r.ended = !read_frame(r.id, clock, mut r.next)?
+        read_next(mut r, clock)?
     }
+}
+
+priv fn read_next(mut r: Reader, clock: Clock) needs { ports.Media } fails { ports.Failure } {
+    r.ended = !read_frame(r.id, clock, mut r.next)?
+    // Two frames near one beat: the second keeps its own time, or the first would never show.
+    if !r.ended && r.next.at_us <= r.now.at_us { r.next.at_us = std.num.max(r.next.own_us, r.now.at_us + 1) }
 }
 
 /// Reads the next frame into `into`; false at the end.
@@ -188,6 +185,7 @@ priv fn read_frame(id: u64, clock: Clock, mut into: Held) -> bool needs { ports.
     if into.pixels.len() != info.width.to_u64() * info.height.to_u64() * 4 {
         fail ports.Failure { kind: .Internal, message: "A video frame has the wrong size" }
     }
+    into.own_us = info.at_us
     into.at_us = even_time(clock, info.at_us)
     into.width = info.width
     into.height = info.height
