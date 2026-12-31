@@ -72,7 +72,7 @@ priv fn warn(mut trouble: bool, why: str) -> bool needs { std.Log } {
 
 /// True when the desk was closed.
 priv fn work(mut s: State, owner: Option<jobs.Owner>, dir: str) -> bool
-    needs { crastu.desk.Desk, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    needs { std.Log, crastu.desk.Desk, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if owner is .Some(o) && !s.recovered {
         let _ = jobs.recover(o)?
         let _ = jobs.prune_saved() catch { sql.Error.Busy => 0, e => fail e }
@@ -114,8 +114,12 @@ priv fn work(mut s: State, owner: Option<jobs.Owner>, dir: str) -> bool
 }
 
 /// What nobody waits for: the words of deleted entries, and the list of downloads.
-priv fn chores(mut s: State, owner: Option<jobs.Owner>) needs { jobs.Queue, sql.Db } fails { sql.Error } {
-    crastu.history.scrub_owed() catch { sql.Error.Busy => {}, e => fail e }
+priv fn chores(mut s: State, owner: Option<jobs.Owner>) needs { jobs.Queue, sql.Db, std.Log } fails { sql.Error } {
+    crastu.history.scrub_owed() catch {
+        // Still owed, so the next round tries again.
+        sql.Error.Busy => std.Log.log(.Debug, "desk", "deleted words wait for another reader of the database", [])
+        e => fail e
+    }
     if owner is .Some(o) {
         let news = jobs.Queue.changes(s.saved)
         jobs.save(o, news.jobs)?

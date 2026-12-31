@@ -49,13 +49,18 @@ pub fn details_schema() -> store.Schema {
 pub fn Book.empty() -> Book { Book {} }
 
 /// Reads what an earlier run could not store.
-pub fn Book.open(dir: str) -> Book needs { std.sys.Fs } {
+pub fn Book.open(dir: str) -> Book needs { std.sys.Fs, std.Log } {
     let path = std.path.join(dir, WAITING_FILE)
     if !(std.sys.Fs.exists(path) ?? true) { return Book {} }
     let read: Option<Vec<Entry>> = (try { std.json.decode<Vec<Entry>>(std.sys.Fs.read_text(path)?)? }).ok()
     let .Some(waiting) = read else {
         // Out of the way, so that the next save does not overwrite texts that a person can still read.
-        std.sys.Fs.rename(path, "$path.damaged") catch { std.sys.IoError { .. } => {} }
+        std.sys.Fs.rename(path, "$path.damaged") catch {
+            std.sys.IoError { kind, .. } => {
+                let why = kind.message()
+                std.Log.log(.Warn, "history", "the damaged side file could not be set aside", [.Str("why", why)])
+            }
+        }
         return Book {}
     }
     for e in mut waiting { e.id = 0 }
@@ -188,7 +193,7 @@ pub fn read(want: crastu.desk.Want) -> Vec<shell.HistoryEntry> needs { sql.Db, s
 /// UTC when the system does not know its time zone.
 priv fn local(created_ms: i64) -> std.time.DateTime needs { std.sys.Clock } {
     let at = std.time.Timestamp { ns: created_ms * 1_000_000 }
-    std.time.local(at) catch { _ => std.time.utc(at) }
+    (try std.time.local(at)).ok() ?? std.time.utc(at)
 }
 
 priv fn filled(s: str) -> Option<str> { if s.is_empty() { .None } else { .Some(s.clone()) } }
