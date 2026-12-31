@@ -37,6 +37,7 @@ pub fn make(job: jobs.Job) -> str
     defer Proxies.unclaim(key)
     if Proxies.has(source) { return NOTHING_TO_DO }
     let .Some(video) = source.info.video else { return NOTHING_TO_DO }
+    check_source(source)?
     if !Proxies.make_room(copy_bytes(source.info)) { fail no_room() }
 
     let (path, partial) = Proxies.paths(key)
@@ -46,24 +47,55 @@ pub fn make(job: jobs.Job) -> str
     } catch { _ => fail broken("the proxy folder cannot be used") }
     // After the rename there is nothing left to remove.
     defer { std.sys.Fs.remove_tree(partial) ?? () }
-    if !copy(job.id, source.path, partial, copy_height(video))? { return NOTHING_TO_DO }
+    if !copy(job.id, source, partial, copy_height(video))? { return NOTHING_TO_DO }
 
-    if !is_good_copy(source.info, ports.Media.probe(partial)?) { fail broken("the proxy came out incomplete") }
+    if !is_good_copy(source.info, ports.Media.probe(partial)?) || !has_same_times(source, video, partial)? {
+        fail broken("the proxy came out incomplete")
+    }
     if !Proxies.make_room(0) { fail no_room() }
+    // Last, so that a file replaced at any moment of the copy is noticed.
+    check_source(source)?
     try { settle(partial, path)? } catch { _ => fail broken("the proxy could not be saved") }
+    Proxies.renewed(key)
     NOTHING_TO_DO
 }
 
+/// Fails when the file is not the one the fingerprint was taken of: its copy would show another film
+/// under this name, also for a backup of the old one.
+priv fn check_source(source: Source) needs { std.sys.Fs } fails { ports.Failure } {
+    if stamp_of(source.path) != .Some(source.stamp) { fail broken("the video changed or is gone; add it again") }
+}
+
+/// Whether the start and the middle show frames of the same times: a copy can have the right length
+/// and still be shifted.
+priv fn has_same_times(source: Source, video: ports.VideoInfo, copy: str) -> bool needs { ports.Media } fails { ports.Failure } {
+    let half_frame_us = 500_000 * video.fps_den.to_u64() / std.num.max(video.fps_num, 1).to_u64()
+    for start_us in [0u64, source.info.duration_us / 2] {
+        let .Some(from) = frame_time(source.path, start_us)? else { return false }
+        let .Some(to) = frame_time(copy, start_us)? else { return false }
+        if std.num.max(from, to) - std.num.min(from, to) > half_frame_us { return false }
+    }
+    true
+}
+
+priv fn frame_time(path: str, start_us: u64) -> Option<u64> needs { ports.Media } fails { ports.Failure } {
+    let reader = ports.Media.open_video(path, .{ format: .Luma, width: 64, start_us })?
+    defer ports.Media.close(reader)
+    let pixels: Vec<u8> = []
+    ports.Media.next_frame(reader, mut pixels)?.map({ move f => f.at_us })
+}
+
 /// False when the job was cancelled.
-priv fn copy(job: core.Id<core.Job>, from: str, to: str, height: u32) -> bool
-    needs { Proxies, ports.Media, jobs.Queue, std.sys.Clock } fails { ports.Failure } {
-    let id = ports.Media.open_copy(from, to, height)?
+priv fn copy(job: core.Id<core.Job>, source: Source, to: str, height: u32) -> bool
+    needs { Proxies, ports.Media, jobs.Queue, std.sys.Fs, std.sys.Clock } fails { ports.Failure } {
+    let id = ports.Media.open_copy(source.path, to, height)?
     defer ports.Media.close(id)
     let checked = std.sys.Clock.now()
     while ports.Media.copy_step(id)? is .Some(share) {
         if jobs.Queue.is_cancelled(job) { return false }
         jobs.Queue.progress(job, share, "Making a proxy")
         if std.sys.Clock.now() - checked >= ROOM_EVERY_NS {
+            if stamp_of(to) is .Some(now) && now.bytes > most_bytes(source.info) { fail broken("the proxy grows larger than it should") }
             if !Proxies.make_room(0) { fail no_room() }
             checked = std.sys.Clock.now()
         }

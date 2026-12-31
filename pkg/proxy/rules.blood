@@ -21,9 +21,14 @@ pub struct Settings {
 }
 
 /// A file the editor works with. `fingerprint` names its content, as in `ports.Facts`, so a copied
-/// or moved file shares its proxy.
+/// or moved file shares its proxy. `stamp` is what `stamp_of` gave before the content was read for
+/// the fingerprint: a file that changed since then has other content.
 @derive(Eq, Show, std.Json)
-pub struct Source { pub path: str, pub fingerprint: str, pub info: ports.MediaInfo }
+pub struct Source { pub path: str, pub fingerprint: str, pub info: ports.MediaInfo, pub stamp: Stamp }
+
+/// Size and time of a file, to notice that it was replaced.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Stamp { pub bytes: u64, pub modified_ns: i64 }
 
 pub fn needs_proxy(info: ports.MediaInfo, settings: Settings) -> bool {
     let .Some(v) = info.video else { return false }
@@ -48,15 +53,27 @@ priv fn copy_bytes(info: ports.MediaInfo) -> u64 {
 }
 
 /// Whether `copy` stands in for `source`: every frame stands alone, sound is there when the source
-/// has it, and it is as long. Files count their last frame and their sound differently, so 100 ms or
-/// three frames may be missing.
+/// has it, and shape, frame rate and length are the same. Files count their last frame and their
+/// sound differently, so 100 ms or three frames may be missing. `make` compares the times of frames.
 priv fn is_good_copy(source: ports.MediaInfo, copy: ports.MediaInfo) -> bool {
     let .Some(from) = source.video else { return false }
     let .Some(to) = copy.video else { return false }
     let frame_us = 1_000_000 * from.fps_den.to_u64() / std.num.max(from.fps_num, 1).to_u64()
     let off = if copy.duration_us > source.duration_us { copy.duration_us - source.duration_us } else { source.duration_us - copy.duration_us }
-    to.intra_only && copy.audio.is_some() == source.audio.is_some() && off <= std.num.max(100_000, 3 * frame_us)
+    let same_shape = is_near(ratio(from.width, from.height), ratio(to.width, to.height))
+    let same_rate = is_near(ratio(from.fps_num, from.fps_den), ratio(to.fps_num, to.fps_den))
+    to.intra_only && copy.audio.is_some() == source.audio.is_some() && same_shape && same_rate
+        && off <= std.num.max(100_000, 3 * frame_us)
 }
+
+priv fn ratio(a: u32, b: u32) -> f64 { a.to_f64() / std.num.max(b, 1).to_f64() }
+
+/// Within 2 %: heights are rounded to even numbers, and a rate may be an average.
+priv fn is_near(a: f64, b: f64) -> bool { std.f64.abs(a - b) <= a * 0.02 }
+
+/// The most a copy may take, three times what is expected. It keeps a copy that goes wrong from
+/// pushing every other proxy out before it fails.
+priv fn most_bytes(info: ports.MediaInfo) -> u64 { std.u64.saturating_add(std.u64.saturating_mul(copy_bytes(info), 3), 1_000_000) }
 
 // File names: `<SHA-256 of the fingerprint>-v<VERSION>.mov`. The hash keeps any fingerprint a plain
 // name. The ending stays `.mov` for an unfinished file too, because encoders read it.
@@ -82,10 +99,17 @@ priv fn state_of(name: str) -> Option<FileState> {
         let b = name.byte(i)
         if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return .None }
     }
-    match name[64..name.len()] {
-        rest if rest == DONE => .Some(.Done)
-        rest if rest == PARTIAL => .Some(.Partial)
-        rest if rest.starts_with("-v") => .Some(.Stale)
-        _ => .None
+    let rest = name[64..name.len()]
+    if rest == DONE { return .Some(.Done) }
+    if rest == PARTIAL { return .Some(.Partial) }
+    // Another version: `-v`, digits, and one of the two endings. A user may keep files named after
+    // their hash here, such as `<hash>-video.mov`.
+    if !rest.starts_with("-v") { return .None }
+    let version: str = rest[2..rest.len() - 4].clone()
+    if version.ends_with(".partial") { version = version[0..version.len() - 8].clone() }
+    if version.is_empty() { return .None }
+    for i in 0..version.len() {
+        if version.byte(i) < '0' || version.byte(i) > '9' { return .None }
     }
+    .Some(.Stale)
 }

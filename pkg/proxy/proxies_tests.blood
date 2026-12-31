@@ -5,9 +5,11 @@ test "previewing and scrubbing read the proxy once it is there, export never doe
     provide { std.sys.Host, BenchLive, FakeDisk, FakeMedia } {
         let tmp = std.r#test.TempDir.new()?
         defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
         let folder = tmp.join("proxies")?
         let source = film(tmp.path(), "beach")?
-        provide { Proxies.Folder(folder, Settings {}) } {
+        provide { Proxies.Folder(owned_folder(owner, folder), Settings {}) } {
             assert Proxies.place_for(source, .Preview) == Place { path: source.path.clone(), hold: 0 }
             put_proxy(folder, source, 1000, 1)?
             for purpose in [Purpose.Preview, .Scrub] {
@@ -27,17 +29,19 @@ test "a proxy that is deleted, damaged or rejected falls back to the source" {
     provide { std.sys.Host, BenchLive, FakeDisk, FakeMedia } {
         let tmp = std.r#test.TempDir.new()?
         defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
         let folder = tmp.join("proxies")?
         let source = film(tmp.path(), "beach")?
         let path = "$folder/${key_of(source.fingerprint)}-v1.mov"
-        provide { Proxies.Folder(folder, Settings {}) } {
+        provide { Proxies.Folder(owned_folder(owner, folder), Settings {}) } {
             put_proxy(folder, source, 1000, 1)?
-            assert Proxies.place_for(source, .Scrub).is_proxy()
+            Proxies.let_go(Proxies.place_for(source, .Scrub).hold)
             std.sys.Fs.remove(path)?
             assert !Proxies.place_for(source, .Scrub).is_proxy()
 
             put_proxy(folder, source, 1000, 1)?
-            assert Proxies.place_for(source, .Scrub).is_proxy()
+            Proxies.let_go(Proxies.place_for(source, .Scrub).hold)
             // Damaged after it was checked, with the same size.
             std.sys.Fs.write(path, Vec.filled(1000, 'x'))?
             assert !Proxies.place_for(source, .Scrub).is_proxy()
@@ -54,12 +58,14 @@ test "the start removes unfinished and outdated proxies and nothing else" {
     provide { std.sys.Host, BenchLive, FakeDisk, FakeMedia } {
         let tmp = std.r#test.TempDir.new()?
         defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
         let folder = tmp.join("proxies")?
         let source = film(tmp.path(), "beach")?
         put_proxy(folder, source, 1000, 1)?
         let key = key_of(source.fingerprint)
         for name in ["$key-v1.partial.mov", "$key-v0.mov", "notes.txt"] { std.sys.Fs.write("$folder/$name", b"x".to_vec())? }
-        provide { Proxies.Folder(folder, Settings {}) } {
+        provide { Proxies.Folder(owned_folder(owner, folder), Settings {}) } {
             assert listed(folder) == ["$key-v1.mov", "notes.txt"]
             assert Proxies.usage() == Usage { files: 1, bytes: 1000 }
         }
@@ -70,10 +76,12 @@ test "a full folder loses the least recently used proxies, never an open one" {
     provide { std.sys.Host, BenchLive, FakeDisk, FakeMedia } {
         let tmp = std.r#test.TempDir.new()?
         defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
         let folder = tmp.join("proxies")?
         let films = [film(tmp.path(), "a")?, film(tmp.path(), "b")?, film(tmp.path(), "c")?]
         for i in 0..3u64 { put_proxy(folder, films[i], 1000, i.to_i64() + 1)? }
-        provide { Proxies.Folder(folder, Settings { folder_bytes: 3000 }) } {
+        provide { Proxies.Folder(owned_folder(owner, folder), Settings { folder_bytes: 3000 }) } {
             // `a` is the oldest, but used last; `b` is open.
             Proxies.let_go(Proxies.place_for(films[0], .Scrub).hold)
             let open = Proxies.place_for(films[1], .Scrub)
@@ -97,19 +105,22 @@ test "proxies leave the reserve of the disk free" {
     provide { std.sys.Host, BenchLive, FakeDisk, FakeMedia } {
         let tmp = std.r#test.TempDir.new()?
         defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
         let folder = tmp.join("proxies")?
         let films = [film(tmp.path(), "a")?, film(tmp.path(), "b")?]
         for i in 0..2u64 { put_proxy(folder, films[i], 1000, i.to_i64() + 1)? }
-        provide { Proxies.Folder(folder, Settings { keep_free_bytes: 10_000 }) } {
+        provide { Proxies.Folder(owned_folder(owner, folder), Settings { keep_free_bytes: 10_000 }) } {
             Bench.set_free(.Some(10_500))
             assert Proxies.make_room(500)
             assert Proxies.usage().files == 2
             assert Proxies.make_room(600)
             assert Proxies.usage().files == 1
             assert !Proxies.make_room(5000)
-            // The size of a disk that cannot be told is no reason to refuse.
+            // Without knowing the free space there is no telling what the reserve allows.
             Bench.set_free(.None)
-            assert Proxies.make_room(5000)
+            assert !Proxies.make_room(1)
+            assert Proxies.usage().files == 1
         }
     }
 }
@@ -118,10 +129,12 @@ test "clearing removes everything but what is open or being made" {
     provide { std.sys.Host, BenchLive, FakeDisk, FakeMedia } {
         let tmp = std.r#test.TempDir.new()?
         defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
         let folder = tmp.join("proxies")?
         let films = [film(tmp.path(), "a")?, film(tmp.path(), "b")?]
         for f in films { put_proxy(folder, f, 1000, 1)? }
-        provide { Proxies.Folder(folder, Settings {}) } {
+        provide { Proxies.Folder(owned_folder(owner, folder), Settings {}) } {
             let open = Proxies.place_for(films[0], .Scrub)
             let making = "$folder/${key_of("a third film")}-v1.partial.mov"
             assert Proxies.claim(key_of("a third film"))
@@ -133,5 +146,90 @@ test "clearing removes everything but what is open or being made" {
             assert Proxies.clear() == 1004
             assert Proxies.usage() == Usage { files: 0, bytes: 0 }
         }
+    }
+}
+
+test "a passing error keeps the proxy" {
+    provide { std.sys.Host, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { Proxies.Folder(owned_folder(owner, folder), Settings {}) } {
+            put_proxy(folder, source, 1000, 1)?
+            Bench.set_fault(.Passing)
+            assert !Proxies.place_for(source, .Scrub).is_proxy()
+            Bench.set_fault(.Sound)
+            assert Proxies.place_for(source, .Scrub).is_proxy()
+        }
+    }
+}
+
+test "a proxy damaged while it is open is checked again" {
+    provide { std.sys.Host, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { Proxies.Folder(owned_folder(owner, folder), Settings {}) } {
+            put_proxy(folder, source, 1000, 1)?
+            let open = Proxies.place_for(source, .Scrub)
+            std.sys.Fs.write(open.path, Vec.filled(1000, 'x'))?
+            Proxies.let_go(open.hold)
+            assert !Proxies.place_for(source, .Scrub).is_proxy()
+        }
+    }
+}
+
+test "a source replaced under its old fingerprint is read itself" {
+    provide { std.sys.Host, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { Proxies.Folder(owned_folder(owner, folder), Settings {}) } {
+            put_proxy(folder, source, 1000, 1)?
+            std.sys.Fs.write(source.path, b"another film".to_vec())?
+            assert !Proxies.place_for(source, .Scrub).is_proxy()
+            assert Proxies.usage().files == 1
+            // A drive that is not there right now is no reason to go without.
+            std.sys.Fs.remove(source.path)?
+            assert Proxies.place_for(source, .Scrub).is_proxy()
+        }
+    }
+}
+
+test "a file that cannot be removed is not counted as freed" {
+    provide { std.sys.Host, BenchLive, WatchFs, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { Proxies.Folder(owned_folder(owner, folder), Settings { folder_bytes: 10_000 }) } {
+            put_proxy(folder, source, 1000, 1)?
+            Bench.set_fault(.Stuck)
+            assert Proxies.clear() == 0
+            assert !Proxies.make_room(10_000)
+            Bench.set_fault(.Sound)
+            assert Proxies.make_room(10_000)
+        }
+    }
+}
+
+test "a process that does not own the jobs reads every file itself" {
+    provide { std.sys.Host, BenchLive, FakeMedia, Proxies.Off, jobs.Queue.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let source = film(tmp.path(), "beach")?
+        assert Proxies.place_for(source, .Scrub) == Place { path: source.path.clone(), hold: 0 }
+        assert request(source)? is .None
     }
 }

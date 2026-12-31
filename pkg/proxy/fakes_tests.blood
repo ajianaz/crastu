@@ -2,7 +2,17 @@
 namespace proxy
 
 @derive(Copy, Eq)
-priv enum Fault { Sound, Breaks, LosesTheEnd, NotIntra, Silent }
+priv enum Fault {
+    Sound
+    /// A step fails, the end is missing, frames depend on others, no sound, frames 90 ms late.
+    Breaks, LosesTheEnd, NotIntra, Silent, Shifted
+    /// Writes 3 MB in the second step.
+    Grows
+    /// Reading a header fails for a reason that passes.
+    Passing
+    /// `WatchFs` cannot remove a file.
+    Stuck
+}
 
 /// What the fakes do and saw. The free space sinks with every step when `step_bytes` is set.
 priv shareable service Bench {
@@ -22,9 +32,15 @@ priv shareable service Bench {
     /// Moves `SkipClock` forward.
     fn skip(ns: u64);
     fn skipped() -> u64;
+    fn add_step();
+    /// The steps of all copies.
+    fn steps() -> u64;
+    fn log(what: str);
+    /// What `WatchFs` saw.
+    fn logged() -> Vec<str>;
 }
 
-priv struct Marks { fault: Fault = .Sound, free: Option<u64> = .Some(1_000_000_000_000), copies: Vec<u32> = [], open: i64 = 0, held: bool = false, skipped: u64 = 0 }
+priv struct Marks { fault: Fault = .Sound, free: Option<u64> = .Some(1_000_000_000_000), copies: Vec<u32> = [], open: i64 = 0, held: bool = false, skipped: u64 = 0, steps: u64 = 0, log: Vec<str> = [] }
 
 priv fn new_marks() -> std.sync.Mutex<Marks> { std.sync.Mutex.new(Marks {}) }
 
@@ -42,6 +58,27 @@ priv layer BenchLive: Bench {
     fn held() -> bool { marks.with { mut m => m.held } }
     fn skip(ns: u64) { marks.with { mut m => m.skipped += ns } }
     fn skipped() -> u64 { marks.with { mut m => m.skipped } }
+    fn add_step() { marks.with { mut m => m.steps += 1 } }
+    fn steps() -> u64 { marks.with { mut m => m.steps } }
+    fn log(what: str) { marks.with { mut m => m.log.push(what.clone()) } }
+    fn logged() -> Vec<str> { marks.with { mut m => m.log.clone() } }
+}
+
+/// The real files, with the order of `sync` and `rename` written down.
+priv layer WatchFs: std.sys.Fs needs { std.sys.Fs, Bench } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        Bench.log("sync")
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        Bench.log("rename")
+        std.sys.Fs.rename(from, to)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        if Bench.fault() is .Stuck { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.remove(path)?
+    }
+    ..
 }
 
 priv layer SkipClock: std.sys.Clock needs { std.sys.Clock, Bench } {
@@ -61,6 +98,7 @@ priv layer FakeMedia: ports.Media needs { Bench, std.sys.Fs, std.sys.Clock } {
     let copies: std.sync.Mutex<Map<u64, Copying>> = no_copies()
 
     fn probe(path: str) -> ports.MediaInfo fails { ports.Failure } {
+        if Bench.fault() is .Passing { fail ports.Failure { kind: .Timeout, message: "busy" } }
         read_info(path)?
     }
     fn open_copy(source: str, target: str, max_height: u32) -> u64 fails { ports.Failure } {
@@ -79,10 +117,12 @@ priv layer FakeMedia: ports.Media needs { Bench, std.sys.Fs, std.sys.Clock } {
             let job = c.get(copy) ?? Copying { source: "", target: "" }
             (job.source.clone(), job.target.clone(), job.steps)
         }
+        Bench.add_step()
         while step == 2 && Bench.held() { std.sys.Clock.sleep(std.time.millis(1)) }
         if step == 3 && Bench.fault() is .Breaks { fail ports.Failure { kind: .Internal, message: "the disk is full" } }
         if step < 4 {
-            std.sys.Fs.write(target, Vec.filled(step * 10, 'x')) ?? ()
+            let bytes = if step == 2 && Bench.fault() is .Grows { 3_000_000 } else { step * 10 }
+            std.sys.Fs.write(target, Vec.filled(bytes, 'x')) ?? ()
             return .Some(step.to_f32() / 4.0)
         }
         let info = read_info(source)?
@@ -97,9 +137,14 @@ priv layer FakeMedia: ports.Media needs { Bench, std.sys.Fs, std.sys.Clock } {
     }
     fn close(_id: u64) { Bench.add_open(-1) }
 
-    fn open_video(_path: str, _want: ports.VideoWant) -> u64 fails { ports.Failure } { Bench.add_open(1); 1 }
-    fn next_frame(_reader: u64, mut _pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
-        .Some(ports.FrameInfo { at_us: 0, width: 2, height: 2 })
+    /// The number of a reader is the time of its frame.
+    fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } {
+        Bench.add_open(1)
+        let shifted = Bench.fault() is .Shifted && path.ends_with("$PARTIAL")
+        want.start_us + if shifted { 90_000 } else { 0 }
+    }
+    fn next_frame(reader: u64, mut _pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
+        .Some(ports.FrameInfo { at_us: reader, width: 2, height: 2 })
     }
     fn open_audio(_path: str, _rate: u32, _channels: u32, _start_us: u64) -> u64 fails { ports.Failure } { fail unsupported() }
     fn read_audio(_reader: u64, mut _out: Vec<f32>, _most: u64) -> u64 fails { ports.Failure } { fail unsupported() }
@@ -134,11 +179,12 @@ priv fn phone(width: u32, height: u32) -> ports.MediaInfo {
 }
 
 /// Writes a source file `name` next to the proxy folder.
-priv fn film(dir: str, name: str) -> Source needs { std.sys.Fs } fails { std.sys.IoError } {
-    let info = phone(3840, 2160)
+priv fn film(dir: str, name: str) -> Source needs { std.sys.Fs } fails { std.sys.IoError } { film_of(dir, name, phone(3840, 2160))? }
+
+priv fn film_of(dir: str, name: str, info: ports.MediaInfo) -> Source needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join(dir, "$name.mov")
     std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(info)))?
-    Source { path, fingerprint: "content of $name", info }
+    Source { path: path.clone(), fingerprint: "content of $name", info: info.clone(), stamp: stamp_of(path) ?? Stamp { bytes: 0, modified_ns: 0 } }
 }
 
 /// Puts a complete proxy of `bytes` bytes there without a job, last used `hour` hours after 1970.
@@ -161,6 +207,14 @@ priv fn listed(dir: str) -> Vec<str> needs { std.sys.Fs } { [e.name.clone() for 
 priv fn wait_copies(n: u64) needs { Bench, std.sys.Clock } {
     for _ in 0..5000 {
         if Bench.copies().len() >= n { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    assert false
+}
+
+priv fn wait_running(id: core.Id<core.Job>) needs { jobs.Queue, std.sys.Clock } {
+    for _ in 0..5000 {
+        if jobs.Queue.job(id) is .Some(jobs.Job { status: .Running, .. }) { return }
         std.sys.Clock.sleep(std.time.millis(1))
     }
     assert false
