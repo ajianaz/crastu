@@ -271,7 +271,7 @@ priv fn with_worker(done: u64, failure: Option<ports.Failure>)
     let warned = false
     scope {
         let worker = fork {
-            provide { dictation.fakes.FakeTranscriber(one("from the worker"), failure.clone()) } {
+            provide { dictation.fakes.FakeTranscriber(one("from the worker"), failure.clone()), dictation.Plain } {
                 dictation.serve(jobs, replies, ports.SpeechOptions { language: .None })
             }
         }
@@ -313,4 +313,63 @@ test "a model that does not load is reported" {
         let (_, warned) = with_worker(0, .Some(failure("No speech model")))
         assert warned
     }
+}
+
+test "tapping starts and ends a recording, a shortcut drops it, and the key can change" {
+    provide { dictation.fakes.Fakes, dictation.fakes.FakeTranscriber(one("one"), .None) } {
+        let r = rig()
+        r.turn(0)
+        assert r.d.set_key(.F13, false) && !r.d.set_key(.F13, false)
+        assert !dictation.fakes.Control.seen().key_running
+        r.turn(16)
+        assert dictation.fakes.Control.seen().key_starts == 2
+        // A tap is so short that the hotkey calls it cancelled.
+        key(.Down { at_ms: 0 })
+        key(.Cancelled { at_ms: 90 })
+        r.turn(100)
+        assert r.phase() is .Listening { .. } && !r.d.set_key(.Fn, true)
+        change(.Hear { samples: 800, level: 0.2 })
+        r.turn(900)
+        key(.Down { at_ms: 1_000 })
+        key(.Up { at_ms: 1_300 })
+        for _ in 0..3 { r.turn(16) }
+        assert dictation.fakes.Control.inserted() == [landed("one")]
+        // Held for longer and then used with another key.
+        key(.Down { at_ms: 5_000 })
+        r.turn(3_000)
+        assert r.phase() is .Listening { .. }
+        key(.Cancelled { at_ms: 5_400 })
+        r.turn(16)
+        assert r.phase() is .Idle && !dictation.fakes.Control.seen().mic_running
+    }
+}
+
+/// Upper case, so that a test sees where it ran, and for which app.
+priv layer Shout: dictation.Polish {
+    fn polish(raw: str, app: str) -> str { "${std.text.upper(raw)} in $app" }
+}
+
+test "a worker whose model changed hands the job back unread, and the next one cleans the text" {
+    let jobs = std.sync.Channel.new<dictation.Job>(0)
+    let replies = std.sync.Channel.new<dictation.Reply>(0)
+    let options = ports.SpeechOptions { language: .None }
+    let _ = jobs.try_send(dictation.Job.wake())
+    let _ = jobs.try_send(dictation.Job { id: 7, samples: [0.1], app: "notes" })
+    let back: Option<dictation.Job> = .None
+    let asked: u64 = 0
+    provide { dictation.fakes.FakeTranscriber(one("old"), .None), Shout } {
+        // Current for the wake up, not for the recording.
+        back = dictation.serve_while(jobs, replies, .None, { => { asked += 1; asked == 1 } }, { => options.clone() })
+    }
+    let got: Vec<dictation.Reply> = []
+    assert replies.drain(mut got) == 0 && back is .Some(_)
+    jobs.close()
+    provide { dictation.fakes.FakeTranscriber(one("new"), .None), Shout } {
+        assert dictation.serve_while(jobs, replies, move back, { => true }, { => options.clone() }) is .None
+    }
+    let _ = replies.drain(mut got)
+    let assert .Transcribed { id: 7, result: .Ok(t), raw } = got[0]
+    assert t.text == "NEW in notes" && raw == "new"
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move replies)
 }

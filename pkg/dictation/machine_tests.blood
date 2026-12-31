@@ -258,8 +258,8 @@ test "whatever stops an insertion, the text is kept and pasted only when asked" 
         assert r.tick(60_000).is_empty()
         assert r.send(.PasteLast { target: .Some(app("Mail")) }).is_empty()
         assert r.phase() == .Inserting && r.m.kept_count() == 0
-        assert r.tick(16) == [.Insert { id: 2, text: "secret words", target: app("Mail") }]
-        let _ = r.send(landed(2))
+        assert r.tick(16) == [.Insert { id: 1, text: "secret words", target: app("Mail") }]
+        let _ = r.send(landed(1))
         assert r.phase() == .Done { characters: 12 } && r.m.kept_count() == 0
     }
 }
@@ -269,8 +269,8 @@ test "paste last goes ahead of a waiting recording, and a second failure keeps t
     r.refuse(1, "one", .Timeout)
     assert r.speak(2, "Notes") == [.Transcribe { id: 2 }]
     let _ = r.send(.PasteLast { target: .Some(app("Mail")) })
-    assert r.tick(16) == [.Insert { id: 3, text: "one", target: app("Mail") }]
-    let _ = r.send(.Inserted { id: 3, result: .Err(failure(.Timeout, "Busy")) })
+    assert r.tick(16) == [.Insert { id: 1, text: "one", target: app("Mail") }]
+    let _ = r.send(.Inserted { id: 1, result: .Err(failure(.Timeout, "Busy")) })
     assert r.m.last_kept() == .Some("one")
     let _ = r.send(said(2, "two"))
     assert r.tick(16) == [.Insert { id: 2, text: "two", target: app("Notes") }]
@@ -283,6 +283,35 @@ test "paste last without a text or without an app loses nothing" {
     r.refuse(1, "one", .Internal)
     let _ = r.send(.PasteLast { target: .None })
     assert r.phase() is .Failed { .. } && r.m.kept_count() == 1
+}
+
+test "the history hears of a text before it is inserted, and once more when it landed" {
+    let r = rig()
+    let _ = r.speak(1, "Notes")
+    let said_so = ports.Transcript { text: "One.\nTwo.", language: .Some("en"), took_ms: 5 }
+    let _ = r.send(.Transcribed { id: 1, result: .Ok(said_so), raw: "um one new line two" })
+    let spoken: dictation.News = .Spoken {
+        id: 1, text: "One.\nTwo.", raw: "um one new line two", target: app("Notes"), language: .Some("en"), duration_ms: 1_000
+    }
+    assert r.m.take_news() == [spoken]
+    // A cleaned text keeps its line break.
+    assert r.tick(16) == [.Insert { id: 1, text: "One.\nTwo.", target: app("Notes") }]
+    let _ = r.send(landed(1))
+    assert r.m.take_news() == [.Placed { id: 1, how: .Paste }] && r.m.take_news().is_empty()
+}
+
+test "paste last repeats a text that landed, unless one is kept" {
+    let r = rig()
+    let _ = r.speak(1, "Notes")
+    let _ = r.send(said(1, "one"))
+    let _ = r.tick(16)
+    let _ = r.send(landed(1))
+    assert r.m.last_text() == .Some("one") && r.m.last_kept() is .None
+    let _ = r.send(.PasteLast { target: .Some(app("Mail")) })
+    assert r.tick(16) == [.Insert { id: 2, text: "one", target: app("Mail") }]
+    let _ = r.send(landed(2))
+    r.refuse(3, "two", .Timeout)
+    assert r.m.last_text() == .Some("two")
 }
 
 test "at most five texts are kept, and the oldest goes first" {

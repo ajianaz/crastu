@@ -27,9 +27,11 @@ pub enum Event {
     MicFailed { reason: ports.Failure }
     /// The microphone stopped and the recording has this many samples.
     Captured { id: u64, samples: u64 }
-    Transcribed { id: u64, result: Result<ports.Transcript, ports.Failure> }
+    /// `raw` is what the recogniser heard, when `result` holds a cleaned text. Empty: `result` is as
+    /// heard, and gets tidied here.
+    Transcribed { id: u64, result: Result<ports.Transcript, ports.Failure>, raw: str = "" }
     Inserted { id: u64, result: Result<ports.InsertReport, ports.Failure> }
-    /// The user asks for the newest kept text. `target` is the app that has focus now.
+    /// The user asks for the newest kept text, or the last one that landed. `target` is the app that has focus now.
     PasteLast { target: Option<ports.FocusTarget> }
     /// Something outside a recording failed, such as the hotkey or loading the model.
     Trouble { reason: ports.Failure }
@@ -50,6 +52,18 @@ pub enum Command {
     Insert { id: u64, text: str, target: ports.FocusTarget }
 }
 
+/// What is worth keeping outside this run, for the history. No `Show`: it holds what the user said.
+@derive(Eq)
+pub enum News {
+    /// A text exists, before anything tries to insert it. `raw` is what the recogniser heard.
+    Spoken { id: u64, text: str, raw: str, target: ports.FocusTarget, language: Option<str>, duration_ms: u32 }
+    /// The text of `Spoken` with this id is in the app.
+    Placed { id: u64, how: ports.InsertMethod }
+}
+
+/// A text the machine holds on to, under the id of its recording.
+priv struct Kept { id: u64, text: str }
+
 priv struct Recording {
     id: u64
     target: ports.FocusTarget
@@ -66,7 +80,7 @@ priv enum Stage {
     Inserting { text: str }
 }
 
-priv struct Utterance { id: u64, target: ports.FocusTarget, stage: Stage }
+priv struct Utterance { id: u64, target: ports.FocusTarget, stage: Stage, samples: u64 = 0 }
 
 priv struct Notice { phase: ports.DictationPhase, show_ms: u64 }
 
@@ -86,11 +100,14 @@ pub struct Machine {
     /// interrupted, and nothing else is sent before its answer.
     priv at_worker: Option<u64>
     /// Texts that no app took, oldest first. In memory only.
-    priv kept: Vec<str>
+    priv kept: Vec<Kept>
+    /// The last text that landed, for pasting it once more.
+    priv last: Option<Kept>
+    priv news: Vec<News>
 }
 
 pub fn Machine.new(limits: Limits) -> Machine {
-    Machine { limits, next_id: 1, recording: .None, waiting: [], notice: .None, notice_until_ms: 0, level: 0.0, held_since_ms: .None, at_worker: .None, kept: [] }
+    Machine { limits, next_id: 1, recording: .None, waiting: [], notice: .None, notice_until_ms: 0, level: 0.0, held_since_ms: .None, at_worker: .None, kept: [], last: .None, news: [] }
 }
 
 pub fn Machine.is_recording(m: Machine) -> bool { m.recording is .Some(_) }
@@ -100,8 +117,17 @@ pub fn Machine.kept_count(m: Machine) -> u64 { m.kept.len() }
 
 /// The newest kept text.
 pub fn Machine.last_kept(m: Machine) -> Option<str> {
-    if m.kept.is_empty() { .None } else { .Some(m.kept[m.kept.len() - 1].clone()) }
+    if m.kept.is_empty() { .None } else { .Some(m.kept[m.kept.len() - 1].text.clone()) }
 }
+
+/// What `PasteLast` would paste: the newest kept text, else the last one that landed.
+pub fn Machine.last_text(m: Machine) -> Option<str> {
+    if m.last_kept() is .Some(text) { return .Some(text) }
+    if m.last is .Some(k) { .Some(k.text.clone()) } else { .None }
+}
+
+/// What happened since the last call, oldest first.
+pub fn Machine.take_news(mut m: Machine) -> Vec<News> { std.mem.take(mut m.news) }
 
 /// Lets go of the newest kept text, once the user has it another way.
 pub fn Machine.release_last(mut m: Machine) { let _ = m.kept.pop() ?? return }
@@ -143,7 +169,7 @@ pub fn Machine.step(mut m: Machine, now_ms: u64, move event: Event, mut out: Vec
             m.fail_with(now_ms, move reason)
         }
         .Captured { id, samples } => m.captured(now_ms, id, samples, mut out)
-        .Transcribed { id, result } => m.transcribed(now_ms, id, move result, mut out)
+        .Transcribed { id, result, raw } => m.transcribed(now_ms, id, move result, move raw, mut out)
         .Inserted { id, result } => m.inserted(now_ms, id, move result)
         .PasteLast { target } => m.paste_last(now_ms, move target)
         .Trouble { reason } => m.fail_with(now_ms, move reason)
@@ -199,6 +225,7 @@ priv fn Machine.captured(mut m: Machine, now_ms: u64, id: u64, samples: u64, mut
         m.fail_with(now_ms, ports.Failure { kind: .Device, message: "No sound came from the microphone" })
     } else {
         m.waiting[i].stage = .Waiting
+        m.waiting[i].samples = samples
         m.transcribe_next(now_ms, mut out)
     }
 }
@@ -216,7 +243,7 @@ priv fn Machine.transcribe_next(mut m: Machine, now_ms: u64, mut out: Vec<Comman
     }
 }
 
-priv fn Machine.transcribed(mut m: Machine, now_ms: u64, id: u64, move result: Result<ports.Transcript, ports.Failure>, mut out: Vec<Command>) {
+priv fn Machine.transcribed(mut m: Machine, now_ms: u64, id: u64, move result: Result<ports.Transcript, ports.Failure>, move raw: str, mut out: Vec<Command>) {
     if m.at_worker == .Some(id) { m.at_worker = .None }
     // An answer after the timeout, or a second answer, finds nothing here and is dropped.
     let .Some(i) = m.find(id) else {
@@ -226,8 +253,19 @@ priv fn Machine.transcribed(mut m: Machine, now_ms: u64, id: u64, move result: R
     if !(m.waiting[i].stage is .Transcribing { .. }) { return }
     match move result {
         .Ok(t) => {
-            let text = tidy(t.text)
-            if text.is_empty() { m.drop_at(i) } else { m.waiting[i].stage = .Ready { text: move text, since_ms: now_ms } }
+            // A cleaned text may have line breaks on purpose.
+            let text = if raw.is_empty() { tidy(t.text) } else { t.text.clone() }
+            if text.trim().is_empty() { m.drop_at(i) } else {
+                m.news.push(.Spoken {
+                    id
+                    text: text.clone()
+                    raw: if raw.is_empty() { t.text.clone() } else { move raw }
+                    target: m.waiting[i].target.clone()
+                    language: t.language.clone()
+                    duration_ms: std.num.min(m.waiting[i].samples * 1_000 / ports.SPEECH_RATE.to_u64(), 0xFFFF_FFFF).to_u32()
+                })
+                m.waiting[i].stage = .Ready { text: move text, since_ms: now_ms }
+            }
         }
         .Err(reason) => {
             m.drop_at(i)
@@ -243,30 +281,39 @@ priv fn Machine.inserted(mut m: Machine, now_ms: u64, id: u64, move result: Resu
     let u = m.waiting.remove(i) ?? return
     let .Inserting { text } = move u.stage else { return }
     match move result {
-        .Ok(_) => m.show(now_ms, .Done { characters: std.text.char_count(text).to_u32() }, m.limits.done_ms)
+        .Ok(report) => {
+            m.news.push(.Placed { id, how: report.how })
+            m.show(now_ms, .Done { characters: std.text.char_count(text).to_u32() }, m.limits.done_ms)
+            m.last = .Some(Kept { id, text: move text })
+        }
         .Err(reason) => {
-            m.keep(move text)
+            m.keep(Kept { id, text: move text })
             m.fail_with(now_ms, move reason)
         }
     }
 }
 
-priv fn Machine.keep(mut m: Machine, move text: str) {
-    m.kept.push(move text)
+priv fn Machine.keep(mut m: Machine, move k: Kept) {
+    m.kept.push(move k)
     if m.kept.len() > m.limits.max_kept { let _ = m.kept.remove(0) ?? return }
 }
 
-/// Puts the newest kept text first in line. It is inserted once no key is held, like any other, and
+/// Puts the newest kept text first in line, or the last one that landed when none is kept. It is inserted once no key is held, like any other, and
 /// kept again if that fails.
 priv fn Machine.paste_last(mut m: Machine, now_ms: u64, move target: Option<ports.FocusTarget>) {
-    if m.kept.is_empty() { return }
+    if m.last_text() is .None { return }
     let .Some(app) = move target else {
         m.fail_with(now_ms, ports.Failure { kind: .Unsupported, message: "Click into an app first" })
         return
     }
-    let text = m.kept.pop() ?? return
-    let id = m.next_id
-    m.next_id += 1
+    // A kept text goes on under its own id, so that its history entry learns that it landed.
+    let taken: Option<Kept> = m.kept.try_pop()
+    if taken is .None && m.last is .Some(k) {
+        taken = .Some(Kept { id: m.next_id, text: k.text.clone() })
+        m.next_id += 1
+    }
+    let .Some(k) = move taken else { return }
+    let Kept { id, text } = move k
     m.notice = .None
     let line: Vec<Utterance> = [Utterance { id, target: move app, stage: .Ready { text: move text, since_ms: now_ms } }]
     let behind = std.mem.take(mut m.waiting)

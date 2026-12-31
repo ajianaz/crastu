@@ -1,12 +1,23 @@
 namespace dictation
 
+/// What happens to a transcript before it is inserted. It must always give a text back: what the
+/// user said is never lost here. `app` is the bundle id of the app it is for.
+pub service Polish {
+    fn polish(raw: str, app: str) -> str;
+}
+
+/// Only tidies the white space.
+pub layer Plain: Polish {
+    fn polish(raw: str, _app: str) -> str { tidy(raw) }
+}
+
 /// Transcribes until `jobs` is closed. Loads the model first, so the first dictation does not wait
 /// for it.
 ///
 /// Run it in a `fork`, with the layer provided inside the fork:
 ///
 /// ```text
-/// let worker = fork { provide { SomeTranscriber } { dictation.serve(jobs, replies, options) } }
+/// let worker = fork { provide { SomeTranscriber, dictation.Plain } { dictation.serve(jobs, replies, options) } }
 /// ```
 ///
 /// The layer then belongs to the worker's thread alone. Taking `ports.Transcriber` from outside the
@@ -15,14 +26,43 @@ pub fn serve(
     jobs: std.sync.Channel<Job>,
     replies: std.sync.Channel<Reply>,
     options: ports.SpeechOptions,
-) needs { ports.Transcriber } {
+) needs { ports.Transcriber, Polish } {
+    let _ = serve_while(jobs, replies, .None, { => true }, { => options.clone() })
+}
+
+/// Like `serve`, for as long as `is_current()`, asked before each recording: the model or a setting
+/// may have changed since. Returns the job that came when it was not, for the next round to start
+/// with as `first`, or `.None` when `jobs` was closed. `options` is asked for each recording.
+pub fn serve_while(
+    jobs: std.sync.Channel<Job>,
+    replies: std.sync.Channel<Reply>,
+    move first: Option<Job>,
+    is_current: || -> bool,
+    options: || -> ports.SpeechOptions,
+) -> Option<Job> needs { ports.Transcriber, Polish } {
     let ready: Result<(), ports.Failure> = try ports.Transcriber.warm_up()
     if move ready is .Err(reason) { let _ = replies.try_send(.WarmUpFailed { reason: move reason }) }
+    let next: Option<Job> = move first
     while true {
-        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
-        let result: Result<ports.Transcript, ports.Failure> = try ports.Transcriber.transcribe(job.samples, options)
-        let _ = replies.try_send(.Transcribed { id: job.id, result: move result })
+        let waiting = std.mem.replace(mut next, .None)
+        let job = if move waiting is .Some(j) { j } else {
+            let j = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return .None }
+            if !is_current() { return .Some(move j) }
+            j
+        }
+        if job.id == 0 { continue }
+        let heard: Result<ports.Transcript, ports.Failure> = try ports.Transcriber.transcribe(job.samples, options())
+        let reply: Reply = match move heard {
+            .Ok(t) => {
+                let raw = t.text.clone()
+                t.text = Polish.polish(raw, job.app)
+                .Transcribed { id: job.id, result: .Ok(move t), raw: move raw }
+            }
+            .Err(reason) => .Transcribed { id: job.id, result: .Err(move reason) }
+        }
+        let _ = replies.try_send(move reply)
     }
+    .None
 }
 
 /// Ends `serve`: recordings it has not started are dropped, and the one it is on is its last.

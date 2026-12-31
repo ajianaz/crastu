@@ -1,21 +1,37 @@
 namespace dictation
 
 /// A recording for the worker. `Job` and `Reply` have no `Show`: they hold what the user said.
-pub struct Job { pub id: u64, pub samples: Vec<f32> }
+///
+/// `app` is the bundle id of the app the text is for. Id 0 is no recording: it wakes the worker, so
+/// that it looks again at how it should work (`serve_while`).
+pub struct Job { pub id: u64, pub samples: Vec<f32>, pub app: str = "" }
+
+pub fn Job.wake() -> Job { Job { id: 0, samples: [] } }
 
 pub enum Reply {
-    Transcribed { id: u64, result: Result<ports.Transcript, ports.Failure> }
+    /// `raw` is what was heard, when the text was cleaned.
+    Transcribed { id: u64, result: Result<ports.Transcript, ports.Failure>, raw: str = "" }
     /// The model could not be loaded.
     WarmUpFailed { reason: ports.Failure }
 }
 
-priv struct Clip { id: u64, samples: Vec<f32> }
+priv struct Clip { id: u64, samples: Vec<f32>, app: str }
+
+/// The press that is going on while the key is tapped, not held.
+@derive(Copy, Eq)
+priv enum Press { None, Starting { at_ms: u64 }, Ending }
+
+/// The hotkey reports a shorter press as cancelled. For a tap that is the normal case.
+priv const TAP_MS: u64 = 200
 
 /// Runs the machine against the services. Call `turn` a few dozen times a second from the interface
 /// thread; it never waits for the recogniser.
 pub struct Driver {
     priv machine: Machine
     priv key: ports.HotkeyKey
+    /// Hold to talk. False: tap to start, tap again to stop.
+    priv hold: bool
+    priv press: Press
     priv key_ready: bool
     priv next_key_try_ms: u64
     priv key_failure: Option<ports.Failure>
@@ -25,6 +41,10 @@ pub struct Driver {
     priv clips: Vec<Clip>
     priv lost_samples: u64
     priv paste_asked: bool
+    /// Where to paste instead of the app in front.
+    priv paste_into: Option<ports.FocusTarget>
+    /// The app of the recording in progress.
+    priv live_app: str
     /// The app in front when the insertion of this turn began.
     priv focus_before: Option<ports.FocusTarget>
     priv stopped: bool
@@ -37,6 +57,8 @@ pub fn Driver.new(key: ports.HotkeyKey, limits: Limits = Limits {}) -> Driver {
     Driver {
         machine: Machine.new(limits)
         key
+        hold: true
+        press: .None
         key_ready: false
         next_key_try_ms: 0
         key_failure: .None
@@ -44,6 +66,8 @@ pub fn Driver.new(key: ports.HotkeyKey, limits: Limits = Limits {}) -> Driver {
         clips: []
         lost_samples: 0
         paste_asked: false
+        paste_into: .None
+        live_app: ""
         focus_before: .None
         stopped: false
     }
@@ -64,7 +88,36 @@ pub fn Driver.release_last(mut d: Driver) { d.machine.release_last() }
 
 /// Inserts the newest kept text into the app that has focus at the next turn. Nothing does this
 /// without the user asking, because the focus may be somewhere else by now.
+/// Without a kept text it is the last one that landed.
 pub fn Driver.paste_last(mut d: Driver) { d.paste_asked = true }
+
+/// The same into `target`, for when the app in front is Crastu itself.
+pub fn Driver.paste_last_into(mut d: Driver, target: ports.FocusTarget) {
+    d.paste_asked = true
+    d.paste_into = .Some(target.clone())
+}
+
+/// What `paste_last` would paste. Never put it in a log or a message.
+pub fn Driver.last_text(d: Driver) -> Option<str> { d.machine.last_text() }
+
+/// Texts and where they went since the last call, for the history.
+pub fn Driver.take_news(mut d: Driver) -> Vec<News> { d.machine.take_news() }
+
+pub fn Driver.is_recording(d: Driver) -> bool { d.machine.is_recording() }
+
+/// Changes the key and how it is used. Does nothing while the user speaks, or when nothing changed:
+/// call it every round. True when the hotkey starts again with the next turn.
+pub fn Driver.set_key(mut d: Driver, key: ports.HotkeyKey, hold: bool) -> bool needs { ports.Hotkey } {
+    if d.stopped || d.machine.is_recording() || (d.key == key && d.hold == hold) { return false }
+    if d.key_ready { ports.Hotkey.stop() }
+    d.key = key
+    d.hold = hold
+    d.press = .None
+    d.key_ready = false
+    d.key_failure = .None
+    d.next_key_try_ms = 0
+    true
+}
 
 pub fn Driver.phase(d: Driver, now_ms: u64) -> ports.DictationPhase { d.machine.phase(now_ms) }
 
@@ -86,7 +139,7 @@ pub fn Driver.turn(mut d: Driver, now_ms: u64, move replies: Vec<Reply>) -> Vec<
     if d.stopped { return jobs }
     for reply in move replies {
         match move reply {
-            .Transcribed { id, result } => d.handle(now_ms, .Transcribed { id, result: move result }, mut jobs)
+            .Transcribed { id, result, raw } => d.handle(now_ms, .Transcribed { id, result: move result, raw: move raw }, mut jobs)
             .WarmUpFailed { reason } => d.handle(now_ms, .Trouble { reason: move reason }, mut jobs)
         }
     }
@@ -94,7 +147,8 @@ pub fn Driver.turn(mut d: Driver, now_ms: u64, move replies: Vec<Reply>) -> Vec<
     d.take_keys(now_ms, .None, mut jobs)
     if d.paste_asked {
         d.paste_asked = false
-        d.handle(now_ms, .PasteLast { target: ports.Inserter.focused() }, mut jobs)
+        let into = std.mem.replace(mut d.paste_into, .None)
+        d.handle(now_ms, .PasteLast { target: if into is .Some(_) { move into } else { ports.Inserter.focused() } }, mut jobs)
     }
     let level: f32 = 0.0
     if d.machine.is_recording() {
@@ -115,7 +169,8 @@ priv fn Driver.take_keys(mut d: Driver, now_ms: u64, before: Option<ports.FocusT
     needs { ports.Hotkey, ports.Mic, ports.Inserter }
 {
     while d.key_ready {
-        let .Some(event) = ports.Hotkey.poll() else { break }
+        let .Some(edge) = ports.Hotkey.poll() else { break }
+        let .Some(event) = d.meaning(edge) else { continue }
         match event {
             .Down { at_ms } => {
                 let now = ports.Inserter.focused()
@@ -124,11 +179,36 @@ priv fn Driver.take_keys(mut d: Driver, now_ms: u64, before: Option<ports.FocusT
                     let reason = ports.Failure { kind: .Internal, message: "Was still inserting. Press the key again" }
                     d.handle(now_ms, .Trouble { reason: move reason }, mut jobs)
                 } else {
+                    if !d.machine.is_recording() { d.live_app = if now is .Some(app) { app.bundle_id.clone() } else { "" } }
                     d.handle(now_ms, .Down { at_ms, target: move now }, mut jobs)
                 }
             }
             .Up { at_ms } => d.handle(now_ms, .Up { at_ms }, mut jobs)
             .Cancelled { .. } => d.handle(now_ms, .Cancelled, mut jobs)
+        }
+    }
+}
+
+/// What an edge of the key means. While the key is tapped, the first press starts and the second
+/// ends a recording, and letting go means nothing.
+priv fn Driver.meaning(mut d: Driver, edge: ports.HotkeyEvent) -> Option<ports.HotkeyEvent> {
+    if d.hold { return .Some(edge) }
+    match edge {
+        .Down { at_ms } => if d.machine.is_recording() {
+            d.press = .Ending
+            .Some(.Up { at_ms })
+        } else {
+            d.press = .Starting { at_ms }
+            .Some(edge)
+        }
+        .Up { .. } => {
+            d.press = .None
+            .None
+        }
+        .Cancelled { at_ms } => {
+            let shortcut = if d.press is .Starting { at_ms: since } { at_ms >= since + TAP_MS } else { false }
+            d.press = .None
+            if shortcut { .Some(edge) } else { .None }
         }
     }
 }
@@ -200,7 +280,7 @@ priv fn Driver.carry_out(mut d: Driver, move command: Command, mut jobs: Vec<Job
             d.close_mic()
             let samples = std.mem.take(mut d.live)
             let count = samples.len()
-            if count > 0 { d.clips.push(Clip { id, samples: move samples }) }
+            if count > 0 { d.clips.push(Clip { id, samples: move samples, app: d.live_app.clone() }) }
             .Some(.Captured { id, samples: count })
         }
         .DropMic => {
@@ -209,7 +289,7 @@ priv fn Driver.carry_out(mut d: Driver, move command: Command, mut jobs: Vec<Job
             .None
         }
         .Transcribe { id } => {
-            if d.take_clip(id) is .Some(samples) { jobs.push(Job { id, samples: move samples }) }
+            if d.take_clip(id) is .Some(clip) { jobs.push(Job { id, samples: move clip.samples, app: move clip.app }) }
             .None
         }
         .Forget { id } => {
@@ -232,8 +312,7 @@ priv fn Driver.close_mic(mut d: Driver) needs { ports.Mic } {
     d.lost_samples += ports.Mic.dropped()
 }
 
-priv fn Driver.take_clip(mut d: Driver, id: u64) -> Option<Vec<f32>> {
+priv fn Driver.take_clip(mut d: Driver, id: u64) -> Option<Clip> {
     let .Some(i) = d.clips.find_index({ c => c.id == id }) else { return .None }
-    let clip = d.clips.remove(i) ?? return .None
-    .Some(clip.samples)
+    d.clips.try_remove(i)
 }
