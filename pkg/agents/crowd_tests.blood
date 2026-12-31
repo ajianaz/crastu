@@ -1,0 +1,304 @@
+/// A host with more clients than it takes: everybody gets an answer.
+namespace agents
+
+/// Counts the questions that are open. Each stays open until its call is cancelled.
+priv service Crowd { fn count() -> u64; }
+
+priv fn nothing_said() -> std.sync.Channel<bool> { std.sync.Channel.new<bool>(1) }
+priv fn drop_said(move c: std.sync.Channel<bool>) { std.sync.Channel.release(move c) }
+
+priv layer Undecided: Approver, Crowd {
+    let open: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let said: std.sync.Channel<bool> = nothing_said()
+    defer drop_said(move said)
+
+    fn approve(_request: ApprovalRequest) -> bool {
+        let _ = open.fetch_add(1, .AcqRel)
+        said.recv() ?? false
+    }
+    fn count() -> u64 { open.load(.Acquire) }
+}
+
+/// Linux waits when the host's queue is full, macOS refuses at once.
+priv fn connect_patiently(path: str) -> std.os.Fd needs { std.sys.Unix, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..200 {
+        if (try std.sys.Unix.connect(path)) is .Ok(fd) { return move fd }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.sys.Unix.connect(path)?
+}
+
+/// What a new client is told while the ones in `open` are there.
+priv fn newcomer(path: str) -> str needs { std.sys.Unix, std.sys.Net } {
+    try {
+        let c = Client.connect(path)?
+        defer c.close()
+        c.call(PING, .Null)?.encode()
+    } catch { e => e.text() }
+}
+
+/// Opens `n` connections that each send `line`, or nothing at all, and asks for a ping once `calls` of
+/// them are being answered, however long the machine takes. The host may still count a client that has
+/// just left, and then it refuses one of these. That one is told, and tries again.
+priv fn told_among(path: str, n: u64, line: str, calls: u64) -> str
+    needs { Crowd, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let open = Vec.new_linear<std.os.Fd>()
+    defer open.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    let refused: Vec<u64> = []
+    while open.len_linear() < n + refused.len() {
+        open.push_linear(connect_patiently(path)?)
+        let last = open.len_linear() - 1
+        if !line.is_empty() { let _ = (try send_line(open.view_linear()[last], line.clone())).is_ok() }
+        while Crowd.count() < calls && open.len_linear() == n + refused.len() {
+            for i in 0..open.len_linear() {
+                if refused.contains(i) || std.sys.Net.readable(open.view_linear()[i])? == 0 { continue }
+                let answer = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(open.view_linear()[i], mut answer, READ_CHUNK)?
+                if !(answer.to_str() ?? "").contains(BUSY_TEXT) { return "another answer" }
+                refused.push(i)
+            }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+    if Crowd.count() != calls { return "one that was refused ran" }
+    newcomer(path)
+}
+
+@timeout(ms: 60000)
+test "many connections do not stop the host: idle ones make room, and busy ones are counted" {
+    provide {
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools,
+        Undecided, NoRefusals,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("ag")?
+        defer dir.close()?
+        let path = dir.join("s.sock")?
+        let host = Host.new()?
+        scope {
+            let server = fork { host_at(host, path) }
+            assert wait_for_host(path)
+            // More than the host keeps. Both ends are in this process, and macOS gives it 256 files.
+            let idle = (try told_among(path, MAX_CLIENTS + 16, "", 0)).ok()
+            // Every one of them is in the middle of a call.
+            let busy = (try told_among(path, MAX_CLIENTS, REJECT_LINE, MAX_CLIENTS)).ok()
+            let after = wait_for_host(path)
+            let _ = raw_exchange(path, STOP_LINE)
+            assert server.join_ok()
+            assert idle == .Some(r#"{"version":"1.2.3"}"#)
+            assert busy == .Some(BUSY_TEXT)
+            assert after
+        }
+    }
+}
+
+/// Says that the host is busy and closes, before anything was read.
+priv fn hang_up(move fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = (try send_line(fd, std.json.encode(failed_answer(0, BUSY_TEXT)))).is_ok()
+    std.sys.Net.close_quiet(move fd)
+}
+
+test "a client that is refused before it has sent anything still learns why" {
+    provide { std.sys.Host } {
+        let reader = new_line_reader()?
+        let (near, far) = std.sys.Unix.pair()?
+        let c = Client { fd: move near, reader, next_id: 1 }
+        defer c.close()
+        hang_up(move far)
+        assert (try c.call(PING, .Null)) == .Err(.Remote { message: BUSY_TEXT })
+        // After that there is nothing to read, so what broke is told.
+        assert (try c.call(PING, .Null)) is .Err(.Io { .. })
+    }
+}
+
+/// What a client reads whose connection the host closes to make room.
+priv fn told_when_closed(line: str) -> str
+    needs { std.sys.Unix, std.sys.Net, std.tasks.Tasks, Toolbox, AgentStore, Jobs, Approver, Refusals } fails { std.sys.IoError, IpcError, RegistryError } {
+    let host = Host.new()?
+    let slots = new_slots()
+    defer drop_slots(move slots)
+    let reader = new_line_reader()?
+    let (near, far) = std.sys.Unix.pair()?
+    defer std.sys.Net.close_quiet(move near)
+    let raw = std.os.into_raw(move far)
+    if !line.is_empty() { send_line(near, line.clone())? }
+    // Its request has arrived, but the host was too slow to read it.
+    slots.states[0].store(CLOSING, .Release)
+    let _ = slots.kicks.view_linear()[0].try_send(true)
+    let stop = serve_until_kicked(host, "1.2.3", raw, slots, 0)
+    if stop { return "the host stops" }
+    if next_line(mut reader, near)? is .Line { reader.line.to_str() ?? "?" } else { "" }
+}
+
+test "a request that has arrived is answered when its connection is closed to make room" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools, Says(true), NoRefusals,
+    } {
+        // The kick and the request race, and both orders have to end the same way.
+        for _ in 0..200 { assert told_when_closed(REJECT_LINE)?.contains(BUSY_TEXT) }
+        // It did not run.
+        assert AgentStore.recent_activity(1)?.is_empty()
+        assert told_when_closed("")?.is_empty()
+    }
+}
+
+/// Fills the way to the client, who reads nothing.
+priv fn fill(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let junk = std.text.repeat("x", 4_096)
+    while (try std.sys.Net.send(fd, junk)).is_ok() {}
+    std.sys.Net.set_nonblocking(fd, false)?
+}
+
+@timeout(ms: 20000)
+test "a client that reads nothing cannot keep its place" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools, Says(true), NoRefusals,
+    } {
+        let host = Host.new()?
+        let slots = new_slots()
+        defer drop_slots(move slots)
+        let (near, far) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move near)
+        let full = try fill(far)
+        let raw = std.os.into_raw(move far)
+        send_line(near, REJECT_LINE.clone())?
+        slots.states[0].store(CLOSING, .Release)
+        let _ = slots.kicks.view_linear()[0].try_send(true)
+        assert !serve_until_kicked(host, "1.2.3", raw, slots, 0) && full.is_ok()
+    }
+}
+
+/// Time for the host to read what was sent. Too little makes a test easier, never wrong.
+priv fn let_it_read() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(50)) }
+
+/// Sends without end and without a line break, until the host hangs up.
+priv fn pour(fd: std.os.Fd) needs { std.sys.Net } {
+    let junk = std.text.repeat("x", 65_536)
+    while (try std.sys.Net.send(fd, junk)).is_ok() {}
+}
+
+@timeout(ms: 20000)
+test "a client that never stops sending is closed like any other" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools, Says(true), NoRefusals,
+    } {
+        let host = Host.new()?
+        let slots = new_slots()
+        defer drop_slots(move slots)
+        let (near, far) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move near)
+        let raw = std.os.into_raw(move far)
+        slots.states[0].store(FIRST_IDLE, .Release)
+        scope {
+            let sender = fork { pour(near) }
+            let served = fork { serve_until_kicked(host, "1.2.3", raw, slots, 0) }
+            let_it_read()
+            assert slots.kicks.view_linear()[0].try_send(true).is_ok()
+            assert !served.join_ok()
+            sender.join_ok()
+        }
+    }
+}
+
+/// Connects and pours. False when it could not connect.
+priv fn flood(path: str, started: std.sync.Atomic<u64>) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let .Ok(fd) = try connect_patiently(path) else { return false }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = started.fetch_add(1, .AcqRel)
+    pour(fd)
+    true
+}
+
+@timeout(ms: 60000)
+test "clients that never stop sending hold up neither a new client nor the end of the host" {
+    provide {
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools,
+        DenyAsk, NoRefusals,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("ag")?
+        defer dir.close()?
+        let path = dir.join("s.sock")?
+        let host = Host.new()?
+        let started = std.sync.Atomic.new<u64>(0)
+        scope {
+            let server = fork { host_at(host, path) }
+            assert wait_for_host(path)
+            let floods = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for _ in 0..MAX_CLIENTS { floods.push_linear(fork { flood(path, started) }) }
+            while started.load(.Acquire) < MAX_CLIENTS { let_it_read() }
+            let told = newcomer(path)
+            let stopping = raw_exchange(path, STOP_LINE)
+            let ended = server.join_ok()
+            floods.drain_with { move f => let _ = f.join_ok() }
+            assert told == r#"{"version":"1.2.3"}"# && stopping.contains("stopping") && ended
+        }
+    }
+}
+
+test "half a request is answered as well when its connection is closed" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools, Says(true), NoRefusals,
+    } {
+        let host = Host.new()?
+        let slots = new_slots()
+        defer drop_slots(move slots)
+        let reader = new_line_reader()?
+        let (near, far) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move near)
+        let raw = std.os.into_raw(move far)
+        slots.states[0].store(FIRST_IDLE, .Release)
+        std.sys.Net.send(near, REJECT_LINE[0..20])?
+        scope {
+            let served = fork { serve_until_kicked(host, "1.2.3", raw, slots, 0) }
+            let_it_read()
+            slots.states[0].store(CLOSING, .Release)
+            let _ = slots.kicks.view_linear()[0].try_send(true)
+            assert !served.join_ok()
+        }
+        assert next_line(mut reader, near)? is .Line && (reader.line.to_str() ?? "").contains(BUSY_TEXT)
+    }
+}
+
+/// What a client reads whose connection is closed before the host looked at what it sent.
+priv fn told_unread(sent: str) -> str
+    needs { std.sys.Unix, std.sys.Net, std.tasks.Tasks, Toolbox, AgentStore, Jobs, Approver, Refusals } fails { std.sys.IoError, IpcError, RegistryError } {
+    let host = Host.new()?
+    let slots = new_slots()
+    defer drop_slots(move slots)
+    let reader = new_line_reader()?
+    let (near, far) = std.sys.Unix.pair()?
+    defer std.sys.Net.close_quiet(move near)
+    let raw = std.os.into_raw(move far)
+    if !sent.is_empty() { std.sys.Net.send(near, sent)? }
+    slots.states[0].store(CLOSING, .Release)
+    let stop = scope {
+        std.tasks.scope_token().cancel()
+        serve_client(host, "1.2.3", raw, slots, 0)
+    }
+    if stop { return "the host stops" }
+    if next_line(mut reader, near)? is .Line { reader.line.to_str() ?? "?" } else { "" }
+}
+
+test "what waits unread when a connection is closed is answered, and silence is not" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools, Says(true), NoRefusals,
+    } {
+        assert told_unread("$REJECT_LINE\n")?.contains(BUSY_TEXT)
+        assert told_unread("")?.is_empty()
+    }
+}
+
+test "a connection that is closing already makes the room, and no second one is chosen" {
+    provide { std.sys.Host } {
+        let slots = new_slots()
+        defer drop_slots(move slots)
+        for _ in 0..MAX_CLIENTS { assert take_free(slots) is .Some(_) }
+        assert close_idlest(slots) == .Some(0)
+        let second = slots.states[1].load(.Acquire)
+        // Another one came to its end meanwhile and gave its place away, so slot 0 is not back yet.
+        assert close_idlest(slots) == .Some(0)
+        assert slots.states[1].load(.Acquire) == second
+        slots.states[0].store(BUSY, .Release)
+        assert close_idlest(slots) == .Some(1)
+    }
+}

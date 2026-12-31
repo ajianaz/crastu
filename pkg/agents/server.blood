@@ -14,6 +14,9 @@ priv const MAX_CLIENTS: u64 = 64
 /// Requests a client may send ahead while a call of its own runs.
 priv const MAX_AHEAD: u64 = 4
 
+/// For a client that gets no place. What it asked for did not run.
+priv const BUSY_TEXT: str = "the Crastu host is busy; try again later"
+
 priv const ACCEPT_RETRY_MS: i64 = 50
 
 /// What a connection does, in one word, so that the accept loop can close an idle one without
@@ -64,12 +67,15 @@ priv fn take_free(s: Slots) -> Option<u64> {
     .None
 }
 
-/// Marks the connection that has been idle longest as closing. `.None` when all are busy.
+/// Marks the connection that has been idle longest as closing. `.None` when all are busy. One that is
+/// closing already is enough: it is still there when another ended by itself and gave its place to the
+/// client before this one.
 priv fn close_idlest(s: Slots) -> Option<u64> {
     loop {
         let oldest: Option<(u64, u64)> = .None
         for i in 0..s.states.len() {
             let state = s.states[i].load(.Acquire)
+            if state == CLOSING { return .Some(i) }
             let older = match oldest { .Some(o) => state < o.1, .None => true }
             if state >= FIRST_IDLE && older { oldest = .Some((i, state)) }
         }
@@ -127,7 +133,7 @@ priv fn accept_clients(host: Host, version: str, listener: Listener, slots: Slot
                 if slot is .None { let _ = (try std.tasks.sleep(std.time.millis(1))).is_ok() }
             }
             let .Some(at) = slot else {
-                let _ = (try send_line(fd, std.json.encode(failed_answer(0, "the Crastu host is busy; try again later")))).is_ok()
+                let _ = (try send_line(fd, std.json.encode(failed_answer(0, BUSY_TEXT)))).is_ok()
                 std.sys.Net.close_quiet(move fd)
                 continue
             }
@@ -187,8 +193,14 @@ priv fn serve_client(host: Host, version: str, raw: i32, slots: Slots, slot: u64
             .None => {
                 let idle = slots.states[slot].load(.Acquire)
                 let i = read_incoming(mut reader, fd)
-                // The accept loop chose this connection to make room.
-                if i is .Gone || !turn(slots, slot, idle, BUSY) { return false }
+                if i is .Gone || idle == CLOSING || !turn(slots, slot, idle, BUSY) {
+                    // The accept loop chose this connection to make room. A request that arrived at
+                    // the same moment does not run, and its client is told.
+                    if slots.states[slot].load(.Acquire) == CLOSING {
+                        refuse_request(fd, !(i is .Gone) || !(reader.framer.finish_into(mut reader.line) is .Empty))
+                    }
+                    return false
+                }
                 i
             }
         }
@@ -210,6 +222,15 @@ priv fn serve_client(host: Host, version: str, raw: i32, slots: Slots, slot: u64
         }
         if (try send_line(fd, std.json.encode(answer))).is_err() { return false }
         if ahead.is_empty() { slots.states[slot].store(idle_now(slots), .Release) }
+    }
+}
+
+/// Says that the host is busy when a request was read, in part at least, or waits to be. Says nothing
+/// to a client that asked nothing. Not in a `defer`: in a cancelled scope sending goes as far as it can
+/// without waiting, and a client that reads nothing must not keep its place.
+priv fn refuse_request(fd: std.os.Fd, was_read: bool) needs { std.sys.Net } {
+    if was_read || (std.sys.Net.readable(fd) ?? 0) > 0 {
+        let _ = (try send_line(fd, std.json.encode(failed_answer(0, BUSY_TEXT)))).is_ok()
     }
 }
 
