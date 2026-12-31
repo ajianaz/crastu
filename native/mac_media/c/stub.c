@@ -15,9 +15,10 @@ int32_t crastu_media_probe(const uint8_t *path, size_t path_len, crastu_media_fa
 
 void *crastu_media_open_video(const uint8_t *path, size_t path_len, uint32_t width, uint32_t height, uint32_t rgba,
                               uint32_t matrix, const uint16_t *table, size_t table_len, uint64_t start_us,
-                              int32_t *status) {
+                              uint32_t max_fps, int32_t *status) {
     UNUSED(table), UNUSED(table_len);
     UNUSED(path), UNUSED(path_len), UNUSED(width), UNUSED(height), UNUSED(rgba), UNUSED(matrix), UNUSED(start_us);
+    UNUSED(max_fps);
     return no_handle(status);
 }
 

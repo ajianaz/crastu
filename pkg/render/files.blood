@@ -23,9 +23,10 @@ priv const SLACK_US: u64 = ROUNDED_US + 1
 /// Open readers, whatever their size.
 priv const MAX_READERS: u64 = 8
 
-/// Videos come at most `width` pixels wide, which is quicker on screen; 0 is their own size, for a file.
-pub layer FileFrames(limit: u64, width: u32): Frames needs { ports.Media, Assets, std.sys.Fs } {
-    let shelf: std.sync.Mutex<Shelf> = new_shelf(limit, width)
+/// Videos come at most `width` pixels wide, and with at most `max_fps` frames a second, which is quicker on screen; 0 is
+/// their own size and rate, for a file.
+pub layer FileFrames(limit: u64, width: u32, max_fps: u32): Frames needs { ports.Media, Assets, std.sys.Fs } {
+    let shelf: std.sync.Mutex<Shelf> = new_shelf(limit, width, max_fps)
     defer clear_shelf(move shelf)
 
     fn load(kind: AssetKind, asset: str, time: f64, mut out: Picture) fails { ports.Failure } {
@@ -35,9 +36,9 @@ pub layer FileFrames(limit: u64, width: u32): Frames needs { ports.Media, Assets
     }
 }
 
-priv fn new_shelf(limit: u64, width: u32) -> std.sync.Mutex<Shelf> { std.sync.Mutex.new(Shelf { limit, width }) }
+priv fn new_shelf(limit: u64, width: u32, max_fps: u32) -> std.sync.Mutex<Shelf> { std.sync.Mutex.new(Shelf { limit, width, max_fps }) }
 
-priv struct Shelf { limit: u64, width: u32, turn: u64 = 0, clocks: Vec<Clock> = [], readers: Vec<Reader> = [], images: Vec<Still> = [] }
+priv struct Shelf { limit: u64, width: u32, max_fps: u32, turn: u64 = 0, clocks: Vec<Clock> = [], readers: Vec<Reader> = [], images: Vec<Still> = [] }
 
 priv struct Still { asset: str, picture: Picture, used: u64 }
 
@@ -108,7 +109,7 @@ priv fn load_video(mut s: Shelf, asset: str, time: f64, mut out: Picture) needs 
     let at = match find_reader(s.readers, asset, t) {
         .Some(i) => i,
         .None => {
-            s.readers.push(open_reader(asset, s.clocks[clock], t)?)
+            s.readers.push(open_reader(asset, s.clocks[clock], t, s.max_fps)?)
             s.readers.len() - 1
         }
     }
@@ -148,12 +149,12 @@ priv fn find_reader(readers: [Reader], asset: str, t: u64) -> Option<u64> {
 
 /// Opens `asset` at `t`. Past the end that gives nothing, so it goes back until it finds the last
 /// frame, which then stays.
-priv fn open_reader(asset: str, clock: Clock, t: u64) -> Reader needs { ports.Media, Assets } fails { ports.Failure } {
+priv fn open_reader(asset: str, clock: Clock, t: u64, max_fps: u32) -> Reader needs { ports.Media, Assets } fails { ports.Failure } {
     let path = Assets.path(asset)?
     let start = t
     let back: u64 = 1_000_000
     while true {
-        let id = ports.Media.open_video(path, ports.VideoWant { format: .Rgba, width: clock.width, start_us: start })?
+        let id = ports.Media.open_video(path, ports.VideoWant { format: .Rgba, width: clock.width, start_us: start, max_fps })?
         errdefer ports.Media.close(id)
         let r = Reader { asset: asset.clone(), id, now: Held {}, next: Held {}, ended: false, from_us: t, used: 0 }
         if read_frame(id, clock, mut r.now)? {

@@ -5,7 +5,7 @@ namespace film
 pub struct PlayerState {
     /// Counts the calls of `load`, so that a state is known to be about the newest clip.
     pub clip: u64 = 0
-    /// Still opening the clip.
+    /// Still opening the clip, or making its sound ready after `play`.
     pub loading: bool = false
     pub playing: bool = false
     /// In the film, not in the source.
@@ -50,6 +50,10 @@ priv shareable service Booth {
     fn picture_wait(ms: u64) -> bool;
     /// The sound of `clip` is here.
     fn heard(clip: u64, position_us: u64);
+    /// Whether `clip` is still the one, and is to play.
+    fn is_wanted(clip: u64) -> bool;
+    /// The sound of `clip` is being made ready, or no longer.
+    fn tuning(clip: u64, on: bool);
     /// The sound of `clip` ended, or could not go on.
     fn stopped(clip: u64, problem: Option<str>);
     fn show(clip: u64, picture: render.Surface);
@@ -78,6 +82,7 @@ priv struct Desk {
     /// Not yet passed on to the sound.
     seek: Option<u64> = .None
     leap: u64 = 0
+    tuning: bool = false
     fit: Fit = Fit {}
     shown: Option<Shown> = .None
     /// The number of the last picture of any clip.
@@ -123,7 +128,9 @@ pub layer Player.Live(): Player, Booth {
         desk.with { mut d => d.fit = Fit { width, height } }
         ring(picture)
     }
-    fn state() -> PlayerState { desk.with { mut d => d.state.clone() } }
+    fn state() -> PlayerState {
+        desk.with { mut d => PlayerState { loading: d.state.loading || (d.tuning && d.state.playing), ..d.state.clone() } }
+    }
     fn picture(after: u64) -> Option<Shown> {
         desk.with { mut d =>
             if d.shown is .Some(s) && s.number > after {
@@ -153,6 +160,8 @@ pub layer Player.Live(): Player, Booth {
     fn heard(clip: u64, position_us: u64) {
         desk.with { mut d => if d.state.clip == clip && d.seek is .None { d.state.position_us = std.num.min(position_us, d.state.duration_us) } }
     }
+    fn is_wanted(clip: u64) -> bool { desk.with { mut d => !d.closed && d.state.clip == clip && d.state.playing } }
+    fn tuning(clip: u64, on: bool) { desk.with { mut d => d.tuning = on && d.state.clip == clip } }
     fn stopped(clip: u64, problem: Option<str>) {
         desk.with { mut d =>
             if d.state.clip != clip || d.seek is .Some(_) { return }
@@ -206,6 +215,7 @@ priv fn Desk.load(mut d: Desk, order: Option<FilmOrder>) {
     d.state = PlayerState { clip }
     d.order = .None
     d.seek = .None
+    d.tuning = false
     d.shown = .None
     let .Some(new) = order else { return }
     let length = stretch_of(new).length()

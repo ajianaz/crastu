@@ -51,6 +51,9 @@ static int32_t endOf(AVAssetReader *reader) {
     CMSampleBufferRef held[2]; // read already, not given yet
     uint32_t width, height, rotation, matrix;
     uint32_t rgba;
+    uint32_t maxFps;  // 0 for every picture
+    BOOL running;     // one was given, at `last`
+    uint64_t last;
     NSData *table; // to sRGB, nil when the matrix is enough
 }
 @end
@@ -135,13 +138,20 @@ static int32_t endOf(AVAssetReader *reader) {
 
 - (int32_t)nextInto:(uint8_t *)pixels at:(uint64_t *)microseconds {
     int32_t status = CRASTU_MEDIA_OK;
-    CMSampleBufferRef sample = held[0];
-    held[0] = held[1];
-    held[1] = NULL;
-    if (sample == NULL) sample = [self copyNext:&status];
-    if (sample == NULL) return status;
-    int64_t at = crastuMicroseconds(CMSampleBufferGetPresentationTimeStamp(sample));
-    *microseconds = at > 0 ? (uint64_t)at : 0;
+    CMSampleBufferRef sample = NULL;
+    while (true) {
+        sample = held[0];
+        held[0] = held[1];
+        held[1] = NULL;
+        if (sample == NULL) sample = [self copyNext:&status];
+        if (sample == NULL) return status;
+        int64_t at = crastuMicroseconds(CMSampleBufferGetPresentationTimeStamp(sample));
+        *microseconds = at > 0 ? (uint64_t)at : 0;
+        if (!running || crastu_pixels_wanted(last, *microseconds, maxFps)) break;
+        CFRelease(sample);
+    }
+    running = YES;
+    last = *microseconds;
     status = [self convert:CMSampleBufferGetImageBuffer(sample) into:pixels];
     CFRelease(sample);
     return status;
@@ -175,7 +185,7 @@ static int32_t endOf(AVAssetReader *reader) {
 
 void *crastu_media_open_video(const uint8_t *path, size_t path_len, uint32_t width, uint32_t height, uint32_t rgba,
                               uint32_t matrix, const uint16_t *table, size_t table_len, uint64_t start_us,
-                              int32_t *status) {
+                              uint32_t max_fps, int32_t *status) {
     __block CrastuFrames *frames = nil;
     *status = crastuGuard(^int32_t {
         if (table_len != 0 && table_len != CRASTU_TABLE_LEN) return CRASTU_MEDIA_FAILED;
@@ -191,6 +201,7 @@ void *crastu_media_open_video(const uint8_t *path, size_t path_len, uint32_t wid
         frames->height = height;
         frames->rgba = rgba;
         frames->matrix = matrix;
+        frames->maxFps = max_fps;
         if (table_len > 0) frames->table = [NSData dataWithBytes:table length:table_len * sizeof *table];
         frames->rotation = crastuRotation(track);
         return [frames seek:(int64_t)(start_us < INT64_MAX ? start_us : INT64_MAX)];

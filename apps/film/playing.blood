@@ -7,7 +7,7 @@
 namespace film
 
 /// Plays what `Player` is asked for until `Player.close`. It blocks, so give it a task of its own.
-pub fn run_player(fonts: render.Fonts) 
+pub fn run_player(fonts: render.Fonts)
     needs { Player, Booth, ports.Media, mix.Speaker, std.sys.Fs, std.sys.Clock, std.Log, std.tasks.Tasks } {
     scope {
         let picture = fork { show_pictures(fonts) }
@@ -25,10 +25,13 @@ priv const LOOK: u64 = 4
 /// While nothing moves. A new wish ends the wait.
 priv const REST: u64 = 1000
 
-/// The sound of a clip, ready to play.
-priv struct Voice { path: str, stretch: Stretch, player: mix.Player }
+/// A device that takes nothing for this long is gone. Nanoseconds.
+priv const GONE_NS: u64 = 2_000_000_000
 
-priv fn play_sound() needs { Booth, ports.Media, mix.Speaker } {
+/// The sound of a clip, ready to play. The device was at sample `heard` when it last moved, at `moved_ns`.
+priv struct Voice { path: str, stretch: Stretch, player: mix.Player, heard: u64 = 0, moved_ns: u64 = 0 }
+
+priv fn play_sound() needs { Booth, ports.Media, mix.Speaker, std.sys.Clock } {
     let seen: u64 = 0
     let order: Option<FilmOrder> = .None
     // The one voice, from the first `play` on: looking through clips makes no sound ready.
@@ -47,7 +50,8 @@ priv fn play_sound() needs { Booth, ports.Media, mix.Speaker } {
         if order is .Some(o) {
             play_on(o, w, mut voice) catch { e => {
                 silence(mut voice)
-                Booth.stopped(seen, .Some(e.message.clone()))
+                // One that nobody waits for any more was not a problem.
+                if Booth.is_wanted(seen) { Booth.stopped(seen, .Some(e.message.clone())) }
             } }
             if voice.len() > 0 { moving = voice[0].player.is_playing() }
         }
@@ -56,10 +60,12 @@ priv fn play_sound() needs { Booth, ports.Media, mix.Speaker } {
 }
 
 /// Does what is wished and fills the device.
-priv fn play_on(o: FilmOrder, w: Wish, mut voice: Vec<Voice>) needs { Booth, ports.Media, mix.Speaker } fails { ports.Failure } {
+priv fn play_on(o: FilmOrder, w: Wish, mut voice: Vec<Voice>) needs { Booth, ports.Media, mix.Speaker, std.sys.Clock } fails { ports.Failure } {
     if voice.is_empty() {
         if !w.playing { return }
-        voice.push(ready(o)?)
+        Booth.tuning(w.clip, true)
+        defer Booth.tuning(w.clip, false)
+        voice.push(provide { Impatient(w.clip) } { ready(o)? })
         voice[0].player.seek(to_samples(w.position_us))?
     } else if w.seek is .Some(us) {
         voice[0].player.seek(to_samples(us))?
@@ -68,8 +74,25 @@ priv fn play_on(o: FilmOrder, w: Wish, mut voice: Vec<Voice>) needs { Booth, por
     if w.playing && !was { voice[0].player.play()? }
     if !w.playing && was { voice[0].player.pause() }
     if w.playing { voice[0].player.pump()? }
+    let now = std.sys.Clock.now()
+    let heard = voice[0].player.position()
+    if !was || heard != voice[0].heard {
+        voice[0].heard = heard
+        voice[0].moved_ns = now
+    } else if voice[0].player.is_playing() && now - voice[0].moved_ns > GONE_NS {
+        fail ports.Failure { kind: .Device, message: "The sound output does not respond" }
+    }
     if w.playing || was { Booth.heard(w.clip, voice[0].player.position() * 1_000_000 / RATE.to_u64()) }
     if w.playing && !voice[0].player.is_playing() { Booth.stopped(w.clip, .None) }
+}
+
+/// Measuring a long clip takes a while: it ends when the clip is not to play any more.
+priv layer Impatient(clip: u64): ports.Media needs { ports.Media, Booth } {
+    fn read_audio(reader: u64, mut out: Vec<f32>, most: u64) -> u64 fails { ports.Failure } {
+        if !Booth.is_wanted(clip) { fail ports.Failure { kind: .Internal, message: "Nobody waits for this sound" } }
+        ports.Media.read_audio(reader, mut out, most)?
+    }
+    ..
 }
 
 /// As loud as the finished file will be.
@@ -93,16 +116,29 @@ priv fn to_samples(us: u64) -> u64 { us * RATE.to_u64() / 1_000_000 }
 priv fn played(o: FilmOrder) -> str { o.proxy.clone() ?? o.source.clone() }
 
 priv fn show_pictures(fonts: render.Fonts) needs { Booth, ports.Media, std.sys.Fs, std.sys.Clock, std.Log, std.tasks.Tasks } {
+    // The film that did not keep up.
+    let slow = ""
     while true {
         let w = Booth.picture_wish(0)
         if w.closed { return }
         if w.order is .Some(o) {
+            let max_fps = if is_costly(o) || slow == played(o) { FEWER } else { 0 }
             // Its readers close with it when another file is shown.
-            provide { OneFile(played(o)), render.FileFrames(HELD, width_for_screen(o)) } { show_file(o, fonts) }
+            let kept_up = provide { OneFile(played(o)), render.FileFrames(HELD, width_for_screen(o), max_fps) } { show_file(o, max_fps, fonts) }
+            if !kept_up { slow = played(o) }
         } else if !Booth.picture_wait(REST) {
             return
         }
     }
+}
+
+/// Frames a second for a film that the machine cannot show in full.
+priv const FEWER: u32 = 30
+
+/// HDR of more than 30 frames a second. A proxy is quick to read whatever it was made from.
+priv fn is_costly(o: FilmOrder) -> bool {
+    let .Some(v) = o.facts.info.video else { return false }
+    o.proxy is .None && v.matrix is .Bt2020 && v.fps_num.to_u64() > (FEWER * v.fps_den).to_u64()
 }
 
 /// The longer side of a video on screen, in pixels. A larger one is read smaller: half a window has no
@@ -121,24 +157,27 @@ priv fn width_for_screen(o: FilmOrder) -> u32 {
 /// Finished frames to go back to, in bytes.
 priv const SCRUB: u64 = 64 << 20
 
-/// Draws from the file of `first` until another one is wished for.
-priv fn show_file(first: FilmOrder, fonts: render.Fonts) needs { Booth, render.Frames, std.sys.Clock, std.Log, std.tasks.Tasks } {
+/// Draws from the file of `first` until another one is wished for. False: it dropped too many frames,
+/// and fewer may do better.
+priv fn show_file(first: FilmOrder, max_fps: u32, fonts: render.Fonts) -> bool
+    needs { Booth, render.Frames, std.sys.Clock, std.Log, std.tasks.Tasks } {
     let preview = render.Preview.new(SCRUB)
     let seen: u64 = 0
-    let whole = composition_of(first)
+    let whole = composition_at(first, max_fps)
     let comp = whole.clone()
     let fit = Fit {}
     let drawn: Option<u64> = .None
     let clock = PictureClock {}
     let pace = Pace {}
+    let poor = false
     defer tell(mut pace)
-    while true {
+    loop {
         let w = Booth.picture_wish(seen)
-        if w.closed { return }
+        if w.closed { return true }
         if w.clip != seen {
-            let .Some(o) = w.order else { return }
-            if played(o) != played(first) { return }
-            whole = composition_of(o)
+            let .Some(o) = w.order else { return true }
+            if played(o) != played(first) { return true }
+            whole = composition_at(o, max_fps)
         }
         if w.clip != seen || w.fit != fit {
             seen = w.clip
@@ -147,6 +186,8 @@ priv fn show_file(first: FilmOrder, fonts: render.Fonts) needs { Booth, render.F
             drawn = .None
         }
         let leapt = w.leap != clock.leap
+        // Opening the film again takes a moment, so not while it plays on.
+        if poor && (leapt || !w.playing) { return false }
         let at_us = clock.at(w, std.sys.Clock.now())
         // A microsecond more, because the time of a frame is cut to whole ones.
         let t = (at_us + 1).to_f64() / 1.0e6
@@ -164,18 +205,37 @@ priv fn show_file(first: FilmOrder, fonts: render.Fonts) needs { Booth, render.F
                 pace.count((std.sys.Clock.now() - begin) / 1000)
             }
         }
+        if max_fps == 0 && pace.is_poor(comp) { poor = true }
         if !w.playing { tell(mut pace) }
-        if !Booth.picture_wait(if w.playing { LOOK } else { REST }) { return }
+        if !Booth.picture_wait(if w.playing { LOOK } else { REST }) { return true }
     }
 }
 
+/// The film with at most `max_fps` frames a second, 0 for all.
+priv fn composition_at(o: FilmOrder, max_fps: u32) -> render.Composition {
+    let comp = composition_of(o)
+    let (num, den) = comp.rate()
+    if max_fps > 0 && num > max_fps * den {
+        comp.fps = max_fps
+        comp.fps_den = 1
+    }
+    comp
+}
+
 /// How a stretch of playing went.
-priv struct Pace { shown: u64 = 0, dropped: u64 = 0, sum_us: u64 = 0, worst_us: u64 = 0 }
+struct Pace { shown: u64 = 0, dropped: u64 = 0, sum_us: u64 = 0, worst_us: u64 = 0 }
 
 priv fn Pace.count(mut p: Pace, us: u64) {
     p.shown += 1
     p.sum_us += us
     p.worst_us = std.num.max(p.worst_us, us)
+}
+
+/// After a second or so: more than a quarter of the frames did not make it, and there are some to spare.
+fn Pace.is_poor(p: Pace, comp: render.Composition) -> bool {
+    let (num, den) = comp.rate()
+    let due = p.shown + p.dropped
+    num > FEWER * den && due >= num.to_u64() / den.to_u64() && p.dropped * 4 > due
 }
 
 priv fn tell(mut p: Pace) needs { std.Log } {
@@ -203,7 +263,7 @@ priv fn fitted(comp: render.Composition, fit: Fit) -> render.Composition {
 pub fn still(order: FilmOrder, fonts: render.Fonts, at_us: u64, width: u32, height: u32) -> Shown
     needs { ports.Media, std.sys.Fs, std.tasks.Tasks } fails { ports.Failure } {
     let comp = fitted(composition_of(order), Fit { width, height })
-    provide { OneFile(played(order)), render.FileFrames(HELD, width_for_screen(order)) } {
+    provide { OneFile(played(order)), render.FileFrames(HELD, width_for_screen(order), 0) } {
         let raster = render.Rasterizer.new()
         render.draw_frame(mut raster, comp, comp.frame_at((at_us + 1).to_f64() / 1.0e6), fonts)?
         Shown { number: 1, width: comp.width, height: comp.height, pixels: std.mem.take(mut raster.surface.pixels) }

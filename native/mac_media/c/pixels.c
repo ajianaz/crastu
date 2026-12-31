@@ -159,6 +159,10 @@ void crastu_pixels_write(const uint8_t *rgba, uint32_t width, uint32_t height, u
     }
 }
 
+int crastu_pixels_wanted(uint64_t before_us, uint64_t at_us, uint32_t max_fps) {
+    return max_fps == 0 || (at_us + 1000) * max_fps / 1000000 > (before_us + 1000) * max_fps / 1000000;
+}
+
 uint64_t crastu_sound_place(int64_t at, uint64_t frames, int64_t wanted, uint32_t slack, uint64_t *silence) {
     int64_t gap = at - wanted;
     *silence = 0;
