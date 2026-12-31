@@ -15,14 +15,15 @@ Built in [Blood](https://github.com/anomalyco/blood). Runs locally, sends no tel
 
 ## Status
 
-Not usable yet. Crastu is moving from Rust and GPUI to Blood, a young language that is still pre-alpha, so the compiler version is pinned. Every module that existed in Rust is being ported first; hands-on tests on a Mac come at the end. The plan is in [docs/BLOOD-PLAN.md](docs/BLOOD-PLAN.md) and what is being worked on is in [docs/LANES.md](docs/LANES.md).
+Not released. Crastu moved from Rust and GPUI to Blood, a young language that is still pre-alpha, so the compiler version is pinned. The dictation app is assembled: it builds on macOS and its tests run there. Nobody has used it by hand yet; that test is described in [docs/MAC-TEST.md](docs/MAC-TEST.md). The plan is in [docs/BLOOD-PLAN.md](docs/BLOOD-PLAN.md) and what is being worked on is in [docs/LANES.md](docs/LANES.md).
 
 | Part | State in Blood |
 |---|---|
 | Workspace, contracts between modules, one local gate, CI on Linux and macOS | Done |
-| Speech to text with Whisper | Tried on Linux, being built |
-| Dictation flow, hotkey, paste, microphone, pill | Being built |
-| Store, settings, jobs, models, agents and MCP, logs, audio mixer, renderer, app shell | Being ported from Rust |
+| Dictation: hotkey, microphone, Whisper, cleanup, paste, history, pill | Built, not tried by hand |
+| Main window, menu bar item, settings, model downloads | Built, not tried by hand |
+| Agents: MCP server, permissions, approval window | Built, not tried by hand |
+| Logs, audio mixer, renderer | Ported as libraries |
 | Voice, auto-clipper, editor | Not started |
 
 Two parts stay outside Blood because nothing else exists: thin Objective-C shims for macOS, and prebuilt engines such as sherpa-onnx with ONNX Runtime. The Rust code (`crates/`, `xtask/`, `apps/crastu-*`) is frozen and stays only as the reference for the ports.
