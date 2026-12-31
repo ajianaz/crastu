@@ -1,0 +1,96 @@
+namespace render
+
+priv fn comp(move layers: Vec<Layer>) -> Composition {
+    Composition { version: COMPOSITION_VERSION, width: 1080, height: 1920, fps: 30, duration: 10.0, layers }
+}
+
+priv fn captions(move words: Vec<WordTiming>, move style: CaptionStyle = CaptionStyle.new()) -> Composition {
+    comp([Layer.new(0.0, 5.0, .Caption { caption: CaptionLayer { words, style } })])
+}
+
+priv fn refusal(c: Composition) -> Option<Invalid> {
+    try { c.validate()?; .None } catch { e => .Some(e) }
+}
+
+priv fn rich_style() -> CaptionStyle {
+    let spring = Spring { duration: 0.4, bounce: 0.3 }
+    CaptionStyle {
+        highlight: .Some(Highlight { color: Rgba.rgb(76, 194, 176) }),
+        pop_in: .Some(PopIn { from_scale: 0.6, curve: .Spring { spring } }),
+        karaoke: .Some(Karaoke { fill: Rgba.rgb(255, 220, 0) }),
+        ..CaptionStyle.new()
+    }
+}
+
+test "a sound composition is accepted" {
+    assert refusal(comp([])) is .None
+    assert refusal(captions([WordTiming.new("a", 0.0, 1.0), WordTiming.new("b", 1.0, 2.0)])) is .None
+}
+
+test "sizes, rates and times are checked" {
+    assert refusal(Composition { width: 0, ..comp([]) }) == .Some(Invalid.EmptyFrame)
+    assert refusal(Composition { width: MAX_SIDE + 1, ..comp([]) }) == .Some(Invalid.TooLarge)
+    assert refusal(Composition { fps: 0, ..comp([]) }) == .Some(Invalid.BadFps)
+    assert refusal(Composition { duration: -1.0, ..comp([]) }) is .Some(Invalid.BadNumber { .. })
+    let nan = Layer.new(std.f64.NAN, 1.0, .Solid { color: Rgba.rgb(0, 0, 0) })
+    assert refusal(comp([nan])) == .Some(Invalid.BadNumber { at: "layer 0 start, duration or opacity" })
+}
+
+test "words must be in order and in one piece" {
+    assert refusal(captions([WordTiming.new("a", 2.0, 1.0)])) == .Some(Invalid.BadWord { at: "layer 0 word 0" })
+    let unsorted = captions([WordTiming.new("a", 2.0, 3.0), WordTiming.new("b", 1.0, 1.5)])
+    assert refusal(unsorted) == .Some(Invalid.BadWord { at: "layer 0 word 1" })
+    assert refusal(captions([WordTiming.new("a b", 0.0, 1.0)])) is .Some(Invalid.BadWord { .. })
+    assert refusal(captions([WordTiming.new("a", 0.0, std.f64.INFINITY)])) is .Some(Invalid.BadNumber { .. })
+}
+
+test "versions from a newer build are refused" {
+    let newer = Composition { version: COMPOSITION_VERSION + 1, ..comp([]) }
+    assert (try Composition.from_json(newer.to_json())) == .Err(Invalid.Version { version: 2 })
+    assert refusal(captions([], CaptionStyle { version: 99, ..CaptionStyle.new() })) == .Some(Invalid.Version { version: 99 })
+    for v in [0u32, STYLE_VERSION + 1] {
+        let style = CaptionStyle { version: v, ..CaptionStyle.new() }
+        assert (try CaptionStyle.from_json(style.to_json())) == .Err(Invalid.Version { version: v })
+    }
+}
+
+test "a style survives JSON and unknown fields do not" {
+    let style = rich_style()
+    assert CaptionStyle.from_json(style.to_json())? == style
+    let extra = CaptionStyle.new().to_json().replace("{\"version\"", "{\"future\":1,\"version\"")
+    assert (try CaptionStyle.from_json(extra)) is .Err(Invalid.Parse { .. })
+    assert (try CaptionStyle.from_json("{\"version\":1}")) is .Err(Invalid.Parse { .. })
+}
+
+test "the JSON of the Rust version still reads" {
+    let c = Composition.from_json(r#"{"version":1,"width":1080,"height":1920,"fps":30,"duration":10.0,"layers":[
+        {"start":0.0,"duration":2.0,"opacity":1.0,"kind":{"type":"title","text":"Hi","font_size":80.0,
+         "color":{"r":255,"g":255,"b":255,"a":255},"area":{"x":0.1,"y":0.1,"w":0.8,"h":0.2},
+         "enter":{"from_scale":0.5,"curve":{"kind":"ease","easing":{"kind":"back_out","overshoot":1.7},"duration":0.5}}}},
+        {"start":0.0,"duration":2.0,"opacity":1.0,"kind":{"type":"video","asset":"clip","area":{"x":0.0,"y":0.0,"w":1.0,"h":1.0},"source_start":3.5}},
+        {"start":1.0,"duration":2.0,"opacity":1.0,"kind":{"type":"caption","words":[{"text":"a","start":1.0,"end":1.5}],
+         "style":{"version":1,"font_size":64.0,"color":{"r":255,"g":255,"b":255,"a":255},"area":{"x":0.1,"y":0.65,"w":0.8,"h":0.2},
+          "words_per_page":6,"linger":0.3,"unspoken_opacity":1.0,"highlight":null,
+          "pop_in":{"from_scale":0.6,"curve":{"kind":"spring","spring":{"duration":0.4,"bounce":0.3}}},"karaoke":null}}}]}"#)?
+    assert c.layers.len() == 3
+    let enter = PopIn { from_scale: 0.5, curve: .Ease { easing: .BackOut { overshoot: 1.7 }, duration: 0.5 } }
+    let .Title { title } = c.layers[0].kind else { return }
+    assert title.enter == .Some(enter)
+    assert Composition.from_json(c.to_json())? == c
+}
+
+test "a layer shows from its start up to its end" {
+    let l = Layer.new(1.0, 2.0, .Solid { color: Rgba.rgb(1, 2, 3) })
+    assert !l.is_active(0.999)
+    assert l.is_active(1.0)
+    assert l.is_active(2.999)
+    assert !l.is_active(3.0)
+}
+
+test "a pop-in reaches full size and ignores a scale that is not a number" {
+    let p = PopIn { from_scale: 0.5, curve: .Ease { easing: .CubicOut, duration: 0.2 } }
+    assert p.at(0.0) == (0.5, 0.0)
+    assert p.at(0.2) == (1.0, 1.0)
+    assert p.at(5.0) == (1.0, 1.0)
+    assert PopIn { from_scale: std.f64.NAN, ..p }.at(0.1).0.is_finite()
+}

@@ -1,0 +1,189 @@
+/// The composition through its display list and the block rasteriser. A character is 10 by 10 pixels,
+/// so "aa bb cc" is 80 wide: "aa" at x 460, "bb" at 490 and "cc" at 520 of 1000, y 95 of 200.
+namespace render
+
+priv const WHITE: Rgba = Rgba { r: 255, g: 255, b: 255, a: 255 }
+priv const RED: Rgba = Rgba { r: 255, g: 0, b: 0, a: 255 }
+priv const GOLD: Rgba = Rgba { r: 255, g: 200, b: 0, a: 255 }
+priv const TEN: FixedAdvance = FixedAdvance { advance: 1.0, line_height: 1.0 }
+
+priv fn style() -> CaptionStyle {
+    CaptionStyle { font_size: 10.0, area: Rect.new(0.0, 0.0, 1.0, 1.0), words_per_page: 3, ..CaptionStyle.new() }
+}
+
+priv fn comp_with(move style: CaptionStyle, second: str = "bb") -> Composition {
+    let words: Vec<WordTiming> = [WordTiming.new("aa", 1.0, 1.5), WordTiming.new(second, 1.5, 2.0), WordTiming.new("cc", 2.5, 3.0)]
+    let enter = PopIn { from_scale: 0.5, curve: .Ease { easing: .Linear, duration: 0.5 } }
+    let title = TitleLayer {
+        text: "Title", font_size: 20.0, color: WHITE, area: Rect.new(0.0, 0.0, 1.0, 0.3), enter: .Some(enter),
+    }
+    Composition {
+        version: COMPOSITION_VERSION, width: 1000, height: 200, fps: 30, duration: 5.0,
+        layers: [
+            Layer.new(0.0, 5.0, .Solid { color: Rgba.rgb(0, 0, 40) }),
+            Layer.new(0.5, 3.0, .Title { title }),
+            Layer.new(0.0, 5.0, .Caption { caption: CaptionLayer { words, style } }),
+        ],
+    }
+}
+
+/// The text runs at `t`: the title, or everything else.
+priv fn runs(c: Composition, t: f64, title: bool) -> Vec<TextRun> {
+    let out: Vec<TextRun> = []
+    for op in render_at(c, t, TEN).ops {
+        if op is .Text { run } && (run.text == "Title") == title { out.push(run.clone()) }
+    }
+    out
+}
+
+priv fn caption(c: Composition, t: f64) -> Vec<TextRun> { runs(c, t, false) }
+
+priv fn colours(c: Composition, t: f64) -> Vec<Rgba> { caption(c, t).map { r => r.color } }
+
+/// Scale and opacity of the title, if it shows.
+priv fn title(c: Composition, t: f64) -> Vec<(f64, f64)> { runs(c, t, true).map { r => (r.scale, r.opacity) } }
+
+priv fn words(c: Composition, t: f64) -> str {
+    std.text.join(caption(c, t).map { r => r.text.clone() }, " ")
+}
+
+test "frames do not depend on the order they are asked for" {
+    let pop = PopIn { from_scale: 0.6, curve: .Spring { spring: Spring { duration: 0.4, bounce: 0.4 } } }
+    let c = comp_with(CaptionStyle {
+        highlight: .Some(Highlight { color: RED }), karaoke: .Some(Karaoke { fill: GOLD }), pop_in: .Some(pop), ..style()
+    })
+    let forward: Vec<Frame> = []
+    for i in 0u64..150 { forward.push(render_at(c, c.frame_time(i), TEN)) }
+    let copy = c.clone()
+    for i in 0u64..150 {
+        let j = (i * 7919) % 150
+        assert render_at(copy, copy.frame_time(j), TEN) == forward[j]
+    }
+    assert draw_blocks(forward[40]).pixels == draw_blocks(render_at(copy, copy.frame_time(40), TEN)).pixels
+}
+
+test "the highlight moves exactly at a word's start" {
+    let c = comp_with(CaptionStyle { highlight: .Some(Highlight { color: RED }), ..style() })
+    assert caption(c, 0.999999).is_empty()
+    assert colours(c, 1.0) == [RED, WHITE, WHITE]
+    assert colours(c, 1.499999) == [RED, WHITE, WHITE]
+    assert colours(c, 1.5) == [WHITE, RED, WHITE]
+    // The gap between two words lights nothing and keeps the page.
+    assert colours(c, 2.2) == [WHITE, WHITE, WHITE]
+}
+
+test "words sit side by side on a centred line" {
+    let r = caption(comp_with(style()), 1.0)
+    assert r[0].rect == Rect.new(460.0, 95.0, 20.0, 10.0)
+    assert r[1].rect == Rect.new(490.0, 95.0, 20.0, 10.0)
+    assert r[2].rect == Rect.new(520.0, 95.0, 20.0, 10.0)
+}
+
+test "words to come are dimmed" {
+    let r = caption(comp_with(CaptionStyle { unspoken_opacity: 0.25, ..style() }), 1.0)
+    assert r[0].opacity == 1.0
+    assert r[1].opacity == 0.25
+    assert r[2].opacity == 0.25
+}
+
+test "a word pops in along the curve from its start" {
+    let pop = PopIn { from_scale: 0.5, curve: .Ease { easing: .CubicOut, duration: 0.2 } }
+    let c = comp_with(CaptionStyle { pop_in: .Some(pop), ..style() })
+    let r = caption(c, 1.0)
+    assert r[0].scale == 0.5
+    assert r[1].scale == 0.5
+    // 0.5 + 0.5 * CubicOut(0.5)
+    assert (caption(c, 1.1)[0].scale - 0.9375).abs() < 1.0e-12
+    assert caption(c, 1.2)[0].scale == 1.0
+    assert caption(c, 1.4)[0].scale == 1.0
+}
+
+test "karaoke fills a word from left to right and it stays filled" {
+    let c = comp_with(CaptionStyle { karaoke: .Some(Karaoke { fill: GOLD }), ..style() })
+    // Halfway through "aa": the word at rest, then its left half in gold.
+    let r = caption(c, 1.25)
+    assert r[0].text == "aa" && r[0].color == WHITE && r[0].clip is .None
+    assert r[1].text == "aa" && r[1].color == GOLD
+    assert r[1].clip == .Some(Rect.new(460.0, 95.0, 10.0, 10.0))
+    let s = draw_blocks(render_at(c, 1.25, TEN))
+    assert s.pixel(465, 100) == GOLD
+    assert s.pixel(475, 100) == WHITE
+    let later = caption(c, 1.75)
+    assert later[0].text == "aa" && later[0].color == GOLD && later[0].clip is .None
+}
+
+test "pages follow the words and linger" {
+    let c = comp_with(CaptionStyle { words_per_page: 2, ..style() })
+    assert words(c, 1.0) == "aa bb"
+    assert words(c, 2.29) == "aa bb"
+    assert words(c, 2.3) == ""
+    assert words(c, 2.5) == "cc"
+    assert words(c, 3.29) == "cc"
+    assert words(c, 3.3) == ""
+    // Zero words a page counts as one.
+    assert words(comp_with(CaptionStyle { words_per_page: 0, ..style() }), 1.6) == "bb"
+}
+
+test "a wrapped page keeps every word on its own line" {
+    let r = caption(comp_with(CaptionStyle { area: Rect.new(0.0, 0.0, 0.05, 1.0), ..style() }), 1.0)
+    assert r.len() == 3
+    assert r[0].rect.y == r[1].rect.y
+    assert r[2].rect == Rect.new(15.0, 100.0, 20.0, 10.0)
+}
+
+test "a blank word is skipped without moving the others" {
+    assert words(comp_with(style(), " "), 1.0) == "aa cc"
+}
+
+test "a title pops and fades in" {
+    let c = comp_with(style())
+    assert title(c, 0.499) == []
+    assert title(c, 0.5) == [(0.5, 0.0)]
+    assert title(c, 0.75) == [(0.75, 0.5)]
+    assert title(c, 1.0) == [(1.0, 1.0)]
+    assert title(c, 3.499) == [(1.0, 1.0)]
+    assert title(c, 3.5) == []
+}
+
+test "assets carry their place and source time" {
+    let c = comp_with(style())
+    c.layers = [Layer.new(1.0, 4.0, .Video { asset: "v", area: Rect.new(0.5, 0.0, 0.5, 1.0), source_start: 3.0 })]
+    let rect = Rect.new(500.0, 0.0, 500.0, 200.0)
+    assert render_at(c, 1.5, TEN).ops == [Op.Asset { kind: .Video, asset: "v", rect, source_time: 3.5, opacity: 1.0 }]
+}
+
+test "layers paint bottom to top" {
+    let s = draw_blocks(render_at(comp_with(style()), 1.0, TEN))
+    assert s.pixel(0, 199) == Rgba.rgb(0, 0, 40)
+    assert s.pixel(465, 100) == WHITE
+}
+
+test "a time that is not a number is the start" {
+    let c = comp_with(style())
+    for t in [std.f64.INFINITY, -5.0, 1.0e12] { let _ = render_at(c, t, TEN) }
+    assert render_at(c, std.f64.NAN, TEN) == render_at(c, 0.0, TEN)
+}
+
+test "fills round to pixels and blend" {
+    let s = Surface.new(10, 10)
+    fill_rect(mut s, Rect.new(2.0, 2.0, 4.0, 4.0), RED, 1.0)
+    assert s.pixel(2, 2) == RED
+    assert s.pixel(5, 5) == RED
+    assert s.pixel(6, 6) == Rgba.rgb(0, 0, 0)
+    fill_rect(mut s, Rect.new(8.0, 8.0, 2.0, 2.0), WHITE, 0.5)
+    assert s.pixel(8, 8) == Rgba.rgb(128, 128, 128)
+}
+
+test "fills outside the frame or with impossible numbers are safe" {
+    let s = Surface.new(4, 4)
+    let c = Rgba.rgb(1, 2, 3)
+    fill_rect(mut s, Rect.new(-50.0, -50.0, 500.0, 500.0), c, 1.0)
+    fill_rect(mut s, Rect.new(std.f64.NAN, 0.0, std.f64.INFINITY, 1.0), RED, 1.0)
+    fill_rect(mut s, Rect.new(0.0, 0.0, 4.0, 4.0), RED, std.f64.NAN)
+    fill_rect(mut s, Rect.new(2.0, 2.0, -9.0, -9.0), RED, 1.0)
+    for y in 0u32..4 { for x in 0u32..4 { assert s.pixel(x, y) == c } }
+}
+
+test "a surface over the size limit is empty" {
+    assert Surface.new(std.u32.MAX, 1).pixels.is_empty()
+}
