@@ -1,0 +1,143 @@
+/// `TextModel` over HTTP: the Anthropic Messages API, and servers that speak OpenAI's Chat
+/// Completions API (OpenAI, OpenRouter, Groq, Ollama, LM Studio, llama-server and others).
+///
+/// Formats checked on 2026-12-31 against platform.claude.com/docs/en/api/messages,
+/// developers.openai.com/api/reference and Ollama's OpenAI compatibility page.
+namespace text
+
+/// A provider's key. It shows as dots, so that printing a value that holds it is harmless.
+pub struct Key { priv value: str }
+
+/// Empty for a server that needs no key.
+pub fn Key.new(move value: str) -> Key { Key { value } }
+
+impl std.Show for Key {
+    fn show(_x: Self, mut s: str) { s.push("Key(••••)") }
+}
+
+/// Where the user's model is. There is no default server, model or key.
+@derive(Show)
+pub struct Endpoint {
+    /// Without the last part: `https://api.anthropic.com`, or `http://localhost:11434/v1` for an
+    /// OpenAI-compatible server.
+    pub base_url: str
+    pub model: str
+    pub key: Key
+    /// For everything from the connection to the last byte. The dictation waits for it. One gap: the
+    /// system's DNS lookup cannot be interrupted, so a slow one makes the wait longer.
+    pub timeout_ms: u64 = 2000
+}
+
+/// The `http.Client` settings for the layers below: requests to the user's own machine and network
+/// are allowed, and `address_of` refuses unencrypted requests to any other host. The app provides
+/// `tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(text.client_config())`.
+pub fn client_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+}
+
+priv const ANTHROPIC_VERSION: str = "2026-10-21"
+/// Required by the API. Thinking counts towards it, so it is far above the length of a dictation.
+priv const ANTHROPIC_MAX_TOKENS: u32 = 16000
+priv const MAX_REPLY_BYTES: u64 = 1048576
+
+pub layer TextModel.Anthropic(move endpoint: Endpoint): TextModel needs { http.Client, ports.NetGate } {
+    fn reply(instructions: str, input: str) -> str fails { ports.Failure } {
+        let to = address_of(endpoint, "/v1/messages")?
+        let request = http.ClientRequest.post(to.url)
+            .with_header("anthropic-version", ANTHROPIC_VERSION) catch { _ => fail bad_key(to.host) }
+        if endpoint.key.value != "" {
+            request = request.with_header("x-api-key", endpoint.key.value) catch { _ => fail bad_key(to.host) }
+        }
+        read_anthropic(send(request.with_json_body(anthropic_body(endpoint.model, instructions, input)), to, endpoint)?, to.host)?
+    }
+}
+
+pub layer TextModel.OpenAiCompatible(move endpoint: Endpoint): TextModel needs { http.Client, ports.NetGate } {
+    fn reply(instructions: str, input: str) -> str fails { ports.Failure } {
+        let to = address_of(endpoint, "/chat/completions")?
+        let request = http.ClientRequest.post(to.url)
+        if endpoint.key.value != "" {
+            request = request.with_bearer(endpoint.key.value) catch { _ => fail bad_key(to.host) }
+        }
+        read_openai(send(request.with_json_body(openai_body(endpoint.model, instructions, input)), to, endpoint)?, to.host)?
+    }
+}
+
+@derive(std.Json)
+priv struct Message { role: str, content: str }
+
+@derive(std.Json)
+priv struct Effort { effort: str }
+
+@derive(std.Json)
+priv struct AnthropicRequest {
+    model: str
+    max_tokens: u32
+    system: str
+    messages: Vec<Message>
+    @std.Json(omit_empty: true)
+    output_config: Option<Effort>
+}
+
+priv fn anthropic_body(model: str, instructions: str, input: str) -> str {
+    // Current models think before they answer unless told to keep it short, and two seconds leave
+    // no room for that. The 4.5 models do not know the field and would refuse the request.
+    let knows_effort = !model.starts_with("claude-haiku-4-5") && !model.starts_with("claude-sonnet-4-5")
+    std.json.encode(AnthropicRequest {
+        model: model.clone(),
+        max_tokens: ANTHROPIC_MAX_TOKENS,
+        system: instructions.clone(),
+        messages: [Message { role: "user", content: input.clone() }],
+        output_config: if knows_effort { .Some(Effort { effort: "low" }) } else { .None },
+    })
+}
+
+/// Only what every compatible server knows: no token limit (its field has two names) and no
+/// temperature (newer models refuse it).
+@derive(std.Json)
+priv struct OpenAiRequest { model: str, messages: Vec<Message>, stream: bool }
+
+priv fn openai_body(model: str, instructions: str, input: str) -> str {
+    std.json.encode(OpenAiRequest {
+        model: model.clone(),
+        messages: [
+            Message { role: "system", content: instructions.clone() },
+            Message { role: "user", content: input.clone() },
+        ],
+        stream: false,
+    })
+}
+
+@derive(std.Json)
+priv struct Block { r#type: str, text: str = "" }
+
+@derive(std.Json)
+priv struct AnthropicReply { content: Vec<Block>, stop_reason: Option<str> }
+
+priv fn read_anthropic(body: str, host: str) -> str fails { ports.Failure } {
+    let reply = std.json.decode<AnthropicReply>(body) catch { _ => fail unreadable(host) }
+    // Anything else is cut off ("max_tokens") or declined ("refusal").
+    if reply.stop_reason != .Some("end_turn") { fail unfinished(host) }
+    let out = ""
+    for block in reply.content {
+        if block.r#type == "text" { out.push(block.text) }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct ReplyMessage { content: Option<str> }
+
+@derive(std.Json)
+priv struct Choice { message: ReplyMessage, finish_reason: Option<str> }
+
+@derive(std.Json)
+priv struct OpenAiReply { choices: Vec<Choice> }
+
+priv fn read_openai(body: str, host: str) -> str fails { ports.Failure } {
+    let reply = std.json.decode<OpenAiReply>(body) catch { _ => fail unreadable(host) }
+    if reply.choices.len() == 0 { fail unreadable(host) }
+    let choice = reply.choices[0]
+    if choice.finish_reason != .Some("stop") { fail unfinished(host) }
+    choice.message.content.clone() ?? fail unreadable(host)
+}
