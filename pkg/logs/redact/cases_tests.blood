@@ -1,0 +1,281 @@
+/// Every form of a secret name and its value, as input and expected output.
+namespace logs
+
+priv fn masks(input: str, want: str) needs { std.test.Asserts } {
+    std.test.assert_eq(input, redact(input), want)
+    std.test.assert_eq("again: $want", redact(want), want)
+}
+
+priv fn unchanged(input: str) needs { std.test.Asserts } {
+    masks(input, input)
+}
+
+test "redact: url userinfo and secret pairs are masked" {
+    masks("GET https://user:hunter2@example.com/a/b: refused", "GET https://[redacted]@example.com/a/b: refused")
+    masks("GET https://example.com/f?token=abc123&x=1&X-Amz-Signature=deadbeef failed", "GET https://example.com/f?token=[redacted]&x=1&X-Amz-Signature=[redacted] failed")
+    masks("api_key=XYZ password=hunter2; ok", "api_key=[redacted] password=[redacted]; ok")
+    masks("monkey=banana", "monkey=banana")
+    masks(r#"body {"token": "abc123", "user": "bob", "Password":"p w"}"#, r#"body {"token": "[redacted]", "user": "bob", "Password":"[redacted]"}"#)
+    masks("password: hunter2 next", "password: [redacted] next")
+    masks("Authorization: Bearer abcdefgh.ijkl\nHost: x", "Authorization: [redacted]\nHost: x")
+    masks("Authorization: rawtoken123\nx-api-key: abc.def", "Authorization: [redacted]\nx-api-key: [redacted]")
+    masks("key: value, auth: ok", "key: value, auth: ok")
+    masks("https://example.com/a@b", "https://example.com/a@b")
+}
+
+test "redact: quoted values are masked whole" {
+    masks("{'password': 'x y', 'user': 'bob'}", "{'password': '[redacted]', 'user': 'bob'}")
+    masks("key='a b' ok", "key='[redacted]' ok")
+    masks(r#"{"token": "a\"b", "n": 1}"#, r#"{"token": "[redacted]", "n": 1}"#)
+    masks(r#"token="it's" end"#, r#"token="[redacted]" end"#)
+    masks("password=\"never closed\nnext line", "password=\"[redacted]\nnext line")
+}
+
+test "redact: secret names in every common form" {
+    masks(r#"{"accessToken":"abc123def","refreshToken":"zzz","clientSecret":"s3"}"#, r#"{"accessToken":"[redacted]","refreshToken":"[redacted]","clientSecret":"[redacted]"}"#)
+    masks(r#"{"secret_key":"abc","private_key":"-----BEGIN"}"#, r#"{"secret_key":"[redacted]","private_key":"[redacted]"}"#)
+    masks(r#"{"apiKey": "k1", "api_key" : "k2", "access_key":"k3", "session_token":"k4", "id_token":"k5", "authToken":"k6", "bearerToken":"k7", "client-secret":"k8", "credentials":"k9", "signature":"k10"}"#, r#"{"apiKey": "[redacted]", "api_key" : "[redacted]", "access_key":"[redacted]", "session_token":"[redacted]", "id_token":"[redacted]", "authToken":"[redacted]", "bearerToken":"[redacted]", "client-secret":"[redacted]", "credentials":"[redacted]", "signature":"[redacted]"}"#)
+    masks("\"token\" :\n \"abc\"", "\"token\" :\n \"[redacted]\"")
+    masks("API_KEY=abc123 AWS_SECRET_ACCESS_KEY=xyz", "API_KEY=[redacted] AWS_SECRET_ACCESS_KEY=[redacted]")
+    masks("export TOKEN=abc", "export TOKEN=[redacted]")
+    masks("db:\n  password: hunter2\n  user: bob\n  secret_key_base: x", "db:\n  password: [redacted]\n  user: bob\n  secret_key_base: [redacted]")
+    masks("password:\nhunter2", "password:\n[redacted]")
+    masks("password:\thunter2", "password:\t[redacted]")
+    masks("pwd = hunter2", "pwd = [redacted]")
+    masks("Cookie: session=abc123def; theme=dark\nHost: x", "Cookie: [redacted]\nHost: x")
+    masks("Set-Cookie: sid=abc; Path=/", "Set-Cookie: [redacted]")
+    masks(r#"{"Cookie": "a=b; c=d"}"#, r#"{"Cookie": "[redacted]"}"#)
+    masks("GET /cb?code=1&access_token=abc&state=x", "GET /cb?code=1&access_token=[redacted]&state=x")
+    masks("postgres://bob:hunter2@db.example.com/app", "postgres://[redacted]@db.example.com/app")
+}
+
+test "redact: ordinary words are not over redacted" {
+    masks("password_policy: strict", "password_policy: [redacted]")
+    unchanged("monkey: 3")
+    unchanged("keyboard=us")
+    unchanged("keys: 5")
+    unchanged("token_count: 5")
+    unchanged("token_type: bearer")
+    unchanged("password_length=12")
+    unchanged("key_size: 2048")
+    unchanged("tokenizer=bpe")
+    unchanged("author: bob")
+    unchanged("the primary key: id")
+    unchanged("sig: ok")
+    unchanged("auth: ok")
+    unchanged("cookies are tasty")
+    unchanged("my token was fine")
+    unchanged(r#"{"user": "bob", "count": 3, "keyboard": "us"}"#)
+}
+
+test "redact: ordinary text is untouched" {
+    unchanged("task-list is fine")
+    unchanged("sk-short")
+    unchanged("Bearer x")
+    unchanged("crastu_abc")
+    unchanged("eyJ short")
+    unchanged("hf_short")
+    unchanged("the key is here")
+    unchanged("héllo wörld 日本語")
+    unchanged("")
+}
+
+test "redact: shell flags lose their value" {
+    masks("curl --password hunter2 http://x", "curl --password [redacted] http://x")
+    masks("cli --token abcdefghijkl --user bob", "cli --token [redacted] --user bob")
+    masks("tool --api-key sk_x1 run", "tool --api-key [redacted] run")
+    masks("tool --secret x", "tool --secret [redacted]")
+    masks("tool --password=hunter2 go", "tool --password=[redacted] go")
+    masks("tool --password 'a b' go", "tool --password '[redacted]' go")
+    masks("mysql -u root -p hunter2 db", "mysql -u root -p [redacted] db")
+    masks("mysql -phunter2 db", "mysql -p[redacted] db")
+    masks("sshpass -p 'hunter 2' ssh host", "sshpass -p '[redacted]' ssh host")
+    masks("psql -p 5432 db", "psql -p [redacted] db")
+    masks("curl -H 'Authorization: Bearer abcdefgh1' url", "curl -H 'Authorization: [redacted]' url")
+    masks(r#"curl --header "X-Api-Key: y" url"#, r#"curl --header "X-Api-Key: [redacted]" url"#)
+    masks("tool --password --verbose", "tool --password --verbose")
+    masks("docker run -p 8080:80 img", "docker run -p 8080:80 img")
+    masks("ls -pfoo", "ls -pfoo")
+    masks("tool --max-tokens 100", "tool --max-tokens 100")
+    masks("mysql db\nls -pfoo", "mysql db\nls -pfoo")
+}
+
+test "redact: escaped json is masked" {
+    masks(r#"{\"password\":\"hunter2\"}"#, r#"{\"password\":\"[redacted]\"}"#)
+    masks(r#"\"token\": \"x\", \"n\": 1"#, r#"\"token\": \"[redacted]\", \"n\": 1"#)
+    masks(r#"{\\\"password\\\":\\\"hunter2\\\"}"#, r#"{\\\"password\\\":\\\"[redacted]\\\"}"#)
+    masks(r#"{\"accessToken\":\"a b\",\"user\":\"bob\"}"#, r#"{\"accessToken\":\"[redacted]\",\"user\":\"bob\"}"#)
+}
+
+test "redact: token counts and the working directory are not secrets" {
+    masks("access_tokens: abc", "access_tokens: [redacted]")
+    masks("auth_tokens=zz", "auth_tokens=[redacted]")
+    masks("access_tokens: 12345", "access_tokens: 12345")
+    masks("pwd = hunter2", "pwd = [redacted]")
+    masks("PWD_HASH=x", "PWD_HASH=[redacted]")
+    unchanged("max_tokens: 100")
+    unchanged("prompt_tokens=12")
+    unchanged("n_tokens: 5")
+    unchanged("total_tokens: 99")
+    unchanged("input_tokens=1")
+    unchanged("output_tokens: 2")
+    unchanged("completion_tokens: 3")
+    unchanged("tokens: 7")
+    unchanged("max_tokens: unlimited")
+    unchanged("completion_tokens=null")
+    unchanged("tokens: n/a")
+    unchanged("PWD=/home/a")
+    unchanged("OLDPWD=/tmp")
+}
+
+test "redact: a value on the next line is masked only if it looks like one" {
+    masks("password:\nhunter2", "password:\n[redacted]")
+    masks("password:\n  hunter2\nuser: bob", "password:\n  [redacted]\nuser: bob")
+    masks("password:\r\nhunter2\r\n", "password:\r\n[redacted]\r\n")
+    masks("token:\nnext line text", "token:\nnext line text")
+    masks("token:\nabcdefgh12 more text", "token:\n[redacted] more text")
+    masks("token:\n\nhunter2abc", "token:\n\nhunter2abc")
+}
+
+test "redact: more token shapes and spaced passwords" {
+    masks("password=my secret phrase", "password=[redacted]")
+    masks("passwd=a b\nnext", "passwd=[redacted]\nnext")
+    masks("password=abc&user=x", "password=[redacted]&user=x")
+    masks("password=hunter2; ok", "password=[redacted]; ok")
+}
+
+test "redact: header values go to the end of the line" {
+    masks("Authorization: Bearer abc", "Authorization: [redacted]")
+    masks("Authorization: Basic abc\nHost: x", "Authorization: [redacted]\nHost: x")
+    masks("Proxy-Authorization: Digest a b c", "Proxy-Authorization: [redacted]")
+    masks("x-api-key: abc def", "x-api-key: [redacted]")
+    masks("X-Auth-Token: abc def\nnext: 1", "X-Auth-Token: [redacted]\nnext: 1")
+    masks("client_secret: abc def", "client_secret: [redacted]")
+    masks("credentials: user pass", "credentials: [redacted]")
+    masks("Cookie: a=b; c=d", "Cookie: [redacted]")
+    masks("Set-Cookie: sid=abc; Path=/", "Set-Cookie: [redacted]")
+    masks("token=Bearer abc next", "token=[redacted] next")
+    masks("secret=Basic abc&x=1", "secret=[redacted]&x=1")
+    masks("password: hunter2 next", "password: [redacted] next")
+}
+
+test "redact: rust debug wrappers are masked through the balanced close" {
+    masks(r#"Cfg { token: Some("tokenvalue123"), user: "x" }"#, "Cfg { token: [redacted]")
+    masks(r#"Cfg { password: Some("abc def"), user: "x" }"#, r#"Cfg { password: [redacted], user: "x" }"#)
+    masks(r#"Cfg{password: Some("x")} rest"#, "Cfg{password: [redacted]} rest")
+    masks(r#"auth_token: Some(Token("tokenvalue123"))"#, "auth_token: [redacted]")
+    masks(r#"api_key: Some(ApiKey { value: "k 1" }), n: 3"#, "api_key: [redacted]")
+    masks(r#"password: Some("abc def")"#, "password: [redacted]")
+    masks(r#"Auth { secret: Secret("abc def") } done"#, "Auth { secret: [redacted]")
+    masks("token=abc)def next", "token=[redacted] next")
+    masks("secret=)abc next", "secret=[redacted] next")
+    masks("secret=a]b}c d", "secret=[redacted] d")
+    masks(r#"token=abc"d e f"gh next"#, "token=[redacted] next")
+    masks("token: Some(\"abc def\nnext", "token: [redacted]\nnext")
+    masks("client_secret: abc def", "client_secret: [redacted]")
+}
+
+test "redact: user and password arguments of commands" {
+    masks("curl -u admin:S3cretPass url", "curl -u [redacted] url")
+    masks("curl --user admin:S3cretPass url", "curl --user [redacted] url")
+    masks("curl --user=admin:pw url", "curl --user=[redacted] url")
+    masks("curl --proxy-user u:p url", "curl --proxy-user [redacted] url")
+    masks("curl -uadmin:pw url", "curl -u[redacted] url")
+    masks(r#"curl -u "admin:pw d" url"#, r#"curl -u "[redacted]" url"#)
+    masks("wget --password x --user y", "wget --password [redacted] --user y")
+    masks("ftp://u:p@h/f", "ftp://[redacted]@h/f")
+    masks(r#"git -c http.extraHeader="Authorization: Bearer abc" clone u"#, r#"git -c http.extraHeader="Authorization: [redacted]" clone u"#)
+    masks("mysql -u root db", "mysql -u root db")
+    masks("tool --username a:b", "tool --username a:b")
+}
+
+test "redact: a header ends at its own quote or at the line end" {
+    masks("curl -H 'Authorization: Bearer x' url", "curl -H 'Authorization: [redacted]' url")
+    masks(r#"curl -H "Authorization: Bearer a\"b" url"#, r#"curl -H "Authorization: [redacted]" url"#)
+    masks(r#"curl -H "Authorization: Bearer a'b" url"#, r#"curl -H "Authorization: [redacted]" url"#)
+    masks("Authorization: Bearer abc's \"thing\"", "Authorization: [redacted]")
+    masks("Cookie: a=\"b\"; c='d'\nHost: x", "Cookie: [redacted]\nHost: x")
+    masks("it's Authorization: Bearer abc", "it's Authorization: [redacted]")
+}
+
+test "redact: token counts stay readable only while they are counts" {
+    masks("max_tokens: abcdefghij", "max_tokens: [redacted]")
+    masks("tokens: abcdefgh", "tokens: [redacted]")
+    masks("completion_tokens=sk_x", "completion_tokens=[redacted]")
+    unchanged("max_tokens: 100")
+    unchanged("prompt_tokens=12")
+    unchanged("tokens: n/a")
+    unchanged("max_tokens: null")
+    unchanged("max_tokens: Unlimited")
+    unchanged(r#"{"total_tokens": 99, "max_tokens": "100"}"#)
+}
+
+test "redact: shell flags after any word start" {
+    masks(r#"sh -c "mysql -phunter2 db""#, r#"sh -c "mysql -p[redacted] db""#)
+    masks("$$(mysql -phunter2 db)", "$$(mysql -p[redacted] db)")
+    masks("mariadb -phunter2 db", "mariadb -p[redacted] db")
+    masks("mongodump -phunter2", "mongodump -p[redacted]")
+    masks("pg_restore -p pw db", "pg_restore -p [redacted] db")
+    masks("echo -pfoo", "echo -pfoo")
+}
+
+test "redact: short and session names" {
+    masks("DB_PASS=abc", "DB_PASS=[redacted]")
+    masks("pass=abc", "pass=[redacted]")
+    masks("dbpass=abc", "dbpass=[redacted]")
+    masks("tool --pass abc go", "tool --pass [redacted] go")
+    masks("session_id=abc123", "session_id=[redacted]")
+    masks("JSESSIONID=abc", "JSESSIONID=[redacted]")
+    masks("sessionid=abc", "sessionid=[redacted]")
+    masks("sessionId: abc", "sessionId: [redacted]")
+    masks("bearer=abc", "bearer=[redacted]")
+    masks("passcode: 1234", "passcode: [redacted]")
+    masks("pin=1234", "pin=[redacted]")
+    masks("otp: 123456", "otp: [redacted]")
+    masks("sid=abc", "sid=[redacted]")
+    unchanged("pass_count: 3")
+    unchanged("bypass=1")
+    unchanged("compass=north")
+    unchanged("pinned=true")
+    unchanged("session_count=2")
+    unchanged("session: abc")
+    unchanged("sidebar=left")
+    unchanged("otpauth=x")
+}
+
+test "redact: array values are masked whole" {
+    masks(r#"{"tokens":["abc12345678"]}"#, r#"{"tokens":[[redacted]]}"#)
+    masks(r#"{"x-api-key":["abcdef12345"],"n":1}"#, r#"{"x-api-key":[[redacted]],"n":1}"#)
+    masks(r#"{"cookie":["sid=abc","b=c"]}"#, r#"{"cookie":[[redacted]]}"#)
+    masks(r#"{"secrets":[["a"],["b"]],"n":1}"#, r#"{"secrets":[[redacted]],"n":1}"#)
+    masks("\"token\": [\n  \"abc\",\n  \"def\"\n]\nnext", "\"token\": [[redacted]]\nnext")
+    masks("token: [abc, def]", "token: [[redacted]]")
+    masks(r#"{"token":["a]b"],"n":1}"#, r#"{"token":[[redacted]],"n":1}"#)
+    masks("token: [abc", "token: [[redacted]")
+    masks("tokens: []", "tokens: []")
+}
+
+test "redact: only a quote that starts a word ends a header" {
+    masks("don't Authorization: Bearer abc'def", "don't Authorization: [redacted]")
+    masks("it's a log: Authorization: Bearer abc", "it's a log: Authorization: [redacted]")
+    masks("curl -H 'Authorization: Bearer x' url", "curl -H 'Authorization: [redacted]' url")
+    masks(r#"curl --header="Authorization: Bearer x" url"#, r#"curl --header="Authorization: [redacted]" url"#)
+    masks(r#"curl "Authorization: Bearer x" url"#, r#"curl "Authorization: [redacted]" url"#)
+}
+
+test "redact: a count exemption needs the count to be the whole value" {
+    masks("token_count: 5 sk-abcdefghij1234", "token_count: [redacted]")
+    masks("max_tokens: 5 sk-abcdefghij1234", "max_tokens: [redacted]")
+    masks("key_size=2048 abc", "key_size=2048 abc")
+    masks("token_count: 5", "token_count: 5")
+    masks(r#"{"total_tokens": 99, "n": 1}"#, r#"{"total_tokens": 99, "n": 1}"#)
+    masks("max_tokens: unlimited", "max_tokens: unlimited")
+    masks("token_count: null", "token_count: null")
+    masks("access_tokens: 12345", "access_tokens: 12345")
+    masks("access_tokens: null", "access_tokens: [redacted]")
+    masks("auth_tokens: unlimited", "auth_tokens: [redacted]")
+    masks("max_tokens_secret: 12345", "max_tokens_secret: [redacted]")
+    masks("tokens_value: 12345", "tokens_value: [redacted]")
+    masks("max_tokens_password=12345", "max_tokens_password=[redacted]")
+    masks("token_type: bearer", "token_type: bearer")
+}

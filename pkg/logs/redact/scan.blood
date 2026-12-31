@@ -1,0 +1,161 @@
+/// Redaction of known secret shapes in free text, for everything that is written to a log or put
+/// in a report. A safety net, not a content filter: callers must still keep transcripts, file
+/// contents and user text out of their messages.
+///
+/// Work is linear in the input: a candidate is decided by looking at no more than `DECIDE` bytes
+/// (a JWT by one cached scan of its run, a name by one scan of its run), a match is consumed once,
+/// and input past `MAX_REDACT_INPUT` is cut before anything runs. The cut backs up to the last
+/// whitespace, so a token that straddles it is dropped whole. Doubt goes to over-redaction.
+///
+/// `shapes` has the token formats, `names` the values of secret names (`token=...`, JSON, shell
+/// flags), `shell` PEM keys and `mysql -p` style flags, `values` where a value ends.
+namespace logs
+
+/// How many bytes a candidate looks at to decide whether it is a secret.
+priv const DECIDE: u64 = 64
+/// The most input `redact` processes; the rest is dropped and marked.
+pub const MAX_REDACT_INPUT: u64 = 65536
+priv const TRUNCATED: str = " [truncated]"
+
+/// What stands in for a secret.
+@derive(Copy, Eq)
+priv enum Mask { Secret, Userinfo, PrivateKey }
+
+priv fn Mask.text(m: Mask) -> str {
+    match m {
+        .Secret => "[redacted]",
+        .Userinfo => "[redacted]@",
+        .PrivateKey => "[redacted private key]",
+    }
+}
+
+/// A secret found at some position: the first `keep` bytes stay (a name, a separator, an opening
+/// quote), then the mask replaces everything up to `len`.
+@derive(Copy, Eq)
+priv struct Cut { keep: u64, len: u64, mask: Mask }
+
+/// `input` with every known secret shape masked. Input over `MAX_REDACT_INPUT` bytes is cut back to
+/// the last whitespace before the limit (input without any is dropped whole) and marked.
+pub fn redact(input: str) -> str {
+    if input.len() <= MAX_REDACT_INPUT { return redact_all(input) }
+    let end = MAX_REDACT_INPUT
+    while end > 0 && !std.text.is_ascii_space(input.byte(end - 1)) { end -= 1 }
+    // `end` is just after an ASCII byte, so it is a character boundary.
+    let out = redact_all(input[0..std.u64.saturating_sub(end, 1)])
+    out.push(TRUNCATED)
+    out
+}
+
+/// `redact` without the input limit.
+priv fn redact_all(input: str) -> str {
+    let b: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let jwt = JwtRun {}
+    let line = ShellLine {}
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        note_line(mut line, b, i)
+        match cut_at(b, i, mut jwt, mut line) {
+            .Some(cut) => {
+                out.push_bytes(b[copied..i + cut.keep])
+                out.push_str(cut.mask.text())
+                i += cut.len
+                copied = i
+            },
+            .None => i += 1,
+        }
+    }
+    out.push_bytes(b[copied..])
+    // Every cut starts and ends next to an ASCII byte or at the end, so this is always UTF-8.
+    out.to_str() ?? "[redacted]"
+}
+
+/// The secret that starts at `i`, if there is one.
+priv fn cut_at(b: [u8], i: u64, mut jwt: JwtRun, mut line: ShellLine) -> Option<Cut> {
+    let rest = b[i..]
+    if pem_len(rest) is .Some(n) { return .Some(Cut { keep: 0, len: n, mask: .PrivateKey }) }
+    if rest.starts_with(b"://") && userinfo_len(rest[3..]) is .Some(n) {
+        return .Some(Cut { keep: 3, len: 3 + n, mask: .Userinfo })
+    }
+    let prev: Option<u8> = if i == 0 { .None } else { .Some(b[i - 1]) }
+    let at_word = match prev { .Some(p) => starts_word_after(p), .None => true }
+    if at_word && password_flag(line, rest) is .Some(cut) { return .Some(cut) }
+    let at_name = match prev { .Some(p) => !is_name_byte(p), .None => true }
+    if at_name && named_secret(rest, open_quote(mut line, b, i)) is .Some(cut) { return .Some(cut) }
+    let at_token = match prev { .Some(p) => !std.text.is_ascii_alnum(p), .None => true }
+    if !at_token { return .None }
+    if rest.starts_with(b"eyJ") && jwt_len(mut jwt, b, i) is .Some(n) {
+        return .Some(Cut { keep: 0, len: n, mask: .Secret })
+    }
+    if token_len(rest) is .Some(n) { return .Some(Cut { keep: 0, len: n, mask: .Secret }) }
+    .None
+}
+
+/// `input` redacted and cut to at most `max` characters, with `…` after a cut.
+pub fn clean(input: str, max: u64) -> str {
+    let text = redact(input)
+    if text.len() <= max { return text }
+    let seen: u64 = 0
+    for i in 0..text.len() {
+        if !text.is_char_boundary(i) { continue }
+        if seen == max { return "${text[0..i]}…" }
+        seen += 1
+    }
+    text
+}
+
+/// Whether `input` is a plain name: 1 to 64 ASCII letters, digits and `_:-`, and not a secret
+/// shape. No dots or slashes, so a name can never be a path.
+pub fn is_plain_name(input: str) -> bool {
+    if input.is_empty() || input.len() > 64 { return false }
+    for i in 0..input.len() {
+        let c = input.byte(i)
+        if !is_token_byte(c) && c != ':' { return false }
+    }
+    redact(input) == input
+}
+
+/// `input` when it is a plain name, otherwise `invalid-name`: for fields that must not carry text.
+pub fn plain_name(input: str) -> str {
+    if is_plain_name(input) { input.clone() } else { "invalid-name" }
+}
+
+// Byte classes and runs, shared by the other files.
+
+priv fn is_token_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '-' || c == '_' }
+
+priv fn is_name_byte(c: u8) -> bool { is_token_byte(c) || c == '.' }
+
+priv fn is_space(c: u8) -> bool { is_blank(c) || is_break(c) }
+
+/// Whitespace that does not leave the line.
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn is_break(c: u8) -> bool { c == '\n' || c == '\r' }
+
+priv fn is_quote(c: u8) -> bool { c == '"' || c == '\'' }
+
+/// How many bytes from `from` on satisfy `ok`.
+priv fn run(b: [u8], from: u64, ok: u8 -> bool) -> u64 {
+    let i = from
+    while i < b.len() && ok(b[i]) { i += 1 }
+    std.u64.saturating_sub(i, from)
+}
+
+/// `run`, looking at no more than `DECIDE` bytes.
+priv fn run_capped(b: [u8], from: u64, ok: u8 -> bool) -> u64 {
+    let end = std.num.min(b.len(), from + DECIDE)
+    let i = from
+    while i < end && ok(b[i]) { i += 1 }
+    std.u64.saturating_sub(i, from)
+}
+
+/// Whether `b` has `c` at `i`.
+priv fn has_at(b: [u8], i: u64, c: u8) -> bool { i < b.len() && b[i] == c }
+
+/// Where `needle` first occurs in `b`.
+priv fn find_in(b: [u8], needle: [u8]) -> Option<u64> {
+    let at = std.bytes.find(b, 0, b.len(), needle)
+    if at < b.len() { .Some(at) } else { .None }
+}

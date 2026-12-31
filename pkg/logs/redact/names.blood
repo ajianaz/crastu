@@ -1,0 +1,242 @@
+/// Secret names and their values: `name=value`, `name: value`, `"name": "value"`, escaped JSON and
+/// shell flags (`--password value`).
+///
+/// A name is split into words at `_`, `-`, `.` and camelCase boundaries. It counts when a word is, or
+/// ends with, a secret word (`token`, `password`), or is `key` after `api`, `access` and the like.
+/// Short words (`pass`, `pin`, `otp`, `sid`) count only whole, so `bypass` is left alone. A name that
+/// ends in a measure (`token_count`, `max_tokens`) is a secret only while its value is not a count.
+///
+/// Where the value ends: a PEM key goes whole, an array to its closing bracket, a quoted value to its
+/// closing quote, a header-like value (`Authorization`, `Cookie`, any `token` or `secret` after a
+/// colon) to the end of the line, anything else to the next space or separator.
+namespace logs
+
+/// Words that make a name a secret, whole or as the end of one (`accesstoken`).
+priv const SECRET_WORDS: [str; 11] = [
+    "token", "secret", "secrets", "password", "passwords", "passwd", "pwd", "passphrase",
+    "credential", "credentials", "apikey",
+]
+/// Of those, the ones whose value is one word even after a colon.
+priv const PASSWORD_WORDS: [str; 5] = ["password", "passwords", "passwd", "pwd", "passphrase"]
+/// Words that make a name a secret only as whole words.
+priv const SHORT_WORDS: [str; 6] = ["pass", "pin", "otp", "sid", "bearer", "passcode"]
+/// Words that turn a following `key` into a secret name.
+priv const KEY_PREFIXES: [str; 12] = [
+    "api", "access", "private", "secret", "signing", "encryption", "master", "ssh", "client", "auth",
+    "license", "session",
+]
+/// A last word that says the value is a measure (`token_count`, `key_size`).
+priv const MEASURE_WORDS: [str; 7] = ["count", "counts", "length", "len", "size", "limit", "ttl"]
+/// A word before `tokens` that says it is a count (`max_tokens`).
+priv const COUNT_WORDS: [str; 11] = [
+    "max", "min", "n", "num", "prompt", "completion", "total", "input", "output", "cached", "reasoning",
+]
+
+/// The lower-case words of a name: `accessToken` and `APIKey` give `access`, `token` and `api`, `key`.
+priv fn split_words(name: [u8]) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    for i in 0..name.len() {
+        let c = name[i]
+        if c == '_' || c == '-' || c == '.' {
+            if !word.is_empty() { words.push(std.mem.take(mut word)) }
+            continue
+        }
+        let prev = if i > 0 { name[i - 1] } else { 0 }
+        let next = if i + 1 < name.len() { name[i + 1] } else { 0 }
+        let starts_word = std.text.is_ascii_upper(c)
+            && (std.text.is_ascii_lower(prev) || std.text.is_ascii_digit(prev)
+                || (std.text.is_ascii_upper(prev) && std.text.is_ascii_lower(next)))
+        if starts_word && !word.is_empty() { words.push(std.mem.take(mut word)) }
+        // Field keys may hold other bytes; no secret word does.
+        if c < 128 { word.push_byte(std.text.ascii_lower(c)) }
+    }
+    if !word.is_empty() { words.push(move word) }
+    words
+}
+
+/// What a secret name says about its value.
+@derive(Copy)
+priv struct NameClass {
+    /// Takes `name: value` as well as `name=value`; the weak names (`key`, `sig`, `auth`) only `=`.
+    strong: bool = false,
+    /// A header: the value goes to the end of the line, whatever the separator.
+    header: bool = false,
+    /// After a colon the value goes to the end of the line (`token: abc def`).
+    header_after_colon: bool = false,
+    /// A password: with `=` and spaces in the value, it goes to the end of the line.
+    spaced: bool = false,
+    /// A number as the value is a count and is left alone.
+    number_ok: bool = false,
+    /// `null`, `unlimited` and the like are counts too.
+    count_word_ok: bool = false,
+}
+
+priv fn NameClass.allows(class: NameClass, value: [u8]) -> bool {
+    class.number_ok && is_count(value, class.count_word_ok)
+}
+
+priv fn has_word(words: [str], word: str) -> bool {
+    for w in words { if w == word { return true } }
+    false
+}
+
+priv fn ends_with_word(words: [str], word: str) -> bool {
+    for w in words { if word.ends_with(w) { return true } }
+    false
+}
+
+/// The class of `name`, or `.None` when it is not a secret name. Of a very long name only the last
+/// bytes count: its last words decide.
+priv fn classify(name: [u8]) -> Option<NameClass> {
+    // The working directory, not a password.
+    if name == b"PWD" || name == b"OLDPWD" { return .None }
+    let cut = std.u64.saturating_sub(name.len(), DECIDE)
+    let words = split_words(name[cut..])
+    // The first word of a cut name is cut too.
+    let first: u64 = if cut > 0 { 1 } else { 0 }
+    if words.len() <= first { return .None }
+    let last = words.len() - 1
+    // `token_type: bearer` is no secret at all.
+    if words[last] == "type" { return .None }
+    let class = NameClass {}
+    let weak = false
+    for i in first..words.len() {
+        let word = words[i]
+        let before = if i > first { words[i - 1].clone() } else { "" }
+        if (word == "token" || word == "tokens") && i == last
+            && (has_word(COUNT_WORDS, before) || (word == "tokens" && i == first))
+        {
+            class.number_ok = true
+            class.count_word_ok = true
+        }
+        if word.ends_with("tokens") {
+            class.strong = true
+            class.header_after_colon = true
+            // `access_tokens: 12345`
+            if i == last { class.number_ok = true }
+        } else if ends_with_word(SECRET_WORDS, word) {
+            class.strong = true
+            if word.ends_with("password") || word.ends_with("passwd") { class.spaced = true }
+            if !ends_with_word(PASSWORD_WORDS, word) { class.header_after_colon = true }
+        } else if word == "key" {
+            weak = true
+            if has_word(KEY_PREFIXES, before) { class.strong = true }
+            if before == "api" { class.header_after_colon = true }
+        } else if has_word(SHORT_WORDS, word) || word.ends_with("dbpass") || word.ends_with("sessionid")
+            || (word == "id" && before == "session")
+        {
+            class.strong = true
+        } else if word == "sig" || word == "signature" || word == "auth" {
+            weak = true
+        } else if word == "authorization" || word == "cookie" {
+            class.strong = true
+            class.header = true
+        }
+    }
+    if has_word(MEASURE_WORDS, words[last]) {
+        class.number_ok = true
+        class.count_word_ok = true
+    }
+    if class.strong || weak { .Some(class) } else { .None }
+}
+
+/// A quote and the backslashes before it (`\"`, `\\\"`).
+@derive(Copy)
+priv struct Quote { byte: u8, escapes: u64 }
+
+priv fn quote_at(b: [u8], i: u64) -> Option<Quote> {
+    let escapes = run_capped(b, i, { c => c == '\\' })
+    let at = i + escapes
+    if at < b.len() && is_quote(b[at]) { .Some(Quote { byte: b[at], escapes }) } else { .None }
+}
+
+/// How the value after a secret name was introduced.
+@derive(Copy, Eq)
+priv enum Separator { Equals, Colon, Blank }
+
+/// A secret name with its separator and value at the beginning of `b`. `line_quote` is the quote
+/// opened earlier on the line, if any (a header inside `-H '...'`).
+priv fn named_secret(b: [u8], line_quote: Option<u8>) -> Option<Cut> {
+    let name_len = run(b, 0, { c => is_name_byte(c) })
+    if name_len == 0 { return .None }
+    let .Some(class) = classify(b[0..name_len]) else { return .None }
+    let j = name_len
+    let name_quoted = false
+    if quote_at(b, j) is .Some(q) {
+        name_quoted = true
+        j += q.escapes + 1
+    }
+    j += run(b, j, { c => is_blank(c) })
+    let is_flag = b.starts_with("--")
+    let next_line = false
+    let separator: Separator = .Blank
+    if has_at(b, j, '=') || (has_at(b, j, ':') && (class.strong || name_quoted)) {
+        separator = if b[j] == '=' { .Equals } else { .Colon }
+        j += 1
+        j += run(b, j, { c => is_blank(c) })
+        // The value may be on the next line: one line break, then its indentation.
+        if has_at(b, j, '\r') { j += 1 }
+        if has_at(b, j, '\n') {
+            j += 1
+            j += run(b, j, { c => is_blank(c) })
+            next_line = true
+        }
+    } else {
+        // `--password value`, but not `--password --verbose`.
+        if !is_flag || name_quoted || !class.strong || j == name_len || j >= b.len() { return .None }
+        if is_space(b[j]) || (b[j] == '-' && pem_len(b[j..]) is .None) { return .None }
+    }
+    let quote = quote_at(b, j)
+    let inside = match quote { .Some(q) => j + q.escapes + 1, .None => j }
+    if inside < b.len() && pem_len(b[inside..]) is .Some(n) {
+        return .Some(Cut { keep: inside, len: inside + n, mask: .PrivateKey })
+    }
+    let start = inside
+    let n: u64 = 0
+    if has_at(b, j, '[') {
+        start = j + 1
+        n = array_len(b, start)
+        // Text that was redacted before stays as it is.
+        let inside_brackets = b[start..start + n]
+        if inside_brackets == b"redacted" || inside_brackets == b"redacted private key" { return .None }
+    } else if quote is .Some(q) {
+        n = if q.escapes == 0 { quoted_len(b, start, q.byte) } else { escaped_len(b, start, q.byte, q.escapes) }
+    } else if next_line {
+        n = next_line_len(b, start)
+    } else if class.header || (separator is .Colon && class.header_after_colon) {
+        n = if ended_count_len(b, start, class) is .Some(count) { count } else { header_len(b, start, line_quote) }
+    } else {
+        n = plain_len(b, start)
+        let more = start + n < b.len() && is_blank(b[start + n])
+        if class.spaced && !is_flag && separator is .Equals && more { n = run(b, start, { c => !is_break(c) }) }
+    }
+    if n == 0 || class.allows(b[start..start + n]) { return .None }
+    .Some(Cut { keep: start, len: start + n, mask: .Secret })
+}
+
+/// A value on the line after the separator: its first word, if the line holds nothing else or the
+/// word is long enough to look like a secret. Prose is left alone.
+priv fn next_line_len(b: [u8], from: u64) -> u64 {
+    let word = run(b, from, { c => !is_space(c) })
+    let after = from + word + run(b, from + word, { c => is_blank(c) })
+    if word >= 8 || after >= b.len() || is_break(b[after]) { word } else { 0 }
+}
+
+/// The length of a count that something ends (a separator, a bracket, the end of the line), so that
+/// `total_tokens: 99, ...` stays readable and `token_count: 5 sk-abc...` does not.
+priv fn ended_count_len(b: [u8], from: u64, class: NameClass) -> Option<u64> {
+    let n = plain_len(b, from)
+    if !class.allows(b[from..from + n]) { return .None }
+    let after = from + n + run(b, from + n, { c => is_blank(c) })
+    let ended = after >= b.len() || is_break(b[after]) || b[after] == ',' || b[after] == ';'
+        || b[after] == '}' || b[after] == ']' || b[after] == ')'
+    if ended { .Some(n) } else { .None }
+}
+
+/// The value of a log field named `key`: masked when the name is a secret name, redacted as text
+/// otherwise.
+priv fn redact_value(key: str, value: str) -> str {
+    if classify(key) is .Some(class) && !value.is_empty() && !class.allows(value) { return "[redacted]" }
+    redact(value)
+}
