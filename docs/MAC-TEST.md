@@ -24,6 +24,24 @@ With every new build macOS may ask for the permissions and the Keychain again, f
 10. Change the key and the mode (hold or tap) in Settings, and dictate again.
 11. Connect or remove AirPods, also in the middle of a dictation.
 12. Let the Mac sleep, wake it, and dictate.
+13. Hold the key, talk for five seconds, and press another key or Escape while you still hold it. The pill offers ⌃⌥Z for about eight seconds, and pressing it inserts the text where you were.
+14. Do the same, and let the offer pass. History shows the recording without a text; Transcribe again puts its text in the list.
+15. Press a real shortcut with the dictation key, such as Right Option and a letter. Nothing stays behind, not even on the History page.
+16. Unplug or switch off the only microphone while you talk. After about three seconds the pill says so, and what was heard becomes text.
+17. Hold the key in a quiet room and say nothing: the pill says "Nothing heard". Then whisper a sentence from half a metre: it must become text.
+18. Settings, Dictation: choose Indonesian and say three short sentences, then the same with Detect.
+19. Choose the keyboard layouts Dvorak and "Dvorak - QWERTY ⌘" in turn, and dictate into Notes with each. The text is pasted, and no other command of Notes runs.
+20. The log has a line "a recording ended" for each dictation. Note `first_sample_ms` of the first one after the start and of three later ones, with the built-in microphone and with AirPods.
+
+## macOS 27.3 and later
+
+Apple split the old Accessibility permission in two and did not document which one covers pasting. Please note what you see.
+
+1. The setup asks for "System & App Protection Override". Allow opens a prompt or System Settings. If only the front page of Privacy & Security opens, that is expected.
+2. In which of the two lists does Crastu appear? Does the setup turn to Allowed after you switch it on, without a restart?
+3. Switch on only that one, then only Accessibility. With which does a dictation reach Notes?
+4. Allow Crastu for one app and not for another, and dictate into the second. The pill names that app, the text is kept, and the clipboard is as before.
+5. The buttons for Microphone and Input Monitoring still open their own pages.
 
 ## Window and menu bar
 
