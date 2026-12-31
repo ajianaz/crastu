@@ -1,0 +1,112 @@
+/// Sources: PCM in memory, or a file that is decoded a little ahead of where it is read.
+namespace mix
+
+/// Frames asked of a file at a time.
+priv const READ_FRAMES: u64 = 8192
+
+/// All sources of a mixer are heard at the mixer's sample rate; `ports.Media` converts files.
+@derive(Eq, Show)
+pub enum Source {
+    /// `channels` is 1 (played on both sides) or 2 (interleaved left, right). The samples are at
+    /// the mixer's rate, and a trailing partial frame is ignored.
+    Memory { channels: u64, samples: Vec<f32> }
+    /// Read as it plays. `channels` is what to ask of the file: 1 for a mono one, else 2.
+    File { channels: u64, path: str }
+}
+
+pub fn Source.channels(s: Source) -> u64 {
+    match s { .Memory { channels, .. } => channels, .File { channels, .. } => channels }
+}
+
+/// The sound of a video or audio file. Fails with kind `Unsupported` when it has none.
+pub fn Source.of_file(path: str) -> Source needs { ports.Media } fails { ports.Failure } {
+    let .Some(sound) = ports.Media.probe(path)?.audio else {
+        fail ports.Failure { kind: .Unsupported, message: "This file has no sound" }
+    }
+    Source.File { channels: if sound.channels == 1 { 1 } else { 2 }, path: path.clone() }
+}
+
+/// What one clip has decoded of its file: the frames from `first` on, a fraction of a second.
+struct Stream {
+    reader: Option<u64> = .None
+    first: u64 = 0
+    samples: Vec<f32> = []
+    /// The file has nothing after `samples`.
+    ended: bool = false
+}
+
+/// Makes the frames `from` up to `to` readable, as far as the file has them. Reading on costs
+/// nothing but the decoding; anywhere else opens the file again.
+fn Stream.load(
+    mut s: Stream, path: str, channels: u64, rate: u32, from: u64, to: u64,
+) needs { ports.Media } fails { ports.Failure } {
+    let end = s.first + s.samples.len() / channels
+    let follows = from >= s.first && (from <= end || s.ended)
+    if !follows || (s.reader.is_none() && !s.ended) { s.open(path, channels, rate, from)? }
+    let stale = std.num.min(from - s.first, s.samples.len() / channels)
+    if stale >= READ_FRAMES {
+        let kept = s.samples.len() - stale * channels
+        s.samples.copy_within(0, stale * channels, kept)
+        s.samples.truncate(kept)
+        s.first += stale
+    }
+    while !s.ended && s.first + s.samples.len() / channels < to { s.read(channels)? }
+}
+
+priv fn Stream.open(
+    mut s: Stream, path: str, channels: u64, rate: u32, from: u64,
+) needs { ports.Media } fails { ports.Failure } {
+    s.close()
+    s.first = from
+    // A file opens at a time in microseconds. Only every `step`-th frame falls exactly on one, so
+    // start there and drop the frames before `from`.
+    let step = rate.to_u64() / common_divisor(rate.to_u64(), 1_000_000)
+    let start = from / step * step
+    if start > std.u64.MAX / 1_000_000 {
+        s.ended = true
+        return
+    }
+    let start_us = start * 1_000_000 / rate.to_u64()
+    s.reader = .Some(ports.Media.open_audio(path, rate, channels.to_u32(), start_us)?)
+    let skip = (from - start) * channels
+    while skip > 0 && !s.ended {
+        s.read(channels)?
+        let drop = std.num.min(skip, s.samples.len())
+        let kept = s.samples.len() - drop
+        s.samples.copy_within(0, drop, kept)
+        s.samples.truncate(kept)
+        skip -= drop
+    }
+}
+
+priv fn Stream.read(mut s: Stream, channels: u64) needs { ports.Media } fails { ports.Failure } {
+    let .Some(reader) = s.reader else { return }
+    if ports.Media.read_audio(reader, mut s.samples, READ_FRAMES * channels)? == 0 {
+        s.ended = true
+        s.release()
+    }
+}
+
+priv fn Stream.release(mut s: Stream) needs { ports.Media } {
+    if s.reader is .Some(reader) { ports.Media.close(reader) }
+    s.reader = .None
+}
+
+/// Closes the file and forgets what was decoded, but keeps the memory for the next one.
+fn Stream.close(mut s: Stream) needs { ports.Media } {
+    s.release()
+    s.samples.clear()
+    s.first = 0
+    s.ended = false
+}
+
+priv fn common_divisor(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}

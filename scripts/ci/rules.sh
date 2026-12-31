@@ -29,4 +29,7 @@ done
 literals=$(git ls-files 'apps/crastu/*.blood' 'pkg/views/*.blood' | grep -v _tests.blood | xargs -r grep -nE 'Color\.(rgb|rgba|hex)|0x[0-9A-Fa-f]{6,8}' || true)
 [ -z "$literals" ] || fail "colours belong in pkg/design:
 $literals"
+# GPUI belongs to the frozen Rust version only.
+gpui=$(git grep -il gpui -- pkg native apps/crastu workspace.blood package.lock scripts ':!scripts/ci/rules.sh' || true)
+[ -z "$gpui" ] || fail "GPUI is not used in the Blood version: $gpui"
 exit "$bad"

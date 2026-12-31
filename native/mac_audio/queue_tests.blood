@@ -1,0 +1,181 @@
+namespace mac_audio
+
+@repr(transparent) @derive(Copy)
+struct QueueHandle { priv raw: u64 }
+
+/// The C queue on its own; it runs the same on every system.
+shareable extern service QueueSys {
+    fn create(max_frames: u32) -> Option<QueueHandle> = "crastu_queue_create"
+    fn destroy(queue: QueueHandle) = "crastu_queue_destroy"
+    fn reset(queue: QueueHandle, frames: u32) = "crastu_queue_reset"
+    fn write(queue: QueueHandle, samples: [f32]) -> u64 = "crastu_queue_write"
+    fn read(queue: QueueHandle, mut out: [f32]) = "crastu_queue_read"
+    fn end(queue: QueueHandle) = "crastu_queue_end"
+    fn ended(queue: QueueHandle) -> bool = "crastu_queue_ended"
+    fn fade_in(queue: QueueHandle) = "crastu_queue_fade_in"
+    fn taken(queue: QueueHandle) -> u64 = "crastu_queue_taken"
+    fn underruns(queue: QueueHandle) -> u64 = "crastu_queue_underruns"
+}
+
+/// Matches `CRASTU_QUEUE_FADE`.
+const FADE: u64 = 128
+
+fn new_queue(frames: u32) -> QueueHandle needs { QueueSys } {
+    let queue = QueueSys.create(frames)
+    assert queue.is_some()
+    queue ?? QueueHandle { raw: 0 }
+}
+
+/// Stereo frames that count up on the left and down on the right.
+fn frames(from: u64, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(count * 2)
+    for i in from..(from + count) {
+        let x = (i % 1024 + 1).to_f32() / 1024.0f32
+        out.push(x)
+        out.push(-x)
+    }
+    out
+}
+
+fn take(queue: QueueHandle, count: u64) -> Vec<f32> needs { QueueSys } {
+    let out = Vec.filled(count * 2, 9.0f32)
+    QueueSys.read(queue, mut out)
+    out
+}
+
+test "frames come out as they went in, after the fade-in" {
+    provide { QueueSys } {
+        let queue = new_queue(500)
+        defer QueueSys.destroy(queue)
+        QueueSys.reset(queue, 500)
+        let sent: u64 = 0
+        let got: Vec<f32> = []
+        // Uneven sizes on both sides cross the end of the ring many times.
+        for i in 0..200 {
+            sent += QueueSys.write(queue, frames(sent, 50 + i % 200))
+            let ready = sent - QueueSys.taken(queue)
+            got.append_move(take(queue, std.num.min(ready, 1 + (i * 37) % 300)))
+        }
+        let want = frames(0, got.len() / 2)
+        assert got.len() > 20000
+        assert got[0] == want[0] / 128.0f32
+        for i in (2 * FADE)..got.len() { assert got[i] == want[i] }
+        assert QueueSys.underruns(queue) == 0
+        assert QueueSys.taken(queue) == got.len() / 2
+    }
+}
+
+test "the queue takes whole frames up to its limit" {
+    provide { QueueSys } {
+        assert QueueSys.create(0).is_none()
+        let queue = new_queue(1000)
+        defer QueueSys.destroy(queue)
+        QueueSys.reset(queue, 300)
+        assert QueueSys.write(queue, [0.5f32, 0.5f32, 0.5f32]) == 1
+        assert QueueSys.write(queue, frames(0, 400)) == 299
+        assert QueueSys.write(queue, frames(0, 1)) == 0
+        let _ = take(queue, 100)
+        assert QueueSys.write(queue, frames(0, 400)) == 100
+        QueueSys.reset(queue, 5000)
+        assert QueueSys.taken(queue) == 0
+        assert QueueSys.write(queue, frames(0, 2000)) == 1024
+    }
+}
+
+test "running dry fades out, counts what was missing and fades in again" {
+    provide { QueueSys } {
+        let queue = new_queue(1000)
+        defer QueueSys.destroy(queue)
+        // Before the first frame, silence is not an underrun.
+        assert take(queue, 50) == Vec.filled(100, 0.0f32)
+        assert QueueSys.underruns(queue) == 0
+        let _ = QueueSys.write(queue, Vec.filled(800, 0.5f32))
+        let out = take(queue, 700)
+        assert QueueSys.underruns(queue) == 300
+        assert QueueSys.taken(queue) == 400
+        for i in 1..700 { assert (out[2 * i] - out[2 * i - 2]).abs() <= 0.5f32 / 127.0f32 }
+        assert out[2 * 399] == 0.5f32
+        assert out[2 * (400 + FADE)] == 0.0f32
+        let _ = QueueSys.write(queue, Vec.filled(800, 0.5f32))
+        let again = take(queue, 300)
+        assert again[0] < 0.01f32
+        assert again[2 * FADE] == 0.5f32
+        assert QueueSys.underruns(queue) == 300
+    }
+}
+
+test "the end fades out, keeps the rest unheard and is no underrun" {
+    provide { QueueSys } {
+        let queue = new_queue(1000)
+        defer QueueSys.destroy(queue)
+        let _ = QueueSys.write(queue, Vec.filled(1600, 0.5f32))
+        let _ = take(queue, 300)
+        QueueSys.end(queue)
+        assert !QueueSys.ended(queue)
+        let first = take(queue, 100)
+        assert !QueueSys.ended(queue)
+        let rest = take(queue, 100)
+        assert QueueSys.ended(queue)
+        assert first[0] > 0.49f32
+        assert rest[2 * 99] == 0.0f32
+        for i in 1..100 { assert (first[2 * i] - first[2 * i - 2]).abs() < 0.005f32 }
+        assert QueueSys.taken(queue) == 300
+        assert QueueSys.underruns(queue) == 0
+        QueueSys.reset(queue, 1000)
+        assert !QueueSys.ended(queue)
+        QueueSys.end(queue)
+        let _ = take(queue, 1)
+        assert QueueSys.ended(queue)
+    }
+}
+
+test "another device fades in where the old one stopped" {
+    provide { QueueSys } {
+        let queue = new_queue(1000)
+        defer QueueSys.destroy(queue)
+        let _ = QueueSys.write(queue, Vec.filled(1600, 0.5f32))
+        let _ = take(queue, 300)
+        QueueSys.fade_in(queue)
+        let out = take(queue, 300)
+        assert out[0] < 0.01f32
+        assert out[2 * FADE] == 0.5f32
+        assert QueueSys.taken(queue) == 600
+    }
+}
+
+fn feed(queue: QueueHandle, total: u64) needs { QueueSys } {
+    let sent: u64 = 0
+    let size: u64 = 1
+    while sent < total {
+        sent += QueueSys.write(queue, frames(sent, std.num.min(size, total - sent)))
+        size = size % 97 + 7
+    }
+}
+
+test "a writer thread races the device without losing order" {
+    provide { QueueSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let queue = new_queue(256)
+        defer QueueSys.destroy(queue)
+        let total: u64 = 100_000
+        let wrong = scope {
+            let writer = fork { feed(queue, total) }
+            let bad: u64 = 0
+            let at: u64 = 0
+            while at < total {
+                let out = take(queue, 61)
+                let next = QueueSys.taken(queue)
+                // Only a read that got all its frames, after one that did, is free of fades.
+                if at > FADE && next - at == 61 && QueueSys.underruns(queue) == 0 {
+                    let want = frames(at, 61)
+                    for i in 0..122 { if out[i] != want[i] { bad += 1 } }
+                }
+                for x in out { if x.abs() > 1.0f32 { bad += 1 } }
+                at = next
+            }
+            std.tasks.Task.join_ok(move writer)
+            bad
+        }
+        assert wrong == 0
+        assert QueueSys.taken(queue) == total
+    }
+}
