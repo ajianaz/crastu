@@ -17,7 +17,13 @@ const CHORES_MS: u64 = 5_000
 struct State { book: crastu.history.Book, recovered: bool = false, saved: u64 = 0, chores_at: u64 = 0 }
 
 /// Works until the desk is closed. What was dictated is in the database or in the side file by then.
-pub fn run(dir: str) needs { crastu.desk.Desk, jobs.Queue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+pub fn run(folder: Option<str>) needs { crastu.desk.Desk, jobs.Queue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let .Some(dir) = folder else {
+        std.Log.log(.Warn, "desk", "there is no data folder, so nothing is stored", [])
+        let book = crastu.history.Book.empty()
+        while !wait_without(mut book, .None) {}
+        return
+    }
     // Another process may have the right to save jobs. Then this one saves none.
     let owner = jobs.own_jobs(dir) catch { _ => Option<jobs.Owner>.None }
     serve(dir, owner)
@@ -48,7 +54,7 @@ fn serve(dir: str, owner: Option<jobs.Owner>)
         }
         if ended { return }
         let _ = s.book.save_waiting(dir)
-        if wait_without(mut s.book, dir) { return }
+        if wait_without(mut s.book, .Some(dir.clone())) { return }
     }
 }
 
@@ -142,7 +148,7 @@ priv fn carry_out(deed: crastu.desk.Deed) -> Result<crastu.desk.Outcome, ports.F
 priv fn no_database() -> ports.Failure { ports.Failure { kind: .Internal, message: "the database cannot be used" } }
 
 /// Answers for a while without a database. True when the desk was closed.
-priv fn wait_without(mut book: crastu.history.Book, dir: str) -> bool
+priv fn wait_without(mut book: crastu.history.Book, dir: Option<str>) -> bool
     needs { crastu.desk.Desk, std.sys.Fs, std.sys.Clock } {
     let until = std.sys.Clock.now() + RETRY_MS * 1_000_000
     crastu.desk.Desk.put_entries(.Err(no_database()))
@@ -156,7 +162,7 @@ priv fn wait_without(mut book: crastu.history.Book, dir: str) -> bool
             .News { news } => {
                 book.hear(news)
                 if news is .Placed { id, how } { book.placed_waiting(id, how) }
-                let _ = book.save_waiting(dir)
+                if dir is .Some(d) { let _ = book.save_waiting(d) }
             }
             .History => crastu.desk.Desk.put_entries(.Err(no_database()))
             .Agents => crastu.desk.Desk.put_agents(.Err(no_database()))

@@ -1,0 +1,138 @@
+/// The log session, on a thread of its own: it ticks once a second and writes the diagnostics
+/// report, so the interface never reads a log file.
+namespace crastu.journal
+
+pub shareable service Journal {
+    /// For the interface. Waits a short time.
+    fn report() -> str fails { ports.Failure };
+    /// The run ends well: writes the end record and ends the thread.
+    fn close();
+    /// The same, and waits until the end record is written.
+    fn close_and_wait(ms: u64);
+    /// How many lines the log lost.
+    fn put_dropped(n: u64);
+
+    // For the journal's own thread.
+    /// True when a report is wanted.
+    fn next(wait_ms: u64) -> bool;
+    fn is_closed() -> bool;
+    fn put_report(report: str);
+    fn dropped() -> u64;
+    fn put_ended();
+}
+
+const REPORT_MS: u64 = 1_000
+
+pub layer Live: Journal needs { std.sys.Clock } {
+    let asks: std.sync.Channel<u64> = open_line()
+    defer release_line(move asks)
+    let lost: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let ended: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let answer: std.sync.Mutex<Option<str>> = nothing()
+
+    fn report() -> str fails { ports.Failure } {
+        answer.with { mut a => a = .None }
+        let _ = asks.try_send(1)
+        await(answer) ?? fail ports.Failure { kind: .Timeout, message: "the log folder did not answer" }
+    }
+    fn close() { asks.close() }
+    fn close_and_wait(ms: u64) {
+        asks.close()
+        for _ in 0..ms { if !ended.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(1)) } }
+    }
+    fn put_dropped(n: u64) { lost.store(n, .Release) }
+    fn dropped() -> u64 { lost.load(.Acquire) }
+    fn put_ended() { ended.store(true, .Release) }
+    fn next(wait_ms: u64) -> bool { asks.recv_timeout(wait_ms * 1_000_000) is .Ok(_) }
+    fn is_closed() -> bool { asks.is_closed() && asks.len() == 0 }
+    fn put_report(report: str) { answer.with { mut a => a = .Some(report.clone()) } }
+}
+
+fn open_line() -> std.sync.Channel<u64> { std.sync.Channel.unbounded() }
+fn release_line(move line: std.sync.Channel<u64>) { std.sync.Channel.release(move line) }
+fn nothing() -> std.sync.Mutex<Option<str>> { std.sync.Mutex.new(Option<str>.None) }
+
+fn await(answer: std.sync.Mutex<Option<str>>) -> Option<str> needs { std.sys.Clock } {
+    for _ in 0..REPORT_MS {
+        let found: Option<str> = answer.with { mut a => a.clone() }
+        if found is .Some(_) { return found }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .None
+}
+
+/// What the rest of the app needs from the session.
+pub struct Opened { pub dir: str, pub events: log.File.Config }
+
+/// The session of this run, and it keeps what the runtime says when the program crashes. `.None`
+/// when there is no place for a log: Crastu works without one.
+pub fn open(version: str, modules: [str], home: str) -> Option<logs.Session>
+    needs { logs.Stderr, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let root = logs.log_root(std.os.target()) catch { _ => return .None }
+    let config = logs.SessionConfig {
+        root, home: home.clone(), app: "crastu", version: version.clone(), modules: [m.clone() for m in modules],
+    }
+    let session = logs.Session.start(config, std.os.current_pid()) catch { _ => return .None }
+    let _ = session.capture_crashes()
+    .Some(move session)
+}
+
+pub fn opened(session: Option<logs.Session>) -> Option<Opened> {
+    if session is .Some(s) { .Some(Opened { dir: s.dir(), events: s.events_file() }) } else { .None }
+}
+
+/// Keeps the session that arrives in `line`, or none, until `Journal.close`. The session ends well
+/// only if this returns.
+pub fn run(line: std.sync.Channel<logs.Session>, version: str, home: str)
+    needs { Journal, jobs.Queue, logs.Memory, std.sys.Fs, std.sys.Clock } {
+    match try line.recv() {
+        .Ok(session) => keep(move session)
+        .Err(_) => while !Journal.is_closed() {
+            if Journal.next(60_000) { Journal.put_report(logs.diagnostics_without_session("crastu", version, home)) }
+        }
+    }
+    Journal.put_ended()
+}
+
+/// Gives the session to `run`, or says that there is none.
+pub fn hand_over(line: std.sync.Channel<logs.Session>, move session: Option<logs.Session>) needs { std.sys.Fs, std.sys.Clock } {
+    if move session is .Some(s) {
+        match line.try_send(move s) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => item.finish(.Error, 0)
+        }
+    }
+    line.close()
+}
+
+/// `logs.Memory.Live` cannot be used on another thread, because its C binding is not declared
+/// shareable. Samples have no memory figure until it is.
+pub layer UnknownMemory: logs.Memory {
+    fn resident_bytes() -> Option<u64> { .None }
+}
+
+fn keep(move session: logs.Session) needs { Journal, jobs.Queue, logs.Memory, std.sys.Fs, std.sys.Clock } {
+    let perf = logs.Perf.start(session)
+    let cursor: u64 = 0
+    while !Journal.is_closed() {
+        if Journal.next(1_000) { Journal.put_report(session.diagnostics()) }
+        session.tick()
+        let news = jobs.Queue.changes(cursor)
+        cursor = news.cursor
+        let now = std.sys.Clock.now() / 1_000_000
+        for job in news.jobs { perf.sampler.job(job.id.uuid.text(), job.kind, state_of(job.status), now) }
+        perf.tick(.Some(jobs.Queue.active().len()))
+    }
+    let _ = perf.finish()
+    session.finish(.Ok, Journal.dropped())
+}
+
+fn state_of(status: jobs.Status) -> logs.JobState {
+    match status {
+        .Queued => .Queued
+        .Running { .. } => .Started
+        .Done { .. } => .Finished
+        .Failed { .. } => .Failed
+        .Cancelled | .Interrupted => .Cancelled
+    }
+}

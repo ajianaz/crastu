@@ -1,0 +1,99 @@
+/// The whole app except the layers that call C: the services over the real packages, and the
+/// threads. The interface runs on the caller's thread and never waits for one of the others:
+///
+/// - speech: loads the model, transcribes and cleans
+/// - desk: the database
+/// - downloads: the models
+/// - addresses: looks up the host of the user's cleanup model when a recording starts
+/// - agents: answers `crastu mcp`, when the setting is on
+///
+/// `start.blood` adds the log and its thread.
+namespace crastu.compose
+
+/// Where the app keeps its things and how it starts.
+pub struct Place {
+    /// `.None` without a data folder: then nothing is stored and there are no models.
+    pub dir: Option<str>
+    pub settings: store.Settings
+    pub readable: bool
+    pub offline: bool
+    pub locked: bool
+    pub about: shell.AboutInfo
+}
+
+/// How long quitting waits for texts that are on their way to the database.
+const DESK_GRACE_MS: u64 = 5_000
+
+pub fn run(o: crastu.app.Settings, place: Place) -> u8 needs {
+    ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, sherpa.Stt, tls.Tls, std.os.Libc,
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+    std.sys.Stdio, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
+    std.Log, crastu.journal.Journal, jobs.Queue
+} {
+    // Part of the program, and read by the tests of `pkg/models`.
+    let assert .Ok(catalogue) = try models.Catalogue.builtin()
+    let folder: Option<str> = if place.dir is .Some(d) { .Some(std.path.join(d, crastu.downloads.FOLDER)) } else { .None }
+    let line = std.sync.Channel.new<dictation.Job>(0)
+    let replies = std.sync.Channel.new<dictation.Reply>(0)
+    let starts = std.sync.Channel.new<u64>(0)
+    let status: u8 = 0
+    provide {
+        crastu.prefs.Stored(place.settings, place.readable), core.NetGate(place.offline), store.Secrets.Memory,
+        crastu.desk.Live, crastu.speech.Ready,
+        http.DnsLookup, crastu.text_model.Known, http.ClientFetch(cleanup.client_config()),
+    } {
+        let socket: Option<str> = if crastu.prefs.is_on(crastu.prefs.HOST_KEY) { crastu.agent_host.socket_path() } else { .None }
+        scope {
+            let speech = fork {
+                provide { crastu.speech.Cleaner } { crastu.speech.run(line, replies, catalogue, folder) }
+            }
+            let desk = fork { crastu.desk_work.run(place.dir) }
+            let downloads = fork { crastu.downloads.run(catalogue, folder) }
+            let addresses = fork { crastu.text_model.keep_warm(starts) }
+            let host = fork {
+                if socket is .Some(path) && place.dir is .Some(d) { crastu.agent_host.run(d, path, place.about.version) }
+            }
+
+            provide {
+                crastu.speech.GuardedMic, crastu.front.Live, crastu.front.WindowClipboard,
+                crastu.prefs.ShellSettings, crastu.prefs.ShellOffline(place.locked),
+                crastu.downloads.ShellModels(catalogue, folder), crastu.agents_desk.ShellAgents,
+                crastu.history.ShellHistory, crastu.front.Desktop(place.about),
+            } {
+                // With a main window the setup asks, one permission at a time.
+                if !crastu.main_window.READY { crastu.app.ask_for_permissions() }
+                status = crastu.app.run(o, line, replies, starts)
+            }
+
+            // The hotkey, the microphone and the clipboard are released by now, so a thread that is
+            // stuck can be left behind.
+            dictation.hang_up(line)
+            starts.close()
+            crastu.downloads.stop()
+            crastu.desk.Desk.close()
+            let host_runs = !std.tasks.Task.is_finished(host)
+            let stopper = fork { if host_runs && socket is .Some(path) { crastu.agent_host.stop(path) } }
+            let ended = crastu.app.wind_down(desk, DESK_GRACE_MS)
+            if !ended { std.Log.log(.Error, "app", "the database did not finish in time", []) }
+            for ok in [
+                crastu.app.wind_down(stopper, crastu.app.QUIT_GRACE_MS),
+                crastu.app.wind_down(speech, crastu.app.QUIT_GRACE_MS), crastu.app.wind_down(downloads, crastu.app.QUIT_GRACE_MS),
+                crastu.app.wind_down(addresses, crastu.app.QUIT_GRACE_MS), crastu.app.wind_down(host, crastu.app.QUIT_GRACE_MS),
+            ] { ended = ended && ok }
+            if !ended {
+                crastu.journal.Journal.close_and_wait(crastu.app.QUIT_GRACE_MS)
+                std.sys.Process.exit(status)
+            }
+            std.tasks.Task.join_ok(move speech)
+            std.tasks.Task.join_ok(move desk)
+            std.tasks.Task.join_ok(move downloads)
+            std.tasks.Task.join_ok(move addresses)
+            std.tasks.Task.join_ok(move host)
+            std.tasks.Task.join_ok(move stopper)
+        }
+    }
+    std.sync.Channel.release(move line)
+    std.sync.Channel.release(move replies)
+    std.sync.Channel.release(move starts)
+    status
+}

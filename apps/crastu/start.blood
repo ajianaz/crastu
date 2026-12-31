@@ -1,0 +1,56 @@
+/// Starts the app inside its log: where the files are, the session, and the log's own thread.
+namespace crastu.start
+
+/// The bundle has its own version from `CRASTU_VERSION`; change both together.
+pub const VERSION: str = "0.1.0"
+
+pub const MODULES: [str; 5] = ["dictation", "history", "models", "cleanup", "agents"]
+
+/// Runs the app in the log that `log` names, if any. `main` runs `crastu.journal.run` next to it.
+pub fn run(o: crastu.app.Settings, log: Option<crastu.journal.Opened>) -> u8 needs {
+    ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, sherpa.Stt, tls.Tls, std.os.Libc,
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+    std.sys.Stdio, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks, crastu.journal.Journal, jobs.Queue
+} {
+    let status = match log {
+        .Some(l) => with_log(o, look_around(.Some(l.dir.clone())), l.events, logs.home_folder())
+        .None => provide { std.Log.Null } { crastu.compose.run(o, look_around(.None)) }
+    }
+    crastu.journal.Journal.close()
+    status
+}
+
+/// `logs.Safe` is last, so nothing reaches the file before it.
+fn with_log(o: crastu.app.Settings, place: crastu.compose.Place, config: log.File.Config, home: str) -> u8 needs {
+    ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, sherpa.Stt, tls.Tls, std.os.Libc,
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+    std.sys.Stdio, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks, crastu.journal.Journal, jobs.Queue
+} {
+    try {
+        provide { std.Log.Null, log.File(config.clone()), logs.Safe(home.clone()) } {
+            let status = crastu.compose.run(o, place)
+            crastu.journal.Journal.put_dropped(log.File.dropped())
+            status
+        }
+    } catch {
+        std.sys.IoError { .. } => provide { std.Log.Null } { crastu.compose.run(o, place) }
+    }
+}
+
+/// The data folder and the settings. Reading one small file here, before there is a window.
+pub fn look_around(log_folder: Option<str>) -> crastu.compose.Place needs { std.sys.Env, std.sys.Fs } {
+    let dir = (try store.data_dir()).ok()
+    let (settings, readable) = crastu.prefs.load(dir)
+    crastu.compose.Place {
+        offline: crastu.prefs.starts_offline(settings, readable)
+        locked: store.offline_from_env() is .Some(_)
+        dir, settings, readable
+        about: shell.AboutInfo { version: VERSION, system: system(), log_folder: log_folder.clone() }
+    }
+}
+
+fn system() -> str {
+    let os = match std.os.target() { .MacOs => "macOS", .Linux => "Linux", .Windows => "Windows", .Wasm => "WebAssembly" }
+    let arch = match std.os.host_arch_raw() { .Some(.Aarch64) => "aarch64", .Some(.X86_64) => "x86_64", _ => "unknown" }
+    "$os ($arch)"
+}

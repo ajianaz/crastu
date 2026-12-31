@@ -1,13 +1,14 @@
 /// The Crastu desktop app: composition root and windows.
 namespace crastu
 
-priv const USAGE: str = "usage: crastu [--demo | --smoke] [--reduce-motion] [--theme graphite|paper|signal]"
+priv const USAGE: str = "usage: crastu [--demo | --smoke] [--reduce-motion] [--theme graphite|paper|signal]
+       crastu ${crastu.agent_host.COMMANDS}"
 
 @derive(Copy, Eq, Show)
 priv enum Mode { Dictate, Demo, Smoke }
 
 @derive(Copy, Eq)
-priv struct Options { mode: Mode = .Dictate, theme: design.ThemeName = .Graphite, calm: bool = false }
+priv struct Options { mode: Mode = .Dictate, theme: Option<design.ThemeName> = .None, calm: bool = false }
 
 /// `.None` when an argument is not understood.
 priv fn parse(args: [str]) -> Option<Options> {
@@ -22,9 +23,9 @@ priv fn parse(args: [str]) -> Option<Options> {
                 i += 1
                 if i == args.len() { return .None }
                 match args[i] {
-                    "graphite" => o.theme = .Graphite
-                    "paper" => o.theme = .Paper
-                    "signal" => o.theme = .Signal
+                    "graphite" => o.theme = .Some(.Graphite)
+                    "paper" => o.theme = .Some(.Paper)
+                    "signal" => o.theme = .Some(.Signal)
                     _ => return .None
                 }
             }
@@ -35,51 +36,46 @@ priv fn parse(args: [str]) -> Option<Options> {
     .Some(o)
 }
 
+/// Only `main` may provide layers that call C, so they are all here. On Linux those of the system
+/// answer that they are not supported, and those of the libraries work.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
-        let .Some(o) = parse(std.os.args()) else {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if !args.is_empty() && crastu.agent_host.is_command(args[0]) { return crastu.agent_host.command(args, crastu.start.VERSION) }
+        let .Some(o) = parse(args) else {
             std.sys.Stdio.eprintln(USAGE)
             return 2
         }
         let settings = crastu.app.Settings { theme: o.theme, calm: o.calm }
-        match o.mode {
-            .Demo => {
-                settings.until = .Elapsed { ms: crastu.demo.DEMO_MS }
-                return crastu.demo.run(settings, crastu.demo.demo_presses(), 900)
+        provide { ui.WindowHost, std.Log.Null } {
+            match o.mode {
+                .Demo => {
+                    settings.until = .Elapsed { ms: crastu.demo.DEMO_MS }
+                    crastu.demo.run(settings, crastu.demo.demo_presses(), 900)
+                }
+                .Smoke => crastu.smoke.run(settings)
+                .Dictate => {
+                    let home = logs.home_folder()
+                    let session = provide { logs.Stderr.Live } { crastu.journal.open(crastu.start.VERSION, crastu.start.MODULES, home) }
+                    let log = crastu.journal.opened(session)
+                    let line = std.sync.Channel.new<logs.Session>(1)
+                    crastu.journal.hand_over(line, move session)
+                    let status: u8 = 0
+                    provide { crastu.journal.Live, jobs.Queue.Live } {
+                        scope {
+                            let journal = fork {
+                                provide { crastu.journal.UnknownMemory } { crastu.journal.run(line, crastu.start.VERSION, home) }
+                            }
+                            provide { mac_input.Mac, mac_audio.Live, sherpa.Stt, tls.awslc.Sys, tls.awslc.Live } {
+                                status = crastu.start.run(settings, log)
+                            }
+                            std.tasks.Task.join_ok(move journal)
+                        }
+                    }
+                    line.close_drain({ move s => s.finish(.Error, 0) })
+                    status
+                }
             }
-            .Smoke => return crastu.smoke.run(settings)
-            .Dictate => {}
         }
-
-        let jobs = std.sync.Channel.new<dictation.Job>(0)
-        let replies = std.sync.Channel.new<dictation.Reply>(0)
-        let speech = ports.SpeechOptions { language: .None }
-        let status: u8 = 0
-        scope {
-            // >>> SYSTEM LAYERS: the one place where the real ones plug in. Replace each `Missing*`
-            // with the layer from `native/*`. They must be provided here, in the body of `main`,
-            // because only `main` may provide a layer that calls C.
-            let worker = fork {
-                // The recogniser lives on this thread only; it is loaded, used and dropped here.
-                provide { crastu.missing.MissingTranscriber, dictation.Plain } { dictation.serve(jobs, replies, speech) }
-            }
-            provide {
-                crastu.missing.MissingHotkey,
-                crastu.missing.MissingMic,
-                crastu.missing.MissingInserter,
-                crastu.missing.MissingPermissions,
-            } {
-                crastu.app.ask_for_permissions()
-                status = crastu.app.run(settings, jobs, replies)
-            }
-            // <<< SYSTEM LAYERS
-            // The hotkey, the microphone and the clipboard are released by now, so a recogniser that
-            // is stuck in the middle of a transcription can be left behind.
-            if !crastu.app.wind_down(jobs, worker, crastu.app.QUIT_GRACE_MS) { std.sys.Process.exit(status) }
-            std.tasks.Task.join_ok(move worker)
-        }
-        std.sync.Channel.release(move jobs)
-        std.sync.Channel.release(move replies)
-        status
     }
 }
