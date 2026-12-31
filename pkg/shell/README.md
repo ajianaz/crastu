@@ -35,10 +35,10 @@ Until the first `exchange`, the pages do not show the parts that need it, so an 
 
 | Call | When | The app |
 |---|---|---|
-| `Cleanup.key_status()` | every `exchange` | Returns what the key thread last knew: `.Busy`, `.Absent`, `.Saved`, and a `problem` without the key |
-| `Cleanup.save_key(key)` | Save key | Is `.Busy` at once, then writes the system's key store on another thread: a keychain can wait for the user |
+| `Cleanup.key_status()` | every `exchange` | Returns what the key thread last knew: `.Busy`, `.Absent`, `.Saved`, the `origin` of a saved key, and a `problem` without the key |
+| `Cleanup.save_key(key, origin)` | Save key | Stores both in one secret, so that they can never disagree. Is `.Busy` at once, then writes the system's key store on another thread: a keychain can wait for the user |
 | `Cleanup.remove_key()` | Remove, and a new server | The same. Finish it before a later `save_key` |
-| `Cleanup.test_cleanup(run, text)` | Test | One request with the stored settings on another thread, also while the model is off, with a time limit. `.Failed` when the answer is not an edited text |
+| `Cleanup.test_cleanup(run, text)` | Test | One request with the stored settings on another thread, also while the model is off, with a time limit, after the same origin check as for a dictation. `.Failed` when the answer is not an edited text |
 | `Cleanup.take_test()` | every `exchange` | Each outcome once, with its `run` |
 | `AgentHost.host_status()` | every `exchange` | The real state: `.Running` only once the socket listens |
 | `AgentHost.set_host(on)` | the switch, Try again | Starts or stops the host on another thread. At start the app itself starts it when `agents.host` is `true` |
@@ -59,13 +59,14 @@ Settings these pages write, through `Settings.put`:
 | `dictation.model` | The catalogue id of the speech model |
 | `cleanup.rules` | `false`: paste the text as it was recognised, and ask no model either. Missing is on |
 | `cleanup.provider` | `openai` or `anthropic` while the language model is on, missing while it is off |
-| `cleanup.format` | The same word, kept while it is off. The test uses it |
+| `cleanup.format` | The same word, kept while it is off. The test uses it; missing is `openai` |
 | `cleanup.base_url`, `cleanup.model` | The server. They can be there while the model is off, and without a key: a local server often needs none |
 | `agents.host` | Whether this app answers agents |
 
-- **A key belongs to one server.** Saving an address with another scheme, host or port first turns the model off and removes the key.
-- **The key while it is typed** can be read: `ui` has no masked field. It is forgotten when the page is left and never shown once it is saved.
-- **A request is allowed only by its button**, and not in the first 0.8 s it is on screen. Time never answers it. Closing its window denies it.
+- **A key belongs to one server.** `shell.server_origin(address)` names a server by its scheme, host and port. Before every request the app compares it with the origin stored with the key, and asks no model when they differ. That holds while a removal is on its way or has failed.
+- **Each server needs its own yes.** Saving an address of another server turns the model off, with or without a key.
+- **The key while it is typed** can be read: `ui` has no masked field. It is forgotten when the page is left or the app sends `.WindowClosed` for the main window, and never shown once it is saved.
+- **A request is allowed only by its button**, and nothing answers it in the first 0.8 s it is on screen. Time never answers it. After that moment, closing its window denies it; before, the window stays.
 
 ## At start
 

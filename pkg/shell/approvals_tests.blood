@@ -45,8 +45,11 @@ test "a request that has just come up cannot be allowed" {
         let s = open_window()
         wait_for([request(1, "a", "{}"), request(2, "b", "{}")])
         let _ = exchange(mut s, 5000)
-        assert !shown(s).allow.enabled && shown(s).deny.enabled
+        assert !shown(s).allow.enabled && !shown(s).deny.enabled
+        // Nobody can have read it: no answer counts, and closing the window keeps it.
         send(mut s, .Approvals(.AllowOnce(1)))
+        send(mut s, .Approvals(.Deny(1)))
+        send(mut s, .Approvals(.DenyShown))
         assert shown(s).id == 1
         assert !exchange(mut s, 799)
         // Only the last moment changes the button.
@@ -58,6 +61,16 @@ test "a request that has just come up cannot be allowed" {
         send(mut s, .Approvals(.AllowOnce(1)))
         let _ = exchange(mut s, 30)
         assert shown(s).id == 2 && answers() == ["allow 1"]
+        // A long pause after the answer does not count for the next one.
+        send(mut s, .Approvals(.AllowOnce(2)))
+        let _ = exchange(mut s, 800)
+        send(mut s, .Approvals(.AllowOnce(2)))
+        wait_for([request(3, "c", "{}"), request(4, "d", "{}")])
+        let _ = exchange(mut s, 60_000)
+        let _ = exchange(mut s, 800)
+        send(mut s, .Approvals(.AllowOnce(3)))
+        let _ = exchange(mut s, 60_000)
+        assert shown(s).id == 4 && !shown(s).allow.enabled && !shown(s).deny.enabled
     }
 }
 
@@ -76,6 +89,7 @@ test "only the button allows: not Enter, closing, Escape or time" {
         send(mut s, .Approvals(.DenyShown))
         let _ = exchange(mut s, 30)
         assert shown(s).id == 2 && answers() == ["deny 1"]
+        let _ = exchange(mut s, 800)
         send(mut s, .Approvals(.DenyShown))
         send(mut s, .Approvals(.DenyShown))
         let _ = exchange(mut s, 30)
@@ -126,8 +140,11 @@ test "long values are cut and hidden characters are visible" {
     assert visible("abcdef", 4) == ("abcd", 2)
     let long = ""
     for _ in 0..500u64 { long.push("x") }
-    let a = argument("text", .Str { value: long })
+    let a = argument("text", .Str { value: long.clone() })
     assert a.value.len() == 400 && a.cut == Option<str>.Some("100 more characters are not shown.")
+    let named = argument(long, .Bool { value: true })
+    assert named.name.ends_with("x…") && named.cut == Option<str>.Some("The name of this detail is cut.")
+    assert visible("\u{2800}\u{17B5}\u{1D173}", 9) == ("<U+2800><U+17B5><U+1D173>", 0)
     assert argument("", .Str { value: "" }).value == "(empty)"
     let many = std.json.object()
     for i in 0..14u64 { many.push("k$i", .Bool { value: true }) }
@@ -136,4 +153,24 @@ test "long values are cut and hidden characters are visible" {
     // Both of a name that is there twice, and what is inside another value.
     let (twice, _) = arguments(std.json.Value.parse("{\"to\":\"a\",\"to\":{\"b\":[1,\"\\u202e\"]}}")?)
     assert twice.len() == 2 && twice[1].value == "{\"b\":[1,\"<U+202E>\"]}"
+}
+
+test "the summary says how many details there are and what is missing" {
+    provide { Fake } {
+        let s = open_window()
+        let long = ""
+        for _ in 0..500u64 { long.push("x") }
+        let many = std.json.object()
+        many.push("text", .Str { value: long })
+        for i in 0..13u64 { many.push("k$i", .Bool { value: true }) }
+        wait_for([request(1, "a", many.finish().encode())])
+        let _ = exchange(mut s, 0)
+        assert shown(s).summary == Option<(Tone, str)>.Some((.Warn, "14 details in all. 1 is cut. 2 are not shown."))
+        wait_for([request(2, "a", "{\"job\":1}")])
+        let _ = exchange(mut s, 0)
+        assert shown(s).summary == Option<(Tone, str)>.Some((.Neutral, "1 detail in all."))
+        wait_for([request(3, "a", "{}")])
+        let _ = exchange(mut s, 0)
+        assert shown(s).summary is .None
+    }
 }
