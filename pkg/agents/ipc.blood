@@ -206,11 +206,16 @@ pub fn Client.call(mut c: Client, method: str, params: std.json.Value) -> std.js
     c.next_id += 1
     let request = std.json.encode(Request { id, method: method.clone(), params: .Some(params.clone()) })
     if request.len() > MAX_MESSAGE_BYTES { fail .Protocol { message: "the request is too long" } }
-    send_line(c.fd, request) catch { e => fail io_failed(e) }
-    match next_line(mut c.reader, c.fd) catch { e => fail io_failed(e) } {
-        .Line => (),
-        .TooLong => fail .Protocol { message: "the answer is too long" },
-        .End => fail .Protocol { message: "the host closed the connection" },
+    // A host that is full says so and hangs up without waiting for the request. Then sending fails,
+    // and the reason is there to be read.
+    let sent = try send_line(c.fd, request)
+    let got = try next_line(mut c.reader, c.fd)
+    if sent is .Err(e) && !(got is .Ok(.Line)) { fail io_failed(e) }
+    match got {
+        .Ok(.Line) => (),
+        .Ok(.TooLong) => fail .Protocol { message: "the answer is too long" },
+        .Ok(.End) => fail .Protocol { message: "the host closed the connection" },
+        .Err(e) => fail io_failed(e),
     }
     let answer = std.json.decode_bytes<Response>(c.reader.line.view_of()) catch {
         bad => fail .Protocol { message: bad.format() },
