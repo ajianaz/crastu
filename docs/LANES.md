@@ -13,6 +13,21 @@ How the Blood rewrite runs in parallel. One integrator owns `pkg/ports`, the gat
 
 The lanes meet only in `pkg/ports`. The app lane works against fakes until the integrator wires the real layers.
 
+## Wave 2: the ports, at the same time
+
+One cloud session per lane, on its own machine. Branches start with `claude/blood-`, so a push also runs the macOS job. The Rust crates in the last column are the specification.
+
+| Lane | Branch | Owns | Ports |
+|---|---|---|---|
+| Data | `claude/blood-data` | `pkg/core`, `pkg/store`, `pkg/jobs` | core, store, settings, jobs, module |
+| Models | `claude/blood-models` | `pkg/models` | models, models-http |
+| Agents | `claude/blood-agents` | `pkg/agents` | host, ipc, mcp, the agent commands of the CLI |
+| Logs | `claude/blood-logs` | `pkg/logs` | redact, logfiles, recorder, diagnostics, host-perf, procmem, crash |
+| Mix | `claude/blood-mix` | `pkg/mix` | mix, loudness |
+| Render | `claude/blood-render` | `pkg/render` | motion, render |
+| Shell | `claude/blood-shell` | `pkg/shell` | app, shell-model, agents-model, models-model, controls (state only; views follow) |
+| Text | `claude/blood-text` | `pkg/text` | New: cleanup rules and bring-your-own-key providers |
+
 ## Flow
 
 1. A lane commits in its worktree and runs the gate.
@@ -20,15 +35,16 @@ The lanes meet only in `pkg/ports`. The app lane works against fakes until the i
 3. The integrator merges the lane into the integration branch, runs the gate on the result and pushes. The macOS job then compiles and tests the shims.
 4. The worktree is removed and the next slice starts from the integration branch.
 
-At most four lanes at once: that is what one integrator can review, and what a 4-core machine builds without slowing every lane.
+Lanes on the integrator's machine are limited to four, so they do not slow each other down; cloud sessions have their own machine.
 
 ## Next waves
 
 | Wave | Lanes | Starts when |
 |---|---|---|
-| 2, still B1 | Wiring in the app; Whisper Small and Turbo comparison; the owner's hands-on test on the Mac | Wave 1 is merged and the macOS job is green |
-| 3, B2 | Store and settings; models and download; shell and onboarding; cleanup providers; MCP | B1 is a go |
+| 3 | App shell views and settings pages; real layers wired into the app; onboarding | Waves 1 and 2 are merged |
+| 4 | Removal of the Rust code, ARCHITECTURE.md for Blood | The ports are merged and the owner agrees |
+| 5 | Hands-on test on the owner's Mac: permissions, hotkey, paste, microphone, speed | The app is assembled |
 
 ## Paused until something needs it
 
-Pairing and approval policy, flight recorder, diagnostics, crash handler, Windows, mobile, everything in B3 to B6.
+Windows, mobile, and the features of B3 to B6 that did not exist in Rust.

@@ -1,5 +1,7 @@
 # Crastu roadmap
 
+> Crastu is moving to Blood (decision 42). The product phases and exit criteria below still hold; the crates, the P0 table and the order of work are replaced by [BLOOD-PLAN.md](BLOOD-PLAN.md).
+
 Last updated 2026-11-12. This page is the plan of record; [ARCHITECTURE.md](ARCHITECTURE.md) explains the crates it mentions and [DECISIONS.md](DECISIONS.md) records why.
 
 Progress lives in the GitHub [milestones](https://github.com/ajianaz/crastu/milestones). Each phase below has one milestone.

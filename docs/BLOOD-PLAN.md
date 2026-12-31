@@ -72,7 +72,7 @@ CI's `check` job calls the same script on Linux, so there is one definition of t
 
 ## 4. Repository and code layout
 
-Same repository, new workspace. The Rust code is frozen now, tagged `archive/rust-p0` at the start of B0, and deleted from `develop` in one pull request **after** B1 passes. If B1 fails, nothing is lost.
+Same repository, new workspace. The Rust code is frozen now, tagged `archive/rust-p0` at the start of B0, and deleted from `develop` in one pull request when the ports are in and the owner agrees. The tag keeps it.
 
 ```
 workspace.blood          toolchain: "0.0.28", members
@@ -120,6 +120,8 @@ About 17 packages replace more than 50 crates: a package is added when a second 
 | Memory | Empty | SQLite full-text search first | Uteke is Rust, so it is reached over MCP as a separate program, not embedded |
 
 ## 5. Phases
+
+**Order changed by the owner on 2026-12-31:** port everything that exists in Rust first, with as many parallel lanes as possible, and test on the Mac at the end. So the ports of B2 run next to B1, and the go or no-go of B1 is decided when the app is assembled instead of before the ports. The risk is known: a problem that only shows on a Mac is found late. The macOS job in CI, which compiles and tests every shim, is what limits it.
 
 One phase at a time, and dictation first, because it is the first useful release and it uses every risky part except video. Each numbered slice is one pull request.
 

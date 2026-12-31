@@ -1,5 +1,7 @@
 # Contributing to Crastu
 
+> Crastu is moving to Blood. For Blood code follow "Blood: how we work" in [AGENTS.md](AGENTS.md); the Rust steps and checks below apply to frozen code and will be removed with it.
+
 Thanks for your interest. Crastu is in its foundation phase (P0), so the structure still moves. Open an issue before starting anything larger than a small fix, so we can agree on the approach first.
 
 ## Before you start
