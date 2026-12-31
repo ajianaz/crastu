@@ -1,2 +1,117 @@
-/// macOS microphone behind `ports.Mic`.
+/// The macOS microphone behind `ports.Mic`: the default input device as mono `f32` at
+/// `ports.SPEECH_RATE`. An app provides `mac_audio.Live`.
 namespace mac_audio
+
+/// The shim's handle to one microphone.
+@repr(transparent) @derive(Copy)
+pub struct MicHandle { priv raw: u64 }
+
+/// The C functions of `mic.h`.
+pub shareable extern service MicSys {
+    fn create() -> Option<MicHandle> = "crastu_mic_create"
+    fn destroy(mic: MicHandle) = "crastu_mic_destroy"
+    fn start(mic: MicHandle, mut os_status: i32) -> i32 = "crastu_mic_start"
+    fn stop(mic: MicHandle) = "crastu_mic_stop"
+    fn read(mic: MicHandle, mut out: [f32], mut rate: u32) -> u64 = "crastu_mic_read"
+    fn level(mic: MicHandle) -> f32 = "crastu_mic_level"
+    fn dropped(mic: MicHandle) -> u64 = "crastu_mic_dropped"
+}
+
+/// What an app provides for `ports.Mic`.
+pub layer Live = { MicSys, MacMic }
+
+/// `start` waits for the device and fails with `Timeout` after about five seconds. A second
+/// `start` while recording changes nothing. When the device goes away, recording goes on with the
+/// new default device. What was captured stays readable after `stop`, until a `start` that works.
+///
+/// `dropped` counts from the last `start`, in samples at the device's rate.
+pub layer MacMic: ports.Mic needs { MicSys } {
+    let mic: Option<MicHandle> = open()
+    defer release(mic)
+    let session: std.sync.Mutex<Session> = Session.new()
+    defer discard(move session)
+
+    fn start() fails { ports.Failure } {
+        let .Some(m) = mic else { fail internal() }
+        session.with { mut s => s.start(m)? }
+    }
+
+    fn drain(mut out: Vec<f32>) -> u64 {
+        let .Some(m) = mic else { return 0 }
+        session.with { mut s => s.drain(m, mut out) }
+    }
+
+    fn level() -> f32 { if mic is .Some(m) { MicSys.level(m) } else { 0.0f32 } }
+
+    fn dropped() -> u64 { if mic is .Some(m) { MicSys.dropped(m) } else { 0 } }
+
+    fn stop() {
+        let .Some(m) = mic else { return }
+        session.with { mut s => s.stop(m) }
+    }
+}
+
+priv fn open() -> Option<MicHandle> needs { MicSys } { MicSys.create() }
+
+priv fn release(mic: Option<MicHandle>) needs { MicSys } {
+    if mic is .Some(m) { MicSys.destroy(m) }
+}
+
+priv fn discard(move session: std.sync.Mutex<Session>) {
+    let _ = std.sync.Mutex.into_inner(move session)
+}
+
+/// What `start`, `drain` and `stop` share, one caller at a time.
+priv struct Session { feed: Feed, recording: bool = false }
+
+priv fn Session.new() -> std.sync.Mutex<Session> { std.sync.Mutex.new(Session { feed: Feed.new() }) }
+
+priv fn Session.start(mut s: Session, mic: MicHandle) needs { MicSys } fails { ports.Failure } {
+    let os_status: i32 = 0
+    let code = MicSys.start(mic, mut os_status)
+    if start_failure(code, os_status) is .Some(failure) {
+        s.recording = false
+        fail failure.clone()
+    }
+    if code == STARTED { s.feed.reset() }
+    s.recording = true
+}
+
+priv fn Session.stop(mut s: Session, mic: MicHandle) needs { MicSys } {
+    MicSys.stop(mic)
+    s.recording = false
+}
+
+priv fn Session.drain(mut s: Session, mic: MicHandle, mut out: Vec<f32>) -> u64 needs { MicSys } {
+    let before = out.len()
+    while true {
+        let rate: u32 = 0
+        let count = MicSys.read(mic, mut s.feed.chunk, mut rate)
+        if count == 0 { break }
+        s.feed.accept(count, rate, mut out)
+    }
+    if !s.recording { s.feed.finish(mut out) }
+    out.len() - before
+}
+
+// The results of `crastu_mic_start`, in the order of the enum in `mic.h`.
+priv const STARTED: i32 = 0
+priv const ALREADY_RUNNING: i32 = 1
+
+fn start_failure(code: i32, os_status: i32) -> Option<ports.Failure> {
+    let failure = match code {
+        0 | 1 => { return .None },
+        2 => ports.Failure { kind: .Permission, message: "Microphone access is turned off" },
+        3 => ports.Failure { kind: .Permission, message: "Microphone access has not been allowed yet" },
+        4 => ports.Failure { kind: .Device, message: "No microphone found" },
+        5 => ports.Failure { kind: .Device, message: "The microphone could not start (error $os_status)" },
+        6 => ports.Failure { kind: .Timeout, message: "The microphone did not start in time" },
+        7 => ports.Failure { kind: .Unsupported, message: "Recording is not available on this system yet" },
+        _ => internal(),
+    }
+    .Some(move failure)
+}
+
+priv fn internal() -> ports.Failure {
+    ports.Failure { kind: .Internal, message: "The microphone is not available" }
+}
