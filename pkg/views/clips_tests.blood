@@ -208,12 +208,20 @@ priv fn clip_states() -> Vec<(str, shell.ClipsWorld)> {
     long.clips[0].criteria = [shell.Criterion { name: LONG, score: 1, out_of: 5, reason: LONG }]
     long.clips[1].decision = .Rejected
     long.clips[2].score = .None
+    let talk = video("a", three())
+    talk.clips[0].words = .Some(speech("Hello there. Many say three months. Supercalifragilisticexpialidocious-and-more-of-it-for-one-line is long. You need six months now. That is all we have for today, and it was a lot of words for one clip.", 2, 14))
+    talk.clips[0].words = match talk.clips[0].words.clone() { .Some(w) => { w.list[3].text = "Corrected"; .Some(move w) }, .None => .None }
+    talk.clips[1].near = true
+    talk.clips[2].by_hand = true
+    talk.clips[2].score = .None
+    let little = video("a", [])
+    little.finding = .TooLittle { speech_ms: 41_000, has_sound: true }
     let quiet = shell.ClipsWorld {}
     quiet.known.calibration = shell.Calibration { agreement: .Some(88), decisions: 41, may_hide: true }
     quiet.known.sources = [video("a", three())]
     [
         ("no video", shell.ClipsWorld {}), ("reading", with(reading)), ("gaps", with(gaps)), ("finding", with(finding))
-        ("failed", with(failed)), ("nothing found", with(none)), ("exports", with(full)), ("long", with(long)), ("candidates", quiet)
+        ("failed", with(failed)), ("nothing found", with(none)), ("exports", with(full)), ("long", with(long)), ("words", with(talk)), ("too little", with(little)), ("candidates", quiet)
     ]
 }
 
@@ -233,6 +241,12 @@ priv fn check_states(width: f32, height: f32, looks: Vec<shell.Msg>) needs { std
             for m in looks { tell(mut d, m) }
             tell(mut d, .Clips(.SelectClip("one")))
             report(findings(name, d))
+            tell(mut d, .Clips(.ToggleBrief))
+            tell(mut d, .Clips(.BriefTyped(shell.Private { text: "$LONG $LONG" })))
+            tell(mut d, .Do(.Clips(.MarkByHand)))
+            tell(mut d, .Clips(.HandTyped { is_end: true, text: "1:99" }))
+            tell(mut d, .Clips(.SetShow(.High)))
+            report(findings("$name, tools", d))
             for p in [shell.SettingsPage.Clipper, .Storage] {
                 tell(mut d, .Do(.OpenSettings(p)))
                 report(findings("$name, settings", d))
@@ -258,5 +272,90 @@ test "many candidates are drawn to the last one" {
         edit_clips() { mut w => w.known.sources = [video("a", [candidate("c$i", "Title $i", 99 - i.to_u32() % 90, i * 60) for i in 0..150u64])] }
         let d = studio(WIDTH, HEIGHT)
         for i in 0..150u64 { assert is_shown(d, "$CONTENT/list/cards/c$i") }
+    }
+}
+
+/// Words one second apart; `from` and `to` are the clip.
+priv fn speech(text: str, from: u64, to: u64) -> shell.ClipWords {
+    let list: Vec<shell.ClipWord> = []
+    for w in text.split(" ") {
+        let at = list.len() * 1000
+        list.push(shell.ClipWord { text: w.clone(), heard: w.clone(), start_ms: at, end_ms: at + 900 })
+    }
+    shell.ClipWords { first: 0, list, from, to }
+}
+
+priv fn cut_of() -> (u64, u64) needs { shell.FakeClipsControl } {
+    let assert .Some(w) = shell.FakeClipsControl.clips_world().known.sources[0].clips[0].words
+    (w.from, w.to)
+}
+
+test "start and end move by words, with the keyboard and with the pointer" {
+    provide { shell.Fake, shell.FakeClips } {
+        edit_clips() { mut w =>
+            w.known.sources = [video("a", three())]
+            w.known.sources[0].clips[0].words = .Some(speech("Hello there. Many say three months. You need six months now. That is all.", 6, 9))
+        }
+        let d = studio(WIDTH, HEIGHT)
+        tell(mut d, .Clips(.SelectClip("one")))
+        input(mut d, .Focus { id: at("$RIGHT/clip-one/words/panel") })
+        key(mut d, .Right, ui.Mods {})
+        assert d.state.clips.cursor_word() == .Some(7)
+        type_text(mut d, "s")
+        turn(mut d)
+        assert cut_of() == (7, 9)
+        key(mut d, .End, ui.Mods {})
+        key(mut d, .Right, ui.Mods {})
+        type_text(mut d, "e")
+        turn(mut d)
+        assert cut_of() == (7, 10)
+        // The palette still opens from here, and one Tab leaves the words.
+        key(mut d, .Tab, ui.Mods {})
+        assert !has_focus(d, "$RIGHT/clip-one/words/panel")
+        // Each word is where it can be clicked.
+        for n in [0u64, 3, 5, 13] {
+            for line in 0..4u64 { if press(mut d, "$RIGHT/clip-one/words/panel/$line/$n") { break } }
+            assert d.state.clips.cursor_word() == .Some(n)
+        }
+        assert press(mut d, "$RIGHT/clip-one/words/sentence/start")
+        assert cut_of() == (6, 10)
+        key(mut d, .Char('z'), CMD)
+        assert cut_of() == (7, 10)
+    }
+}
+
+test "a word is corrected with Enter" {
+    provide { shell.Fake, shell.FakeClips } {
+        edit_clips() { mut w =>
+            w.known.sources = [video("a", three())]
+            w.known.sources[0].clips[0].words = .Some(speech("You need sex months.", 0, 3))
+        }
+        let d = studio(WIDTH, 1600.0)
+        tell(mut d, .Clips(.SelectClip("one")))
+        tell(mut d, .Clips(.Words(.PointAt(2))))
+        assert click(mut d, "$RIGHT/clip-one/words/word/field")
+        key(mut d, .Char('a'), CMD)
+        type_text(mut d, "six")
+        key(mut d, .Enter, ui.Mods {})
+        let assert .Some(w) = shell.FakeClipsControl.clips_world().known.sources[0].clips[0].words
+        assert w.list[2].text == "six" && w.list[2].heard == "sex"
+    }
+}
+
+test "a clip is marked by hand from the page" {
+    provide { shell.Fake, shell.FakeClips } {
+        edit_clips() { mut w =>
+            let x = video("a", [])
+            x.finding = .TooLittle { speech_ms: 0, has_sound: false }
+            w.known.sources = [move x]
+        }
+        let d = studio(WIDTH, HEIGHT)
+        assert press(mut d, "$CONTENT/list/start/button")
+        assert click(mut d, "$CONTENT/list/hand/times/start/field")
+        type_text(mut d, "1:00")
+        assert click(mut d, "$CONTENT/list/hand/times/end/field")
+        type_text(mut d, "1:30")
+        key(mut d, .Enter, ui.Mods {})
+        assert is_shown(d, "$RIGHT/clip-a-hand-0/title") && !is_shown(d, "$CONTENT/list/hand")
     }
 }

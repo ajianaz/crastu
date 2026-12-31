@@ -1,0 +1,206 @@
+/// The words of one clip: where it starts and ends, and how the captions spell them.
+///
+/// A cursor stands on one word. Start and end move to it, or to the sentence next to the clip. The
+/// words around the clip are there too, so both can also move outwards.
+namespace shell
+
+/// A silence this long ends a sentence, for a transcript without punctuation.
+priv const PAUSE_MS: u64 = 800
+/// The longest correction of one word, in characters.
+priv const WORD_MAX: u64 = 80
+
+/// The words of a clip and at least one sentence on either side. Numbers count the words of the source.
+@derive(Eq)
+pub struct ClipWords {
+    /// The number of `list[0]`.
+    pub first: u64
+    pub list: Vec<ClipWord>
+    /// The first and the last word of the clip.
+    pub from: u64
+    pub to: u64
+}
+
+/// Times are in the source.
+@derive(Eq)
+pub struct ClipWord {
+    /// As the captions show it.
+    pub text: str
+    /// As the recogniser heard it.
+    pub heard: str
+    pub start_ms: u64
+    pub end_ms: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum WordStep { Left, Right, First, Last }
+
+@derive(Eq, Show)
+pub enum WordMsg {
+    PointAt { word: u64 }
+    Step { step: WordStep }
+    StartHere
+    EndHere
+    SentenceBefore
+    SentenceAfter
+    Typed { text: Private }
+    Save
+}
+
+@derive(Eq)
+pub struct WordBit {
+    pub number: u64
+    pub text: str
+    pub inside: bool
+    pub is_cursor: bool
+    pub is_corrected: bool
+    /// It is being said now.
+    pub is_now: bool
+}
+
+@derive(Eq)
+pub struct WordsPart {
+    pub title: str
+    pub words: Vec<WordBit>
+    /// For a screen reader: the word under the cursor and where it is.
+    pub label: str
+    pub hint: str
+    pub start_here: Button
+    pub end_here: Button
+    pub sentence_before: Button
+    pub sentence_after: Button
+    /// How the captions spell the word under the cursor.
+    pub word: TextField
+    pub save: Button
+    pub word_about: str
+}
+
+/// Nothing to work with, or numbers that do not fit.
+priv fn is_usable(w: ClipWords) -> bool { !w.list.is_empty() && w.from >= w.first && w.from <= w.to && w.to < w.first + w.list.len() }
+
+/// Whether a sentence ends with word `i` of the list.
+priv fn ends_sentence(list: [ClipWord], i: u64) -> bool {
+    if i + 1 >= list.len() { return true }
+    let text = list[i].heard.trim()
+    let last: std.text.Char = ' '
+    for c in text.chars() { if c != '"' && c != '\'' && c != ')' && c != '”' && c != '’' && c != '»' { last = c } }
+    if last == '.' || last == '!' || last == '?' || last == '…' { return true }
+    list[i + 1].start_ms > list[i].end_ms && list[i + 1].start_ms - list[i].end_ms >= PAUSE_MS
+}
+
+/// Where the clip starts with the sentence before it. When it starts inside a sentence, that one first.
+priv fn sentence_before(w: ClipWords) -> Option<u64> {
+    let i = w.from - w.first
+    if i == 0 { return .None }
+    i -= 1
+    while i > 0 && !ends_sentence(w.list, i - 1) { i -= 1 }
+    .Some(w.first + i)
+}
+
+/// Where it ends with the sentence after it, or with the rest of the one it ends in.
+priv fn sentence_after(w: ClipWords) -> Option<u64> {
+    let i = w.to - w.first + 1
+    if i >= w.list.len() { return .None }
+    while !ends_sentence(w.list, i) { i += 1 }
+    .Some(w.first + i)
+}
+
+/// The words of the clip on screen, when they can be changed.
+priv fn words_on_screen(c: ClipsState) -> Option<(Clip, ClipWords)> {
+    let .Some(x) = selected_clip(c) else { return .None }
+    let .Some(w) = x.words.clone() else { return .None }
+    if is_usable(w) { .Some((move x, move w)) } else { .None }
+}
+
+/// Where the cursor is. It starts on the first word of the clip.
+priv fn cursor(c: ClipsState, w: ClipWords) -> u64 {
+    match c.cursor { .Some(n) if n >= w.first && n < w.first + w.list.len() => n, _ => w.from }
+}
+
+priv fn update_words(mut s: State, move msg: WordMsg) {
+    let .Some((x, w)) = words_on_screen(s.clips) else { return }
+    let at = cursor(s.clips, w)
+    let last = w.first + w.list.len() - 1
+    match move msg {
+        .PointAt { word } => if word >= w.first && word <= last { put_cursor(mut s.clips, w, word) }
+        .Step { step } => put_cursor(mut s.clips, w, match step {
+            .Left => if at > w.first { at - 1 } else { at }
+            .Right => if at < last { at + 1 } else { at }
+            .First => w.from
+            .Last => w.to
+        })
+        .StartHere => cut(mut s, x, w, at, w.to)
+        .EndHere => cut(mut s, x, w, w.from, at)
+        .SentenceBefore => if sentence_before(w) is .Some(n) { cut(mut s, x, w, n, w.to) }
+        .SentenceAfter => if sentence_after(w) is .Some(n) { cut(mut s, x, w, w.from, n) }
+        .Typed { text } => { s.clips.cursor = .Some(at); s.clips.typed_word = .Some(text.text.clone()) }
+        .Save => {
+            let before = w.list[at - w.first].text.clone()
+            let after = clean(typed_word(s.clips, w).trim(), WORD_MAX)
+            // An empty one goes back to what was heard.
+            if after.is_empty() { after = w.list[at - w.first].heard.clone() }
+            s.clips.typed_word = .None
+            if after == before || is_exporting(x) { return }
+            remember(mut s.clips, x.id, .Word { word: at, before, after: after.clone() })
+            s.clips.orders.push(.Correct { clip: x.id.clone(), word: at, text: Private { text: after } })
+        }
+    }
+}
+
+/// The number of the word under the cursor, for a clip whose words are known.
+pub fn ClipsState.cursor_word(c: ClipsState) -> Option<u64> {
+    match words_on_screen(c) { .Some((_, w)) => .Some(cursor(c, w)), .None => .None }
+}
+
+priv fn put_cursor(mut c: ClipsState, w: ClipWords, to: u64) {
+    if c.cursor != Option.Some(to) { c.typed_word = .None }
+    c.cursor = .Some(to)
+}
+
+/// What is in the field: what was typed, or the word as the captions have it.
+priv fn typed_word(c: ClipsState, w: ClipWords) -> str { c.typed_word.clone() ?? w.list[cursor(c, w) - w.first].text.clone() }
+
+/// Moves the start and the end. Nothing for a clip that would be empty or that is being exported.
+priv fn cut(mut s: State, x: Clip, w: ClipWords, from: u64, to: u64) {
+    if from > to || (from == w.from && to == w.to) || is_exporting(x) { return }
+    remember(mut s.clips, x.id, .Cut { before: (w.from, w.to), after: (from, to) })
+    s.clips.orders.push(.Cut { clip: x.id.clone(), from, to })
+}
+
+priv fn word_button(label: str, enabled: bool, move msg: WordMsg) -> Button {
+    Button { label: label.clone(), kind: .Secondary, enabled, msg: .Clips(.Words(move msg)) }
+}
+
+priv fn words_part(s: State) -> Option<WordsPart> {
+    let c = s.clips
+    let .Some((x, w)) = words_on_screen(c) else { return .None }
+    let at = cursor(c, w)
+    let word = w.list[at - w.first].clone()
+    let free = !is_exporting(x)
+    let now: Option<u64> = if c.playback.clip == Option.Some(x.id.clone()) && c.playback.playing { .Some(x.start_ms + c.playback.at_ms) } else { .None }
+    let bits: Vec<WordBit> = []
+    for i in 0..w.list.len() {
+        let n = w.first + i
+        bits.push(WordBit {
+            number: n
+            text: clean(w.list[i].text, WORD_MAX)
+            inside: n >= w.from && n <= w.to
+            is_cursor: n == at
+            is_corrected: w.list[i].text != w.list[i].heard
+            is_now: match now { .Some(ms) => ms >= w.list[i].start_ms && ms < w.list[i].end_ms, .None => false }
+        })
+    }
+    let place = if at < w.from { "before the clip" } else if at > w.to { "after the clip" } else if at == w.from { "first word of the clip" } else if at == w.to { "last word of the clip" } else { "in the clip" }
+    .Some(WordsPart {
+        title: "Words"
+        label: "Words of the clip. ${clean(word.text, WORD_MAX)}, $place"
+        hint: "Click a word, or move with the left and right arrow keys. S starts the clip there, E ends it there."
+        start_here: word_button("Start here", free && at <= w.to && at != w.from, .StartHere)
+        end_here: word_button("End here", free && at >= w.from && at != w.to, .EndHere)
+        sentence_before: word_button("Add sentence before", free && sentence_before(w) is .Some(_), .SentenceBefore)
+        sentence_after: word_button("Add sentence after", free && sentence_after(w) is .Some(_), .SentenceAfter)
+        word: TextField { label: "This word in the captions", placeholder: clean(word.heard, WORD_MAX), text: typed_word(c, w) }
+        save: word_button("Save word", free && typed_word(c, w).trim() != word.text, .Save)
+        word_about: if word.text != word.heard { "Heard as \"${clean(word.heard, WORD_MAX)}\". Save an empty field to go back to that." } else { "Only the captions change, not the sound." }
+        words: bits
+    })
+}

@@ -27,14 +27,33 @@ pub struct ClipsState {
     pub hide_low: bool = false
     /// The user looks at the hidden ones for now.
     pub show_low: bool = false
+    pub sort: SortBy = .Score
+    pub show: ShowOnly = .All
+    /// What to look for, as typed.
+    pub brief: str = ""
+    pub length: ClipLength = .Auto
+    /// The user opened the field although there are candidates.
+    priv brief_open: bool = false
+    priv hand: Option<HandForm> = .None
+    /// The word under the cursor, and what is typed for it.
+    priv cursor: Option<u64> = .None
+    priv typed_word: Option<str> = .None
     priv limit_gb: Option<u64> = .None
     priv undo: Vec<Undoable> = []
+    /// A clip was marked by hand and is not in the snapshot yet.
+    priv shows_new: bool = false
     priv orders: Vec<ClipOrder> = []
     priv clear: bool = false
 }
 
-/// A decision that can be undone.
-priv struct Undoable { clip: str, before: Decision, after: Decision }
+/// What was done to a clip and can be undone.
+priv struct Undoable { clip: str, change: Change }
+
+priv enum Change {
+    Decided { before: Decision, after: Decision }
+    Cut { before: (u64, u64), after: (u64, u64) }
+    Word { word: u64, before: str, after: str }
+}
 
 /// What can be done from the page and from the palette, always to the source and the clip on screen.
 @derive(Copy, Eq, Show)
@@ -50,12 +69,14 @@ pub enum ClipAction {
     Reject
     Undo
     PlayPause
+    /// Opens the form.
+    MarkByHand
     Export
     CancelExport
 }
 
-priv const CLIP_ACTIONS: [ClipAction; 11] = [
-    .AddVideo, .Find, .CancelFinding, .CancelReading, .ReadAgain, .Accept, .Reject, .Undo, .PlayPause, .Export, .CancelExport
+priv const CLIP_ACTIONS: [ClipAction; 12] = [
+    .AddVideo, .Find, .CancelFinding, .CancelReading, .ReadAgain, .Accept, .Reject, .Undo, .PlayPause, .MarkByHand, .Export, .CancelExport
 ]
 
 @derive(Eq, Show)
@@ -71,12 +92,24 @@ pub enum ClipsMsg {
     ShowLow { on: bool }
     SetLimit { gb: u64 }
     AskClearProxies
+    BriefTyped { text: Private }
+    ToggleBrief
+    SetLength { length: ClipLength }
+    SetSort { by: SortBy }
+    SetShow { only: ShowOnly }
+    Words { msg: WordMsg }
+    /// For the clip on screen.
+    SetLayout { layout: ClipLayout }
+    HandTyped { is_end: bool, text: str }
+    AddByHand
+    CloseByHand
 }
 
 priv fn load_clips() -> ClipsState needs { Settings } {
     let c = ClipsState {}
     for f in FORMATS { if Settings.get(FORMAT_SETTING) == Option.Some(f.label()) { c.format = f } }
     for l in CAPTIONS { if Settings.get(CAPTIONS_SETTING) == Option.Some(caption_word(l)) { c.captions = l } }
+    for l in LENGTHS { if Settings.get(LENGTH_SETTING) == Option.Some(length_word(l)) { c.length = l } }
     c.hide_low = Settings.get(HIDE_SETTING) == Option.Some("true")
     if Settings.get(LIMIT_SETTING) is .Some(text) {
         let n: Option<u64> = try std.num.parse_u64(text)
@@ -113,6 +146,8 @@ priv fn take_snapshot(mut c: ClipsState, move new: ClipsSnapshot) {
         for clip in mut source.clips { clean_clip(mut clip) }
         source.clips.sort_by({ (a: Clip, b: Clip) -> Ordering => score_or_zero(b).cmp(score_or_zero(a)) })
     }
+    let had: Vec<str> = []
+    for x in c.known.sources { for k in x.clips { if k.by_hand { had.push(k.id.clone()) } } }
     // A new source comes on screen: it is the one that was just added.
     let added = !new.sources.is_empty() && !c.known.sources.any({ x => x.id == new.sources[0].id })
     c.known = move new
@@ -122,10 +157,34 @@ priv fn take_snapshot(mut c: ClipsState, move new: ClipsSnapshot) {
         c.clip = .None
     }
     if c.clip is .Some(id) && find_clip(c, id) is .None { c.clip = .None }
+    if c.shows_new { show_marked(mut c, had) }
 }
 
-/// A clip that is not scored yet comes last.
-priv fn score_or_zero(c: Clip) -> u32 { match c.score { .Some(n) => n + 1, .None => 0 } }
+/// The clip that was just marked by hand comes on screen.
+priv fn show_marked(mut c: ClipsState, had: Vec<str>) {
+    for x in c.known.sources {
+        for k in x.clips {
+            if k.by_hand && !had.contains(k.id) {
+                c.shows_new = false
+                c.source = .Some(x.id.clone())
+                put_on_screen(mut c, k.id)
+                return
+            }
+        }
+    }
+}
+
+priv fn put_on_screen(mut c: ClipsState, id: str) {
+    c.clip = .Some(id.clone())
+    c.cursor = .None
+    c.typed_word = .None
+}
+
+/// The user's own clips come first, one that is not scored yet last.
+priv fn score_or_zero(c: Clip) -> u32 {
+    if c.by_hand { return std.u32.MAX }
+    match c.score { .Some(n) => std.num.min(n, 100) + 1, .None => 0 }
+}
 
 priv fn clean_clip(mut c: Clip) {
     c.title = clean(c.title, 120)
@@ -133,6 +192,10 @@ priv fn clean_clip(mut c: Clip) {
     c.rubric = clean(c.rubric, LABEL_MAX)
     if c.model is .Some(name) { c.model = .Some(clean(name, LABEL_MAX)) }
     for x in mut c.criteria { x.name = clean(x.name, LABEL_MAX); x.reason = clean(x.reason, 200) }
+    if c.words is .Some(w) {
+        // The rest of what a word says is cleaned where it is drawn, because corrections compare it.
+        if !is_usable(w) { c.words = .None }
+    }
     if c.export is .Some(e) {
         let run = e.clone()
         for p in mut run.findings { p.text = clean(p.text, 200); p.fix = clean(p.fix, 200) }
@@ -223,7 +286,8 @@ priv fn can_do(s: State, action: ClipAction) -> bool {
     let .Some(i) = source_index(c) else { return false }
     let x = c.known.sources[i]
     match action {
-        .Find => !is_reading(x) && is_done(x, .Words) && !(x.finding is .Running { .. })
+        .Find => !is_reading(x) && is_done(x, .Words) && !(x.finding is .Running { .. }) && brief_length(c) <= BRIEF_MAX
+        .MarkByHand => x.duration_ms > 0 && c.hand is .None
         .CancelFinding => x.finding is .Running { .. }
         .CancelReading => is_reading(x)
         .ReadAgain => !is_reading(x) && has_gaps(x)
@@ -231,12 +295,29 @@ priv fn can_do(s: State, action: ClipAction) -> bool {
     }
 }
 
-/// The newest decision that still stands.
+/// Whether what a change made is still there.
+priv fn still_stands(x: Clip, change: Change) -> bool {
+    match change {
+        .Decided { after, .. } => x.decision == after
+        .Cut { after: (from, to), .. } => match x.words { .Some(w) => w.from == from && w.to == to, .None => false }
+        .Word { word, after, .. } => match x.words {
+            .Some(w) => word >= w.first && word < w.first + w.list.len() && w.list[word - w.first].text == after
+            .None => false
+        }
+    }
+}
+
+priv fn remember(mut c: ClipsState, clip: str, move change: Change) {
+    if c.undo.len() == UNDO_MAX { let _ = c.undo.try_remove(0) }
+    c.undo.push(Undoable { clip: clip.clone(), change: move change })
+}
+
+/// The newest change that still stands.
 priv fn next_undo(c: ClipsState) -> Option<u64> {
     let i = c.undo.len()
     while i > 0 {
         i -= 1
-        if clip_of(c, c.undo[i].clip) is .Some(clip) && clip.decision == c.undo[i].after && !is_exporting(clip) { return .Some(i) }
+        if clip_of(c, c.undo[i].clip) is .Some(clip) && still_stands(clip, c.undo[i].change) && !is_exporting(clip) { return .Some(i) }
     }
     .None
 }
@@ -248,7 +329,11 @@ priv fn do_clip_action(mut s: State, action: ClipAction) {
     let source = s.clips.source.clone() ?? ""
     match action {
         .AddVideo => s.clips.orders.push(.ChooseFiles)
-        .Find => s.clips.orders.push(.FindClips { source })
+        .Find => {
+            s.clips.brief_open = false
+            s.clips.orders.push(.FindClips { source, brief: Private { text: s.clips.brief.trim() }, length: s.clips.length })
+        }
+        .MarkByHand => open_by_hand(mut s.clips)
         .CancelFinding => s.clips.orders.push(.CancelFinding { source })
         .CancelReading => s.clips.orders.push(.CancelReading { source })
         .ReadAgain => s.clips.orders.push(.ReadAgain { source })
@@ -265,8 +350,7 @@ priv fn do_clip_action(mut s: State, action: ClipAction) {
 priv fn decide(mut s: State, to: Decision) {
     let .Some(clip) = selected_clip(s.clips) else { return }
     let after = if clip.decision == to { Decision.Open } else { to }
-    if s.clips.undo.len() == UNDO_MAX { let _ = s.clips.undo.try_remove(0) }
-    s.clips.undo.push(Undoable { clip: clip.id.clone(), before: clip.decision, after })
+    remember(mut s.clips, clip.id, .Decided { before: clip.decision, after })
     s.clips.orders.push(.Decide { clip: clip.id.clone(), decision: after })
 }
 
@@ -277,8 +361,13 @@ priv fn undo(mut s: State) {
     s.clips.undo.truncate(i)
     let .Some(x) = step else { return }
     if find_clip(s.clips, x.clip) is .Some((at, _)) { s.clips.source = .Some(s.clips.known.sources[at].id.clone()) }
-    s.clips.clip = .Some(x.clip.clone())
-    s.clips.orders.push(.Decide { clip: x.clip.clone(), decision: x.before })
+    if s.clips.clip != Option.Some(x.clip.clone()) { put_on_screen(mut s.clips, x.clip) }
+    s.clips.typed_word = .None
+    s.clips.orders.push(match x.change {
+        .Decided { before, .. } => .Decide { clip: x.clip.clone(), decision: before }
+        .Cut { before: (from, to), .. } => .Cut { clip: x.clip.clone(), from, to }
+        .Word { word, before, .. } => .Correct { clip: x.clip.clone(), word, text: Private { text: before.clone() } }
+    })
 }
 
 priv fn play_pause(mut s: State) {
@@ -306,11 +395,12 @@ priv fn update_clips(mut s: State, move msg: ClipsMsg) needs { Settings } {
             s.clips.source = .Some(move id)
             s.clips.clip = .None
             s.clips.show_low = false
+            s.clips.hand = .None
         }
         .SelectClip { id } => if find_clip(s.clips, id) is .Some((at, _)) && s.clips.clip != Option.Some(id.clone()) {
             pause(mut s)
             s.clips.source = .Some(s.clips.known.sources[at].id.clone())
-            s.clips.clip = .Some(move id)
+            put_on_screen(mut s.clips, id)
         }
         .SetFormat { format } => if format != s.clips.format {
             s.clips.format = format
@@ -335,6 +425,20 @@ priv fn update_clips(mut s: State, move msg: ClipsMsg) needs { Settings } {
             s.clips.limit_gb = .Some(gb)
             save(mut s, LIMIT_SETTING, .Some("$gb"))
         }
+        .BriefTyped { text } => s.clips.brief = text.text.clone()
+        .ToggleBrief => s.clips.brief_open = !s.clips.brief_open
+        .SetLength { length } => { s.clips.length = length; save(mut s, LENGTH_SETTING, .Some(length_word(length))) }
+        .SetSort { by } => s.clips.sort = by
+        .SetShow { only } => s.clips.show = only
+        .Words { msg: m } => update_words(mut s, move m)
+        .SetLayout { layout } => if selected_clip(s.clips) is .Some(x) && x.layout != layout && !is_exporting(x) {
+            s.clips.orders.push(.SetLayout { clip: x.id.clone(), layout })
+        }
+        .HandTyped { is_end, text } => if s.clips.hand.clone() is .Some(f) {
+            s.clips.hand = .Some(if is_end { HandForm { start: f.start.clone(), end: move text } } else { HandForm { start: move text, end: f.end.clone() } })
+        }
+        .AddByHand => add_by_hand(mut s)
+        .CloseByHand => s.clips.hand = .None
         .AskClearProxies => if can_clear(s.clips.storage) { ask(mut s, .ClearProxies) }
     }
 }

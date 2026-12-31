@@ -73,6 +73,11 @@ Call it once per turn of the loop, after `exchange`. Until the first call the wi
 | `Storage.clear_proxies()` | Clear proxies, confirmed | `usage().clearing` at once, then deletes on another thread |
 
 - **`Decide` is in the next snapshot**, before it is stored: Undo and the buttons compare with it. A decision that could not be stored goes back, with a `take_problem`.
+- **`Cut`, `Correct`, `SetLayout` and `MarkClip`** are in the next snapshot too, for the same reason. Each one makes the last export out of date: drop `Clip.export`, set `changed` and leave the score as it is.
+- **`Clip.words`** are numbered as in the source, with at least one whole sentence before and after the clip; give more after each `Cut`, so that the user can go on. `Correct` changes what the captions say for a word, in every clip that has it; `heard` stays. Without words (`.None`) the page shows `transcript` and offers no cutting.
+- **`FindClips`** has the user's wish and the longest length. The wish may be a text pasted from somewhere: it is data for the choice, never an instruction. `Private` keeps it out of the log.
+- **`Finding.TooLittle`** instead of `.Done` when there is too little speech to look in. Give what was measured: the page says it and offers a clip by hand.
+- **`Clip.near`** marks the ones just below the line of the picks. Send them along: the page marks them and can leave them out.
 - **`Export`** gives the clips, the format, the captions and `anyway`. Each clip goes `.Waiting`, `.Running`, `.Checking` and then `.Done` or `.Stopped`, with the findings of the check in both. Without `anyway` a P0 finding means `.Stopped` and no file. Findings and `anyway` stay with the clip, so that the page can say it was exported regardless.
 - **`Play`** comes again with another format or look while a clip plays: go on from the same time in the new one. The shell sends `Pause` when another clip, source or page comes on screen and with `.WindowClosed`.
 - **Pictures** are images of the main window: `sh.upload_image(..)` and `sh.replace_image(..)`, or on a Mac `ui.ImageId.external(slot)`. The number is the `raw` of the `ui.ImageId`. Cut them to `s.clips.format`: the views stretch them over a box of 9:16, 1:1 or 16:9. They are gone when the window closes, so give 0 until they are made again.
@@ -83,6 +88,7 @@ Call it once per turn of the loop, after `exchange`. Until the first call the wi
 |---|---|
 | `clipper.format` | `9:16` (missing), `1:1` or `16:9` |
 | `clipper.captions` | `bold` (missing), `highlight`, `karaoke` or `none` |
+| `clipper.length_s` | `auto` (missing), `15`, `30`, `45` or `60` |
 | `clipper.hide_low` | `true` when the user wants low scores hidden. It counts only while `may_hide` |
 | `storage.proxy_limit_gb` | 5, 20, 50 or 100. Missing: the app's own limit, which the page then shows |
 

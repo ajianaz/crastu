@@ -70,10 +70,30 @@ priv fn take_order(mut w: ClipsWorld, o: ClipOrder) {
         .ReadAgain { source } => for x in mut w.known.sources {
             if x.id == source { for t in mut x.stages { if t.state is .Failed { .. } | .Cancelled { t.state = .Waiting } } }
         }
-        .FindClips { source } => for x in mut w.known.sources { if x.id == source { x.finding = .Running(0.0) } }
+        .FindClips { source, .. } => for x in mut w.known.sources { if x.id == source { x.finding = .Running(0.0) } }
         .CancelFinding { source } => for x in mut w.known.sources { if x.id == source { x.finding = .Idle } }
         .Decide { clip, decision } => for x in mut w.known.sources {
             for c in mut x.clips { if c.id == clip { c.decision = decision } }
+        }
+        .Cut { clip, from, to } => on_clip(mut w, clip) { mut c =>
+            if c.words.clone() is .Some(old) {
+                c.start_ms = old.list[from - old.first].start_ms
+                c.end_ms = old.list[to - old.first].end_ms
+                c.words = .Some(ClipWords { from, to, ..old })
+            }
+        }
+        .Correct { clip, word, text } => on_clip(mut w, clip) { mut c =>
+            if c.words.clone() is .Some(old) {
+                old.list[word - old.first].text = text.text.clone()
+                c.words = .Some(move old)
+            }
+        }
+        .SetLayout { clip, layout } => on_clip(mut w, clip) { mut c => c.layout = layout }
+        .MarkClip { source, from_ms, to_ms } => for x in mut w.known.sources {
+            if x.id == source {
+                let n = x.clips.len()
+                x.clips.push(Clip { id: "$source-hand-$n", title: "Clip at ${clock(from_ms)}", start_ms: from_ms, end_ms: to_ms, score: .None, reason: "", rubric: "", by_hand: true })
+            }
         }
         .Play { clip, .. } => {
             let at: u64 = if w.playback.clip == Option.Some(clip.clone()) { w.playback.at_ms } else { 0 }
@@ -87,6 +107,13 @@ priv fn take_order(mut w: ClipsWorld, o: ClipOrder) {
             for c in mut x.clips { if is_exporting(c) && c.export is .Some(e) { let run = e.clone(); run.state = .Cancelled; c.export = .Some(run) } }
         }
         .ShowFile { .. } => ()
+    }
+}
+
+/// Changes one clip, whose last export is out of date then.
+priv fn on_clip(mut w: ClipsWorld, id: str, edit: |mut Clip| -> ()) {
+    for x in mut w.known.sources {
+        for c in mut x.clips { if c.id == id { edit(mut c); c.export = .None; c.changed = true } }
     }
 }
 
