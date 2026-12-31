@@ -1,0 +1,61 @@
+/// `ports.PictureSense` over Vision.
+namespace mac_vision
+
+/// More than this in one picture is a crowd or a page of a book.
+const MAX_BOXES: u64 = 256
+const TEXT_CAP: u64 = 65536
+
+/// Faces come from left to right, lines of text from top to bottom.
+pub layer Eyes: ports.PictureSense needs { SenseSys } {
+    fn faces(width: u32, height: u32, rgba: [u8]) -> Vec<ports.Area> fails { ports.Failure } { find_faces(width, height, rgba)? }
+    fn texts(width: u32, height: u32, rgba: [u8]) -> Vec<ports.TextBox> fails { ports.Failure } { find_texts(width, height, rgba)? }
+}
+
+priv fn find_faces(width: u32, height: u32, rgba: [u8]) -> Vec<ports.Area> needs { SenseSys } fails { ports.Failure } {
+    let boxes = Vec.filled(MAX_BOXES * 4, 0.0f32)
+    let count = SenseSys.faces(width, height, rgba, mut boxes)
+    if failure_of(count) is .Some(failure) { fail failure }
+    let areas: Vec<ports.Area> = []
+    for i in 0..count.to_u64() {
+        if area_of(boxes, i) is .Some(area) { areas.push(area) }
+    }
+    areas.sort_by { a, b => by_place(a.x, b.x) }
+    areas
+}
+
+priv fn find_texts(width: u32, height: u32, rgba: [u8]) -> Vec<ports.TextBox> needs { SenseSys } fails { ports.Failure } {
+    let boxes = Vec.filled(MAX_BOXES * 4, 0.0f32)
+    let text = Vec.filled(TEXT_CAP, 0u8)
+    let count = SenseSys.texts(width, height, rgba, mut boxes, mut text)
+    if failure_of(count) is .Some(failure) { fail failure }
+    let lines: Vec<ports.TextBox> = []
+    let at: u64 = 0
+    for i in 0..count.to_u64() {
+        let end = at
+        while text[end] != 0 { end += 1 }
+        let line = std.text.from_utf8_lossy(text.view_of()[at..end])
+        at = end + 1
+        if line.trim() == "" { continue }
+        if area_of(boxes, i) is .Some(area) { lines.push(ports.TextBox { text: line.trim().clone(), area }) }
+    }
+    lines.sort_by { a, b => by_place(a.area.y, b.area.y) }
+    lines
+}
+
+/// `area_of` leaves no NaN.
+priv fn by_place(a: f32, b: f32) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// Box `i`, which Vision measures from the bottom left, from the top left and cut to the picture.
+/// `.None` when nothing of it is inside.
+priv fn area_of(boxes: [f32], i: u64) -> Option<ports.Area> {
+    let raw = boxes[i * 4..i * 4 + 4]
+    for v in raw { if !v.is_finite() { return .None } }
+    let left = inside(raw[0])
+    let right = inside(raw[0] + raw[2])
+    let top = inside(1.0f32 - raw[1] - raw[3])
+    let bottom = inside(1.0f32 - raw[1])
+    if right <= left || bottom <= top { return .None }
+    .Some(ports.Area { x: left, y: top, width: right - left, height: bottom - top })
+}
+
+priv fn inside(v: f32) -> f32 { if v < 0.0f32 { 0.0 } else if v > 1.0f32 { 1.0 } else { v } }

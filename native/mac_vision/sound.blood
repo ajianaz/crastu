@@ -1,0 +1,87 @@
+/// `ports.SoundSense` over SoundAnalysis.
+namespace mac_vision
+
+/// One window of c/mac_vision.h: its start and end in seconds, then how sure macOS is of each kind.
+const WINDOW: u64 = 7
+
+/// The spans are made of steps of half a second, which is how exact their ends are.
+const STEP: u64 = 8000
+const STEP_US: u64 = 500_000
+
+/// The classifier hears one second at a time.
+const LEAST: u64 = 16000
+
+/// The first kind that macOS is this sure of names the step. Laughter and applause come first,
+/// because people laugh and clap while somebody speaks, and speech before the music under it.
+const LIMITS: [(ports.SoundKind, u64, f32); 5] = [
+    (.Laughter, 4, 0.5),
+    (.Applause, 5, 0.5),
+    (.Speech, 2, 0.5),
+    (.Music, 3, 0.5),
+    (.Silence, 6, 0.5),
+]
+
+/// Below -60 dBFS a step is silence, whatever the classifier makes of it.
+const QUIET: f64 = 0.000001
+
+/// Kinds of sound in half seconds. What is none of the others is `Noise`.
+pub layer Ears: ports.SoundSense needs { SenseSys } {
+    fn sounds(samples: [f32]) -> Vec<ports.SoundSpan> fails { ports.Failure } { find_sounds(samples)? }
+}
+
+priv fn find_sounds(samples: [f32]) -> Vec<ports.SoundSpan> needs { SenseSys } fails { ports.Failure } {
+    if samples.is_empty() { return [] }
+    // Silence up to a whole step and to the shortest window, so that the end is heard too.
+    let steps = (samples.len() + STEP - 1) / STEP
+    let whole: Vec<f32> = [(if s.is_finite() { s } else { 0.0f32 }) for s in samples]
+    let wanted = std.num.max((steps + 1) * STEP, LEAST)
+    whole.append_move(Vec.filled(wanted - whole.len(), 0.0f32))
+    let windows = Vec.filled((steps + 4) * WINDOW, 0.0f32)
+    let count = SenseSys.sounds(whole, ports.SPEECH_RATE, mut windows)
+    if failure_of(count) is .Some(failure) { fail failure }
+    windows.truncate(count.to_u64() * WINDOW)
+    let loud = [is_loud(whole.view_of()[i * STEP..(i + 1) * STEP]) for i in 0..steps]
+    spans_of(windows, loud, samples.len() * 1_000_000 / ports.SPEECH_RATE.to_u64())
+}
+
+priv fn is_loud(samples: [f32]) -> bool {
+    let energy: f64 = 0.0
+    for s in samples { energy = energy + s.to_f64() * s.to_f64() }
+    energy > QUIET * samples.len().to_f64()
+}
+
+/// Names each step by the windows over it and joins equal neighbours. `end_us` is where the sound ends.
+fn spans_of(windows: [f32], loud: [bool], end_us: u64) -> Vec<ports.SoundSpan> {
+    let spans: Vec<ports.SoundSpan> = []
+    for i in 0..loud.len() {
+        let kind = if loud[i] { kind_at(windows, i.to_f32() * 0.5f32 + 0.25f32) } else { ports.SoundKind.Silence }
+        let start_us = i * STEP_US
+        let stop_us = std.num.min(start_us + STEP_US, end_us)
+        let last = spans.len()
+        if last > 0 && spans[last - 1].kind == kind {
+            spans[last - 1].end_us = stop_us
+        } else {
+            spans.push(ports.SoundSpan { kind, start_us, end_us: stop_us })
+        }
+    }
+    spans
+}
+
+/// The kind at a moment, by the average over the windows that hold it.
+priv fn kind_at(windows: [f32], seconds: f32) -> ports.SoundKind {
+    let sums: [f32; 7] = [0.0; 7]
+    let count: f32 = 0.0
+    let at: u64 = 0
+    while at + WINDOW <= windows.len() {
+        let w = windows[at..at + WINDOW]
+        if w[0] <= seconds && seconds < w[1] {
+            for k in 2..WINDOW { sums[k] = sums[k] + w[k] }
+            count = count + 1.0f32
+        }
+        at += WINDOW
+    }
+    for (kind, column, limit) in LIMITS {
+        if count > 0.0f32 && sums[column] >= limit * count { return kind }
+    }
+    .Noise
+}
