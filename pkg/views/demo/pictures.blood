@@ -1,19 +1,31 @@
-/// `--pictures FOLDER`: saves every screen as a PNG. On Linux this needs no display.
+/// `--pictures FOLDER [--fonts FOLDER]`: saves every screen as a PNG, with the bundled fonts when their
+/// folder is named. On Linux this needs no display.
 namespace views.demo.pictures
 
 layer Services = { shell.Fake }
 
-pub fn save_all(folder: str) -> u8 needs { ui.WindowHost, Services, std.sys.Stdio } {
+/// For a page that is longer than the window.
+priv const TALL: f32 = 1120.0
+
+pub fn save_all(folder: str, fonts: Option<str>) -> u8 needs { ui.WindowHost, Services, std.sys.Stdio } {
     let failed: u64 = 0
-    for name in ["dictation", "dictation-min", "dictation-empty", "palette", "models", "agents", "token", "question", "appearance", "privacy", "shortcuts", "about", "paper", "signal", "setup-welcome", "setup-permissions", "setup-models", "setup-shortcut", "setup-agents", "setup-done"] {
+    for name in ["dictation", "dictation-min", "dictation-empty", "palette", "models", "agents", "token", "question", "dictation-settings", "server", "agent-host", "approval", "approval-long", "appearance", "privacy", "shortcuts", "about", "paper", "signal", "setup-welcome", "setup-permissions", "setup-models", "setup-shortcut", "setup-agents", "setup-done"] {
         views.demo.sample.fill(name.starts_with("setup"))
+        views.demo.sample.furnish(name, fonts is .Some(_))
         let s = shell.start()
         let focus: Option<shell.Focus> = .None
-        for msg in steps(name) { focus = shell.update(mut s, msg.clone()) }
+        let _ = shell.exchange(mut s, 0)
+        for msg in steps(name) {
+            focus = shell.update(mut s, msg.clone())
+            let _ = shell.exchange(mut s, 1000)
+        }
         if name == "dictation-empty" { s.history.entries = [] }
-        let small = name.ends_with("-min")
+        let size = if views.approval_spec(s) is .Some(_) && name.starts_with("approval") { (views.APPROVAL_WIDTH, views.APPROVAL_HEIGHT) }
+            else if name.ends_with("-min") { (views.MIN_WIDTH, views.MIN_HEIGHT) }
+            else if name == "server" { (views.WIDTH, TALL) }
+            else { (views.WIDTH, views.HEIGHT) }
         let path = "$folder/$name.png"
-        if !save(s, if small { views.MIN_WIDTH } else { views.WIDTH }, if small { views.MIN_HEIGHT } else { views.HEIGHT }, focus, path) {
+        if !save(s, size, focus, fonts, path) {
             std.sys.Stdio.eprintln("could not save $path")
             failed += 1
         }
@@ -32,6 +44,11 @@ priv fn steps(name: str) -> Vec<shell.Msg> {
         "agents" => [.Do(.OpenSettings(.Agents)), .Agents(.NameTyped("Bad Name"))]
         "token" => [.Do(.OpenSettings(.Agents)), .Agents(.NameTyped("cursor")), .Agents(.Pair)]
         "question" => [.Do(.OpenSettings(.Agents)), .Agents(.AskRevoke("tole"))]
+        "dictation-settings" => [.Do(.OpenSettings(.Dictation)), .Cleanup(.UrlTyped("http://llm.example.org"))]
+        "server" => [.Do(.OpenSettings(.Dictation)), .Cleanup(.Test)]
+        "agent-host" => [.Do(.OpenSettings(.Agents))]
+        "approval" => [.Do(.Go(.Dictation))]
+        "approval-long" => [.Do(.SetTheme(.Paper))]
         "appearance" => [.Do(.OpenSettings(.Appearance))]
         "privacy" => [.Do(.OpenSettings(.Privacy)), .Do(.ToggleOffline)]
         "shortcuts" => [.Do(.OpenSettings(.Shortcuts))]
@@ -45,19 +62,28 @@ priv fn steps(name: str) -> Vec<shell.Msg> {
     }
 }
 
-priv fn save(s: shell.State, width: f32, height: f32, focus: Option<shell.Focus>, path: str) -> bool needs { ui.WindowHost } {
+/// The approval window has a size of its own, which tells the two apart.
+priv fn draw(s: shell.State, width: f32, mut v: ui.View<shell.Msg>) {
+    if width == views.APPROVAL_WIDTH { views.draw_approval(s, mut v) } else { views.draw(s, mut v) }
+}
+
+priv fn save(s: shell.State, size: (f32, f32), focus: Option<shell.Focus>, fonts: Option<str>, path: str) -> bool needs { ui.WindowHost } {
+    let (width, height) = size
     let sh = ui.Window.open(width, height, "Crastu", .Dark, .Standard {})
     if !sh.is_open() { return false }
+    if fonts is .Some(folder) {
+        for f in design.font_files() { if !sh.font(f.face, "$folder/${f.path}", 0) { sh.close(); return false } }
+    }
     let scene = ui.Scene.open<shell.Msg>(1024, width, height)
     let done = false
     // Two frames: the first one measures the text that the second one places.
     for i in 0..2u64 {
         if i == 1 && focus is .Some(f) {
             let shown = s.clone()
-            scene.input_with(mut shown, .Focus { id: views.focus_id(f, ui.Id.root()) }, { s, mut v => views.draw(s, mut v) }, { mut _s, move _msg, move cmds => cmds })
+            scene.input_with(mut shown, .Focus { id: views.focus_id(f, ui.Id.root()) }, { s, mut v => draw(s, width, mut v) }, { mut _s, move _msg, move cmds => cmds })
         }
         scene.invalidate()
-        let kind = scene.step_host_with(s, mut sh, { s, mut v => views.draw(s, mut v) })
+        let kind = scene.step_host_with(s, mut sh, { s, mut v => draw(s, width, mut v) })
         if !(kind is ui.engine.FrameKind.Idle) { done = sh.present_offscreen(mut scene, kind, scene.wants_frame()) > 0 }
     }
     let saved = done && sh.screenshot(path)

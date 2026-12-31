@@ -16,11 +16,16 @@ pub struct State {
     pub history: HistoryState = HistoryState {}
     pub models: ModelsState = ModelsState {}
     pub agents: AgentsState = AgentsState {}
+    pub cleanup: CleanupState = CleanupState {}
+    pub approvals: ApprovalsState = ApprovalsState {}
     pub about: AboutInfo = AboutInfo {}
     /// Present while the palette is open.
     pub palette: Option<Palette> = .None
     pub question: Option<Question> = .None
     pub toasts: Toasts = Toasts {}
+    /// What `exchange` passes on, and whether the app calls it.
+    priv wishes: Vec<Wish> = []
+    priv connected: bool = false
     priv focus: Option<Focus> = .None
     /// The control that opened the palette or the question. It gets the focus back.
     priv opener: Option<u64> = .None
@@ -38,6 +43,8 @@ pub enum Msg {
     Models { msg: ModelsMsg }
     Agents { msg: AgentsMsg }
     About { msg: AboutMsg }
+    Cleanup { msg: CleanupMsg }
+    Approvals { msg: ApprovalsMsg }
     /// The answer to the open question.
     Confirm
     Cancel
@@ -57,6 +64,7 @@ pub enum Question {
     /// `level`: Auto, or `.None` to follow a default that is Auto.
     AllowAuto { agent: Option<str>, kind: CallKind, level: Option<Level> }
     DeleteEntry { id: str }
+    RemoveKey
 }
 
 /// Reads the settings and what the first screen shows.
@@ -64,6 +72,7 @@ pub fn start() -> State needs { ports.Permissions, Settings, Offline, Models, Ag
     let s = State {
         appearance: load_appearance()
         shortcut: load_shortcut()
+        cleanup: load_cleanup()
         offline: Offline.is_on()
         offline_locked: Offline.is_locked()
         settings_readable: Settings.readable()
@@ -78,6 +87,7 @@ pub fn start() -> State needs { ports.Permissions, Settings, Offline, Models, Ag
         read_permissions(mut o)
         s.onboarding = .Some(move o)
     }
+    s.agents.host_wanted = Settings.get(HOST_KEY) == Option.Some("true")
     refresh_models(mut s)
     refresh_agents(mut s)
     refresh_history(mut s)
@@ -117,6 +127,8 @@ priv fn apply(mut s: State, move msg: Msg) needs { ports.Permissions, Settings, 
         .Models { msg: m } => update_models(mut s, move m)
         .Agents { msg: m } => update_agents(mut s, move m)
         .About { msg: m } => update_about(mut s, m)
+        .Cleanup { msg: m } => update_cleanup(mut s, move m)
+        .Approvals { msg: m } => update_approvals(mut s, m)
         .Confirm => if std.mem.replace(mut s.question, .None) is .Some(q) { confirm(mut s, q) }
         .Cancel => s.question = .None
         .DismissToast { id } => dismiss_toast(mut s.toasts, id)
@@ -162,17 +174,18 @@ priv fn run(mut s: State, command: Command) needs { Settings, Offline, Models, A
     }
 }
 
-/// Leaving a page forgets a shown token and an open question; the page that opens is read again.
+/// Leaving a page forgets a shown token, a typed key and an open question; the page that opens is read again.
 priv fn go(mut s: State, to: Nav) needs { Offline, Models, Agents, History, Desktop } {
     let moved = to.page != s.nav.page || (to.page == Page.Settings && to.settings != s.nav.settings)
     s.nav = to
     if !moved { return }
     s.agents.issued = .None
     s.question = .None
+    forget_typed_key(mut s.cleanup)
     match to.page {
         .Dictation => refresh_history(mut s)
         .Settings => match to.settings {
-            .Models => refresh_models(mut s)
+            .Dictation | .Models => refresh_models(mut s)
             .Agents => refresh_agents(mut s)
             .About => s.about = Desktop.about()
             .Appearance | .Shortcuts | .Privacy => ()
@@ -201,6 +214,7 @@ priv fn confirm(mut s: State, q: Question) needs { Models, Agents, History } {
         .ResetPolicy => reset_policy(mut s)
         .AllowAuto { agent, kind, level } => allow_auto(mut s, agent, kind, level)
         .DeleteEntry { id } => delete_entry(mut s, id)
+        .RemoveKey => remove_key(mut s)
     }
 }
 
@@ -231,5 +245,6 @@ priv fn question_text(s: State, q: Question) -> (str, str, str) {
             }
         }
         .DeleteEntry { .. } => ("Delete this dictation?", "The text is deleted from this computer. This cannot be undone.", "Delete")
+        .RemoveKey => ("Remove the key?", "It is deleted from the system's key store. A server that asks for a key then refuses, and only the rules clean your text.", "Remove")
     }
 }

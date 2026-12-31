@@ -20,12 +20,22 @@ pub struct World {
     pub today: std.time.Date = std.time.Date { year: 2026, month: 12, day: 31 }
     pub about: AboutInfo = AboutInfo { version: "0.1.0", system: "macOS (aarch64)", log_folder: .Some("/logs") }
     pub clipboard: Option<str> = .None
+    /// `save_key` and `remove_key` change it at once.
+    pub key: KeyStatus = KeyStatus { state: .Absent }
+    /// Taken one by one once a test was asked for, whatever its number.
+    pub tests: Vec<TestResult> = []
+    /// `set_host` changes it at once, unless `host` is broken.
+    pub host: HostStatus = .Off
+    pub requests: Vec<FakeRequest> = []
     /// Everything that was asked for, for example `download whisper-small`. Reads are not listed.
     pub calls: Vec<str> = []
     /// The calls that fail, by their first word, for example `download`; reads are `installed`,
     /// `agents`, `history` and `diagnostics`.
     pub broken: Vec<str> = []
 }
+
+@derive(Eq)
+pub struct FakeRequest { pub id: u64, pub request: ApprovalRequest }
 
 /// The token every fake pairing gets.
 pub const FAKE_TOKEN: str = "crastu_0123456789abcdef"
@@ -67,7 +77,7 @@ priv fn read_world(w: World, what: str) fails { ports.Failure } {
     if w.broken.contains(what) { fail ports.Failure { kind: .Internal, message: "$what is broken" } }
 }
 
-pub layer Fake: Settings, Offline, Models, Agents, History, Desktop, ports.Permissions, FakeControl {
+pub layer Fake: Settings, Offline, Models, Agents, History, Desktop, Cleanup, AgentHost, Approvals, ports.Permissions, FakeControl {
     let state: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
 
     fn world() -> World { state.with_mutex { mut w => w.clone() } }
@@ -197,4 +207,40 @@ pub layer Fake: Settings, Offline, Models, Agents, History, Desktop, ports.Permi
     }
     fn perform(action: AppAction) fails { ports.Failure } { state.with_mutex { mut w => ask_world(mut w, "perform", "$action")? } }
     fn open_url(url: str) fails { ports.Failure } { state.with_mutex { mut w => ask_world(mut w, "open_url", url)? } }
+
+    fn key_status() -> KeyStatus { state.with_mutex { mut w => w.key.clone() } }
+    /// `calls` gets the length of the key, not the key.
+    fn save_key(key: Secret) {
+        state.with_mutex { mut w =>
+            w.calls.push("save_key of ${key.reveal().len()}")
+            w.key = KeyStatus { state: .Saved }
+        }
+    }
+    fn remove_key() { state.with_mutex { mut w => w.calls.push("remove_key"); w.key = KeyStatus { state: .Absent } } }
+    fn test_cleanup(run: u64, _text: str) { state.with_mutex { mut w => w.calls.push("test $run") } }
+    fn take_test() -> Option<TestResult> {
+        state.with_mutex { mut w => if w.calls.any({ c => c.starts_with("test ") }) { w.tests.try_remove(0) } else { .None } }
+    }
+
+    fn host_status() -> HostStatus { state.with_mutex { mut w => w.host.clone() } }
+    fn set_host(on: bool) {
+        state.with_mutex { mut w =>
+            w.calls.push("set_host $on")
+            w.host = if !on { .Off } else if w.broken.contains("host") { .Failed("host is broken") } else { .Running }
+        }
+    }
+
+    fn waiting() -> Vec<u64> { state.with_mutex { mut w => [r.id for r in w.requests] } }
+    fn details(id: u64) -> Option<ApprovalRequest> {
+        state.with_mutex { mut w =>
+            w.calls.push("details $id")
+            match w.requests.find_index({ r => r.id == id }) { .Some(i) => .Some(w.requests[i].request.clone()), .None => .None }
+        }
+    }
+    fn answer(id: u64, allow: bool) {
+        state.with_mutex { mut w =>
+            w.calls.push(if allow { "allow $id" } else { "deny $id" })
+            w.requests.retain { r => r.id != id }
+        }
+    }
 }
