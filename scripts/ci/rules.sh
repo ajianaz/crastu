@@ -32,4 +32,7 @@ $literals"
 # GPUI belongs to the frozen Rust version only.
 gpui=$(git grep -il gpui -- pkg native apps/crastu workspace.blood package.lock scripts ':!scripts/ci/rules.sh' || true)
 [ -z "$gpui" ] || fail "GPUI is not used in the Blood version: $gpui"
+# Offline: what may reach the network, and that the rule still catches what it is for.
+sh scripts/ci/network-rule.sh --self-test || bad=1
+sh scripts/ci/network-rule.sh || bad=1
 exit "$bad"

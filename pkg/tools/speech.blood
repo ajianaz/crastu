@@ -1,0 +1,97 @@
+/// The way from a job to the recogniser. A `ports.Transcriber` belongs to one thread, and jobs run on
+/// others, so the thread that owns one runs `serve_speech` and the jobs send it their pieces.
+namespace tools
+
+priv struct Piece { id: u64, samples: Vec<f32>, language: Option<str> }
+priv struct Heard { id: u64, result: Result<ports.Transcript, ports.Failure> }
+
+pub shareable service FileSpeech {
+    /// Speech at `ports.SPEECH_RATE`, a piece at a time. Fails with kind `Model` while no thread
+    /// serves.
+    fn hear(move samples: Vec<f32>, language: Option<str>) -> ports.Transcript fails { ports.Failure };
+    /// Ends `serve_speech`.
+    fn close();
+    priv fn serving(on: bool);
+    /// Waits for a piece. `.None` once it is closed.
+    priv fn next() -> Option<Piece>;
+    priv fn answer(move heard: Heard);
+}
+
+pub layer SpeechLine: FileSpeech {
+    let pieces: std.sync.Channel<Piece> = new_pieces()
+    defer drop_pieces(move pieces)
+    let answers: std.sync.Channel<Heard> = new_answers()
+    defer drop_answers(move answers)
+    let open: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    /// The number of the last piece. Held while one is out, so they go one at a time.
+    let turn: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+
+    fn hear(move samples: Vec<f32>, language: Option<str>) -> ports.Transcript fails { ports.Failure } {
+        let result = turn.with { mut last =>
+            last += 1
+            exchange(pieces, answers, open, Piece { id: last, samples: move samples, language: language.clone() })
+        }
+        match move result { .Ok(t) => t, .Err(f) => fail f }
+    }
+    fn close() { pieces.close() }
+    fn serving(on: bool) { open.store(on, .Release) }
+    fn next() -> Option<Piece> { (try pieces.recv()).ok() }
+    fn answer(move heard: Heard) { let _ = answers.try_send(move heard) }
+}
+
+priv fn new_pieces() -> std.sync.Channel<Piece> { std.sync.Channel.unbounded() }
+priv fn drop_pieces(move c: std.sync.Channel<Piece>) { std.sync.Channel.release(move c) }
+priv fn new_answers() -> std.sync.Channel<Heard> { std.sync.Channel.unbounded() }
+priv fn drop_answers(move c: std.sync.Channel<Heard>) { std.sync.Channel.release(move c) }
+
+/// How often a waiting job looks whether the thread is still there.
+priv const LOOK_NS: u64 = 100_000_000
+
+priv fn no_model() -> ports.Failure {
+    ports.Failure { kind: .Model, message: "no speech model is ready for files" }
+}
+
+priv fn exchange(
+    pieces: std.sync.Channel<Piece>, answers: std.sync.Channel<Heard>, open: std.sync.Atomic<bool>, move piece: Piece,
+) -> Result<ports.Transcript, ports.Failure> {
+    let id = piece.id
+    if !open.load(.Acquire) || pieces.try_send(move piece).is_err() { return .Err(no_model()) }
+    while true {
+        match answers.recv_timeout(LOOK_NS) {
+            // An older number answers a piece that nobody waits for any more.
+            .Ok(heard) => if heard.id == id { return heard.result }
+            .Err(_) => if !open.load(.Acquire) { return .Err(no_model()) }
+        }
+    }
+    .Err(no_model())
+}
+
+/// Answers the jobs until `FileSpeech.close`. Provide the recogniser inside the thread.
+pub fn serve_speech() needs { FileSpeech, ports.Transcriber } {
+    FileSpeech.serving(true)
+    defer FileSpeech.serving(false)
+    while FileSpeech.next() is .Some(piece) {
+        let result = try ports.Transcriber.transcribe(piece.samples, ports.SpeechOptions { language: piece.language.clone() })
+        FileSpeech.answer(Heard { id: piece.id, result })
+    }
+}
+
+/// `ports.Media` for a build that cannot read media files yet.
+pub layer NoMedia: ports.Media {
+    fn probe(_path: str) -> ports.MediaInfo fails { ports.Failure } { fail no_media() }
+    fn open_video(_path: str, _want: ports.VideoWant) -> u64 fails { ports.Failure } { fail no_media() }
+    fn next_frame(_reader: u64, mut _pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } { fail no_media() }
+    fn open_audio(_path: str, _rate: u32, _channels: u32, _start_us: u64) -> u64 fails { ports.Failure } { fail no_media() }
+    fn read_audio(_reader: u64, mut _out: Vec<f32>, _most: u64) -> u64 fails { ports.Failure } { fail no_media() }
+    fn create(_path: str, _spec: ports.WriteSpec) -> u64 fails { ports.Failure } { fail no_media() }
+    fn write_frame(_writer: u64, _rgba: [u8]) fails { ports.Failure } { fail no_media() }
+    fn write_audio(_writer: u64, _samples: [f32]) fails { ports.Failure } { fail no_media() }
+    fn finish(_writer: u64) fails { ports.Failure } { fail no_media() }
+    fn open_copy(_source: str, _target: str, _max_height: u32) -> u64 fails { ports.Failure } { fail no_media() }
+    fn copy_step(_copy: u64) -> Option<f32> fails { ports.Failure } { fail no_media() }
+    fn close(_id: u64) {}
+}
+
+priv fn no_media() -> ports.Failure {
+    ports.Failure { kind: .Unsupported, message: "this version of Crastu cannot read sound and video files yet" }
+}

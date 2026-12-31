@@ -1,0 +1,109 @@
+namespace tools
+
+priv layer NoTools: agents.Toolbox {
+    fn specs() -> Vec<agents.ToolSpec> { [] }
+    fn call(name: str, _args: std.json.Value) -> std.json.Value fails { agents.ToolError } { fail .Unknown { name: name.clone() } }
+}
+
+/// The answer as JSON, or the error.
+priv fn ask(tool: str, args: str) -> str needs { agents.Toolbox } {
+    let done: Result<std.json.Value, agents.ToolError> = try {
+        let plain = agents.Toolbox.prepare(tool, value_of(args))?
+        .Ok(agents.Toolbox.call(tool, plain)?)
+    } catch { e => .Err(e) }
+    match move done { .Ok(v) => v.encode(), .Err(e) => e.text() }
+}
+
+/// The texts of the answer in order, and whether there is more.
+priv fn texts(args: str) -> (Vec<str>, bool) needs { agents.Toolbox } fails { std.json.Bad } {
+    let a = std.json.decode<Answer>(ask(HISTORY_SEARCH, args))?
+    ([d.text.clone() for d in a.dictations], a.more)
+}
+
+priv fn dictate(text: str, app: str) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    store.history_add(store.NewDictation {
+        text: text.clone(), app_id: .Some("com.example.${app.lower()}"), app_name: .Some(app.clone()), language: .Some("en"), duration_ms: 2_400,
+    })?
+}
+
+test "the search takes words, a time range, an app and a limit" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, NoTools, HistorySearch } {
+        let _ = store.migrate(store.history_schema())?
+        let _ = dictate("call the bank", "Notes")?
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        let _ = dictate("the bank called back", "Mail")?
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        let _ = dictate("buy bread", "Notes")?
+        assert texts("{}")? == (["buy bread", "the bank called back", "call the bank"], false)
+        assert texts("null")?.0.len() == 3
+        assert texts(r#"{"words":"bank call"}"#)? == (["the bank called back", "call the bank"], false)
+        assert texts(r#"{"words":"gold"}"#)?.0.is_empty()
+        assert texts(r#"{"app":"notes"}"#)?.0 == ["buy bread", "call the bank"]
+        assert texts(r#"{"app":"com.example.MAIL"}"#)?.0 == ["the bank called back"]
+        assert texts(r#"{"since":"1970-01-01T00:01:00Z"}"#)?.0.len() == 2
+        assert texts(r#"{"since":"1970-01-01T01:01:00+01:00","until":"1970-01-01T00:02:00Z"}"#)?.0 == ["the bank called back"]
+        assert texts(r#"{"limit":1}"#)? == (["buy bread"], true)
+        assert texts(r#"{"limit":1,"words":"bread"}"#)? == (["buy bread"], false)
+        assert ask(HISTORY_SEARCH, r#"{"words":"bread"}"#)
+            == r#"{"dictations":[{"text":"buy bread","cut":false,"app":"Notes","language":"en","at":"1970-01-01T00:02:00Z","seconds":2}],"more":false}"#
+    }
+}
+
+test "a deleted dictation never appears, by word or in the list" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, NoTools, HistorySearch } {
+        let _ = store.migrate(store.history_schema())?
+        let gone = dictate("my secret plan", "Notes")?
+        let _ = dictate("my public plan", "Notes")?
+        assert texts(r#"{"words":"plan"}"#)?.0.len() == 2
+        assert store.history_delete(gone)?
+        for args in ["{}", r#"{"words":"plan"}"#, r#"{"app":"Notes"}"#] { assert texts(args)?.0 == ["my public plan"] }
+        assert texts(r#"{"words":"secret"}"#)?.0.is_empty()
+        let _ = store.history_clear()?
+        assert texts("{}")? == ([], false)
+    }
+}
+
+test "an answer stays small, whatever is in the history" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, NoTools, HistorySearch } {
+        let _ = store.migrate(store.history_schema())?
+        // Two bytes a letter, so a cut in the middle of one would show.
+        let long = "x${std.text.repeat("é", 20_000)}"
+        for _ in 0..12 { let _ = dictate(long, "Notes")? }
+        let answer = ask(HISTORY_SEARCH, r#"{"limit":50}"#)
+        assert answer.len() < 60_000
+        let a = std.json.decode<Answer>(answer)?
+        assert a.more && a.dictations.len() == 6 && a.dictations[0].cut
+        assert a.dictations[0].text.len() == MAX_TEXT - 1
+    }
+}
+
+test "an old entry is found behind many new ones" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory, NoTools, HistorySearch } {
+        let _ = store.migrate(store.history_schema())?
+        let _ = dictate("the first", "Mail")?
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        for _ in 0..450 { let _ = dictate("later", "Notes")? }
+        assert texts(r#"{"app":"Mail"}"#)? == (["the first"], false)
+        assert texts(r#"{"until":"1970-01-01T00:00:30Z"}"#)? == (["the first"], false)
+    }
+}
+
+test "the person sees the arguments that hold, and arguments that are wrong are not repeated" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, NoTools, HistorySearch } {
+        assert agents.Toolbox.prepare(HISTORY_SEARCH, value_of(r#"{"app":null,"words":"bank"}"#))?.encode() == r#"{"words":"bank","limit":10}"#
+        assert agents.Toolbox.prepare(HISTORY_SEARCH, .Null)?.encode() == r#"{"limit":10}"#
+        for wrong in [
+            r#"{"wrods":"secret"}"#, r#"{"words":["secret"]}"#, r#"{"since":"secret"}"#, r#"{"limit":0}"#, r#"{"limit":51}"#,
+            r#"{"limit":"secret"}"#, r#"["secret"]"#,
+        ] {
+            let said = ask(HISTORY_SEARCH, wrong)
+            assert said.starts_with("invalid arguments") && !said.contains("secret")
+        }
+        // No table yet.
+        assert ask(HISTORY_SEARCH, "{}") == "the dictation history cannot be read"
+        assert ask("other", "{}") == "unknown tool: other"
+        let specs = agents.Toolbox.specs()
+        assert specs.len() == 1 && specs[0].asks && specs[0].risk == .Read && specs[0].description.contains("full text")
+        assert !(specs[0].input_schema is .Null)
+    }
+}
