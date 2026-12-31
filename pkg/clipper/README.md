@@ -12,11 +12,11 @@ The app runs `store.migrate(clips_schema())` once, provides `provider.TextModel`
 
 ## What to look for
 
-`SuggestOptions.wish` is the user's own text, up to 5000 characters. With a model, one request per 60 KB of transcript asks which passages fit, and each clip gets a `fit` next to its marks. Without one, or when it fails, clips that share words with the wish go up, and their reason says that this is all it means. A wish only gives `lift`, which orders the list. It never changes marks, totals or passes, and a clip with `lift` is never hidden.
+`SuggestOptions.wish` is the user's own text, up to 5000 characters. With a model, one request per 60 KB of transcript asks which passages fit, and up to half of the list is kept for them, also when they are weak. Without one, or when it fails, clips that share words with the wish go up. `lift_reason` says which of the two it was. A wish only gives `lift`, which orders the list. The request for marks does not contain it, so it cannot change them. A clip that the model picked for the wish is never hidden.
 
 ## Moving a clip
 
-`move_clip` takes new first and last words, numbered as in `Facts.words`. The scores stay with the words they were given for, so the clip says `moved`. A decision on it is logged as such and counts for preferences, not for agreement. A verdict from before the move keeps counting, because it was about what was scored.
+`move_clip` takes new first and last words, numbered as in `Facts.words`. The scores stay with the words they were given for, so the clip says `moved`. A decision on it is logged as such and counts for preferences, not for agreement. A verdict from before the move keeps counting, because it was about what was scored. An agent can only move clips that the user has not decided on or moved, to at most three minutes.
 
 ## Scores are advice
 
@@ -39,4 +39,4 @@ Two limits. While low scores are hidden the user rarely decides on them, so new 
 
 ## What is stored
 
-Clips with their text, every decision with its marks, the hiding switch per scorer, and a summary of at most 200 decisions with six short openings. All of it is in the local database. With a model set, a clip's text, those openings and the wish go to the user's provider, and with a wish the whole transcript does. `forget_clips(source)` deletes the text.
+Clips with their text, every decision with its marks, the hiding switch per scorer, and a summary of at most 200 decisions with six short openings. All of it is in the local database. With a model set, a clip's text, and those openings go to the user's provider, and with a wish that text and the whole transcript do. `forget_clips(source)` deletes the text.
