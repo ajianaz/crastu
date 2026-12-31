@@ -1,0 +1,66 @@
+/// `--pictures FOLDER`: saves every screen as a PNG. On Linux this needs no display.
+namespace views.demo.pictures
+
+layer Services = { shell.Fake }
+
+pub fn save_all(folder: str) -> u8 needs { ui.WindowHost, Services, std.sys.Stdio } {
+    let failed: u64 = 0
+    for name in ["dictation", "dictation-min", "dictation-empty", "palette", "models", "agents", "token", "question", "appearance", "privacy", "shortcuts", "about", "paper", "signal", "setup-welcome", "setup-permissions", "setup-models", "setup-shortcut", "setup-agents", "setup-done"] {
+        views.demo.sample.fill(name.starts_with("setup"))
+        let s = shell.start()
+        let focus: Option<shell.Focus> = .None
+        for msg in steps(name) { focus = shell.update(mut s, msg.clone()) }
+        if name == "dictation-empty" { s.history.entries = [] }
+        let small = name.ends_with("-min")
+        let path = "$folder/$name.png"
+        if !save(s, if small { views.MIN_WIDTH } else { views.WIDTH }, if small { views.MIN_HEIGHT } else { views.HEIGHT }, focus, path) {
+            std.sys.Stdio.eprintln("could not save $path")
+            failed += 1
+        }
+    }
+    if failed == 0 { 0 } else { 1 }
+}
+
+/// The messages that lead to a picture.
+priv fn steps(name: str) -> Vec<shell.Msg> {
+    match name {
+        "dictation" | "dictation-min" => [.History(.Select("6"))]
+        "paper" => [.Do(.SetTheme(.Paper)), .History(.Select("6")), .Models(.Refresh)]
+        "signal" => [.Do(.SetTheme(.Signal)), .Do(.OpenSettings(.Models)), .Do(.SetDensity(.Comfortable))]
+        "palette" => [.Palette(.Open)]
+        "models" => [.Do(.OpenSettings(.Models)), .Models(.Download("whisper-small")), .Do(.SetOffline(true))]
+        "agents" => [.Do(.OpenSettings(.Agents)), .Agents(.NameTyped("Bad Name"))]
+        "token" => [.Do(.OpenSettings(.Agents)), .Agents(.AskRotate("tole")), .Agents(.CloseToken), .Agents(.CopyToken), .Agents(.NameTyped("cursor")), .Agents(.Pair)]
+        "question" => [.Do(.OpenSettings(.Agents)), .Agents(.AskRevoke("tole"))]
+        "appearance" => [.Do(.OpenSettings(.Appearance))]
+        "privacy" => [.Do(.OpenSettings(.Privacy)), .Do(.ToggleOffline)]
+        "shortcuts" => [.Do(.OpenSettings(.Shortcuts))]
+        "about" => [.Do(.OpenSettings(.About)), .About(.CopyDiagnostics)]
+        "setup-permissions" => [.Onboarding(.GoTo(.Permissions))]
+        "setup-models" => [.Onboarding(.GoTo(.Models))]
+        "setup-shortcut" => [.Onboarding(.GoTo(.Shortcut))]
+        "setup-agents" => [.Onboarding(.GoTo(.Agents))]
+        "setup-done" => [.Onboarding(.GoTo(.Done))]
+        _ => []
+    }
+}
+
+priv fn save(s: shell.State, width: f32, height: f32, focus: Option<shell.Focus>, path: str) -> bool needs { ui.WindowHost } {
+    let sh = ui.Window.open(width, height, "Crastu", .Dark, .Standard {})
+    if !sh.is_open() { return false }
+    let scene = ui.Scene.open<shell.Msg>(1024, width, height)
+    let done = false
+    // Two frames: the first one measures the text that the second one places.
+    for i in 0..2u64 {
+        if i == 1 && focus is .Some(f) {
+            let shown = s.clone()
+            scene.input_with(mut shown, .Focus { id: views.focus_id(f, ui.Id.root()) }, { s, mut v => views.draw(s, mut v) }, { mut _s, move _msg, move cmds => cmds })
+        }
+        scene.invalidate()
+        let kind = scene.step_host_with(s, mut sh, { s, mut v => views.draw(s, mut v) })
+        if !(kind is ui.engine.FrameKind.Idle) { done = sh.present_offscreen(mut scene, kind, scene.wants_frame()) > 0 }
+    }
+    let saved = done && sh.screenshot(path)
+    sh.close()
+    saved
+}

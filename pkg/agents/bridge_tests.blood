@@ -34,9 +34,15 @@ priv fn call_line(id: u64, tool: str, args: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}"
 }
 
+/// The answer to request `id`; answers can come in any order.
+priv fn answer_to(lines: [str], id: u64) -> str {
+    for l in lines { if l.contains("\"id\":$id}") || l.contains("\"id\":$id,") { return l.clone() } }
+    "no answer to $id"
+}
+
 /// Feeds a whole client session and returns the answers, one per line.
 priv fn session(token: Option<std.Redacted<str>>, lines: [str]) -> Vec<str>
-    needs { Backend, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { Refused, std.Malformed } {
+    needs { std.tasks.Tasks, Backend, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { Refused, std.Malformed } {
     std.sys.Stdio.Capture.clear_stdout()
     std.sys.Stdio.Capture.feed_text("$HELLO\n$READY\n")
     for l in lines { std.sys.Stdio.Capture.feed_text("$l\n") }
@@ -45,21 +51,21 @@ priv fn session(token: Option<std.Redacted<str>>, lines: [str]) -> Vec<str>
 }
 
 test "the handshake announces the tools, and the list shows their risk" {
-    provide { std.sys.Stdio.Capture, FakeHost } {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Capture, FakeHost } {
         let out = session(.None, [r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#])?
         assert out.len() == 2
-        assert out[0].contains("\"capabilities\":{\"tools\":{}}")
-        assert out[0].contains("\"name\":\"crastu\",\"version\":\"1.2.3\"")
-        assert out[1].contains("\"name\":\"project_list\"") && out[1].contains("Reject a clip. (risk: change)")
-        assert out[1].contains("\"inputSchema\":{\"type\":\"object\"")
+        assert answer_to(out, 1).contains("\"capabilities\":{\"tools\":{}}")
+        assert answer_to(out, 1).contains("\"name\":\"crastu\",\"version\":\"1.2.3\"")
+        assert answer_to(out, 2).contains("\"name\":\"project_list\"") && answer_to(out, 2).contains("Reject a clip. (risk: change)")
+        assert answer_to(out, 2).contains("\"inputSchema\":{\"type\":\"object\"")
         assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
     }
 }
 
 test "calls go to the host with the label, the arguments and the token" {
-    provide { std.sys.Stdio.Capture, FakeHost } {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Capture, FakeHost } {
         let out = session(.None, [call_line(2, "project_list", "{}")])?
-        assert out[1].contains("Money Talk #12") && !out[1].contains("isError")
+        assert answer_to(out, 2).contains("Money Talk #12") && !answer_to(out, 2).contains("isError")
         let _ = session(.Some(std.Redacted.new("crastu_t")), [call_line(2, "clip_reject", r#"{"clip":"c1"}"#)])?
         let _ = session(.Some(std.Redacted.new("")), [call_line(2, "project_list", "{}")])?
         assert Seen.calls() == [
@@ -72,10 +78,10 @@ test "calls go to the host with the label, the arguments and the token" {
 }
 
 test "a refusal is a tool error, and an unknown tool never reaches the host" {
-    provide { std.sys.Stdio.Capture, FakeHost } {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Capture, FakeHost } {
         let out = session(.None, [call_line(2, "clip_reject", "{}"), call_line(3, "nope", "{}")])?
-        assert out[1].contains("needs approval") && out[1].contains("\"isError\":true")
-        assert out[2].contains("unknown tool") && out[2].contains("\"error\"")
+        assert answer_to(out, 2).contains("needs approval") && answer_to(out, 2).contains("\"isError\":true")
+        assert answer_to(out, 3).contains("unknown tool") && answer_to(out, 3).contains("\"error\"")
         assert Seen.calls().len() == 1
     }
 }
@@ -89,13 +95,19 @@ test "an empty token stays a token on the socket" {
     assert call_from_wire(json_of(r#"{"agent":"a","name":"n"}"#))?.token is .None
 }
 
-priv fn all_sessions(token: str, revoked: bool) -> Vec<str>
-    needs { Backend, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { Refused, std.Malformed } {
-    let calls = [call_line(2, "project_list", "{}"), call_line(3, "job_cancel", r#"{"job":"my-secret-argument"}"#)]
-    let all: Vec<str> = []
-    if !revoked { all.append_move(session(.None, calls)?) }
-    all.append_move(session(.Some(std.Redacted.new(token.clone())), calls)?)
-    if !revoked { all.append_move(session(.Some(std.Redacted.new("crastu_nope")), calls)?) }
+/// Two calls, one after the other, so that the log has a known order.
+priv fn two_calls(token: Option<std.Redacted<str>>) -> Vec<str>
+    needs { std.tasks.Tasks, Backend, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { Refused, std.Malformed } {
+    let read = session(token, [call_line(2, "project_list", "{}")])?
+    let change = session(token, [call_line(2, "job_cancel", r#"{"job":"my-secret-argument"}"#)])?
+    [answer_to(read, 2), answer_to(change, 2)]
+}
+
+priv fn all_sessions(token: str) -> Vec<str>
+    needs { std.tasks.Tasks, Backend, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { Refused, std.Malformed } {
+    let all = two_calls(.None)?
+    all.append_move(two_calls(.Some(std.Redacted.new(token.clone())))?)
+    all.append_move(two_calls(.Some(std.Redacted.new("crastu_nope")))?)
     all
 }
 
@@ -121,22 +133,22 @@ test "from an MCP client to the database: paired, unpaired, wrong and revoked" {
             }
             assert wait_for_host(path)
             let first: Result<Vec<str>, str> = try {
-                provide { SocketBackend(path) } { .Ok(all_sessions(token, false)?) }
+                provide { SocketBackend(path) } { .Ok(all_sessions(token)?) }
             } catch { _ => .Err("the first sessions failed") }
             // Another process revokes the agent while the host runs: it acts on the next call.
             let second: Result<Vec<str>, str> = try {
                 provide { sql.sqlite.Open(db, .{}), SqlStore } { revoke_agent("tole")? }
-                provide { SocketBackend(path) } { .Ok(all_sessions(token, true)?) }
+                provide { SocketBackend(path) } { .Ok(two_calls(.Some(std.Redacted.new(token.clone())))?) }
             } catch { _ => .Err("the second sessions failed") }
             let _ = raw_exchange(path, STOP_LINE)
             assert server.join_ok() == .Ok(true)
             let .Ok(out) = move first else { assert false; return }
             let .Ok(revoked) = move second else { assert false; return }
-            assert out.len() == 9 && revoked.len() == 3
-            assert !out[1].contains("isError") && out[2].contains("needs approval")
-            assert !out[4].contains("isError") && out[5].contains("needs approval")
-            assert out[7].contains("not valid") && out[8].contains("not valid")
-            assert revoked[1].contains("revoked") && revoked[2].contains("revoked")
+            assert out.len() == 6 && revoked.len() == 2
+            assert out[0].contains("\"text\":\"[]\"") && out[1].contains("needs approval")
+            assert out[2].contains("\"text\":\"[]\"") && out[3].contains("needs approval")
+            assert out[4].contains("not valid") && out[5].contains("not valid")
+            assert revoked[0].contains("revoked") && revoked[1].contains("revoked")
         }
         provide { sql.sqlite.Open(db, .{}), SqlStore } {
             let log = AgentStore.recent_activity(100)?
@@ -152,6 +164,103 @@ test "from an MCP client to the database: paired, unpaired, wrong and revoked" {
                 "claude-code false project_list bad token blocked", "claude-code false job_cancel bad token blocked",
                 "claude-code false project_list bad token blocked", "claude-code false job_cancel bad token blocked",
             ]
+        }
+    }
+}
+
+priv shareable service Keyboard {
+    fn type_line(line: str)
+    fn hang_up()
+    /// Waits; empty after `hang_up`.
+    fn next_line() -> str
+}
+
+priv fn new_keys() -> std.sync.Channel<str> { std.sync.Channel.unbounded<str>() }
+priv fn drop_keys(move c: std.sync.Channel<str>) { std.sync.Channel.release(move c) }
+
+priv layer Keys: Keyboard {
+    let keys: std.sync.Channel<str> = new_keys()
+    defer drop_keys(move keys)
+
+    fn type_line(line: str) { let _ = keys.send("$line\n") }
+    fn hang_up() { keys.close() }
+    fn next_line() -> str { keys.recv() ?? "" }
+}
+
+/// A stdin that waits for the test instead of ending.
+priv layer Typed: std.sys.Stdio needs { std.sys.Stdio, Keyboard } {
+    fn read_in_max(mut into: std.bytes.Bytes, _max: u64) -> u64 fails { std.sys.IoError } {
+        let line = Keyboard.next_line()
+        into.push_str(line)
+        line.len()
+    }
+    ..
+}
+
+/// Waits until stdout holds the answer to `id`.
+priv fn answered(id: u64) -> str needs { std.sys.Stdio.CaptureControl, std.sys.Clock } {
+    for _ in 0..500 {
+        let lines = (std.sys.Stdio.Capture.stdout_text() ?? "").lines()
+        let found = answer_to(lines, id)
+        if !found.starts_with("no answer") { return found }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    "no answer to $id"
+}
+
+/// Whether the log gets a line with `decision`.
+priv fn logs(decision: str) -> bool needs { AgentStore, std.sys.Clock } {
+    for _ in 0..500 {
+        for e in AgentStore.recent_activity(10) ?? [] { if e.activity.decision == decision { return true } }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+@timeout(ms: 30000)
+test "a ping is answered while a call waits for approval, and a cancellation withdraws the call" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.os.Libc,
+        std.tasks.PoolTasks, std.sys.Stdio.Capture, Keys, Typed, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools,
+        OpenDialog, NoRefusals,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("ag")?
+        defer dir.close()?
+        let path = dir.join("s.sock")?
+        let host = Host.new()?
+        scope {
+            let server = fork { host_at(host, path) }
+            assert wait_for_host(path)
+            let shim = fork {
+                let served: Result<(), str> = try {
+                    provide { SocketBackend(path) } { .Ok(serve_mcp("claude-code", .None, "1")?) }
+                } catch { _ => .Err("the MCP server failed") }
+                served
+            }
+            Keyboard.type_line(HELLO)
+            Keyboard.type_line(READY)
+            Keyboard.type_line(call_line(2, "clip_reject", "{}"))
+            Dialog.wait_until_open()
+            Keyboard.type_line(r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#)
+            let ping = answered(3)
+            let read = { Keyboard.type_line(call_line(4, "project_list", "{}")); answered(4) }
+            Keyboard.type_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}"#)
+            let withdrawn = logs("not approved")
+            Keyboard.type_line(call_line(5, "clip_reject", "{}"))
+            Dialog.wait_until_open()
+            Dialog.answer(true)
+            let approved = answered(5)
+            Keyboard.hang_up()
+            let served = shim.join_ok()
+            let _ = raw_exchange(path, STOP_LINE)
+            assert server.join_ok()
+            assert served == .Ok(())
+            assert ping.contains("\"result\":{}")
+            assert read.contains("\"text\":\"[]\"")
+            assert withdrawn
+            assert approved.contains("rejected")
+            // The client withdrew this request, so it gets no answer.
+            assert answer_to(std.sys.Stdio.Capture.stdout_text()?.lines(), 2) == "no answer to 2"
         }
     }
 }

@@ -1,0 +1,298 @@
+/// The controls of the main window, over the values of `shell`.
+///
+/// `ui.kit` has the same controls but only in its own two palettes, so these are built from the
+/// same parts with the colours of `pkg/design`.
+namespace views
+
+/// What every view needs to know about the look.
+priv struct Look { t: design.Theme, hit: f32 }
+
+priv fn look(a: shell.Appearance) -> Look {
+    Look {
+        t: design.theme(match a.theme { .Graphite => .Graphite, .Paper => .Paper, .Signal => .Signal })
+        hit: match a.density { .Compact => design.HIT_COMPACT, .Comfortable => design.HIT_COMFORTABLE }
+    }
+}
+
+priv const LINE: f32 = 1.0
+priv const DISABLED: f32 = 0.45
+priv const SMALL_ICON: f32 = 16.0
+priv const TRACK_WIDTH: f32 = 34.0
+priv const THUMB: f32 = 16.0
+priv const BAR_HEIGHT: f32 = 6.0
+
+priv fn tone_ink(tone: shell.Tone, l: Look) -> ui.Color {
+    match tone { .Neutral => l.t.text_2, .Accent => l.t.accent, .Warn => l.t.warn, .Danger => l.t.danger }
+}
+
+priv fn tone_fill(tone: shell.Tone, l: Look) -> ui.Color {
+    match tone { .Neutral => l.t.raised, .Accent => l.t.accent_soft, .Warn => l.t.warn_soft, .Danger => l.t.danger_soft }
+}
+
+// Text
+
+/// One line, as wide as its text.
+priv fn words<Msg>(mut v: ui.View<Msg>, key: str, text: str, font: ui.Font, ink: ui.Color) {
+    let st = v.style(ui.Style { font, color: .Some(ink) })
+    v.text(key, text, st)
+}
+
+/// Text that fills the width and wraps.
+priv fn prose<Msg>(mut v: ui.View<Msg>, key: str, text: str, font: ui.Font, ink: ui.Color) {
+    let st = v.style(ui.Style { font, color: .Some(ink) })
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+priv fn hint<Msg>(mut v: ui.View<Msg>, key: str, text: str, l: Look) {
+    if !text.is_empty() { prose(mut v, key, text, design.label(), l.t.text_2) }
+}
+
+/// The heading of a page, with the line under it when there is one.
+priv fn page_title<Msg>(mut v: ui.View<Msg>, title: str, about: str, l: Look) {
+    v.col("head", ui.Box { gap: design.SPACE_4 }) { mut v =>
+        prose(mut v, "title", title, design.display(), l.t.text)
+        v.describe_heading()
+        if !about.is_empty() { prose(mut v, "about", about, design.body(), l.t.text_2) }
+    }
+}
+
+priv fn section_title<Msg>(mut v: ui.View<Msg>, key: str, text: str, l: Look) {
+    prose(mut v, key, text, design.title(), l.t.text)
+    v.describe_heading()
+}
+
+// Boxes
+
+priv fn card_style<Msg>(mut v: ui.View<Msg>, l: Look) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(l.t.surface)
+        border_w: LINE
+        border: .Some(l.t.border)
+        radius: design.RADIUS_CARD
+        pad: ui.Insets.all(design.SPACE_16)
+    })
+}
+
+/// A rounded frame around rows that `divider` separates.
+priv fn list_style<Msg>(mut v: ui.View<Msg>, l: Look) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(l.t.surface)
+        border_w: LINE
+        border: .Some(l.t.border)
+        radius: design.RADIUS_CARD
+        clip_children: true
+    })
+}
+
+priv fn divider<Msg>(mut v: ui.View<Msg>, l: Look) {
+    let st = v.style(ui.Style { bg: .Some(l.t.border) })
+    v.row("line", ui.Box { h: .Fixed(LINE), style: st }) { mut _v => }
+}
+
+/// A line of the height of its row, between two columns.
+priv fn upright<Msg>(mut v: ui.View<Msg>, key: str, l: Look) {
+    let st = v.style(ui.Style { bg: .Some(l.t.border) })
+    v.col(key, ui.Box { w: .Fixed(LINE), h: .Fill, style: st }) { mut _v => }
+}
+
+// Controls
+
+priv fn button_style(kind: shell.ButtonKind, l: Look) -> ui.Style {
+    let t = l.t
+    let base = ui.Style {
+        font: ui.Font.aligned(design.TYPE_BODY, ui.FACE_MEDIUM, .Center)
+        radius: design.RADIUS_CONTROL
+        pad: ui.Insets.xy(design.SPACE_12, 0.0)
+    }
+    match kind {
+        .Primary => ui.Style { bg: .Some(t.accent), hover_bg: .Some(t.accent_hover), pressed_bg: .Some(t.accent_press), color: .Some(t.on_accent), ..base }
+        .Secondary => ui.Style { bg: .Some(t.raised), hover_bg: .Some(t.border), pressed_bg: .Some(t.border), color: .Some(t.text), border_w: LINE, border: .Some(t.border), ..base }
+        .Ghost => ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.raised), pressed_bg: .Some(t.raised), color: .Some(t.text), ..base }
+        .QuietDanger => ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.danger_soft), pressed_bg: .Some(t.danger_soft), color: .Some(t.danger), ..base }
+        .Danger => ui.Style { bg: .Some(t.danger), hover_bg: .Some(ui.Color.over_srgb(t.danger, t.text, 0.12)), pressed_bg: .Some(t.danger), color: .Some(t.on_danger), ..base }
+    }
+}
+
+priv fn button(mut v: ui.View<shell.Msg>, key: str, b: shell.Button, l: Look) { button_wide(mut v, key, b, .Hug, l) }
+
+priv fn button_wide(mut v: ui.View<shell.Msg>, key: str, b: shell.Button, w: ui.Sizing, l: Look) {
+    let msg: Option<shell.Msg> = if b.enabled { .Some(b.msg.clone()) } else { .None }
+    let style = ui.Style { opacity: if b.enabled { 1.0 } else { DISABLED }, ..button_style(b.kind, l) }
+    pressable(mut v, key, b.label, w, l.hit, style, msg)
+}
+
+/// A box with a centred label that sends `msg` when it is pressed; without one it is disabled.
+priv fn pressable(mut v: ui.View<shell.Msg>, key: str, label: str, w: ui.Sizing, height: f32, style: ui.Style, msg: Option<shell.Msg>) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style { focus_for: id, ..style })
+    v.row(key, ui.Box { style: st, w, h: .Fixed(height), align: .Center, justify: .Center }) { mut v =>
+        match msg { .Some(m) => v.on_click(m.clone()), .None => v.describe(ui.DISABLED, "") }
+        v.describe_label(label)
+        let ink = v.style(ui.Style { font: style.font, color: style.color })
+        v.text("label", label, ink)
+        v.decorative()
+    }
+}
+
+/// Buttons in a row, in their order.
+priv fn button_row(mut v: ui.View<shell.Msg>, key: str, buttons: [shell.Button], l: Look) {
+    if buttons.len() == 0 { return }
+    v.row(key, ui.Box { gap: design.SPACE_8, align: .Center }) { mut v =>
+        for i in 0..buttons.len() {
+            v.row_ix(i, ui.Box { w: .Hug }) { mut v => button(mut v, "button", buttons[i], l) }
+        }
+    }
+}
+
+/// One choice out of a row. Left and Right move the choice while it has the focus.
+priv fn segments(mut v: ui.View<shell.Msg>, key: str, c: shell.Choices, l: Look) {
+    let frame = v.style(ui.Style {
+        bg: .Some(l.t.bg)
+        border_w: LINE
+        border: .Some(l.t.border)
+        radius: design.RADIUS_CONTROL + design.SPACE_4 * 0.5
+        pad: ui.Insets.all(design.SPACE_4 * 0.5)
+        opacity: if c.enabled { 1.0 } else { DISABLED }
+    })
+    v.row(key, ui.Box { w: .Hug, style: frame, align: .Center }) { mut v =>
+        for i in 0..c.labels.len() {
+            let on = i == c.selected
+            let st = ui.Style {
+                font: ui.Font.aligned(design.TYPE_BODY, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center)
+                radius: design.RADIUS_CONTROL
+                pad: ui.Insets.xy(design.SPACE_12, 0.0)
+                bg: .Some(if on { l.t.accent } else { ui.Color.clear() })
+                hover_bg: .Some(if on { l.t.accent } else { l.t.raised })
+                pressed_bg: .Some(if on { l.t.accent } else { l.t.raised })
+                color: .Some(if on { l.t.on_accent } else { l.t.text_2 })
+            }
+            v.row_ix(i, ui.Box { w: .Hug }) { mut v =>
+                pressable(mut v, "option", c.labels[i], .Hug, l.hit - design.SPACE_4, st, if c.enabled { .Some(c.msgs[i].clone()) } else { .None })
+                v.describe_radio(on)
+                if c.enabled {
+                    if c.selected > 0 { v.on_key(.Left, ui.Mods {}, c.msgs[c.selected - 1].clone()) }
+                    if c.selected + 1 < c.msgs.len() { v.on_key(.Right, ui.Mods {}, c.msgs[c.selected + 1].clone()) }
+                }
+            }
+        }
+    }
+}
+
+/// A choice with its title and explanation above it.
+priv fn setting(mut v: ui.View<shell.Msg>, key: str, c: shell.Choices, l: Look) {
+    v.col(key, ui.Box { gap: design.SPACE_8 }) { mut v =>
+        v.col("text", ui.Box { gap: design.SPACE_4 }) { mut v =>
+            words(mut v, "title", c.title, design.strong(), l.t.text)
+            hint(mut v, "about", c.about, l)
+        }
+        segments(mut v, "choice", c, l)
+    }
+}
+
+priv fn switch(mut v: ui.View<shell.Msg>, key: str, s: shell.Switch, l: Look) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(l.hit), gap: design.SPACE_12, align: .Center }) { mut v =>
+        let owner = v.scope_id().child("track")
+        let track = v.style(ui.Style {
+            corners: .Capsule
+            bg: .Some(if s.on { l.t.accent } else { l.t.raised })
+            border_w: LINE
+            border: .Some(if s.on { l.t.accent } else { l.t.text_3 })
+            pad: ui.Insets.xy(design.SPACE_4 * 0.5, 0.0)
+            opacity: if s.enabled { 1.0 } else { DISABLED }
+            focus_for: owner
+        })
+        let height = THUMB + design.SPACE_4
+        v.row("track", ui.Box { w: .Fixed(TRACK_WIDTH), h: .Fixed(height), align: .Center, justify: if s.on { .End } else { .Start }, style: track }) { mut v =>
+            if s.enabled { v.on_click(s.msg.clone()) } else { v.describe(ui.DISABLED, "") }
+            v.describe_switch(s.on)
+            v.describe_label(s.label)
+            let thumb = v.style(ui.Style { corners: .Circle, bg: .Some(if s.on { l.t.on_accent } else { l.t.text_2 }) })
+            v.col("thumb", ui.Box { w: .Fixed(THUMB), h: .Fixed(THUMB), style: thumb }) { mut _v => }
+        }
+        words(mut v, "label", s.label, design.strong(), l.t.text)
+    }
+}
+
+priv fn badge<Msg>(mut v: ui.View<Msg>, key: str, b: shell.Badge, l: Look) {
+    let st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(tone_fill(b.tone, l))
+        pad: ui.Insets.xy(design.SPACE_8, design.SPACE_4 * 0.5)
+    })
+    v.row(key, ui.Box { w: .Hug, style: st, align: .Center }) { mut v =>
+        words(mut v, "label", b.label, ui.Font.sized(design.TYPE_LABEL, ui.FACE_MEDIUM), tone_ink(b.tone, l))
+    }
+}
+
+/// A chip with a key or a shortcut.
+priv fn keycap<Msg>(mut v: ui.View<Msg>, key: str, keys: str, l: Look) {
+    let st = v.style(ui.Style {
+        bg: .Some(l.t.raised)
+        border_w: LINE
+        border: .Some(l.t.border)
+        radius: design.RADIUS_CONTROL
+        pad: ui.Insets.xy(design.SPACE_8, design.SPACE_4 * 0.5)
+    })
+    v.row(key, ui.Box { w: .Hug, style: st, align: .Center }) { mut v => words(mut v, "keys", keys, design.figures(), l.t.text) }
+}
+
+priv fn notice(mut v: ui.View<shell.Msg>, key: str, n: shell.Notice, l: Look) {
+    let st = v.style(ui.Style { bg: .Some(tone_fill(n.tone, l)), border_w: LINE, border: .Some(tone_ink(n.tone, l)), radius: design.RADIUS_CARD, pad: ui.Insets.all(design.SPACE_12) })
+    v.col(key, ui.Box { gap: design.SPACE_8, style: st }) { mut v =>
+        prose(mut v, "title", n.title, design.strong(), l.t.text)
+        prose(mut v, "text", n.text, design.label(), l.t.text)
+        if n.action is .Some(b) { button(mut v, "action", b, l) }
+    }
+}
+
+priv fn empty_state<Msg>(mut v: ui.View<Msg>, key: str, e: shell.Empty, l: Look) {
+    let st = card_style(mut v, l)
+    v.col(key, ui.Box { gap: design.SPACE_8, style: st, align: .Center }) { mut v =>
+        words(mut v, "title", e.title, design.strong(), l.t.text)
+        words(mut v, "text", e.text, design.body(), l.t.text_2)
+    }
+}
+
+/// A text field. `invalid` gives it the colour of an error.
+priv fn field(mut v: ui.View<shell.Msg>, key: str, label: str, placeholder: str, value: str, invalid: bool, l: Look, send: |move str| -> shell.Msg) {
+    let st = v.style(ui.Style {
+        font: design.body()
+        bg: .Some(l.t.bg)
+        border_w: LINE
+        border: .Some(if invalid { l.t.danger } else { l.t.border })
+        // Also while it has the focus.
+        pressed_border: .Some(if invalid { l.t.danger } else { l.t.accent })
+        radius: design.RADIUS_CONTROL
+        pad: ui.Insets.xy(design.SPACE_12, 0.0)
+        color: .Some(if value.is_empty() { l.t.text_3 } else { l.t.text })
+        caret_ink: .Some(l.t.accent)
+    })
+    v.field(key, placeholder, value, ui.FieldSpec { h: .Fixed(l.hit + design.SPACE_4), style: st }, send)
+    v.describe_label(label)
+}
+
+priv fn progress<Msg>(mut v: ui.View<Msg>, key: str, part: f32, l: Look) {
+    let track = v.style(ui.Style { corners: .Capsule, bg: .Some(l.t.border), clip_children: true })
+    let fill = v.style(ui.Style { corners: .Capsule, bg: .Some(l.t.accent) })
+    v.grid(key, ui.Box { h: .Fixed(BAR_HEIGHT), style: track }, [ui.GridTrack.Fr(part), ui.GridTrack.Fr(1.0 - part)]) { mut v =>
+        v.col("done", ui.Box { h: .Fixed(BAR_HEIGHT), style: fill }) { mut _v => }
+        v.col("rest", ui.Box { h: .Fixed(BAR_HEIGHT) }) { mut _v => }
+    }
+    v.describe_range(part, 0.0, 1.0)
+}
+
+/// Rows of a name and a value between lines.
+priv fn facts<Msg>(mut v: ui.View<Msg>, key: str, lines: [shell.Line], l: Look, value: |mut ui.View<Msg>, str| -> ()) {
+    let st = list_style(mut v, l)
+    v.col(key, ui.Box { style: st }) { mut v =>
+        for i in 0..lines.len() {
+            v.col_ix(i, ui.Box {}) { mut v =>
+                if i > 0 { divider(mut v, l) }
+                v.row("row", ui.Box { gap: design.SPACE_16, align: .Center, pad: ui.Insets.xy(design.SPACE_16, design.SPACE_12) }) { mut v =>
+                    prose(mut v, "name", lines[i].label, design.body(), l.t.text)
+                    value(mut v, lines[i].value)
+                }
+            }
+        }
+    }
+}

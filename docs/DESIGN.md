@@ -45,7 +45,7 @@ Structure, radius and spacing never change with theme.
 | `danger` | Delete, errors, "Non-commercial" badge | `#F0706A` | `#B42318` | `#FF6B5E` |
 | `danger-soft` | Danger badge fill | `#3D1C1A` | `#FCE4E1` | `#3D1512` |
 | `on-danger` | Text on danger button | `#2A0B09` | `#FFFFFF` | `#1A0505` |
-| `warn` | Warnings, "Conditional" licence | `#E6B450` | `#9A6700` | `#FFC94D` |
+| `warn` | Warnings, "Conditional" licence | `#E6B450` | `#8F5F00` | `#FFC94D` |
 | `warn-soft` | Warn badge fill | `#3A2E14` | `#FBEFD5` | `#3A2F10` |
 | `media-bg` | Thumbnails, video area | `#26282C` | `#E7E4DD` | `#1E1E21` |
 | `media-icon` | Placeholder glyph on media | `#5C6068` | `#A29E95` | `#4A4A4E` |

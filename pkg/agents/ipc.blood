@@ -92,7 +92,7 @@ pub linear struct Listener {
 pub fn listen(path: str) -> Listener
     needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } fails { IpcError } {
     let dir = std.path.parent(path) ?? ""
-    if !dir.is_empty() && dir != "." { ensure_owned_dir(dir)? }
+    ensure_owned_dir(if dir.is_empty() { "." } else { dir })?
     let lock = std.sys.Fs.open_mode_os(
         std.path.OsPath.from_str("$path.lock"), .ReadWriteCreateNoFollow, PRIVATE_FILE,
     ) catch { e => fail io_failed(e) }
@@ -177,16 +177,26 @@ priv fn send_line(fd: std.os.Fd, move line: str) needs { std.sys.Net } fails { s
 
 // Client
 
-/// One connection to the host, one request at a time.
+priv fn is_own_user(uid: u32) -> bool { std.os.current_euid() == .Some(uid) }
+
+/// One connection to the host, one request at a time. The host may close a connection that is idle
+/// when it runs out of room, so connect again for a call after a pause.
 pub linear struct Client {
     priv fd: std.os.Fd
     priv reader: LineReader
     priv next_id: u64
 }
 
-pub fn Client.connect(path: str) -> Client needs { std.sys.Unix } fails { IpcError } {
+/// Fails before anything is sent when another user runs what listens there: that user could have
+/// planted the socket to collect tokens.
+pub fn Client.connect(path: str) -> Client needs { std.sys.Unix, std.sys.Net } fails { IpcError } {
     let reader = new_line_reader()?
     let fd = std.sys.Unix.connect(path) catch { e => fail io_failed(e) }
+    errdefer std.sys.Net.close_quiet(move fd)
+    let peer = std.sys.Unix.peer(fd) catch { e => fail io_failed(e) }
+    if !is_own_user(peer.uid()) {
+        fail .Io { message: "the host at $path belongs to another user; nothing was sent to it" }
+    }
     Client { fd, reader, next_id: 1 }
 }
 
@@ -205,91 +215,33 @@ pub fn Client.call(mut c: Client, method: str, params: std.json.Value) -> std.js
     let answer = std.json.decode_bytes<Response>(c.reader.line.view_of()) catch {
         bad => fail .Protocol { message: bad.format() },
     }
+    // Id 0 is the host's answer to something it could not read or take on.
+    if answer.id == 0 && answer.error is .Some(message) { fail .Remote { message: message.clone() } }
     if answer.id != id { fail .Protocol { message: "expected answer $id, got ${answer.id}" } }
     if answer.error is .Some(message) { fail .Remote { message } }
     answer.result ?? .Null
 }
 
-pub fn Client.close(move c: Client) needs { std.sys.Net } {
-    let Client { fd, reader: _, next_id: _ } = move c
-    std.sys.Net.close_quiet(move fd)
-}
-
-// Server
-
-priv const ACCEPT_RETRY_MS: i64 = 50
-
-/// Answers clients until one of them sends `SHUTDOWN` or the task scope around it is cancelled.
-/// Every client has its own task, so a call that waits for approval holds up nobody else.
-pub fn serve(host: Host, version: str, listener: Listener)
-    needs { std.tasks.Tasks, std.sys.Unix, std.sys.Net, Toolbox, AgentStore, Approver, Refusals } {
-    scope { accept_clients(host, version, listener, std.tasks.scope_token()) }
-}
-
-/// `stop` belongs to a scope outside the one of the client tasks, so any of them can end the host.
-priv fn accept_clients(host: Host, version: str, listener: Listener, stop: std.tasks.CancelToken)
-    needs { std.tasks.Tasks, std.sys.Unix, std.sys.Net, Toolbox, AgentStore, Approver, Refusals } {
-    scope {
-        let clients = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        let live = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        while !stop.is_cancelled() {
-            match try std.sys.Unix.accept(listener.socket) {
-                .Ok(fd) => {
-                    // A task cannot capture a descriptor, so it gets the number and owns it from there.
-                    let raw = std.os.into_raw(move fd)
-                    clients.push_linear(fork { if serve_client(host, version, raw) { stop.cancel() } })
-                }
-                // Out of descriptors, or a client that left again: try later.
-                .Err(_) => { let _ = (try std.tasks.sleep(std.time.millis(ACCEPT_RETRY_MS))).is_ok() }
-            }
-            // Forget the clients that left, so the list stays as long as the open connections.
-            while !clients.is_empty_linear() {
-                let t = clients.pop_linear() catch { std.NotFound { .. } => break }
-                if t.is_finished() { t.join_ok() } else { live.push_linear(move t) }
-            }
-            while !live.is_empty_linear() {
-                clients.push_linear(live.pop_linear() catch { std.NotFound { .. } => break })
-            }
+/// Whether the host answers a ping within `timeout_ms`.
+priv fn answers_ping(mut c: Client, timeout_ms: i64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let id = c.next_id
+    c.next_id += 1
+    let request = std.json.encode(Request { id, method: PING })
+    if (try std.sys.Net.set_nonblocking(c.fd, true)).is_err() { return false }
+    if (try send_line(c.fd, request)).is_err() { return false }
+    for _ in 0..timeout_ms / PING_PAUSE_MS {
+        match try next_line(mut c.reader, c.fd) {
+            .Ok(step) => return step is .Line,
+            .Err(e) => if !(e.kind is .WouldBlock) { return false },
         }
-        live.drain_with { move t => t.join_ok() }
-        clients.drain_with { move t => t.join_ok() }
-    }
-}
-
-/// Answers one client until it leaves. True when it asked the host to end.
-priv fn serve_client(host: Host, version: str, raw: i32) -> bool
-    needs { std.sys.Net, Toolbox, AgentStore, Approver, Refusals } {
-    let fd = std.os.from_raw(raw)
-    defer std.sys.Net.close_quiet(move fd)
-    let .Ok(reader) = try new_line_reader() else { return false }
-    // A connection that breaks ends its own task and nothing else.
-    while (try next_line(mut reader, fd)) is .Ok(step) {
-        let (answer, last) = match step {
-            .End => return false,
-            .TooLong => (failed_answer(0, "bad request: the message is longer than $MAX_MESSAGE_BYTES bytes"), false),
-            .Line => answer_line(host, version, reader.line.view_of()),
-        }
-        let sent = (try send_line(fd, std.json.encode(answer))).is_ok()
-        if last || !sent { return last }
+        std.sys.Clock.sleep(std.time.millis(PING_PAUSE_MS))
     }
     false
 }
 
-priv fn failed_answer(id: u64, message: str) -> Response {
-    Response { id, error: .Some(message.clone()) }
-}
+priv const PING_PAUSE_MS: i64 = 10
 
-/// The answer, and whether the host should end after it.
-priv fn answer_line(host: Host, version: str, line: [u8]) -> (Response, bool)
-    needs { Toolbox, AgentStore, Approver, Refusals } {
-    let request = std.json.decode_bytes<Request>(line) catch {
-        bad => return (failed_answer(0, "bad request: ${bad.format()}"), false),
-    }
-    if request.method == SHUTDOWN {
-        return (Response { id: request.id, result: .Some(json_of("{\"stopping\":true}")) }, true)
-    }
-    match try host.answer(version, request.method, request.params ?? .Null) {
-        .Ok(value) => (Response { id: request.id, result: .Some(value) }, false),
-        .Err(e) => (failed_answer(request.id, e.message), false),
-    }
+pub fn Client.close(move c: Client) needs { std.sys.Net } {
+    let Client { fd, reader: _, next_id: _ } = move c
+    std.sys.Net.close_quiet(move fd)
 }

@@ -37,10 +37,12 @@ pub fn stop_host(socket: str) needs { std.sys.Unix, std.sys.Net } fails { Comman
 
 // crastu mcp
 
-priv fn host_answers(socket: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+priv const PING_TIMEOUT_MS: i64 = 2000
+
+priv fn host_answers(socket: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
     match try Client.connect(socket) {
         .Ok(client) => {
-            let answered = (try client.call(PING, .Null)).is_ok()
+            let answered = answers_ping(mut client, PING_TIMEOUT_MS)
             client.close()
             answered
         }
@@ -100,9 +102,9 @@ pub fn token_from_env() -> Option<std.Redacted<str>> needs { std.sys.Env } fails
 
 /// Runs the MCP server until the client disconnects. Provide `SocketBackend` after `ensure_host`.
 pub fn run_mcp(agent: str, version: str)
-    needs { Backend, std.sys.Env, std.sys.Stdio } fails { CommandError } {
-    let token = token_from_env()?
-    serve_mcp(agent, token, version) catch { e => fail command_failed(e.message) }
+    needs { std.tasks.Tasks, Backend, std.sys.Env, std.sys.Stdio } fails { CommandError } {
+    let from_env = token_from_env()?
+    serve_mcp(agent, from_env, version) catch { e => fail command_failed(e.message) }
 }
 
 // crastu agents
@@ -119,12 +121,12 @@ pub fn agents_command(program: str, args: [str]) -> str
         let name = args[1].clone()
         match sub {
             "add" => {
-                let token = pair_agent(name) catch { e => fail command_failed(e.text()) }
-                return token_message(program, token, "Paired agent $name")
+                let issued = pair_agent(name) catch { e => fail command_failed(e.text()) }
+                return token_message(program, issued, "Paired agent $name")
             }
             "rotate" => {
-                let token = rotate_token(name) catch { e => fail command_failed(e.text()) }
-                let text = token_message(program, token, "New token for agent $name")
+                let issued = rotate_token(name) catch { e => fail command_failed(e.text()) }
+                let text = token_message(program, issued, "New token for agent $name")
                 return "$text\nThe old token no longer works.\n"
             }
             "revoke" => {
