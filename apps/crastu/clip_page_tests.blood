@@ -1,0 +1,146 @@
+/// The Clip page over the real parts of the app: a film from the dialog of the system to the finished file.
+namespace crastu.clip_page_tests
+
+/// Turns of the interface until `ready`, for at most two minutes.
+fn turn_until(mut s: shell.State, ready: shell.State -> bool) needs { crastu.clip_desk.Page, std.sys.Clock } {
+    for _ in 0..12_000 {
+        let _ = crastu.clip_desk.Page.exchange(mut s, 0)
+        if ready(s) { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    assert false
+}
+
+fn first_clip(s: shell.State) -> Option<shell.Clip> {
+    for source in s.clips.known.sources { for c in source.clips { return .Some(c.clone()) } }
+    .None
+}
+
+fn use_page(film: str) -> str needs {
+    crastu.clip_desk.Page, shell.Clips, shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop, ports.Permissions,
+    ui.desktop.MemoryDesktopCtrl, std.sys.Clock
+} {
+    let s = shell.start()
+    ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([film.clone()]))
+    shell.Clips.order(1, .ChooseFiles)
+    turn_until(mut s, { s => !s.clips.known.sources.is_empty() && s.clips.known.sources[0].stages.len() > 0 && s.clips.known.sources[0].stages.all({ g => !(g.state is .Waiting | .Running { .. }) }) })
+    let calls = ui.desktop.MemoryDesktopCtrl.open_calls()
+    assert calls.len() == 1 && calls[0].allows_multiple
+    shell.Clips.order(2, .FindClips { source: s.clips.known.sources[0].id.clone(), brief: shell.Private { text: "" }, length: .Upto { seconds: 20 } })
+    turn_until(mut s, { s => first_clip(s) is .Some(_) })
+    let assert .Some(clip) = first_clip(s)
+    // In the player: its clock runs, or there is a reason on the page.
+    shell.Clips.order(3, .Play { clip: clip.id.clone(), format: .Tall, captions: .Bold })
+    turn_until(mut s, { s => s.clips.playback.clip == .Some(clip.id.clone()) && s.clips.playback.at_ms > 0 })
+    shell.Clips.order(4, .Pause)
+    shell.Clips.order(5, .Export { clips: [clip.id.clone()], format: .Tall, captions: .Bold, anyway: true })
+    turn_until(mut s, { s => first_clip(s) is .Some(c) && c.export is .Some(e) && e.state is .Done { .. } | .Failed { .. } })
+    shell.Clips.order(6, .ShowFile { clip: clip.id.clone() })
+    turn_until(mut s, { _ => !ui.desktop.MemoryDesktopCtrl.revealed_files().is_empty() })
+    ui.desktop.MemoryDesktopCtrl.revealed_files()[0].clone()
+}
+
+/// A loudspeaker that nobody hears: it takes what it gets, and its clock is the real one.
+layer Quietly: mix.Speaker needs { std.sys.Clock } {
+    let start: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let taken: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn start(_rate: u32) fails { ports.Failure } { taken.store(0, .Relaxed); start.store(std.sys.Clock.now(), .Relaxed) }
+    fn write(samples: [f32]) -> u64 {
+        let room = heard(start.load(.Relaxed)) + 48_000 - std.num.min(taken.load(.Relaxed), heard(start.load(.Relaxed)) + 48_000)
+        let n = std.num.min(samples.len() / 2, room)
+        let _ = taken.fetch_add(n, .Relaxed)
+        n
+    }
+    fn position() -> u64 { std.num.min(heard(start.load(.Relaxed)), taken.load(.Relaxed)) }
+    fn underruns() -> u64 { 0 }
+    fn stop() {}
+}
+
+fn heard(since: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - since) / 1_000 * 48 / 1_000 }
+
+@tag("ffmpeg") @timeout(ms: 300000)
+test "a film goes from the dialog of the system over the page to a file that the system shows" {
+    provide {
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, sherpa.Stt, mac_media.MediaSys, mac_vision.SenseSys, ui.WindowHost,
+        std.Log.Null, jobs.Queue.Live, crastu.compose.Outer, crastu.engines.Shared, crastu.engines_tests.MadeUp, Quietly, ui.desktop.Host.Memory,
+        crastu.prefs.Stored(store.Settings.in_memory(), true), core.NetGate(true), store.Secrets.Memory, crastu.keys.Live,
+        http.DnsLookup, crastu.text_model.Known, http.ClientFetch(provider.client_config()), crastu.clip_desk.Shared, proxy.Proxies.Off, film.Player.Live, crastu.clip_outside.AskedLive, shell.Fake,
+    } {
+        let assert .Some(fonts) = crastu.fonts.captions(.Some("apps/crastu/fonts"))
+        let tmp = std.r#test.TempDir.with_prefix("crastu-page")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let movie = std.path.join(dir, "holiday.mp4")
+        crastu.engines_tests.make_film(movie, false, "640x360", 16)
+        let catalogue = models.Catalogue.builtin()?
+        provide {
+            media.Ffmpeg(crastu.media_programs.find()), clips.RealFilms(fonts.clone()),
+        } { provide { crastu.clip_outside.NotedFilms } {
+            let made = ""
+            scope {
+                let cutting = fork { crastu.clip_desk.run(.Some(dir.clone()), std.path.join(dir, "out")) }
+                let engines = fork { crastu.engines.run(catalogue, .Some(dir.clone())) }
+                let player = fork { film.run_player(fonts) }
+                provide { crastu.clip_outside.SeenFilms(true), crastu.clip_outside.Screen, clips.PageClips, clips.PageStorage, crastu.clip_desk.ClipPage(true) } { made = use_page(movie) }
+                crastu.clip_desk.stop()
+                cutting.join_ok()
+                crastu.engines.stop()
+                engines.join_ok()
+                player.join_ok()
+            }
+            assert made.starts_with(std.path.join(dir, "out"))
+            let info = ports.Media.probe(made)?
+            assert info.video is .Some(v) && v.width == 1080 && v.height == 1920
+        } }
+    }
+}
+
+test "the settings of the page and of the user's model reach the clips" {
+    let settings = store.Settings.in_memory()
+    for (key, value) in [
+        (crastu.prefs.CLEANUP_PROVIDER_KEY, "openai"), (crastu.prefs.CLEANUP_URL_KEY, "https://models.example/v1"), (crastu.prefs.CLEANUP_MODEL_KEY, "small"),
+        ("clipper.format", "1:1"), ("clipper.captions", "karaoke"), (crastu.prefs.PROXY_LIMIT_KEY, "25"),
+    ] { settings.set(key, std.json.Value.Str { value: value.clone() }) }
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, crastu.prefs.Stored(settings, true), core.NetGate(true), store.Secrets.Memory, crastu.keys.Live,
+        http.DnsLookup, crastu.text_model.Known, http.ClientFetch(provider.client_config()), tls.awslc.Sys, tls.awslc.Live, crastu.clip_outside.Choices
+    } {
+        assert clips.Choices.chosen() is .Model { base_url, model } && base_url == "https://models.example/v1" && model == "small"
+        assert clips.Choices.look() == (shell.ClipFormat.Square, shell.CaptionLook.Karaoke)
+        assert clips.Choices.proxy_limit_gb() == .Some(25)
+        // "Clean up dictations" rules this model too.
+        crastu.prefs.Prefs.put(crastu.prefs.RULES_KEY, .Some(.Bool { value: false })) ?? ()
+        assert clips.Choices.chosen() is .None
+        assert (try clips.Choices.reply("", "what was said")).is_err()
+    }
+}
+
+test "the images belong to one main window" {
+    provide { ui.WindowHost, crastu.clip_outside.Screen } {
+        assert clips.Screen.window() == 0
+        crastu.clip_outside.MainWindow.put(0)
+        assert clips.Screen.window() == 0
+        crastu.clip_outside.MainWindow.put(9)
+        let first = clips.Screen.window()
+        crastu.clip_outside.MainWindow.put(9)
+        assert first != 0 && clips.Screen.window() == first
+        crastu.clip_outside.MainWindow.put(0)
+        assert clips.Screen.window() == 0
+        crastu.clip_outside.MainWindow.put(9)
+        assert clips.Screen.window() != 0 && clips.Screen.window() != first
+    }
+}
+
+test "an errand ends when Crastu does, and says why it was not done" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, crastu.clip_outside.ErrandLine, crastu.clip_outside.Dialogs, ui.desktop.Host.Memory } {
+        scope {
+            let show = fork { try clips.FileShow.show("/clips/a.mp4") }
+            ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(.Unsupported))
+            while !std.tasks.Task.is_finished(show) { crastu.clip_outside.do_errands(); std.sys.Clock.sleep(std.time.millis(1)) }
+            assert show.join_ok() is .Err(e) && e.message.contains("no such dialog")
+            let choose = fork { try clips.FileDialog.choose() }
+            crastu.clip_outside.Errands.close()
+            assert choose.join_ok().is_err()
+        }
+    }
+}

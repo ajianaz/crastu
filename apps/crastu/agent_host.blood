@@ -33,16 +33,25 @@ layer GateRefusals: agents.Refusals needs { core.NetSwitch } {
     fn drain() -> Vec<agents.Refusal> { [agents.Refusal { what: r.what.clone(), host: r.host.clone() } for r in core.NetSwitch.take_refusals()] }
 }
 
+/// The choices of a host without the app. Nothing here starts a search.
+layer NoModel: clips.Choices {
+    fn chosen() -> clips.Chosen { .None }
+    fn prepare() fails { ports.Failure } { fail ports.Failure { kind: .Model, message: "Open Crastu to use a model" } }
+    fn reply(_instructions: str, _input: str) -> str fails { ports.Failure } { fail ports.Failure { kind: .Model, message: "Open Crastu to use a model" } }
+    fn look() -> (shell.ClipFormat, shell.CaptionLook) { (.Tall, .Bold) }
+    fn proxy_limit_gb() -> Option<u64> { .None }
+}
+
 /// Every tool that agents get, in the app and without it.
 layer Tools = {
     agents.CoreTools, tools.HistorySearch, tools.TranscribeFile, ingest.FactTools,
-    crastu.clip_desk.ForAgents, clipper.ClipTools,
+    clips.AgentClips, clipper.ClipTools, clips.AgentChecks, check.CheckTool,
 }
 
 /// Answers agents until the switch goes off. Runs on a thread of its own with its own connection to
 /// the database. Returns why it could not, or `.None` when it was told to end.
 pub fn run(dir: str, socket: str, version: str) -> Option<str> needs {
-    crastu.host_switch.Switch, crastu.approvals.Board, crastu.prefs.Prefs, jobs.Queue, core.NetSwitch, std.Log, std.sys.Fs, std.sys.Unix, std.sys.Net,
+    crastu.host_switch.Switch, crastu.approvals.Board, clips.Board, clips.Choices, clips.Films, jobs.Queue, core.NetSwitch, std.Log, std.sys.Fs, std.sys.Unix, std.sys.Net,
     std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks
 } {
     try {
@@ -157,10 +166,12 @@ fn carry_out(args: [str], version: str) needs {
             let lock = crastu.single.claim_as(dir, crastu.single.HOST_LOCK)
             defer lock.release()
             let (settings, readable) = crastu.prefs.load(.Some(dir.clone()))
-            // Nobody can be asked here, so a tool that asks is refused and no job ever starts.
+            // Nobody can be asked here, so a tool that asks is refused and no job ever starts. No model is
+            // ever asked either.
             provide {
                 crastu.prefs.Stored(settings, readable), core.NetGate(crastu.prefs.starts_offline(settings, readable)), GateRefusals,
-                sql.sqlite.Open(path, .{}), agents.SqlStore, jobs.Queue.Live, agents.NoJobs, Tools, crastu.clip_desk.NamedFiles, agents.DenyAsk,
+                sql.sqlite.Open(path, .{}), agents.SqlStore, jobs.Queue.Live, agents.NoJobs,
+                clips.Board.Live, NoModel, crastu.clip_outside.NoFilms, Tools, crastu.clip_desk.NamedFiles, agents.DenyAsk,
             } {
                 crastu.database.check([.History])?
                 agents.run_host(agents.default_socket_path()?, version)?
