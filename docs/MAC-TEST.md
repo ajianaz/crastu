@@ -60,7 +60,8 @@ Use two videos of 60 frames a second, one 1920x1080 and one 3840x2160 in HDR, as
 2. Pause, jump and change the clip: the picture follows at once.
 3. Change the captions and the layout while it plays. It plays on from the same place.
 4. Pause, and note the lines with `film: played` in the log: frames shown and dropped, and the time for one. [PREVIEW.md](PREVIEW.md) says what they mean.
-5. Export the clip, and open the file next to the preview, paused at the same moment. The colours look the same.
+5. Let the Mac sleep while a clip plays, and wake it. It plays on or is paused, and does not say that the sound output does not respond.
+6. Export the clip, and open the file next to the preview, paused at the same moment. The colours look the same.
 
 ## Optional
 
