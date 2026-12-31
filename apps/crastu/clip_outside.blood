@@ -87,7 +87,8 @@ fn do_errand(e: Errand) -> Outcome needs { ui.desktop.Host } {
         }
     } catch {
         ui.desktop.Error.Unsupported => .Failed { why: "This system has no such dialog for Crastu yet" }
-        _ => .Failed { why: "The system did not do it" }
+        // Its words may hold a path.
+        ui.desktop.Error.Failed { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.InvalidUrl { .. } => .Failed { why: "The system did not do it" }
     }
 }
 
@@ -95,22 +96,24 @@ fn do_errand(e: Errand) -> Outcome needs { ui.desktop.Host } {
 pub service MainWindow { fn put(handle: u64); }
 
 @derive(Copy)
-struct Shown { handle: u64 = 0, count: u64 = 0, raw: u32 = 0 }
+struct Open { handle: u64 = 0, count: u64 = 0 }
 
-fn no_window() -> std.sync.Mutex<Shown> { std.sync.Mutex.new(Shown {}) }
+fn no_window() -> std.sync.Mutex<Open> { std.sync.Mutex.new(Open {}) }
 
 /// The images of the main window.
 pub layer Screen: clips.Screen, MainWindow needs { ui.WindowHost } {
-    let shown: std.sync.Mutex<Shown> = no_window()
+    let open: std.sync.Mutex<Open> = no_window()
 
-    fn put(handle: u64) { shown.with { mut s => if s.handle != handle { s = Shown { handle, count: s.count + 1 } } } }
-    fn window() -> u64 { shown.with { mut s => if s.handle == 0 { 0 } else { s.count } } }
-    fn show(picture: clips.Picture) -> u32 {
-        let s = shown.with { mut s => s }
-        if s.handle == 0 { return 0 }
-        let raw = ui.WindowHost.image(s.handle, s.raw.to_u64(), picture.pixels, picture.width.to_u64(), picture.height.to_u64()).to_u32()
-        if raw != 0 { shown.with { mut s => s.raw = raw } }
-        raw
+    fn put(handle: u64) { open.with { mut o => if o.handle != handle { o = Open { handle, count: o.count + 1 } } } }
+    fn window() -> u64 { open.with { mut o => if o.handle == 0 { 0 } else { o.count } } }
+    fn show(picture: clips.Picture, instead: u32) -> u32 {
+        let host = open.with { mut o => o.handle }
+        if host == 0 { return 0 }
+        ui.WindowHost.image(host, instead.to_u64(), picture.pixels, picture.width.to_u64(), picture.height.to_u64()).to_u32()
+    }
+    fn free(raw: u32) {
+        let host = open.with { mut o => o.handle }
+        if host != 0 && raw != 0 { let _ = ui.WindowHost.release_image(host, raw.to_u64()) }
     }
 }
 
@@ -136,6 +139,7 @@ pub layer NotedFilms: clips.Films needs { clips.Films, Asked } {
         clips.Films.make(piece, folder, name, anyway, job)?
     }
     fn judge(piece: clips.Piece) -> check.Report fails { ports.Failure } { clips.Films.judge(piece)? }
+    fn still(piece: clips.Piece, width: u32, height: u32) -> Option<clips.Picture> fails { ports.Failure } { clips.Films.still(piece, width, height)? }
     fn play(clip: str, piece: clips.Piece) { Asked.put(clip); clips.Films.play(clip, piece) }
     fn pause() { Asked.set_playing(false); clips.Films.pause() }
     fn now() -> clips.Playing { clips.Films.now() }
@@ -147,6 +151,7 @@ pub layer NotedFilms: clips.Films needs { clips.Films, Asked } {
 pub layer SeenFilms(can_draw: bool): clips.Films needs { Asked, film.Player } {
     fn make(_piece: clips.Piece, _folder: str, _name: str, _anyway: bool, _job: core.Id<core.Job>) -> clips.Made fails { ports.Failure } { fail no_films() }
     fn judge(_piece: clips.Piece) -> check.Report fails { ports.Failure } { fail no_films() }
+    fn still(_piece: clips.Piece, _width: u32, _height: u32) -> Option<clips.Picture> fails { ports.Failure } { fail no_films() }
     fn play(_clip: str, _piece: clips.Piece) {}
     fn pause() {}
     fn now() -> clips.Playing {
@@ -167,6 +172,7 @@ pub layer SeenFilms(can_draw: bool): clips.Films needs { Asked, film.Player } {
 pub layer NoFilms: clips.Films {
     fn make(_piece: clips.Piece, _folder: str, _name: str, _anyway: bool, _job: core.Id<core.Job>) -> clips.Made fails { ports.Failure } { fail no_films() }
     fn judge(_piece: clips.Piece) -> check.Report fails { ports.Failure } { fail no_films() }
+    fn still(_piece: clips.Piece, _width: u32, _height: u32) -> Option<clips.Picture> fails { ports.Failure } { fail no_films() }
     fn play(_clip: str, _piece: clips.Piece) {}
     fn pause() {}
     fn now() -> clips.Playing { clips.Playing { failed: .Some(NO_FILMS) } }
