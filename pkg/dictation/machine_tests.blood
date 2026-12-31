@@ -50,7 +50,7 @@ test "hold, talk, release: one text goes to the app that had focus" {
     assert r.tick(500).is_empty()
     assert r.phase() == .Listening { level: 0.5, elapsed_ms: 500 }
     assert r.send(.Up { at_ms: r.now }) == [.StopMic { id: 1 }]
-    assert r.send(.Captured { id: 1, samples: 8_000 }) == [.Transcribe { id: 1 }]
+    assert r.send(.Captured { id: 1, samples: 8_000 }) == [.Transcribe { id: 1, again: false }]
     assert r.phase() == .Transcribing
     assert r.send(said(1, " hello  there ")).is_empty()
     assert r.phase() == .Inserting
@@ -88,7 +88,7 @@ test "a shortcut cancels the recording, and its key up does nothing" {
 
 test "cancelling keeps the recording that was finished before" {
     let r = rig()
-    assert r.speak(1, "Notes") == [.Transcribe { id: 1 }]
+    assert r.speak(1, "Notes") == [.Transcribe { id: 1, again: false }]
     let _ = r.down("Notes")
     assert r.send(.Cancelled { at_ms: r.now }) == [.DropMic]
     let _ = r.send(said(1, "first"))
@@ -106,14 +106,14 @@ test "a second key down is ignored, and the first key up ends the recording" {
 
 test "speaking again while transcribing loses nothing, doubles nothing and keeps the order" {
     let r = rig()
-    assert r.speak(1, "Notes") == [.Transcribe { id: 1 }]
+    assert r.speak(1, "Notes") == [.Transcribe { id: 1, again: false }]
     assert r.down("Mail") == [.StartMic]
     assert r.phase() == .Listening { level: 0.0, elapsed_ms: 0 }
     // The first text is ready while the key is held: it waits for the key up.
     assert r.send(said(1, "one")).is_empty()
     assert r.tick(500).is_empty()
     assert r.send(.Up { at_ms: r.now }) == [.StopMic { id: 2 }]
-    assert r.send(.Captured { id: 2, samples: 8_000 }) == [.Transcribe { id: 2 }]
+    assert r.send(.Captured { id: 2, samples: 8_000 }) == [.Transcribe { id: 2, again: false }]
     // The second text is ready first in line only after the first landed.
     assert r.send(said(2, "two")).is_empty()
     assert r.tick(16) == [.Insert { id: 1, text: "one", target: app("Notes") }]
@@ -129,12 +129,12 @@ test "speaking again while transcribing loses nothing, doubles nothing and keeps
 
 test "one recording at a time is transcribed, and a full queue refuses before the user speaks" {
     let r = rig()
-    assert r.speak(1, "Notes") == [.Transcribe { id: 1 }]
+    assert r.speak(1, "Notes") == [.Transcribe { id: 1, again: false }]
     assert r.speak(2, "Notes").is_empty()
     assert r.speak(3, "Notes").is_empty()
     assert r.down("Notes").is_empty()
     assert r.phase() is .Failed { .. }
-    assert r.send(said(1, "one")) == [.Transcribe { id: 2 }]
+    assert r.send(said(1, "one")) == [.Transcribe { id: 2, again: false }]
 }
 
 test "the longest recording ends by itself and its text is kept" {
@@ -142,7 +142,7 @@ test "the longest recording ends by itself and its text is kept" {
     let _ = r.down("Notes")
     assert r.tick(299_999).is_empty()
     assert r.tick(1) == [.StopMic { id: 1 }]
-    assert r.send(.Captured { id: 1, samples: 4_800_000 }) == [.Transcribe { id: 1 }]
+    assert r.send(.Captured { id: 1, samples: 4_800_000 }) == [.Transcribe { id: 1, again: false }]
     assert r.send(.Up { at_ms: r.now }).is_empty()
     assert r.phase() == .Transcribing
 }
@@ -151,8 +151,8 @@ test "an empty transcript inserts nothing" {
     let r = rig()
     let _ = r.speak(1, "Notes")
     assert r.send(said(1, " \n\t ")).is_empty()
-    assert r.phase() == .Failed { reason: failure(.Device, "Nothing heard") }
-    assert r.tick(16).is_empty() && !r.m.needs_audio(1) && r.m.spare_ms() is .None
+    assert r.phase() == .Failed { reason: failure(.Device, "Nothing heard. History can try again") }
+    assert r.tick(16).is_empty() && r.m.needs_audio(1) && r.m.spare_ms() is .Some(_)
 }
 
 test "no focused app fails before the user speaks" {
@@ -216,7 +216,7 @@ test "a recogniser that takes too long is given up, and its late text is kept bu
     assert r.down("Notes").is_empty() && !r.m.is_recording()
     assert "${r.phase()}".contains("Still stuck")
     assert r.send(.Up { at_ms: r.now }).is_empty()
-    assert r.send(said(1, "too late")) == [.Transcribe { id: 2 }]
+    assert r.send(said(1, "too late")) == [.Transcribe { id: 2, again: false }]
     assert r.tick(16).is_empty()
     let news = r.m.take_news()
     assert news.len() == 1 && news[0] is .Spoken { id: 1, .. } && r.m.last_kept() == .Some("too late")
@@ -271,7 +271,7 @@ test "whatever stops an insertion, the text is kept and pasted only when asked" 
 test "paste last goes ahead of a waiting recording, and a second failure keeps the text" {
     let r = rig()
     r.refuse(1, "one", .Timeout)
-    assert r.speak(2, "Notes") == [.Transcribe { id: 2 }]
+    assert r.speak(2, "Notes") == [.Transcribe { id: 2, again: false }]
     let _ = r.send(.PasteLast { target: .Some(app("Mail")) })
     assert r.tick(16) == [.Insert { id: 1, text: "one", target: app("Mail") }]
     let _ = r.send(.Inserted { id: 1, result: .Err(failure(.Timeout, "Busy")) })

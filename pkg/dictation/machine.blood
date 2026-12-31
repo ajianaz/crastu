@@ -69,7 +69,8 @@ pub enum Command {
     /// Stop and forget the audio.
     DropMic
     /// The audio stays with the driver until `needs_audio` says no: this may fail.
-    Transcribe { id: u64 }
+    /// `again`: the user asks once more, so everything counts as speech.
+    Transcribe { id: u64, again: bool }
     Insert { id: u64, text: str, target: ports.FocusTarget }
 }
 
@@ -101,8 +102,18 @@ enum Stage {
     Inserting { text: str }
 }
 
-/// `quiet`: its text goes to the history and nowhere else.
-struct Utterance { id: u64, target: ports.FocusTarget, stage: Stage, samples: u64 = 0, quiet: bool = false }
+struct Utterance {
+    id: u64
+    target: ports.FocusTarget
+    stage: Stage
+    samples: u64 = 0
+    /// The user asked for its text once more: it goes to the history and nowhere else.
+    again: bool = false
+    /// Since when its sound was kept without a text, when it comes from there.
+    spare_since_ms: Option<u64> = .None
+    /// Everything was deleted since: whatever the recogniser answers is thrown away.
+    discard: bool = false
+}
 
 priv struct Notice { phase: ports.DictationPhase, show_ms: u64 }
 
@@ -127,6 +138,8 @@ pub struct Machine {
     priv kept: Vec<Kept>
     /// The last text that landed, for pasting it once more.
     priv last: Option<Kept>
+    /// `last` is newer than the kept texts, and pasted before them.
+    priv last_first: bool
     /// The last recording that got no text.
     priv spare: Option<Spare>
     priv news: Vec<News>
@@ -135,7 +148,7 @@ pub struct Machine {
 }
 
 pub fn Machine.new(limits: Limits) -> Machine {
-    Machine { limits, next_id: 1, recording: .None, waiting: [], notice: .None, notice_until_ms: 0, level: 0.0, held_since_ms: .None, at_worker: .None, late: .None, kept: [], last: .None, spare: .None, news: [], closing: false }
+    Machine { limits, next_id: 1, recording: .None, waiting: [], notice: .None, notice_until_ms: 0, level: 0.0, held_since_ms: .None, at_worker: .None, late: .None, kept: [], last: .None, last_first: false, spare: .None, news: [], closing: false }
 }
 
 pub fn Machine.is_recording(m: Machine) -> bool { m.recording is .Some(_) }
@@ -148,9 +161,10 @@ pub fn Machine.last_kept(m: Machine) -> Option<str> {
     if m.kept.is_empty() { .None } else { .Some(m.kept[m.kept.len() - 1].text.clone()) }
 }
 
-/// What `PasteLast` would paste: the newest kept text, else the last one that landed.
+/// What `PasteLast` would paste: the newest kept text, else the last one that landed. A text the user
+/// asked for once more comes first.
 pub fn Machine.last_text(m: Machine) -> Option<str> {
-    if m.last_kept() is .Some(text) { return .Some(text) }
+    if !m.last_first && m.last_kept() is .Some(text) { return .Some(text) }
     if m.last is .Some(k) { .Some(k.text.clone()) } else { .None }
 }
 
@@ -179,16 +193,13 @@ pub fn Machine.close(mut m: Machine, samples: u64) -> Option<u64> {
 
 /// How many finished recordings have no text yet.
 pub fn Machine.pending(m: Machine) -> u64 {
-    let n: u64 = if m.late is .Some(_) { 1 } else { 0 }
-    for u in m.waiting { if u.stage is .Waiting | .Transcribing { .. } { n += 1 } }
+    let n: u64 = if m.late is .Some(l) && !l.discard { 1 } else { 0 }
+    for u in m.waiting { if !u.discard && u.stage is .Waiting | .Transcribing { .. } { n += 1 } }
     n
 }
 
 /// The key is up, but that does not end a recording: it is tapped, not held.
 pub fn Machine.let_go(mut m: Machine) { m.held_since_ms = .None }
-
-/// Lets go of the newest kept text, once the user has it another way.
-pub fn Machine.release_last(mut m: Machine) { let _ = m.kept.pop() ?? return }
 
 /// True when nothing is in progress and nothing is shown. Kept texts do not count.
 pub fn Machine.is_idle(m: Machine) -> bool {
@@ -300,7 +311,7 @@ fn Machine.transcribe_next(mut m: Machine, now_ms: u64, mut out: Vec<Command>) {
         if m.waiting[i].stage is .Waiting {
             m.waiting[i].stage = .Transcribing { since_ms: now_ms }
             m.at_worker = .Some(m.waiting[i].id)
-            out.push(.Transcribe { id: m.waiting[i].id })
+            out.push(.Transcribe { id: m.waiting[i].id, again: m.waiting[i].again })
             return
         }
     }
@@ -313,32 +324,40 @@ priv fn Machine.transcribed(mut m: Machine, now_ms: u64, id: u64, move result: R
         if m.late is .Some(l) && l.id == id {
             let target = l.target.clone()
             let samples = l.samples
+            let discard = l.discard
             m.late = .None
-            let whole = result is .Ok(_)
-            if whole { m.forget_spare(id) }
-            if move result is .Ok(t) && m.hear(id, target, samples, move t, move raw) is .Some(text) && !m.closing {
-                m.keep(Kept { id, text: move text })
+            if !discard && move result is .Ok(t) && m.hear(id, target, samples, move t, move raw) is .Some(text) {
+                m.forget_spare(id)
+                if !m.closing { m.keep(Kept { id, text: move text }) }
             }
         }
         m.transcribe_next(now_ms, mut out)
         return
     }
     if !(m.waiting[i].stage is .Transcribing { .. }) { return }
+    if m.waiting[i].discard {
+        m.drop_at(i)
+        m.transcribe_next(now_ms, mut out)
+        return
+    }
     match move result {
         .Ok(t) => {
             let target = m.waiting[i].target.clone()
             let text = m.hear(id, target, m.waiting[i].samples, move t, move raw)
-            let quiet = m.waiting[i].quiet
+            let again = m.waiting[i].again
             match move text {
                 .Some(words) if m.closing => m.drop_at(i)
-                .Some(words) if quiet => {
+                .Some(words) if again => {
                     m.drop_at(i)
+                    m.last_first = true
                     m.last = .Some(Kept { id, text: move words })
                 }
                 .Some(words) => m.waiting[i].stage = .Ready { text: move words, since_ms: now_ms }
                 .None => {
+                    // The gate and the recogniser can both be wrong about that.
+                    m.keep_audio(now_ms, i)
                     m.drop_at(i)
-                    m.fail_with(now_ms, ports.Failure { kind: .Device, message: "Nothing heard" })
+                    m.fail_with(now_ms, ports.Failure { kind: .Device, message: "Nothing heard. History can try again" })
                 }
             }
         }
@@ -387,34 +406,6 @@ priv fn Machine.inserted(mut m: Machine, now_ms: u64, id: u64, move result: Resu
     }
 }
 
-priv fn Machine.keep(mut m: Machine, move k: Kept) {
-    m.kept.push(move k)
-    if m.kept.len() > m.limits.max_kept { let _ = m.kept.remove(0) ?? return }
-}
-
-/// Puts the newest kept text first in line, or the last one that landed when none is kept. It is inserted once no key is held, like any other, and
-/// kept again if that fails.
-priv fn Machine.paste_last(mut m: Machine, now_ms: u64, move target: Option<ports.FocusTarget>) {
-    if m.last_text() is .None { return }
-    let .Some(app) = move target else {
-        m.fail_with(now_ms, ports.Failure { kind: .Unsupported, message: "Click into an app first" })
-        return
-    }
-    // A kept text goes on under its own id, so that its history entry learns that it landed.
-    let taken: Option<Kept> = m.kept.try_pop()
-    if taken is .None && m.last is .Some(k) {
-        taken = .Some(Kept { id: m.next_id, text: k.text.clone() })
-        m.next_id += 1
-    }
-    let .Some(k) = move taken else { return }
-    let Kept { id, text } = move k
-    m.notice = .None
-    let line: Vec<Utterance> = [Utterance { id, target: move app, stage: .Ready { text: move text, since_ms: now_ms } }]
-    let behind = std.mem.take(mut m.waiting)
-    for u in move behind { line.push(move u) }
-    m.waiting = move line
-}
-
 priv fn Machine.tick(mut m: Machine, now_ms: u64, level: f32, mut out: Vec<Command>) {
     m.level = clamp_level(level)
     let full = false
@@ -456,6 +447,7 @@ priv fn Machine.expire_transcription(mut m: Machine, now_ms: u64, mut out: Vec<C
         if late {
             m.keep_audio(now_ms, i)
             m.late = m.waiting.try_remove(i)
+            if m.late is .Some(l) && l.discard { return }
             m.fail_with(now_ms, ports.Failure { kind: .Timeout, message: "Transcribing took too long" })
             return
         }

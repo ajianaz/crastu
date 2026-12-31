@@ -4,7 +4,9 @@ namespace dictation
 ///
 /// `app` is the bundle id of the app the text is for. Id 0 is no recording: it wakes the worker, so
 /// that it looks again at how it should work (`serve_while`).
-pub struct Job { pub id: u64, pub samples: Vec<f32>, pub app: str = "" }
+/// `again`: the user asks once more for a recording that got no text, so nothing in it may be left out as
+/// silence.
+pub struct Job { pub id: u64, pub samples: Vec<f32>, pub app: str = "", pub again: bool = false }
 
 pub fn Job.wake() -> Job { Job { id: 0, samples: [] } }
 
@@ -51,6 +53,8 @@ pub struct Driver {
     /// What the key's clock said when the driver's clock was 0.
     priv key_clock_ms: Option<u64>
     priv ended: Vec<Ended>
+    /// When a tapped recording ended by itself.
+    priv ended_alone_ms: Option<u64>
     priv paste_asked: bool
     priv undo_asked: bool
     priv again_asked: bool
@@ -75,6 +79,9 @@ pub struct Ended {
 /// two seconds.
 pub const MIC_SILENT_MS: u64 = 3_000
 
+/// The tap that was to end a recording can come this long after it ended by itself. It starts nothing.
+const LATE_TAP_MS: u64 = 3_000
+
 /// The hotkey needs a permission that the user may grant at any moment, so it is tried again.
 pub const KEY_RETRY_MS: u64 = 2_000
 
@@ -96,6 +103,7 @@ pub fn Driver.new(key: ports.HotkeyKey, limits: Limits = Limits {}) -> Driver {
         heard_ms: .None
         key_clock_ms: .None
         ended: []
+        ended_alone_ms: .None
         paste_asked: false
         undo_asked: false
         again_asked: false
@@ -221,6 +229,7 @@ pub fn Driver.turn(mut d: Driver, now_ms: u64, move replies: Vec<Reply>) -> Vec<
     if std.mem.replace(mut d.undo_asked, false) { d.handle(now_ms, .Undo, mut jobs) }
     if std.mem.replace(mut d.again_asked, false) { d.handle(now_ms, .Again, mut jobs) }
     let level: f32 = 0.0
+    let recorded = d.machine.is_recording()
     if d.machine.is_recording() {
         let got = ports.Mic.drain(mut d.live)
         level = ports.Mic.level()
@@ -229,6 +238,7 @@ pub fn Driver.turn(mut d: Driver, now_ms: u64, move replies: Vec<Reply>) -> Vec<
     }
     d.focus_before = .None
     d.handle(now_ms, .Tick { level }, mut jobs)
+    if recorded && !d.hold && !d.machine.is_recording() { d.ended_alone_ms = .Some(now_ms) }
     // What the key did during an insertion is taken now, while the focus can still be compared.
     let before = std.mem.replace(mut d.focus_before, .None)
     if before is .Some(_) { d.take_keys(now_ms, before, mut jobs) }
@@ -242,7 +252,7 @@ priv fn Driver.take_keys(mut d: Driver, now_ms: u64, before: Option<ports.FocusT
 {
     while d.key_ready {
         let .Some(edge) = ports.Hotkey.poll() else { break }
-        let .Some(event) = d.meaning(edge) else { continue }
+        let .Some(event) = d.meaning(now_ms, edge) else { continue }
         match event {
             .Down { at_ms } => {
                 let now = ports.Inserter.focused()
@@ -264,12 +274,15 @@ priv fn Driver.take_keys(mut d: Driver, now_ms: u64, before: Option<ports.FocusT
 
 /// What an edge of the key means. While the key is tapped, the first press starts and the second
 /// ends a recording, and letting go means nothing.
-priv fn Driver.meaning(mut d: Driver, edge: ports.HotkeyEvent) -> Option<ports.HotkeyEvent> {
+priv fn Driver.meaning(mut d: Driver, now_ms: u64, edge: ports.HotkeyEvent) -> Option<ports.HotkeyEvent> {
     if d.hold { return .Some(edge) }
     match edge {
         .Down { at_ms } => if d.machine.is_recording() {
             d.press = .Ending
             .Some(.Up { at_ms })
+        } else if std.mem.replace(mut d.ended_alone_ms, .None) is .Some(ended) && since(now_ms, ended) < LATE_TAP_MS {
+            d.press = .Ending
+            .None
         } else {
             d.press = .Starting { at_ms }
             .Some(edge)
@@ -392,9 +405,9 @@ priv fn Driver.carry_out(mut d: Driver, now_ms: u64, move command: Command, mut 
             d.live.clear()
             .None
         }
-        .Transcribe { id } => {
+        .Transcribe { id, again } => {
             if d.clips.find_index({ c => c.id == id }) is .Some(i) {
-                jobs.push(Job { id, samples: d.clips[i].samples.clone(), app: d.clips[i].app.clone() })
+                jobs.push(Job { id, samples: d.clips[i].samples.clone(), app: d.clips[i].app.clone(), again })
             }
             .None
         }

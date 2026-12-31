@@ -15,7 +15,7 @@ struct Spare {
 /// True while the audio of this recording can still be needed.
 pub fn Machine.needs_audio(m: Machine, id: u64) -> bool {
     if m.spare is .Some(s) && s.id == id { return true }
-    m.waiting.any { u => u.id == id && (u.stage is .Capturing | .Waiting | .Transcribing { .. }) }
+    m.waiting.any { u => u.id == id && !u.discard && (u.stage is .Capturing | .Waiting | .Transcribing { .. }) }
 }
 
 /// How long the recording is that has no text, in milliseconds.
@@ -26,8 +26,20 @@ pub fn Machine.spare_ms(m: Machine) -> Option<u64> {
 /// Whether the user can bring back what another key ended a moment ago.
 pub fn Machine.offers_undo(m: Machine) -> bool { if m.spare is .Some(s) { s.offered } else { false } }
 
-/// Forgets the recording without a text.
-pub fn Machine.drop_spare(mut m: Machine) { m.spare = .None }
+/// Forgets the recording without a text, also while the recogniser is on it once more: the answer is
+/// then thrown away.
+pub fn Machine.drop_spare(mut m: Machine) {
+    m.spare = .None
+    m.waiting.retain { u => u.spare_since_ms is .None || !(u.stage is .Waiting) }
+    for i in 0..m.waiting.len() {
+        if m.waiting[i].spare_since_ms is .Some(_) && m.waiting[i].stage is .Transcribing { .. } { m.waiting[i].discard = true }
+    }
+    let late = std.mem.replace(mut m.late, .None)
+    if move late is .Some(l) {
+        l.discard = true
+        m.late = .Some(move l)
+    }
+}
 
 fn Machine.forget_spare(mut m: Machine, id: u64) {
     if m.spare is .Some(s) && s.id == id { m.spare = .None }
@@ -65,8 +77,10 @@ fn Machine.put_aside(mut m: Machine, now_ms: u64, id: u64, samples: u64) {
 /// Keeps the audio of a recording whose transcription failed, unless a later one is kept already.
 fn Machine.keep_audio(mut m: Machine, now_ms: u64, i: u64) {
     let id = m.waiting[i].id
-    if m.closing || (m.spare is .Some(s) && s.id > id) { return }
-    m.spare = .Some(Spare { id, target: m.waiting[i].target.clone(), samples: m.waiting[i].samples, since_ms: now_ms, offered: false })
+    if m.closing || m.waiting[i].discard || (m.spare is .Some(s) && s.id > id) { return }
+    // Another try does not make the sound stay longer.
+    let since_ms = m.waiting[i].spare_since_ms ?? now_ms
+    m.spare = .Some(Spare { id, target: m.waiting[i].target.clone(), samples: m.waiting[i].samples, since_ms, offered: false })
 }
 
 /// Sends the recording without a text to the recogniser. With `insert` the text goes to the app that had
@@ -80,7 +94,7 @@ fn Machine.once_more(mut m: Machine, now_ms: u64, insert: bool, mut out: Vec<Com
     let taken = std.mem.replace(mut m.spare, .None)
     let .Some(s) = move taken else { return }
     m.notice = .None
-    m.waiting.push(Utterance { id: s.id, target: move s.target, stage: .Waiting, samples: s.samples, quiet: !insert })
+    m.waiting.push(Utterance { id: s.id, target: move s.target, stage: .Waiting, samples: s.samples, again: !insert, spare_since_ms: .Some(s.since_ms) })
     m.transcribe_next(now_ms, mut out)
 }
 
