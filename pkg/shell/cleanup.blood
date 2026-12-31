@@ -3,8 +3,10 @@
 ///
 /// The language model sends every dictation to a server, so it is off until the user turns it on, and
 /// what the page says is always what is stored: when a change cannot be saved, the switch stays where
-/// it is. A saved key belongs to one server. Saving another server turns the model off and removes the
-/// key first, so that no key ever goes to a server it was not meant for.
+/// it is.
+///
+/// Each server needs a yes of its own: saving another one turns the model off. A saved key names the
+/// server it is for, and nothing is sent anywhere else while it is there, also when its removal failed.
 namespace shell
 
 /// What the test sends in place of a dictation.
@@ -108,6 +110,12 @@ priv fn read_address(text: str) -> Result<Server, str> {
     .Ok(Server { host: url.host.clone(), origin: "${url.scheme}://${url.host}$port", local })
 }
 
+/// What tells two servers apart: the scheme, the host and the port of an address, or `.None` for one that
+/// cannot be used. The app compares a key's origin with it.
+pub fn server_origin(address: str) -> Option<str> {
+    match read_address(address) { .Ok(server) => .Some(server.origin), .Err(_) => .None }
+}
+
 priv const ADDRESS_RULE: str = "Use a plain address such as https://host/v1."
 
 priv fn is_this_computer(host: str) -> bool {
@@ -126,6 +134,17 @@ priv fn server_of(c: CleanupState) -> Option<Server> {
     read_address(c.url).ok()
 }
 
+/// Whether the key store has answered, and what it holds may go to `server`.
+priv fn key_fits(c: CleanupState, server: Server) -> bool {
+    match c.key.state { .Absent => true, .Saved => c.key.origin == server.origin, .Busy => false }
+}
+
+/// The stored server, when the model may be asked there now.
+priv fn ready_server(c: CleanupState) -> Option<Server> {
+    let .Some(server) = server_of(c) else { return .None }
+    if c.rules && !is_edited(c) && key_fits(c, server) { .Some(server) } else { .None }
+}
+
 /// Something is typed that is not saved.
 priv fn is_edited(c: CleanupState) -> bool { c.typed_url.trim() != c.url || c.typed_model.trim() != c.model }
 
@@ -141,9 +160,13 @@ priv fn update_cleanup(mut s: State, move msg: CleanupMsg) needs { Settings } {
         }
         .SetModel { on } => if on { model_on(mut s) } else { let _ = model_off(mut s) }
         .SetKind { kind } => {
-            if kind == s.cleanup.kind || !put(mut s, FORMAT_KEY, .Some(kind_word(kind))) { return }
-            if s.cleanup.model_on && !put(mut s, PROVIDER_KEY, .Some(kind_word(kind))) { return }
-            s.cleanup.kind = kind
+            if kind == s.cleanup.kind { return }
+            // While the model is on, its own setting decides; the other one only remembers.
+            if s.cleanup.model_on {
+                if !put(mut s, PROVIDER_KEY, .Some(kind_word(kind))) { return }
+                s.cleanup.kind = kind
+                let _ = put(mut s, FORMAT_KEY, .Some(kind_word(kind)))
+            } else if put(mut s, FORMAT_KEY, .Some(kind_word(kind))) { s.cleanup.kind = kind }
             forget_test(mut s.cleanup)
         }
         .UrlTyped { text } => { s.cleanup.typed_url = move text; forget_test(mut s.cleanup) }
@@ -152,8 +175,9 @@ priv fn update_cleanup(mut s: State, move msg: CleanupMsg) needs { Settings } {
         .KeyTyped { text } => s.cleanup.typed_key = move text
         .SaveKey => {
             let key = s.cleanup.typed_key.reveal().trim()
-            if key.is_empty() || s.cleanup.key.state == KeyState.Busy { return }
-            s.wishes.push(.SaveKey(Secret.new(key)))
+            let .Some(server) = server_of(s.cleanup) else { return }
+            if key.is_empty() || is_edited(s.cleanup) || s.cleanup.key.state == KeyState.Busy { return }
+            s.wishes.push(.SaveKey { key: Secret.new(key), origin: server.origin })
             wait_for_key(mut s.cleanup)
         }
         .ReplaceKey => s.cleanup.replacing = true
@@ -179,7 +203,7 @@ priv fn put(mut s: State, key: str, value: Option<str>) -> bool needs { Settings
 
 priv fn model_on(mut s: State) needs { Settings } {
     let c = s.cleanup
-    if c.model_on || !c.rules || is_edited(c) || server_of(c) is .None { return }
+    if c.model_on || ready_server(c) is .None { return }
     let word = kind_word(c.kind)
     if put(mut s, PROVIDER_KEY, .Some(word)) { s.cleanup.model_on = true }
 }
@@ -201,19 +225,19 @@ priv fn save_server(mut s: State) needs { Settings } {
     if model.is_empty() || !is_edited(s.cleanup) { return }
     let same = match read_address(s.cleanup.url) { .Ok(old) => old.origin == server.origin, .Err(_) => false }
     // Unless it is known that there is no key, it may be one for the old server.
-    let drop_key = !same && s.cleanup.key.state != KeyState.Absent
+    let drop_key = s.cleanup.key.state != KeyState.Absent && !key_fits(s.cleanup, server)
     let was_on = s.cleanup.model_on
-    if drop_key && !model_off(mut s) { return }
+    if !same && !model_off(mut s) { return }
+    let kind = kind_word(s.cleanup.kind)
+    if !put(mut s, FORMAT_KEY, .Some(kind)) { return }
     if !put(mut s, URL_KEY, .Some(url.clone())) { return }
     s.cleanup.url = move url
     forget_test(mut s.cleanup)
     if drop_key {
         s.wishes.push(.RemoveKey)
         wait_for_key(mut s.cleanup)
-        complain(mut s, if was_on {
-            "This is another server, so the saved key was removed and the language model is off. Save its key, then turn it on."
-        } else { "This is another server, so the saved key was removed. Save its own key." })
     }
+    if !same && was_on { complain(mut s, "This is another server, so the language model is off. Turn it on when your dictations may go there.") }
     if put(mut s, MODEL_KEY, .Some(model.clone())) { s.cleanup.model = move model }
 }
 
@@ -243,7 +267,8 @@ priv fn forget_test(mut c: CleanupState) {
 
 priv fn can_test(s: State) -> bool {
     let c = s.cleanup
-    s.connected && !s.offline && server_of(c) is .Some(_) && !is_edited(c) && c.key.state != KeyState.Busy && !(c.trial is .Running)
+    let fits = match server_of(c) { .Some(server) => key_fits(c, server), .None => false }
+    s.connected && !s.offline && fits && !is_edited(c) && !(c.trial is .Running)
 }
 
 /// True when it belongs to the test on screen.
