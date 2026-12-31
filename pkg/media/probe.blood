@@ -1,0 +1,216 @@
+/// What ffprobe says about a file.
+namespace media
+
+/// A stream of the file: its place, and what only this package needs to know of it.
+struct Picture {
+    index: u64
+    info: ports.VideoInfo
+    time_base: str
+    colour: media_base.Colour
+    /// FFmpeg's names for the primaries and the curve, empty where the file has none.
+    primaries: str
+    transfer: str
+}
+struct Track { index: u64, info: ports.AudioInfo }
+struct Facts {
+    duration_us: u64
+    /// Where the file's own clock begins. Ours begins there with 0.
+    start_us: i64
+    picture: Option<Picture>
+    track: Option<Track>
+    /// The container finds a time by an index, not by a guess.
+    seeks_well: bool
+}
+
+priv const PROBE_LIMIT: u64 = 8_000_000
+/// Frames looked at to tell whether every one stands alone. Longer than any usual distance between
+/// key frames.
+priv const FRAMES_CHECKED: u64 = 300
+
+fn check_exists(path: str) needs { std.sys.Fs } fails { ports.Failure } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail media_base.missing() }
+    // A pipe or a device could be waited for without an end.
+    let whole = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => fail media_base.missing() }
+    let stat = std.sys.Fs.stat(whole) catch { std.sys.IoError { .. } => fail media_base.missing() }
+    if stat.kind != .File { fail media_base.unreadable() }
+}
+
+fn check_new(path: str) needs { std.sys.Fs } fails { ports.Failure } {
+    if std.sys.Fs.exists(path) ?? true { fail media_base.exists() }
+}
+
+/// Without the look at the key frames, which only `probe` needs: `intra_only` is false here for
+/// every codec that can have others.
+fn read_facts(programs: Programs, path: str) -> Facts
+    needs { std.sys.Process, std.sys.Fs } fails { ports.Failure } {
+    check_exists(path)?
+    let args: Vec<str> = ["-v", "quiet", "-show_format", "-show_streams", "-of", "json=c=1"]
+    only_file(mut args, path)
+    let .Some(text) = output(programs.ffprobe, move args, PROBE_LIMIT)? else { fail media_base.unreadable() }
+    let root = std.json.decode_value_bytes(text, 32) catch { std.json.Bad { .. } => fail media_base.unreadable() }
+    let .Some(facts) = facts_of(root) else { fail media_base.unreadable() }
+    facts
+}
+
+fn probe(programs: Programs, path: str) -> ports.MediaInfo
+    needs { std.sys.Process, std.sys.Fs } fails { ports.Failure } {
+    let facts = read_facts(programs, path)?
+    let Facts { duration_us, picture, track, .. } = move facts
+    let video: Option<ports.VideoInfo> = .None
+    if picture is .Some(p) {
+        let info = p.info.clone()
+        if !info.intra_only { info.intra_only = all_key_frames(programs, path, p.index)? }
+        video = .Some(info)
+    }
+    let audio: Option<ports.AudioInfo> = .None
+    if track is .Some(t) { audio = .Some(t.info.clone()) }
+    ports.MediaInfo { duration_us, video, audio }
+}
+
+priv fn all_key_frames(programs: Programs, path: str, index: u64) -> bool
+    needs { std.sys.Process } fails { ports.Failure } {
+    let args: Vec<str> = [
+        "-v", "quiet", "-select_streams", "$index", "-show_entries", "packet=flags", "-of", "csv=p=0",
+        "-read_intervals", "%+#$FRAMES_CHECKED",
+    ]
+    only_file(mut args, path)
+    let .Some(text) = output(programs.ffprobe, move args, PROBE_LIMIT)? else { return false }
+    let any = false
+    for line in (text.to_str() ?? "").lines() {
+        if line.is_empty() { continue }
+        if !line.starts_with("K") { return false }
+        any = true
+    }
+    any
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    let .Some(item) = v.get_view(key) else { return "" }
+    item.as_str() ?? ""
+}
+
+priv fn number_of(v: std.json.Value, key: str) -> u64 {
+    let .Some(item) = v.get_view(key) else { return 0 }
+    if item.as_u64() is .Some(n) { return n }
+    std.num.parse_u64(item.as_str() ?? "") ?? 0
+}
+
+/// Times come as decimal seconds in a text.
+priv fn microseconds_of(v: std.json.Value, key: str) -> u64 {
+    let seconds = std.num.parse_f64(text_of(v, key)) ?? 0.0
+    if seconds > 0.0 { (seconds * 1_000_000.0 + 0.5).to_u64() } else { 0 }
+}
+
+priv fn start_of(format: std.json.Value) -> i64 {
+    let seconds = std.num.clamp(std.num.parse_f64(text_of(format, "start_time")) ?? 0.0, -1.0e9, 1.0e9)
+    std.f64.round(seconds * 1_000_000.0).to_i64()
+}
+
+/// A fraction such as `30000/1001` or `4:3`, 0/0 when it is not one.
+fn fraction(text: str, sign: str) -> media_base.Rate {
+    let none = media_base.Rate { num: 0, den: 0 }
+    let parts = text.split(sign)
+    if parts.len() != 2 { return none }
+    let num = std.num.parse_u64(parts[0]) ?? 0
+    let den = std.num.parse_u64(parts[1]) ?? 0
+    if num > std.u32.MAX.to_u64() || den > std.u32.MAX.to_u64() { return none }
+    media_base.Rate { num: num.to_u32(), den: den.to_u32() }
+}
+
+priv const WITH_INDEX: [str; 4] = ["mov", "matroska", "wav", "flac"]
+
+priv fn facts_of(root: std.json.Value) -> Option<Facts> {
+    let .Some(format) = root.get_view("format") else { return .None }
+    let .Some(streams) = root.get_view("streams") else { return .None }
+    let container = text_of(format, "format_name").split(",")[0].clone()
+    let facts = Facts {
+        duration_us: microseconds_of(format, "duration"), start_us: start_of(format), picture: .None, track: .None,
+        seeks_well: std.slice.any(WITH_INDEX) { name => name == container },
+    }
+    let longest: u64 = 0
+    for i in 0..streams.len() {
+        let .Some(stream) = streams.at_view(i) else { continue }
+        longest = std.num.max(longest, microseconds_of(stream, "duration"))
+        match text_of(stream, "codec_type") {
+            "video" => if facts.picture.is_none() { facts.picture = picture_of(stream) },
+            "audio" => if facts.track.is_none() { facts.track = track_of(stream) },
+            _ => (),
+        }
+    }
+    if facts.duration_us == 0 { facts.duration_us = longest }
+    if facts.picture.is_none() && facts.track.is_none() { return .None }
+    .Some(facts)
+}
+
+/// Codecs that only have frames that stand alone.
+priv const ALWAYS_INTRA: [str; 10] = [
+    "prores", "mjpeg", "dnxhd", "cfhd", "rawvideo", "v210", "huffyuv", "ffvhuff", "utvideo", "dvvideo",
+]
+
+/// `.None` for a cover picture, or a stream without a size.
+priv fn picture_of(stream: std.json.Value) -> Option<Picture> {
+    if stream.get_view("disposition") is .Some(role) && number_of(role, "attached_pic") == 1 { return .None }
+    let width = number_of(stream, "width")
+    let height = number_of(stream, "height")
+    if width == 0 || height == 0 || width > 65535 || height > 65535 { return .None }
+    let pixel = fraction(text_of(stream, "sample_aspect_ratio"), ":")
+    if pixel.num > 0 && pixel.den > 0 && pixel.num != pixel.den {
+        let den = pixel.den.to_u64()
+        width = std.num.clamp((width * pixel.num.to_u64() + den / 2) / den, 1, 65535)
+    }
+    let turn = turn_of(stream)
+    if turn == 90 || turn == 270 { std.mem.swap(mut width, mut height) }
+    let average = fraction(text_of(stream, "avg_frame_rate"), "/")
+    let shown = if average.den > 0 { average.num.to_f64() / average.den.to_f64() } else { 0.0 }
+    let rate = media_base.frame_rate(fraction(text_of(stream, "r_frame_rate"), "/"), shown)
+    let matrix = match text_of(stream, "color_space") {
+        "bt709" => ports.ColourMatrix.Bt709,
+        "smpte170m" | "bt470bg" => ports.ColourMatrix.Bt601,
+        "bt2020nc" | "bt2020c" => ports.ColourMatrix.Bt2020,
+        _ => media_base.untagged(width.to_u32(), height.to_u32()),
+    }
+    let codec = text_of(stream, "codec_name")
+    let info = ports.VideoInfo {
+        intra_only: std.slice.any(ALWAYS_INTRA) { name => name == codec }, codec, width: width.to_u32(), height: height.to_u32(),
+        rotation: turn, fps_num: rate.num, fps_den: rate.den, matrix,
+        full_range: text_of(stream, "color_range") == "pc",
+    }
+    let (primaries, transfer) = (text_of(stream, "color_primaries"), text_of(stream, "color_transfer"))
+    let colour = media_base.colour_of(primaries_of(primaries), match transfer {
+        "arib-std-b67" => .Hlg,
+        "smpte2084" => .Pq,
+        _ => .Sdr,
+    }, matrix)
+    .Some(Picture { index: number_of(stream, "index"), info, time_base: text_of(stream, "time_base"), colour, primaries, transfer })
+}
+
+/// Those of standard definition count as BT.709, which they are close to.
+priv fn primaries_of(name: str) -> Option<media_base.Primaries> {
+    match name {
+        "" | "unknown" | "reserved" => .None,
+        "bt2020" => .Some(.Bt2020),
+        "smpte432" | "smpte431" => .Some(.P3),
+        _ => .Some(.Bt709),
+    }
+}
+
+/// FFmpeg counts the other way round: -90 is a quarter turn clockwise.
+priv fn turn_of(stream: std.json.Value) -> u32 {
+    let .Some(list) = stream.get_view("side_data_list") else { return 0 }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let .Some(turn) = item.get_view("rotation") else { continue }
+        let degrees = std.num.clamp(turn.as_f64() ?? 0.0, -360.0, 360.0)
+        let quarters = (degrees / 90.0 + 8.5).to_u64()
+        return ((8 + 8 - quarters) % 4).to_u32() * 90
+    }
+    0
+}
+
+priv fn track_of(stream: std.json.Value) -> Option<Track> {
+    let rate = number_of(stream, "sample_rate")
+    let channels = number_of(stream, "channels")
+    if rate == 0 || channels == 0 || rate > 1_000_000 || channels > 1024 { return .None }
+    let info = ports.AudioInfo { codec: text_of(stream, "codec_name"), rate: rate.to_u32(), channels: channels.to_u32() }
+    .Some(Track { index: number_of(stream, "index"), info })
+}

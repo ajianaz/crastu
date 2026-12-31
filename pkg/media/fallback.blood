@@ -1,0 +1,92 @@
+/// The system's own `ports.Media` first, and an FFmpeg for what it cannot do.
+namespace media
+
+/// Goes over another `ports.Media`. What that one answers with `Unsupported` is asked of the FFmpeg
+/// at `programs`; every other failure is the answer. Its ids are even here and FFmpeg's odd.
+pub layer WithFfmpeg(programs: Programs): ports.Media needs { ports.Media, std.sys.Process, std.sys.Fs } {
+    let table: std.sync.Mutex<Table> = new_desk()
+    defer clear(move table)
+
+    fn probe(path: str) -> ports.MediaInfo fails { ports.Failure } {
+        match try ports.Media.probe(path) {
+            .Ok(info) => info,
+            .Err(first) => {
+                go_on(first)?
+                settle(first, try probe(programs, path))?
+            }
+        }
+    }
+    fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } {
+        match try ports.Media.open_video(path, want) {
+            .Ok(id) => id * 2,
+            .Err(first) => {
+                go_on(first)?
+                settle(first, try open_video(programs, table, path, want))? * 2 + 1
+            }
+        }
+    }
+    fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
+        if is_ours(reader) { next_frame(table, reader / 2, mut pixels)? }
+        else { ports.Media.next_frame(reader / 2, mut pixels)? }
+    }
+    fn open_audio(path: str, rate: u32, channels: u32, start_us: u64) -> u64 fails { ports.Failure } {
+        match try ports.Media.open_audio(path, rate, channels, start_us) {
+            .Ok(id) => id * 2,
+            .Err(first) => {
+                go_on(first)?
+                settle(first, try open_audio(programs, table, path, rate, channels, start_us))? * 2 + 1
+            }
+        }
+    }
+    fn read_audio(reader: u64, mut out: Vec<f32>, most: u64) -> u64 fails { ports.Failure } {
+        if is_ours(reader) { read_audio(table, reader / 2, mut out, most)? }
+        else { ports.Media.read_audio(reader / 2, mut out, most)? }
+    }
+    fn create(path: str, spec: ports.WriteSpec) -> u64 fails { ports.Failure } {
+        match try ports.Media.create(path, spec) {
+            .Ok(id) => id * 2,
+            .Err(first) => {
+                go_on(first)?
+                settle(first, try create(programs, table, path, spec))? * 2 + 1
+            }
+        }
+    }
+    fn write_frame(writer: u64, rgba: [u8]) fails { ports.Failure } {
+        if is_ours(writer) { write_frame(table, writer / 2, rgba)? }
+        else { ports.Media.write_frame(writer / 2, rgba)? }
+    }
+    fn write_audio(writer: u64, samples: [f32]) fails { ports.Failure } {
+        if is_ours(writer) { write_audio(table, writer / 2, samples)? }
+        else { ports.Media.write_audio(writer / 2, samples)? }
+    }
+    fn finish(writer: u64) fails { ports.Failure } {
+        if is_ours(writer) { finish(table, writer / 2)? } else { ports.Media.finish(writer / 2)? }
+    }
+    fn open_copy(source: str, target: str, max_height: u32) -> u64 fails { ports.Failure } {
+        match try ports.Media.open_copy(source, target, max_height) {
+            .Ok(id) => id * 2,
+            .Err(first) => {
+                go_on(first)?
+                settle(first, try open_copy(programs, table, source, target, max_height))? * 2 + 1
+            }
+        }
+    }
+    fn copy_step(copy: u64) -> Option<f32> fails { ports.Failure } {
+        if is_ours(copy) { copy_step(table, copy / 2)? } else { ports.Media.copy_step(copy / 2)? }
+    }
+    fn close(id: u64) { if is_ours(id) { close(table, id / 2) } else { ports.Media.close(id / 2) } }
+}
+
+priv fn is_ours(id: u64) -> bool { id % 2 == 1 }
+
+priv fn go_on(first: ports.Failure) fails { ports.Failure } {
+    if first.kind != .Unsupported { fail first.clone() }
+}
+
+/// When neither can do it, what the first said is the answer.
+priv fn settle<T>(first: ports.Failure, move second: Result<T, ports.Failure>) -> T fails { ports.Failure } {
+    match move second {
+        .Ok(value) => value,
+        .Err(failure) => fail if failure.kind == .Unsupported { first.clone() } else { failure },
+    }
+}
