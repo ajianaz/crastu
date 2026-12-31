@@ -63,7 +63,7 @@ In a release build on the 4-core Linux machine of the CI sandbox, comparing cost
 
 ## Black bars
 
-`Facts.picture` is the part of the frame without black bars. A row or column is a bar when no more than 3 % of its pixels are lit in more than 1 % of the pictures of the whole file, and when the picture next to it is lit along at least 80 % of the edge. The small pictures find it, twelve larger ones say where exactly it ends. A bar of less than one row of the small pictures (about 20 of 1080) is not found.
+`Facts.picture` is the part of the frame without black bars. A row or column is a bar when no more than 3 % of its pixels are lit in more than 1 % of the pictures of the whole file, and when the picture next to it is lit along at least 80 % of the edge. The small pictures find it, twelve larger ones say where exactly it ends. Both sides have to agree to a small row: dark on one side only may be the sky at night, and with a logo or subtitles in one bar nobody can tell where it ends, so there is no `picture` then. A bar of less than one row of the small pictures (about 20 of 1080) is not found.
 
 ## Long files
 

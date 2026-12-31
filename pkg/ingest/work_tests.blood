@@ -46,6 +46,12 @@ priv fn wait_for_cut_jobs(n: u64) needs { jobs.Queue, std.sys.Clock } {
     std.sys.Clock.sleep(std.time.millis(100))
 }
 
+/// Until a film was opened for its luma so many times.
+priv fn wait_for_films(n: u64) needs { Booth, std.sys.Clock } {
+    for _ in 0..5_000 { if Booth.log().filter({ l => l == "luma" }).len() >= n && Booth.waiting() > 0 { return }; std.sys.Clock.sleep(std.time.millis(2)) }
+    assert false
+}
+
 priv fn failures() -> Vec<str> needs { jobs.Queue } {
     let out: Vec<str> = []
     for job in jobs.Queue.changes(0).jobs { if job.status is .Failed { reason } { out.push(reason.clone()) } }
@@ -338,6 +344,41 @@ test "cancelling one file does not stop its copy" {
     }
 }
 
+test "a cancel is heard while the ends of the bars are looked for" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, sql.sqlite.Memory,
+        jobs.Queue.Live, Cinema, Ears, Senses, Desk.Live, OtherWork, Ingester
+    } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        scope {
+            let work = fork { serve() }
+            defer std.tasks.Task.join_ok(move work)
+            let more = fork { serve() }
+            defer std.tasks.Task.join_ok(move more)
+            let queue = fork { jobs.run_jobs(.{ cpu: 2, gpu: 2 }) }
+            defer std.tasks.Task.join_ok(move queue)
+            defer jobs.Queue.close()
+            defer Desk.close()
+            let a = tmp.join("a.mp4")?
+            std.sys.write_text(a, "film 200 boxed silent")?
+            Booth.hold(.Some(150))
+            let _ = import(a, .None)?
+            wait_for_readers(1)
+            // On to the end, and then stop at the first of the large pictures.
+            Booth.hold(.Some(8))
+            wait_for_films(2)
+            cancel(a)
+            Booth.hold(.None)
+            wait_idle()
+            assert Booth.log().filter { l => l == "luma" }.len() == 2
+            let .Some(asset) = asset_at(a)? else { assert false; return }
+            assert !done_for(asset)?.contains(.Cuts) && Booth.left_open() == 0
+        }
+    }
+}
+
 test "a file that does not say how long it is gets its faces all the same" {
     provide {
         std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, sql.sqlite.Memory,
@@ -357,6 +398,12 @@ test "a file that does not say how long it is gets its faces all the same" {
             std.sys.write_text(a, "film 35 endless")?
             let .Some(f) = facts(imported(a)?.fingerprint)? else { assert false; return }
             assert f.info.duration_us == 35 * SECOND_US && f.faces.len() == 4 && f.faces[3].end_us == 35 * SECOND_US
+            let last = tmp.join("c")?
+            std.sys.write_text(last, "film 5")?
+            let _ = import(last, .Some("late"))?
+            wait_idle()
+            let .Some(late) = facts(found(last)?.fingerprint)? else { assert false; return }
+            assert late.words == [.{ text: "late", start_us: 5 * SECOND_US - SHORT_WORD_US, end_us: 5 * SECOND_US }]
             // Nothing in it: nobody can tell where to look, so that is not done.
             std.sys.write_text(b, "film 0 endless")?
             assert done_for(imported(b)?)? == [.Probe, .Cuts, .Words, .Sounds]

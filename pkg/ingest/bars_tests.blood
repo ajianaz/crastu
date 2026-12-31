@@ -64,3 +64,61 @@ test "a flash and black between shots do not hide bars" {
     for _ in 0..100 { watch_bars(mut b, 96, 54, flat(0)) }
     assert bars_of(b) == Bars { top: 7, bottom: 7 }
 }
+
+test "a thin line on black is no picture in bars, and nothing traps" {
+    for (width, height) in [(96u64, 54u64), (96, 170), (170, 96)] {
+        let upright = BarFinder {}
+        let lying = BarFinder {}
+        let a: Vec<u8> = Vec.filled(width * height, 0)
+        let b = a.clone()
+        for y in 0..height { a[y * width + 40] = 255 }
+        for x in 0..width { b[30 * width + x] = 255 }
+        // Brighter than `is_blank` lets pass.
+        for x in 0..width * height { if x % 97 == 5 { a[x] = 200; b[x] = 200 } }
+        for _ in 0..20 {
+            watch_bars(mut upright, width.to_u32(), height.to_u32(), a)
+            watch_bars(mut lying, width.to_u32(), height.to_u32(), b)
+        }
+        assert bars_of(upright) == NO_BARS && exact_bars(upright) == NO_BARS
+        assert bars_of(lying) == NO_BARS && exact_bars(lying) == NO_BARS
+    }
+}
+
+test "no picture traps, and what is found is inside the frame" {
+    for seed in 0u64..600 {
+        let width = 1 + std.hash.mix64(seed) % 40
+        let height = 1 + std.hash.mix64(seed + 5000) % 40
+        // From nearly all dark to nearly all lit, whole columns or rows of it, or dots.
+        let share = std.hash.mix64(seed + 9000) % 101
+        let b = BarFinder {}
+        for n in 0..1 + seed % 4 {
+            let luma: Vec<u8> = Vec.with_capacity(width * height)
+            for y in 0..height { for x in 0..width {
+                let what = match seed % 3 { 0 => x, 1 => y + 1000, _ => y * width + x + n * 7777 }
+                luma.push(if std.hash.mix64(seed * 1_000_003 + what) % 100 < share { 220 } else { 3 })
+            } }
+            watch_bars(mut b, width.to_u32(), height.to_u32(), luma)
+        }
+        let (small, large) = (bars_of(b), exact_bars(b))
+        assert small.left + small.right <= width && small.top + small.bottom <= height
+        assert large.left + large.right <= width && large.top + large.bottom <= height
+        if picture_in(small, width, height, large, width * 7, height * 5) is .Some(p) {
+            assert p.x >= 0.0 && p.y >= 0.0 && p.width > 0.0 && p.height > 0.0 && p.x + p.width <= 1.001 && p.y + p.height <= 1.001
+        }
+    }
+}
+
+test "dark on one side only is not a bar, nor is a bar with subtitles in the other" {
+    let night = BarFinder {}
+    let titled = BarFinder {}
+    for i in 0..60 {
+        // A black sky over a lit street with a straight edge.
+        let street = scene(1)
+        for p in 0..14 * W { street[p] = 6 }
+        watch_bars(mut night, 96, 54, street)
+        let film = boxed(scene(i / 10), W, H, 7.0)
+        if i % 2 == 0 { for x in 30..60 { film[51 * W + x] = 220 } }
+        watch_bars(mut titled, 96, 54, film)
+    }
+    assert bars_of(night) == NO_BARS && bars_of(titled) == NO_BARS
+}
