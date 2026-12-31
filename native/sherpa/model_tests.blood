@@ -42,7 +42,7 @@ fn model_is_here() -> bool needs { std.sys.Fs, std.sys.Stdio } {
 
 @tag("model") @timeout(ms: 120000)
 test "Whisper hears a clip, in any mode of the language option" {
-    provide { std.sys.SystemFs, std.sys.SystemStdio, Stt, Whisper(tiny()) } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, Stt, Gate.Live, Whisper(tiny()) } {
         if !model_is_here() { return }
         ports.Transcriber.warm_up()?
         ports.Transcriber.warm_up()?
@@ -66,7 +66,7 @@ test "Whisper hears a clip, in any mode of the language option" {
 
 @tag("model") @timeout(ms: 300000)
 test "Whisper hears all of a recording longer than its window" {
-    provide { std.sys.SystemFs, std.sys.SystemStdio, Stt, Whisper(tiny()) } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, Stt, Gate.Live, Whisper(tiny()) } {
         if !model_is_here() { return }
         let samples: Vec<f32> = []
         for name in ["0", "1", "0", "1"] { samples.append_copy(clip(name)?) }
@@ -77,6 +77,56 @@ test "Whisper hears all of a recording longer than its window" {
         assert t.text.count("brothel") == 2
         assert t.text.count("lovely child") == 2
         assert t.text.ends_with("heaven.")
+    }
+}
+
+@tag("model") @timeout(ms: 120000)
+test "real speech from far away is still heard, and its room alone is not" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, Stt, Gate.Live, Whisper(tiny()) } {
+        if !model_is_here() { return }
+        let samples = clip("0")?
+        let loudest: f32 = 0.0
+        for s in samples { loudest = std.f32.max(loudest, std.f32.abs(s)) }
+        // Peaks at -40 dBFS over a room at -66 dBFS.
+        let room = noise(samples.len(), 0.0005, 11)
+        for i in 0..samples.len() { samples[i] = samples[i] / loudest * 0.01 + room[i] }
+        let options = ports.SpeechOptions { language: .Some("en") }
+        assert ports.Transcriber.transcribe(samples, options)?.text.contains("yellow lamps")
+        let empty = ports.Transcriber.transcribe(room, options)?
+        assert empty.text == "" && empty.took_ms < 200
+    }
+}
+
+/// The samples with their peak at `peak`, over a room.
+fn at_peak(samples: [f32], peak: f32, room: f32) -> Vec<f32> {
+    let loudest: f32 = 0.0
+    for s in samples { loudest = std.f32.max(loudest, std.f32.abs(s)) }
+    let out = noise(samples.len(), room, 11)
+    for i in 0..samples.len() { out[i] = out[i] + samples[i] / loudest * peak }
+    out
+}
+
+@tag("model") @timeout(ms: 300000)
+test "no hold of real speech is taken for silence, down to a peak of -45 dBFS" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        if !model_is_here() { return }
+        // Peaks at -20, -30, -40 and -45 dBFS over rooms at -60, -60, -66 and -75 dBFS.
+        for (peak, room) in [(0.1f32, 0.001f32), (0.0316, 0.001), (0.01, 0.0005), (0.0056, 0.00018)] {
+            for name in ["0", "1"] {
+                let whole = at_peak(clip(name)?, peak, room)
+                assert split_speech(whole).len() == 1
+                // A word of 400 ms, and holds of 1 and 2 seconds, cut anywhere in what is said: no pause around them.
+                for len in [6400u64, 16000, 32000] {
+                    let at: u64 = 8000
+                    while at + len + 16000 <= whole.len() {
+                        let hold = whole[at..at + len]
+                        // A cut in a pause holds no speech.
+                        if std.f64.sqrt(power(hold)) > peak.to_f64() * 0.1 { assert split_speech(hold).len() == 1 }
+                        at += 4000
+                    }
+                }
+            }
+        }
     }
 }
 

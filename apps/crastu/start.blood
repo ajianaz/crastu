@@ -9,13 +9,22 @@ pub const EXIT_RUNNING: u8 = 3
 
 pub const MODULES: [str; 5] = ["dictation", "history", "models", "cleanup", "agents"]
 
+/// What `main` asked the system.
+pub struct Mac {
+    /// What this macOS calls the permission to insert text.
+    pub posting: str
+    /// Its version as major * 100 + minor, and the one it tells this program. 0: not a Mac.
+    pub version: u32 = 0
+    pub told: u32 = 0
+}
+
 /// Runs the app in the log that `log` names, if any. `main` runs `crastu.journal.run` next to it.
-pub fn run(o: crastu.app.Settings, log: Option<crastu.journal.Opened>) -> u8 needs {
+pub fn run(o: crastu.app.Settings, log: Option<crastu.journal.Opened>, mac: Mac) -> u8 needs {
     ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, ports.Secrets, sherpa.Stt, tls.Tls, std.os.Libc,
     std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
     std.sys.Stdio, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks, crastu.journal.Journal, jobs.Queue
 } {
-    let place = look_around(if log is .Some(l) { .Some(l.dir.clone()) } else { .None })
+    let place = look_around(if log is .Some(l) { .Some(l.dir.clone()) } else { .None }, mac.posting)
     let claim = crastu.single.claim(place.dir)
     let status = EXIT_RUNNING
     if claim.taken {
@@ -24,7 +33,7 @@ pub fn run(o: crastu.app.Settings, log: Option<crastu.journal.Opened>) -> u8 nee
         }
     } else {
         status = match log {
-            .Some(l) => with_log(o, place, l.events, logs.home_folder())
+            .Some(l) => with_log(o, place, mac, l.events, logs.home_folder())
             .None => provide { std.Log.Null } { crastu.compose.run(o, place) }
         }
     }
@@ -34,13 +43,16 @@ pub fn run(o: crastu.app.Settings, log: Option<crastu.journal.Opened>) -> u8 nee
 }
 
 /// `logs.Safe` is last, so nothing reaches the file before it.
-fn with_log(o: crastu.app.Settings, place: crastu.compose.Place, config: log.File.Config, home: str) -> u8 needs {
+fn with_log(o: crastu.app.Settings, place: crastu.compose.Place, mac: Mac, config: log.File.Config, home: str) -> u8 needs {
     ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, ports.Secrets, sherpa.Stt, tls.Tls, std.os.Libc,
     std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
     std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks, crastu.journal.Journal, jobs.Queue
 } {
     try {
         provide { std.Log.Null, log.File(config.clone()), logs.Safe(home.clone()) } {
+            if mac.version > 0 {
+                std.Log.log(.Info, "app", "the version of macOS", [.Uint("version", mac.version.to_u64()), .Uint("told", mac.told.to_u64())])
+            }
             let status = crastu.compose.run(o, place)
             crastu.journal.Journal.put_dropped(log.File.dropped())
             status
@@ -51,7 +63,7 @@ fn with_log(o: crastu.app.Settings, place: crastu.compose.Place, config: log.Fil
 }
 
 /// The data folder and the settings. Reading one small file here, before there is a window.
-pub fn look_around(log_folder: Option<str>) -> crastu.compose.Place needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn look_around(log_folder: Option<str>, posting: str) -> crastu.compose.Place needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let dir = (try store.data_dir()).ok()
     let (settings, readable) = crastu.prefs.load(dir)
     crastu.compose.Place {
@@ -65,6 +77,7 @@ pub fn look_around(log_folder: Option<str>) -> crastu.compose.Place needs { std.
             system: system()
             log_folder: log_folder.clone()
             executable: std.sys.Process.self_path() ?? ""
+            posting: posting.clone()
         }
     }
 }
