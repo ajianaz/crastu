@@ -27,6 +27,9 @@ pub struct World {
     /// `set_host` changes it at once, unless `host` is broken.
     pub host: HostStatus = .Off
     pub requests: Vec<FakeRequest> = []
+    /// `delete_all` and `scrub_words` change it at once: `.Failed` when `delete_all` is broken, and
+    /// `.WordsLeft` when `scrub_words` is.
+    pub wipe: WipeStatus = .Idle
     /// Everything that was asked for, for example `download whisper-small`. Reads are not listed.
     pub calls: Vec<str> = []
     /// The calls that fail, by their first word, for example `download`; reads are `installed`,
@@ -77,7 +80,7 @@ priv fn read_world(w: World, what: str) fails { ports.Failure } {
     if w.broken.contains(what) { fail ports.Failure { kind: .Internal, message: "$what is broken" } }
 }
 
-pub layer Fake: Settings, Offline, Models, Agents, History, Desktop, Cleanup, AgentHost, Approvals, ports.Permissions, FakeControl {
+pub layer Fake: Settings, Offline, Models, Agents, History, Desktop, Cleanup, AgentHost, Approvals, Wipe, ports.Permissions, FakeControl {
     let state: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
 
     fn world() -> World { state.with_mutex { mut w => w.clone() } }
@@ -229,6 +232,24 @@ pub layer Fake: Settings, Offline, Models, Agents, History, Desktop, Cleanup, Ag
             w.host = if !on { .Off } else if w.broken.contains("host") { .Failed("host is broken") } else { .Running }
         }
     }
+
+    fn kept_count() -> Option<u64> { state.with_mutex { mut w => .Some(w.history.len()) } }
+    fn delete_all() {
+        state.with_mutex { mut w =>
+            w.calls.push("delete_all")
+            if w.broken.contains("delete_all") { w.wipe = .Failed("delete_all is broken") } else {
+                w.history = []
+                w.wipe = if w.broken.contains("scrub_words") { .WordsLeft } else { .Idle }
+            }
+        }
+    }
+    fn scrub_words() {
+        state.with_mutex { mut w =>
+            w.calls.push("scrub_words")
+            w.wipe = if w.broken.contains("scrub_words") { .WordsLeft } else { .Idle }
+        }
+    }
+    fn wipe_status() -> WipeStatus { state.with_mutex { mut w => w.wipe.clone() } }
 
     fn waiting() -> Vec<u64> { state.with_mutex { mut w => [r.id for r in w.requests] } }
     fn details(id: u64) -> Option<ApprovalRequest> {
