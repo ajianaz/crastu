@@ -97,6 +97,20 @@ priv fn upright<Msg>(mut v: ui.View<Msg>, key: str, l: Look) {
 
 // Controls
 
+/// `msg`, with the name of the control that sends it.
+priv fn by(id: ui.Id, msg: shell.Msg) -> shell.Msg { .By { from: id.bits, msg: msg.clone() } }
+
+/// Makes the open container press `msg`. The palette opened from here gives the focus back to it.
+priv fn clickable(mut v: ui.View<shell.Msg>, msg: shell.Msg) {
+    let id = v.scope_id()
+    v.on_click(by(id, msg))
+    opens_palette(mut v, id)
+}
+
+priv fn opens_palette(mut v: ui.View<shell.Msg>, id: ui.Id) {
+    v.on_key(.Char('k'), ui.Mods { cmd: true }, by(id, .Palette(.Open)))
+}
+
 priv fn button_style(kind: shell.ButtonKind, l: Look) -> ui.Style {
     let t = l.t
     let base = ui.Style {
@@ -126,7 +140,7 @@ priv fn pressable(mut v: ui.View<shell.Msg>, key: str, label: str, w: ui.Sizing,
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style { focus_for: id, ..style })
     v.row(key, ui.Box { style: st, w, h: .Fixed(height), align: .Center, justify: .Center }) { mut v =>
-        match msg { .Some(m) => v.on_click(m.clone()), .None => v.describe(ui.DISABLED, "") }
+        match msg { .Some(m) => clickable(mut v, m), .None => v.describe(ui.DISABLED, "") }
         v.describe_label(label)
         let ink = v.style(ui.Style { font: style.font, color: style.color })
         v.text("label", label, ink)
@@ -155,6 +169,7 @@ priv fn segments(mut v: ui.View<shell.Msg>, key: str, c: shell.Choices, l: Look)
         opacity: if c.enabled { 1.0 } else { DISABLED }
     })
     v.row(key, ui.Box { w: .Hug, style: frame, align: .Center }) { mut v =>
+        let group = v.scope_id()
         for i in 0..c.labels.len() {
             let on = i == c.selected
             let st = ui.Style {
@@ -170,12 +185,18 @@ priv fn segments(mut v: ui.View<shell.Msg>, key: str, c: shell.Choices, l: Look)
                 pressable(mut v, "option", c.labels[i], .Hug, l.hit - design.SPACE_4, st, if c.enabled { .Some(c.msgs[i].clone()) } else { .None })
                 v.describe_radio(on)
                 if c.enabled {
-                    if c.selected > 0 { v.on_key(.Left, ui.Mods {}, c.msgs[c.selected - 1].clone()) }
-                    if c.selected + 1 < c.msgs.len() { v.on_key(.Right, ui.Mods {}, c.msgs[c.selected + 1].clone()) }
+                    let here = group.index(i).child("option")
+                    if c.selected > 0 { v.on_key(.Left, ui.Mods {}, choose(c, c.selected - 1, group, here)) }
+                    if c.selected + 1 < c.msgs.len() { v.on_key(.Right, ui.Mods {}, choose(c, c.selected + 1, group, here)) }
                 }
             }
         }
     }
+}
+
+/// Chooses option `i` and takes the focus along, so that Space does not go back to the old one.
+priv fn choose(c: shell.Choices, i: u64, group: ui.Id, from: ui.Id) -> shell.Msg {
+    .By { from: from.bits, to: .Some(group.index(i).child("option").bits), msg: c.msgs[i].clone() }
 }
 
 /// A choice with its title and explanation above it.
@@ -203,7 +224,7 @@ priv fn switch(mut v: ui.View<shell.Msg>, key: str, s: shell.Switch, l: Look) {
         })
         let height = THUMB + design.SPACE_4
         v.row("track", ui.Box { w: .Fixed(TRACK_WIDTH), h: .Fixed(height), align: .Center, justify: if s.on { .End } else { .Start }, style: track }) { mut v =>
-            if s.enabled { v.on_click(s.msg.clone()) } else { v.describe(ui.DISABLED, "") }
+            if s.enabled { clickable(mut v, s.msg) } else { v.describe(ui.DISABLED, "") }
             v.describe_switch(s.on)
             v.describe_label(s.label)
             let thumb = v.style(ui.Style { corners: .Circle, bg: .Some(if s.on { l.t.on_accent } else { l.t.text_2 }) })
@@ -269,6 +290,8 @@ priv fn field(mut v: ui.View<shell.Msg>, key: str, label: str, placeholder: str,
     })
     v.field(key, placeholder, value, ui.FieldSpec { h: .Fixed(l.hit + design.SPACE_4), style: st }, send)
     v.describe_label(label)
+    let id = v.scope_id().child(key)
+    opens_palette(mut v, id)
 }
 
 priv fn progress<Msg>(mut v: ui.View<Msg>, key: str, part: f32, l: Look) {
