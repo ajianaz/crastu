@@ -15,6 +15,48 @@ test "empty, too short and silent audio have no pieces" {
     assert split_speech(Vec.filled(16000, 0.00005f32)).len() == 0
 }
 
+/// Noise with this RMS, the same for a seed.
+fn noise(len: u64, rms: f32, seed: u64) -> Vec<f32> {
+    let state = seed + 1
+    let out: Vec<f32> = []
+    for _ in 0..len {
+        state = (state * 48271) % 2147483647
+        // Even in -1..1, whose RMS is 1 / sqrt(3).
+        out.push((state.to_f32() / 1073741824.0 - 1.0) * 1.732 * rms)
+    }
+    out
+}
+
+/// Syllables of 200 ms at `rms` with 100 ms between them, from 1.0 to 2.8 seconds of a 4 second room.
+fn speech_in(room: f32, rms: f32) -> Vec<f32> {
+    let samples = noise(64000, room, 3)
+    for i in 16000..44800 {
+        if i % 4800 < 3200 { samples[i] = samples[i] + rms * 1.414 * std.f32.sin(i.to_f32() * 0.0785) }
+    }
+    samples
+}
+
+test "a room without a voice has no pieces, however long it lasts" {
+    for rms in [0.0002f32, 0.0006, 0.0018, 0.005] {
+        for len in [8000u64, 48000, 1000000] { assert split_speech(noise(len, rms, 7)).is_empty() }
+    }
+}
+
+test "quiet speech passes in a quiet room" {
+    // -60, -50 and -45 dBFS, at least 10 dB above the room.
+    for (room, rms) in [(0.0002f32, 0.001f32), (0.0006, 0.0032), (0.001, 0.0056), (0.0, 0.001)] {
+        assert split_speech(speech_in(room, rms)).len() == 1
+    }
+    // Loud and without a pause, over a loud room.
+    assert split_speech(noise(32000, 0.02, 5)).len() == 1
+}
+
+test "a click is not a voice" {
+    let samples = noise(48000, 0.0006, 9)
+    for i in 32100..32400 { samples[i] = 0.3 }
+    assert split_speech(samples).is_empty()
+}
+
 test "long speech is cut in the pause before the limit" {
     let samples = tone(40)
     // 200 ms of near silence at 23.0 seconds, and a decoy at 12 seconds, before the search starts.

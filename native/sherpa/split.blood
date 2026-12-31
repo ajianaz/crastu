@@ -16,8 +16,19 @@ const MIN_TAIL: u64 = 16000
 /// Shorter audio than 100 ms holds no word.
 const MIN_SPEECH: u64 = 1600
 
-/// Below -80 dBFS there is no speech: a muted microphone. Whisper makes up words for it.
-const SILENCE: f32 = 0.0001
+/// Whisper makes up sentences for a piece without a voice, so such a piece is left out. A voice is
+/// sound for this many windows in a row, which one key click is not.
+const VOICE_WINDOWS: u64 = 2
+
+/// From -40 dBFS (RMS) on, any sound counts, also one that never pauses. Noise that loud passes too.
+const LOUD: f64 = 0.01
+
+/// Under -66 dBFS (RMS) nothing counts: a muted microphone or its own hiss.
+const HISS: f64 = 0.0005
+
+/// Between the two a sound has to stand out 10 dB above the quietest tenth of its piece: speech
+/// rises and falls, the noise of a room stays level.
+const STANDS_OUT: f64 = 3.16
 
 /// Samples `start..end`.
 @derive(Copy, Eq, Show)
@@ -43,8 +54,7 @@ priv fn quietest_point(samples: [f32], from: u64, to: u64) -> u64 {
     let lowest: f64 = std.f64.INFINITY
     let at = from
     while at + WINDOW <= to {
-        let energy: f64 = 0.0
-        for s in samples[at..at + WINDOW] { energy = energy + s.to_f64() * s.to_f64() }
+        let energy = power(samples[at..at + WINDOW])
         if energy <= lowest {
             lowest = energy
             best = at + WINDOW / 2
@@ -56,10 +66,27 @@ priv fn quietest_point(samples: [f32], from: u64, to: u64) -> u64 {
 
 priv fn push_audible(mut pieces: Vec<Piece>, samples: [f32], piece: Piece) {
     if piece.end - piece.start < MIN_SPEECH { return }
-    for s in samples[piece.start..piece.end] {
-        if s > SILENCE || s < -SILENCE {
-            pieces.push(piece)
-            return
-        }
+    if has_voice(samples[piece.start..piece.end]) { pieces.push(piece) }
+}
+
+/// The mean of the squares.
+priv fn power(samples: [f32]) -> f64 {
+    let sum: f64 = 0.0
+    for s in samples { sum = sum + s.to_f64() * s.to_f64() }
+    sum / samples.len().to_f64()
+}
+
+/// Whether somebody may be speaking. In doubt yes: a word that is lost is worse than one made up.
+priv fn has_voice(samples: [f32]) -> bool {
+    let count = samples.len() / WINDOW
+    let levels: Vec<f64> = [std.f64.sqrt(power(samples[i * WINDOW..(i + 1) * WINDOW])) for i in 0..count]
+    let sorted = levels.clone()
+    sorted.sort()
+    let floor = sorted[count / 10]
+    let row: u64 = 0
+    for level in levels {
+        row = if level >= LOUD || (level >= HISS && level >= floor * STANDS_OUT) { row + 1 } else { 0 }
+        if row >= std.num.min(VOICE_WINDOWS, count) { return true }
     }
+    false
 }
