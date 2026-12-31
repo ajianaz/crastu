@@ -43,6 +43,10 @@ pub enum Restore {
 @derive(Copy, Eq, Show)
 priv enum Reading { Read, Ignored, Slow }
 
+/// Whether an app answers. `Unknown`: the system does not let Crastu ask.
+@derive(Copy, Eq, Show)
+pub enum Answer { Yes, No, Unknown }
+
 /// The system calls the flow is made of.
 pub service TextHost {
     fn now_ms() -> u64;
@@ -51,11 +55,16 @@ pub service TextHost {
     /// A password field has the keyboard.
     fn secure() -> bool;
     fn can_post() -> bool;
+    /// The system's version, for `posting.blood`; 0 when it is not known.
+    fn os_version() -> u32;
     fn front() -> Option<ports.FocusTarget>;
     fn activate(pid: i32) -> bool;
-    /// Whether the app answers right now; false also when that cannot be told.
-    fn responsive(pid: i32) -> bool;
-    fn post_paste() -> bool;
+    /// Whether the app answers right now.
+    fn responsive(pid: i32) -> Answer;
+    /// The key that pastes in the keyboard layout of this moment. `.None`: there is none.
+    fn paste_key() -> Option<u32>;
+    /// Presses that key with Command.
+    fn post_paste(key: u32) -> bool;
     fn post_text(units: [u16]) -> bool;
     /// Saves the clipboard and promises `text` on it. Unless `.Untouched`, `restore` must follow.
     fn promise(text: str) -> Promise;
@@ -75,7 +84,7 @@ pub fn chunk_end(units: [u16], from: u64) -> u64 {
 pub fn insert_text(text: str, target: ports.FocusTarget) -> ports.InsertReport needs { TextHost } fails { ports.Failure } {
     let started = TextHost.now_ms()
     if !TextHost.can_post() {
-        fail ports.Failure { kind: .Permission, message: "Allow Crastu under Accessibility to insert text" }
+        fail ports.Failure { kind: .Permission, message: "Allow Crastu under ${posting_setting(TextHost.os_version())} to insert text" }
     }
     refuse_secure()?
     let restored = true
@@ -127,6 +136,7 @@ priv fn bring_back(target: ports.FocusTarget) needs { TextHost } fails { ports.F
 /// Whether the target took the text, and whether the user's clipboard is as it should be. On a
 /// failure the clipboard has been put back.
 priv fn paste(text: str, target: ports.FocusTarget) -> (bool, bool) needs { TextHost } fails { ports.Failure } {
+    let .Some(key) = TextHost.paste_key() else { return (false, true) }
     match TextHost.promise(text) {
         .Untouched => return (false, true),
         .Broken => return (false, put_back()),
@@ -140,13 +150,20 @@ priv fn paste(text: str, target: ports.FocusTarget) -> (bool, bool) needs { Text
         fail ports.Failure { kind: .Internal, message: "Focus moved to another app, so no text was inserted" }
     }
     let posted = TextHost.now_ms()
-    if !TextHost.post_paste() { return (false, put_back()) }
-    let reading = wait_for_read(target.pid, posted)
+    if !TextHost.post_paste(key) { return (false, put_back()) }
+    let (reading, asked) = wait_for_read(target.pid, posted)
     if reading is .Read {
         TextHost.spin(SETTLE_MS)
         while TextHost.now_ms() < posted + RESTORE_AFTER_MS { TextHost.spin(STEP_MS) }
     }
     let restored = put_back()
+    let by_app = grants_by_app(TextHost.os_version())
+    if by_app && (reading is .Ignored || (reading is .Slow && asked is .Unknown)) {
+        // The system may have kept the paste from this app alone, and nothing says so. It would keep typed
+        // keys from it too, and the text would be lost as if it had arrived.
+        let name = if target.name == "" { "this app" } else { target.name }
+        fail ports.Failure { kind: .Permission, message: "macOS may not let Crastu paste into $name. See $NEW_SETTING" }
+    }
     if reading is .Slow {
         // Typing now could put the text in twice once the app catches up.
         fail ports.Failure { kind: .Timeout, message: "The app is not responding, so no text was inserted" }
@@ -161,24 +178,25 @@ priv fn put_back() -> bool needs { TextHost } {
 }
 
 /// Tells an app that ignored the paste from one too busy to get to it. Ignored takes two answers
-/// with time for the paste in between, because an app can answer before it handles its keys.
-priv fn wait_for_read(pid: i32, posted: u64) -> Reading needs { TextHost } {
-    let answered = false
+/// with time for the paste in between, because an app can answer before it handles its keys. Comes with
+/// the app's last answer.
+priv fn wait_for_read(pid: i32, posted: u64) -> (Reading, Answer) needs { TextHost } {
+    let last: Answer = .No
     let ask_at = posted + READ_TIMEOUT_MS
     while TextHost.reads() == 0 {
-        if TextHost.now_ms() >= posted + SLOW_LIMIT_MS { return .Slow }
+        if TextHost.now_ms() >= posted + SLOW_LIMIT_MS { return (.Slow, last) }
         if TextHost.now_ms() >= ask_at {
             let answers = TextHost.responsive(pid)
             // A request that came in while asking is delivered here.
             TextHost.spin(STEP_MS)
-            if answers && answered { return if TextHost.reads() == 0 { .Ignored } else { .Read } }
-            answered = answers
-            ask_at = TextHost.now_ms() + (if answers { ANSWER_GRACE_MS } else { ASK_AGAIN_MS })
+            if answers is .Yes && last is .Yes { return (if TextHost.reads() == 0 { .Ignored } else { .Read }, last) }
+            last = answers
+            ask_at = TextHost.now_ms() + (if answers is .Yes { ANSWER_GRACE_MS } else { ASK_AGAIN_MS })
         } else {
             TextHost.spin(STEP_MS)
         }
     }
-    .Read
+    (.Read, last)
 }
 
 priv fn type_out(text: str, target: ports.FocusTarget) needs { TextHost } fails { ports.Failure } {

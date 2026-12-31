@@ -69,13 +69,21 @@ uint64_t crastu_input_now_ms(void);
 /* Serves this thread's run loop for `ms` milliseconds. */
 void crastu_input_spin(uint32_t ms);
 int32_t crastu_input_secure(void);
+/* major * 100 + minor, or 0 off macOS. */
+uint32_t crastu_input_os_version(void);
+/* What the system says about posting key events, and about Accessibility. */
 int32_t crastu_input_can_post(void);
+int32_t crastu_input_trusted(void);
 int32_t crastu_input_frontmost(int32_t *pid, uint8_t *bundle, size_t bundle_cap, uint64_t *bundle_len,
                                uint8_t *name, size_t name_cap, uint64_t *name_len);
 int32_t crastu_input_activate(int32_t pid);
-/* Whether the app's main thread answers right now. Waits at most a tenth of a second. */
+/* Whether the app's main thread answers right now: 1 yes, 0 no, 2 the system does not let us ask.
+ * Waits at most a tenth of a second. */
 int32_t crastu_input_responsive(int32_t pid);
-int32_t crastu_input_post_paste(void);
+/* The UTF-16 unit each virtual key types with Command held in the current keyboard layout, or 0. */
+int32_t crastu_input_command_keys(uint16_t *typed, size_t cap);
+/* Command and the virtual key `key`. */
+int32_t crastu_input_post_paste(uint32_t key);
 int32_t crastu_input_post_text(const uint16_t *units, size_t len);
 /* scratch != 0 opens a private pasteboard for tests instead of the user's clipboard. */
 uint64_t crastu_input_clip_open(uint32_t scratch);
@@ -92,7 +100,8 @@ uint64_t crastu_input_probe_hash(uint64_t clip);
 int32_t crastu_input_probe_read(uint64_t clip, uint8_t *out, size_t cap, uint64_t *len);
 
 /* permissions_mac.m. Permissions in the order of ports.Permission, statuses in the order of
- * ports.PermissionStatus. Only `request` may show a prompt. */
+ * ports.PermissionStatus. 3 is posting key events, for `request` and `settings` alone.
+ * Only `request` may show a prompt. */
 uint32_t crastu_input_permission_status(uint32_t permission);
 void crastu_input_permission_request(uint32_t permission);
 void crastu_input_permission_settings(uint32_t permission);

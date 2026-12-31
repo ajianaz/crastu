@@ -4,7 +4,7 @@
 /// `MacTextHost`) and `MacPermissions`. `InputSys` is not shareable on purpose: insertion and the
 /// clipboard belong to the main thread. On other systems the layers exist and answer `Unsupported`.
 ///
-/// - `hold.blood` and `insert.blood` decide, without system calls.
+/// - `hold.blood`, `insert.blood` and `posting.blood` decide, without system calls.
 /// - `c/` holds the system calls. Nothing there logs or calls back into Blood.
 namespace mac_input
 
@@ -16,7 +16,9 @@ pub extern service InputSys {
     priv fn now_ms() -> u64 = "crastu_input_now_ms"
     priv fn spin(ms: u32) = "crastu_input_spin"
     priv fn secure() -> i32 = "crastu_input_secure"
+    priv fn os_version() -> u32 = "crastu_input_os_version"
     priv fn can_post() -> i32 = "crastu_input_can_post"
+    priv fn trusted() -> i32 = "crastu_input_trusted"
     priv fn frontmost(
         mut pid: i32,
         mut bundle: [u8],
@@ -26,7 +28,8 @@ pub extern service InputSys {
     ) -> i32 = "crastu_input_frontmost"
     priv fn activate(pid: i32) -> i32 = "crastu_input_activate"
     priv fn responsive(pid: i32) -> i32 = "crastu_input_responsive"
-    priv fn post_paste() -> i32 = "crastu_input_post_paste"
+    priv fn command_keys(mut typed: [u16]) -> i32 = "crastu_input_command_keys"
+    priv fn post_paste(key: u32) -> i32 = "crastu_input_post_paste"
     priv fn post_text(units: [u16]) -> i32 = "crastu_input_post_text"
     priv fn clip_open(scratch: u32) -> u64 = "crastu_input_clip_open"
     priv fn clip_close(clip: u64) = "crastu_input_clip_close"
@@ -127,7 +130,8 @@ pub layer MacTextHost: TextHost needs { InputSys } {
     fn now_ms() -> u64 { InputSys.now_ms() }
     fn spin(ms: u32) { InputSys.spin(ms) }
     fn secure() -> bool { InputSys.secure() != 0 }
-    fn can_post() -> bool { InputSys.can_post() != 0 }
+    fn can_post() -> bool { posting_allowed() }
+    fn os_version() -> u32 { InputSys.os_version() }
     fn front() -> Option<ports.FocusTarget> {
         let pid: i32 = 0
         let bundle: [u8; 256] = [0u8; 256]
@@ -142,13 +146,20 @@ pub layer MacTextHost: TextHost needs { InputSys } {
         })
     }
     fn activate(pid: i32) -> bool { InputSys.activate(pid) == OK }
-    fn responsive(pid: i32) -> bool { InputSys.responsive(pid) != 0 }
-    fn post_paste() -> bool { InputSys.post_paste() == OK }
+    fn responsive(pid: i32) -> Answer { answer_of(InputSys.responsive(pid)) }
+    /// Asked again at every paste, so a change of the layout needs no notice.
+    fn paste_key() -> Option<u32> {
+        let typed: [u16; 128] = [0u16; 128]
+        if InputSys.command_keys(mut typed) == OK { paste_key_of(typed) } else { .None }
+    }
+    fn post_paste(key: u32) -> bool { InputSys.post_paste(key) == OK }
     fn post_text(units: [u16]) -> bool { InputSys.post_text(units) == OK }
     fn promise(text: str) -> Promise { promise_of(InputSys.clip_promise(clip, text)) }
     fn reads() -> u32 { InputSys.clip_reads(clip) }
     fn restore() -> Restore { restore_of(InputSys.clip_restore(clip)) }
 }
+
+priv fn answer_of(code: i32) -> Answer { match code { 1 => .Yes, 2 => .Unknown, _ => .No } }
 
 priv fn promise_of(code: i32) -> Promise {
     if code == OK { .Written } else if code == UNTOUCHED || code == UNSUPPORTED { .Untouched } else { .Broken }
@@ -177,11 +188,25 @@ priv fn permission_code(p: ports.Permission) -> u32 {
     match p { .Microphone => 0, .Accessibility => 1, .InputMonitoring => 2 }
 }
 
-/// Accessibility has no "not asked" on macOS, so it reads as `Denied` until it is granted.
+/// Asks for the right to post key events, where that is a question of its own.
+priv const POSTING: u32 = 3
+
+priv fn posting_allowed() -> bool needs { InputSys } {
+    may_post(InputSys.os_version(), InputSys.can_post() != 0, InputSys.trusted() != 0)
+}
+
+/// What System Settings calls the permission `.Accessibility` stands for on this Mac.
+pub fn posting_name() -> str needs { InputSys } { posting_setting(InputSys.os_version()) }
+
+/// `.Accessibility` stands for the right to insert text, whatever this macOS calls it. The system has no
+/// "not asked" for it, so it reads as `Denied` until it is granted.
 /// Asking for the microphone needs `NSMicrophoneUsageDescription` in the app's Info.plist and does
 /// nothing without it.
 pub layer MacPermissions: ports.Permissions needs { InputSys } {
     fn status(p: ports.Permission) -> ports.PermissionStatus {
+        if p is .Accessibility && InputSys.os_version() > 0 {
+            return if posting_allowed() { .Granted } else { .Denied }
+        }
         match InputSys.permission_status(permission_code(p)) {
             0 => .Granted,
             1 => .Denied,
@@ -189,8 +214,13 @@ pub layer MacPermissions: ports.Permissions needs { InputSys } {
             _ => .Unknown,
         }
     }
-    fn request(p: ports.Permission) { InputSys.permission_request(permission_code(p)) }
-    fn open_settings(p: ports.Permission) { InputSys.permission_settings(permission_code(p)) }
+    fn request(p: ports.Permission) { InputSys.permission_request(question(p)) }
+    /// The page of the permission, or the front page of Privacy & Security when its address is not known.
+    fn open_settings(p: ports.Permission) { InputSys.permission_settings(question(p)) }
+}
+
+priv fn question(p: ports.Permission) -> u32 needs { InputSys } {
+    if p is .Accessibility && InputSys.os_version() >= SPLIT_VERSION { POSTING } else { permission_code(p) }
 }
 
 /// Everything an app needs, as one name to `provide`.

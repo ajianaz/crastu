@@ -7,6 +7,11 @@ struct World {
     returns_after_ms: Option<u64> = .Some(20)
     running: bool = true
     can_post: bool = true
+    os: u32 = 1504
+    /// The key that pastes in the user's layout.
+    paste_key: Option<u32> = .Some(9)
+    /// The system does not let Crastu ask whether an app answers.
+    cannot_ask: bool = false
     secure: bool = false
     /// The app that comes back has a password field.
     secure_after_activate: bool = false
@@ -32,6 +37,7 @@ struct Fake {
     front_at: Option<u64> = .None
     read_at: Option<u64> = .None
     posted_at: Option<u64> = .None
+    posted_key: Option<u32> = .None
     restored_at: u64 = 0
     secure: bool = false
     restores: u32 = 0
@@ -64,6 +70,8 @@ layer FakeHost(world: World): TextHost, Seen {
     }
     fn secure() -> bool { st.with({ (mut s: (Fake, Vec<u16>)) -> bool => s.0.secure }) }
     fn can_post() -> bool { world.can_post }
+    fn os_version() -> u32 { world.os }
+    fn paste_key() -> Option<u32> { world.paste_key }
     fn front() -> Option<ports.FocusTarget> {
         .Some(app(st.with({ (mut s: (Fake, Vec<u16>)) -> i32 => s.0.front })))
     }
@@ -73,17 +81,19 @@ layer FakeHost(world: World): TextHost, Seen {
         })
         world.running
     }
-    fn responsive(_pid: i32) -> bool {
-        st.with({ (mut s: (Fake, Vec<u16>)) -> bool =>
+    fn responsive(_pid: i32) -> Answer {
+        if world.cannot_ask { return .Unknown }
+        st.with({ (mut s: (Fake, Vec<u16>)) -> Answer =>
             let since = s.0.now - (s.0.posted_at ?? s.0.now)
             let answers = if s.0.world.answers_after_ms is .Some(ms) { since >= ms } else { false }
             if !answers { s.0.now = s.0.now + 100 }
-            answers
+            if answers { Answer.Yes } else { .No }
         })
     }
-    fn post_paste() -> bool {
+    fn post_paste(key: u32) -> bool {
         st.with({ (mut s: (Fake, Vec<u16>)) -> () =>
             s.0.posted_at = .Some(s.0.now)
+            s.0.posted_key = .Some(key)
             if s.0.world.reads_after_ms is .Some(ms) { s.0.read_at = .Some(s.0.now + ms) }
             if s.0.world.leaves_during_paste { s.0.front = 99 }
         })
@@ -272,6 +282,67 @@ test "a password field is refused, also one in the app that comes back" {
 
 test "without the permission nothing is tried" {
     provide { FakeHost(World { can_post: false }) } { assert failure_of("halo") == .Some(.Permission) }
+}
+
+fn message_of(text: str) -> str needs { TextHost } {
+    try {
+        let _ = insert_text(text, app(7))?
+        ""
+    } catch { ports.Failure { message, .. } => message }
+}
+
+test "the missing permission has the name this macOS shows" {
+    provide { FakeHost(World { can_post: false }) } { assert message_of("halo") == "Allow Crastu under Accessibility to insert text" }
+    provide { FakeHost(World { can_post: false, os: 2703 }) } {
+        assert message_of("halo") == "Allow Crastu under System & App Protection Override to insert text"
+    }
+}
+
+test "where apps are allowed one by one, a paste nobody took names the app and is not typed" {
+    for cannot_ask in [false, true] {
+        provide { FakeHost(World { os: 2703, reads_after_ms: .None, cannot_ask }) } {
+            assert failure_of("halo") == .Some(.Permission)
+            assert Seen.state().restores == 1 && Seen.state().typed == 0
+        }
+        provide { FakeHost(World { os: 2703, reads_after_ms: .None, cannot_ask }) } { assert message_of("halo").contains("paste into Example.") }
+    }
+    // An app that is only busy is not blamed on the permission.
+    provide { FakeHost(World { os: 2703, reads_after_ms: .None, answers_after_ms: .None }) } { assert failure_of("halo") == .Some(.Timeout) }
+    // Without the right to ask, a slow app still gets its time.
+    provide { FakeHost(World { os: 2703, reads_after_ms: .Some(3000), cannot_ask: true }) } {
+        assert insert_text("halo", app(7))?.how == ports.InsertMethod.Paste
+    }
+}
+
+test "the paste uses the key of the layout, and types when there is none" {
+    provide { FakeHost(World { paste_key: .Some(47) }) } {
+        assert insert_text("halo", app(7))?.how == ports.InsertMethod.Paste
+        assert Seen.state().posted_key == .Some(47)
+    }
+    provide { FakeHost(World { paste_key: .None }) } {
+        let r = insert_text("halo", app(7))?
+        assert r.how == ports.InsertMethod.Type && r.clipboard_restored
+        assert Seen.state().posted_at is .None && Seen.state().restores == 0
+    }
+}
+
+test "the key that types a v with Command is found in any layout" {
+    let typed = Vec.filled(128, 0u16)
+    assert paste_key_of(typed) is .None && paste_key_of([]) is .None
+    // Dvorak: V is where the full stop is on a US keyboard.
+    typed[9] = 0x6B
+    typed[47] = 0x76
+    assert paste_key_of(typed) == .Some(47)
+    // Dvorak that turns into QWERTY with Command, and a keyboard with two of them.
+    typed[9] = 0x76
+    assert paste_key_of(typed) == .Some(9)
+}
+
+test "posting is asked on its own once macOS has a setting for it" {
+    assert may_post(1504, true, false) && may_post(1504, false, true) && !may_post(1504, false, false)
+    assert may_post(2703, true, false) && !may_post(2703, false, true) && !may_post(2800, false, true)
+    assert posting_setting(2702) == "Accessibility" && posting_setting(2703) == "System & App Protection Override"
+    assert !grants_by_app(2702) && grants_by_app(2703) && !grants_by_app(0)
 }
 
 test "typing never goes to another app" {

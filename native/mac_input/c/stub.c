@@ -18,7 +18,9 @@ void crastu_input_hotkey_stop(uint64_t hotkey) { (void)hotkey; }
 uint64_t crastu_input_now_ms(void) { return 0; }
 void crastu_input_spin(uint32_t ms) { (void)ms; }
 int32_t crastu_input_secure(void) { return 0; }
+uint32_t crastu_input_os_version(void) { return 0; }
 int32_t crastu_input_can_post(void) { return 0; }
+int32_t crastu_input_trusted(void) { return 0; }
 
 int32_t crastu_input_frontmost(int32_t *pid, uint8_t *bundle, size_t bundle_cap, uint64_t *bundle_len,
                                uint8_t *name, size_t name_cap, uint64_t *name_len) {
@@ -39,7 +41,15 @@ int32_t crastu_input_responsive(int32_t pid) {
     return 0;
 }
 
-int32_t crastu_input_post_paste(void) { return CRASTU_INPUT_UNSUPPORTED; }
+int32_t crastu_input_command_keys(uint16_t *typed, size_t cap) {
+    for (size_t i = 0; typed != NULL && i < cap; i++) typed[i] = 0;
+    return CRASTU_INPUT_UNSUPPORTED;
+}
+
+int32_t crastu_input_post_paste(uint32_t key) {
+    (void)key;
+    return CRASTU_INPUT_UNSUPPORTED;
+}
 
 int32_t crastu_input_post_text(const uint16_t *units, size_t len) {
     (void)units; (void)len;
