@@ -69,8 +69,10 @@ uint64_t crastu_input_now_ms(void);
 /* Serves this thread's run loop for `ms` milliseconds. */
 void crastu_input_spin(uint32_t ms);
 int32_t crastu_input_secure(void);
-/* major * 100 + minor, or 0 off macOS. */
-uint32_t crastu_input_os_version(void);
+/* The versions of macOS and of its kernel, major * 100 + minor, or 0 off macOS. A program built with an
+ * older SDK can be told an older macOS, but not an older kernel. */
+uint32_t crastu_input_product_version(void);
+uint32_t crastu_input_kernel_version(void);
 /* What the system says about posting key events, and about Accessibility. */
 int32_t crastu_input_can_post(void);
 int32_t crastu_input_trusted(void);

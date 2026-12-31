@@ -18,6 +18,8 @@ struct World {
     promise: Promise = Promise.Written
     paste_posts: bool = true
     reads_after_ms: Option<u64> = .Some(30)
+    /// How many pastes the system keeps from the app first.
+    kept_pastes: u32 = 0
     /// Focus moves away while the paste waits to be read.
     leaves_during_paste: bool = false
     copied_by_other: bool = false
@@ -38,6 +40,7 @@ struct Fake {
     read_at: Option<u64> = .None
     posted_at: Option<u64> = .None
     posted_key: Option<u32> = .None
+    pastes: u32 = 0
     restored_at: u64 = 0
     secure: bool = false
     restores: u32 = 0
@@ -94,7 +97,8 @@ layer FakeHost(world: World): TextHost, Seen {
         st.with({ (mut s: (Fake, Vec<u16>)) -> () =>
             s.0.posted_at = .Some(s.0.now)
             s.0.posted_key = .Some(key)
-            if s.0.world.reads_after_ms is .Some(ms) { s.0.read_at = .Some(s.0.now + ms) }
+            s.0.pastes += 1
+            if s.0.pastes > s.0.world.kept_pastes && s.0.world.reads_after_ms is .Some(ms) { s.0.read_at = .Some(s.0.now + ms) }
             if s.0.world.leaves_during_paste { s.0.front = 99 }
         })
         world.paste_posts
@@ -304,7 +308,20 @@ test "where apps are allowed one by one, a paste nobody took names the app and i
             assert failure_of("halo") == .Some(.Permission)
             assert Seen.state().restores == 1 && Seen.state().typed == 0
         }
-        provide { FakeHost(World { os: 2703, reads_after_ms: .None, cannot_ask }) } { assert message_of("halo").contains("paste into Example.") }
+        provide { FakeHost(World { os: 2703, reads_after_ms: .None, cannot_ask }) } { assert message_of("halo").starts_with("⌃⌥C copies the text. Example did not take it") }
+    }
+    // One more paste when the app has surely handled the first, and only then.
+    for (cannot_ask, pastes) in [(false, 2u32), (true, 1)] {
+        provide { FakeHost(World { os: 2703, reads_after_ms: .None, cannot_ask }) } {
+            assert failure_of("halo") == .Some(.Permission) && Seen.state().pastes == pastes
+        }
+    }
+    provide { FakeHost(World { os: 2703, kept_pastes: 1 }) } {
+        assert insert_text("halo", app(7))?.how == ports.InsertMethod.Paste
+        assert Seen.state().pastes == 2 && Seen.state().restores == 1
+    }
+    provide { FakeHost(World { kept_pastes: 1 }) } {
+        assert insert_text("halo", app(7))?.how == ports.InsertMethod.Type && Seen.state().pastes == 1
     }
     // An app that is only busy is not blamed on the permission.
     provide { FakeHost(World { os: 2703, reads_after_ms: .None, answers_after_ms: .None }) } { assert failure_of("halo") == .Some(.Timeout) }
@@ -336,6 +353,23 @@ test "the key that types a v with Command is found in any layout" {
     // Dvorak that turns into QWERTY with Command, and a keyboard with two of them.
     typed[9] = 0x76
     assert paste_key_of(typed) == .Some(9)
+}
+
+test "the key that types a z is found on QWERTZ and AZERTY" {
+    for at in [16u64, 13, 6] {
+        let typed = Vec.filled(128, 0u16)
+        typed[at] = 0x7A
+        assert key_of(typed, 0x7A, 6) == .Some(at.to_u32())
+    }
+    assert key_of([], 0x7A, 6) is .None
+}
+
+test "an older version told to a program with an old SDK is seen through" {
+    assert real_version(1600, 2703) == 2703 && real_version(1600, 2503) == 2603
+    assert real_version(2703, 2703) == 2703 && real_version(2604, 2504) == 2604
+    assert real_version(1506, 2406) == 1506 && real_version(0, 0) == 0
+    // The number of the same release is taken from macOS itself.
+    assert real_version(2702, 2703) == 2702
 }
 
 test "posting is asked on its own once macOS has a setting for it" {

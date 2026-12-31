@@ -18,7 +18,8 @@ void crastu_input_hotkey_stop(uint64_t hotkey) { (void)hotkey; }
 uint64_t crastu_input_now_ms(void) { return 0; }
 void crastu_input_spin(uint32_t ms) { (void)ms; }
 int32_t crastu_input_secure(void) { return 0; }
-uint32_t crastu_input_os_version(void) { return 0; }
+uint32_t crastu_input_product_version(void) { return 0; }
+uint32_t crastu_input_kernel_version(void) { return 0; }
 int32_t crastu_input_can_post(void) { return 0; }
 int32_t crastu_input_trusted(void) { return 0; }
 

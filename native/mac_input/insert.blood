@@ -151,18 +151,28 @@ priv fn paste(text: str, target: ports.FocusTarget) -> (bool, bool) needs { Text
     }
     let posted = TextHost.now_ms()
     if !TextHost.post_paste(key) { return (false, put_back()) }
+    let by_app = grants_by_app(TextHost.os_version())
     let (reading, asked) = wait_for_read(target.pid, posted)
+    // Where the system can keep keys from one app, the first ones may only have made it ask the user. An
+    // app that answers has handled those, so the text cannot arrive twice.
+    if by_app && reading is .Ignored && is_front(target.pid) && !TextHost.secure() {
+        posted = TextHost.now_ms()
+        if TextHost.post_paste(key) {
+            let (again, answer) = wait_for_read(target.pid, posted)
+            reading = again
+            asked = answer
+        }
+    }
     if reading is .Read {
         TextHost.spin(SETTLE_MS)
         while TextHost.now_ms() < posted + RESTORE_AFTER_MS { TextHost.spin(STEP_MS) }
     }
     let restored = put_back()
-    let by_app = grants_by_app(TextHost.os_version())
     if by_app && (reading is .Ignored || (reading is .Slow && asked is .Unknown)) {
         // The system may have kept the paste from this app alone, and nothing says so. It would keep typed
         // keys from it too, and the text would be lost as if it had arrived.
         let name = if target.name == "" { "this app" } else { target.name }
-        fail ports.Failure { kind: .Permission, message: "macOS may not let Crastu paste into $name. See $NEW_SETTING" }
+        fail ports.Failure { kind: .Permission, message: "⌃⌥C copies the text. $name did not take it: see $NEW_SETTING" }
     }
     if reading is .Slow {
         // Typing now could put the text in twice once the app catches up.

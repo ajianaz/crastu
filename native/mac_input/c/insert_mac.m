@@ -8,6 +8,8 @@
 #import <Carbon/Carbon.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdlib.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -39,10 +41,19 @@ void crastu_input_spin(uint32_t ms) {
 
 int32_t crastu_input_secure(void) { return IsSecureEventInputEnabled() ? 1 : 0; }
 
-uint32_t crastu_input_os_version(void) {
-    NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
-    return (uint32_t)(v.majorVersion * 100 + v.minorVersion);
+/* "27.3.1" as 2703, or 0. */
+static uint32_t version_of(const char *name) {
+    char text[64] = {0};
+    size_t size = sizeof text - 1;
+    if (sysctlbyname(name, text, &size, NULL, 0) != 0) return 0;
+    char *rest = text;
+    unsigned long major = strtoul(text, &rest, 10);
+    unsigned long minor = *rest == '.' ? strtoul(rest + 1, NULL, 10) : 0;
+    return major < 10000 && minor < 100 ? (uint32_t)(major * 100 + minor) : 0;
 }
+
+uint32_t crastu_input_product_version(void) { return version_of("kern.osproductversion"); }
+uint32_t crastu_input_kernel_version(void) { return version_of("kern.osrelease"); }
 
 int32_t crastu_input_can_post(void) { return CGPreflightPostEventAccess() ? 1 : 0; }
 
