@@ -12,9 +12,12 @@ pub const OPEN_KEYS: str = "⌃⌥O"
 
 const ALL: [Shortcut; 5] = [.PasteLast, .CopyLast, .Undo, .Quit, .Open]
 
-/// The macOS virtual key codes of V, C, Z, Q and O, by place on the keyboard.
-fn key_code(s: Shortcut) -> u32 {
-    match s { .PasteLast => 9, .CopyLast => 8, .Undo => 6, .Quit => 12, .Open => 31 }
+/// Where Z is on an ANSI keyboard. Elsewhere it types another letter.
+pub const Z_KEY: u32 = 6
+
+/// The macOS virtual key codes of V, C, Z, Q and O, by place on the keyboard. `z` is the key that types a z.
+fn key_code(s: Shortcut, z: u32) -> u32 {
+    match s { .PasteLast => 9, .CopyLast => 8, .Undo => z, .Quit => 12, .Open => 31 }
 }
 
 pub fn id(s: Shortcut) -> u32 {
@@ -33,11 +36,25 @@ pub fn message(s: Shortcut) -> crastu.state.Msg {
 
 pub fn perform(action: shell.AppAction) -> crastu.state.Msg { .Shell { msg: .Do { command: .Perform { action } } } }
 
-/// Asks the system for the shortcuts. One that another app holds is skipped with a line in the log.
-pub fn register(mut sh: ui.Window) needs { ui.WindowHost, std.Log } {
+/// What to change so that the system holds the shortcuts that do something now. The one for Undo is
+/// other apps' too, so it is held only `while_undo`.
+@derive(Eq, Show)
+pub struct Change { pub take: Vec<Shortcut>, pub give_back: Vec<Shortcut> }
+
+pub fn change(held: Option<bool>, while_undo: bool) -> Change {
+    let c = Change { take: [], give_back: [] }
+    if held is .None { for s in ALL { if s != .Undo { c.take.push(s) } } }
+    if while_undo && held != .Some(true) { c.take.push(.Undo) }
+    if !while_undo && held == .Some(true) { c.give_back.push(.Undo) }
+    c
+}
+
+/// Asks the system for it. A shortcut that another app holds is skipped with a line in the log.
+pub fn apply(c: Change, z: u32, mut sh: ui.Window) needs { ui.WindowHost, std.Log } {
     if !(std.os.target() is .MacOs) { return }
-    for s in ALL {
-        if !sh.register_hotkey(id(s), key_code(s), ui.Mods { ctrl: true, opt: true }) {
+    for s in c.give_back { let _ = sh.unregister_hotkey(id(s)) }
+    for s in c.take {
+        if !sh.register_hotkey(id(s), key_code(s, z), ui.Mods { ctrl: true, opt: true }) {
             let what = "$s"
             std.Log.log(.Warn, "shortcuts", "a shortcut is taken by another app", [.Str("what", what)])
         }
