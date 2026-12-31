@@ -15,7 +15,7 @@ The lanes meet only in `pkg/ports`. The app lane works against fakes until the i
 
 ## Wave 2: the ports, at the same time
 
-One cloud session per lane, on its own machine. Branches start with `claude/blood-`, so a push also runs the macOS job. The Rust crates in the last column are the specification.
+One cloud session per lane, on its own machine. A push runs CI on Linux only. The Rust crates in the last column are the specification.
 
 | Lane | Branch | Owns | Ports |
 |---|---|---|---|
@@ -32,7 +32,7 @@ One cloud session per lane, on its own machine. Branches start with `claude/bloo
 
 1. A lane commits in its worktree and runs the gate.
 2. A fresh agent reviews the lane's diff with Cora; the lane fixes major and critical.
-3. The integrator merges the lane into the integration branch, runs the gate on the result and pushes. The macOS job then compiles and tests the shims.
+3. The integrator merges the lane into the integration branch, runs the gate on the result and pushes. At the end, a `mac-*` tag or a manual run starts the macOS job, which compiles and tests the shims.
 4. The worktree is removed and the next slice starts from the integration branch.
 
 Lanes on the integrator's machine are limited to four, so they do not slow each other down; cloud sessions have their own machine.
