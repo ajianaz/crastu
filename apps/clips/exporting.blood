@@ -86,24 +86,26 @@ priv fn hear_export(mut b: Book, j: jobs.Job) needs { sql.Db } fails { sql.Error
         }
         // How it went comes as a task of its own, before the job ends. Without one it never began.
         .Done { .. } => ()
-        .Failed { reason } => { b.running = .None; if !r.dropped { end_export(mut b, r.errand, "failed", sentence(reason), [])? } }
-        .Cancelled | .Interrupted => { b.running = .None; if !r.dropped { end_export(mut b, r.errand, "cancelled", "", [])? } }
+        .Failed { reason } => { if !r.dropped { end_export(mut b, r.errand, "failed", sentence(reason), [])? }; b.running = .None }
+        .Cancelled | .Interrupted => { if !r.dropped { end_export(mut b, r.errand, "cancelled", "", [])? }; b.running = .None }
     }
 }
 
+/// As with `take_search`, a failure leaves everything as it was.
 priv fn take_export(mut b: Book, ticket: u64, result: Result<Made, ports.Failure>) needs { sql.Db } fails { sql.Error } {
     let .Some(r) = b.running.clone() else { return }
     if r.ticket != ticket { return }
-    b.running = .None
-    // The clip was changed or is exported again.
-    if r.dropped { return }
-    match result {
-        // Also when the user cancelled a moment too late: the file is there.
-        .Ok(.Written { path, findings }) => end_export(mut b, r.errand, "done", path, findings)?
-        .Ok(.Stopped { findings }) => end_export(mut b, r.errand, "stopped", "", findings)?
-        .Ok(.Cancelled) => end_export(mut b, r.errand, "cancelled", "", [])?
-        .Err(f) => if r.cancelled { end_export(mut b, r.errand, "cancelled", "", [])? } else { end_export(mut b, r.errand, "failed", sentence(f.message), [])? }
+    // Otherwise the clip was changed or is exported again.
+    if !r.dropped {
+        match result {
+            // Also when the user cancelled a moment too late: the file is there.
+            .Ok(.Written { path, findings }) => end_export(mut b, r.errand, "done", path, findings)?
+            .Ok(.Stopped { findings }) => end_export(mut b, r.errand, "stopped", "", findings)?
+            .Ok(.Cancelled) => end_export(mut b, r.errand, "cancelled", "", [])?
+            .Err(f) => if r.cancelled { end_export(mut b, r.errand, "cancelled", "", [])? } else { end_export(mut b, r.errand, "failed", sentence(f.message), [])? }
+        }
     }
+    b.running = .None
 }
 
 /// The one that runs and all that wait.

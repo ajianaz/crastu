@@ -22,7 +22,7 @@ One database file for everything, opened again by each thread that needs it.
 | `Screen` | The images of the main window: `sh.upload_image`, `sh.replace_image`. Called from `playback`, so on the interface's thread |
 | `proxy.Proxies`, `core.NetSwitch`, `jobs.Queue`, `ingest.Desk` | As everywhere |
 
-Threads: fork `work(place)` once, `ask_files()` once, `ingest.serve()` and `jobs.run_jobs` as those packages say. `clips_folder(home, os)` is where exports go. To quit: `Board.close()`, wait for `work` (it stores what the user did last), then close the queue and the `ingest.Desk`. `ask_files` can be left behind when a dialog is open.
+Threads: get the file from `database.ready` first and give it to `Place.database`. Then fork `work(place)` once, `ask_files()` once, `ingest.serve()` and `jobs.run_jobs` as those packages say. `clips_folder(home, os)` is where exports go. To quit: `Board.close()`, wait for `work` (it stores what the user did last), then close the queue and the `ingest.Desk`. `ask_files` can be left behind when a dialog is open.
 
 ## How it works
 

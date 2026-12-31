@@ -51,25 +51,28 @@ priv fn end_search(mut f: Film) needs { Board, jobs.Queue } {
     f.finding = .Idle
 }
 
-/// Stores what a search found. What the user cancelled is dropped.
+/// Stores what a search found. What the user cancelled is dropped. When it fails nothing here has
+/// changed, so it can be done again.
 priv fn take_search(mut b: Book, ticket: u64, source: str, by: clipper.Decider, found: clipper.Suggestions)
     needs { Board, sql.Db, std.sys.Clock } fails { sql.Error } {
-    defer Board.put_saved(ticket)
     let at = film_with(b, source)
     if by is .User {
         let .Some(i) = at else { return }
         if !(b.films[i].search is .Some(s) && s.ticket == ticket) { return }
-        b.films[i].search = .None
         clipper.save_clips(source, found.candidates, .User)?
         let result: shell.Finding = .Done
         if found.candidates.is_empty() && b.films[i].facts is .Some(f) && speech_ms(f) < SHORTEST_US / 1000 {
             result = .TooLittle { speech_ms: speech_ms(f), has_sound: f.info.audio is .Some(_) }
         }
         keep_search(source, result)?
+        reload_clips(mut b, i)?
+        b.films[i].search = .None
         b.films[i].finding = result
         if found.model_failure is .Some(why) { Board.say("The language model did not score every clip, so fixed rules did: ${sentence(why.message)}") }
-    } else { clipper.save_clips(source, found.candidates, .Agent)? }
-    if at is .Some(i) { reload_clips(mut b, i)? }
+    } else {
+        clipper.save_clips(source, found.candidates, .Agent)?
+        if at is .Some(i) { reload_clips(mut b, i)? }
+    }
 }
 
 /// The part of `follow_queue` for jobs of this package.

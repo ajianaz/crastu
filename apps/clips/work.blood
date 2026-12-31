@@ -4,8 +4,9 @@ namespace clips
 
 /// Where things are.
 pub struct Place {
-    /// The data folder of Crastu.
-    pub data: str
+    /// The database file, after the app's `database.ready`: two threads that open a new file at the
+    /// same time can both fail as busy.
+    pub database: str
     /// Where exported clips go. See `clips_folder`.
     pub exports: str
 }
@@ -33,8 +34,7 @@ pub fn work(place: Place) needs {
     let said = false
     while true {
         let ended = try {
-            store.make_data_dir(place.data)?
-            provide { sql.sqlite.Open(store.database_file(place.data)?, .{ busy_ms: BUSY_MS }) } {
+            provide { sql.sqlite.Open(place.database, .{ busy_ms: BUSY_MS }) } {
                 let _ = store.migrate(ingest.facts_schema())?
                 let _ = store.migrate(clipper.clips_schema())?
                 let _ = store.migrate(kept_schema())?
@@ -44,7 +44,6 @@ pub fn work(place: Place) needs {
             }
         } catch {
             // `sql.Error` may name the statement, so only its kind is told.
-            std.sys.IoError { kind, .. } => no_luck(mut said, kind.message())
             store.NewerSchema { .. } => no_luck(mut said, "it is from a newer version of Crastu")
             e => no_luck(mut said, if e is sql.Error.Busy { "it is busy" } else { "a statement failed" })
         }
@@ -68,16 +67,14 @@ priv fn serve(mut b: Book, place: Place) needs {
     b.model = model_now()
     b.calibration = calibration_for(b.model)?
     reload_films(mut b)?
-    while !b.later.is_empty() {
-        let t = b.later[0].clone()
-        do_task(mut b, t)?
-        let _ = b.later.try_remove(0)
-    }
+    do_later(mut b)?
     while true {
         let next = Board.next(LOOK_MS)
         // Everything that waits is done before the page hears of it: it shows its own orders meanwhile.
         while move next is .Some(t) {
-            do_task(mut b, t)?
+            // Only the page's own orders are answered when the database fails. A result has to wait for it.
+            b.later.push(t)
+            do_later(mut b)?
             next = Board.next(0)
         }
         if Board.is_closed() { return stop_work(mut b)? }
@@ -96,6 +93,17 @@ priv fn serve(mut b: Book, place: Place) needs {
             measure(false)?
         }
         Board.publish(snapshot_of(b))
+    }
+}
+
+/// Does what waits, in its order. What fails stays in the line.
+priv fn do_later(mut b: Book) needs {
+    Board, FileShow, Films, proxy.Proxies, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock, std.Log
+} fails { sql.Error } {
+    while !b.later.is_empty() {
+        let t = b.later[0].clone()
+        do_task(mut b, t)?
+        let _ = b.later.try_remove(0)
     }
 }
 
@@ -128,7 +136,10 @@ priv fn do_task(mut b: Book, t: Task) needs {
                 try { read_file(mut b, p)? } catch { ports.Failure { message, .. } => Board.say(sentence(message)) }
             }
         }
-        .Searched { ticket, source, by, suggestions } => take_search(mut b, ticket, source, by, suggestions)?
+        .Searched { ticket, source, by, suggestions } => {
+            take_search(mut b, ticket, source, by, suggestions)?
+            Board.put_saved(ticket)
+        }
         .Exported { ticket, result } => take_export(mut b, ticket, result)?
         .Changed { source } => if film_with(b, source) is .Some(at) { reload_clips(mut b, at)? } else { reload_films(mut b)? }
         .ClearProxies => {
