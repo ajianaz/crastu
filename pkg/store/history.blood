@@ -1,0 +1,117 @@
+/// The dictation history: what was said, into which app, searchable and deletable. The text is
+/// private: nothing here shows, logs or reports it, and `sql.Error` carries no values.
+namespace store
+
+/// One dictation. No `Show`, so its text cannot slip into a message.
+@derive(Eq, sql.Row)
+pub struct Dictation {
+    pub id: i64
+    pub text: str
+    /// The app it went into: its bundle id, for filters, and its name, for people.
+    pub app_id: Option<str>
+    pub app_name: Option<str>
+    /// BCP 47, `.None` when the model did not say.
+    pub language: Option<str>
+    pub duration_ms: u32
+    /// Unix milliseconds.
+    pub created_ms: i64
+}
+
+pub struct NewDictation {
+    pub text: str
+    pub app_id: Option<str> = .None
+    pub app_name: Option<str> = .None
+    pub language: Option<str> = .None
+    pub duration_ms: u32
+}
+
+/// What to list, newest first.
+pub struct HistoryFilter {
+    /// Words that all have to occur, each as the start of a word. Empty lists everything.
+    pub search: str = ""
+    pub app_id: Option<str> = .None
+    /// Only entries older than this id: the last one of the previous page.
+    pub before: Option<i64> = .None
+    pub limit: u32 = 50
+}
+
+priv const CREATE_INDEX: str = "CREATE VIRTUAL TABLE dictations_fts USING fts5(text, content='dictations', content_rowid='id')"
+
+/// The history's tables. Run `migrate` on it once after opening the database.
+pub fn history_schema() -> Schema {
+    // Ids are never used again, so an id an agent holds cannot come to name another dictation.
+    // The index holds no second copy of the text, and the triggers keep it in step.
+    Schema { part: "dictation", steps: [[
+        "CREATE TABLE dictations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            text TEXT NOT NULL,
+            app_id TEXT,
+            app_name TEXT,
+            language TEXT,
+            duration_ms INTEGER NOT NULL,
+            created_ms INTEGER NOT NULL
+        )",
+        CREATE_INDEX,
+        "CREATE TRIGGER dictations_added AFTER INSERT ON dictations BEGIN
+            INSERT INTO dictations_fts(rowid, text) VALUES (new.id, new.text);
+        END",
+        "CREATE TRIGGER dictations_deleted AFTER DELETE ON dictations BEGIN
+            INSERT INTO dictations_fts(dictations_fts, rowid, text) VALUES ('delete', old.id, old.text);
+        END",
+    ]] }
+}
+
+/// Stores `d` with the current time and returns its id.
+pub fn history_add(d: NewDictation) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1000000
+    sql"INSERT INTO dictations (text, app_id, app_name, language, duration_ms, created_ms)
+        VALUES (${d.text}, ${d.app_id}, ${d.app_name}, ${d.language}, ${d.duration_ms}, $now)
+        RETURNING id".scalar<i64>()?
+}
+
+pub fn history_list(filter: HistoryFilter) -> Vec<Dictation> needs { sql.Db } fails { sql.Error } {
+    let words = fts_query(filter.search)
+    if words is .None && !filter.search.trim().is_empty() { return [] }
+    let where = sql.where_all([
+        sql.opt(words) { w => sql"id IN (SELECT rowid FROM dictations_fts WHERE dictations_fts MATCH $w)" },
+        sql.opt(filter.app_id) { app => sql"app_id = $app" },
+        sql.opt(filter.before) { id => sql"id < $id" },
+    ])
+    sql"SELECT id, text, app_id, app_name, language, duration_ms, created_ms FROM dictations
+        $where ORDER BY id DESC LIMIT ${filter.limit}".query_as<Dictation>()?
+}
+
+/// Whether there was one to delete. SQLite may keep the text in free space of the file until it is
+/// written over; `history_clear` does not.
+pub fn history_delete(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM dictations WHERE id = $id".exec()? > 0
+}
+
+/// Deletes everything and rewrites the file, so the old text is not left in its free pages.
+/// Returns how many there were.
+pub fn history_clear() -> i64 needs { sql.Db } fails { sql.Error } {
+    let gone = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let gone = tx.exec(sql"DELETE FROM dictations")?
+        // The index only marks words as deleted, so it starts over too.
+        let _ = tx.exec(sql"DROP TABLE dictations_fts")?
+        let _ = tx.exec(sql"${sql.frag(CREATE_INDEX)}")?
+        gone
+    })?
+    sql.exec_script("VACUUM")?
+    gone
+}
+
+/// What the user typed as an FTS5 query: every word quoted, so no character has a special meaning,
+/// and matched as a prefix. `.None` when nothing in it can be searched for.
+priv fn fts_query(search: str) -> Option<str> {
+    let words = search.split_whitespace().filter { w => has_letters(w) }
+    if words.is_empty() { return .None }
+    let out = ""
+    for word in words { out.push("\"${word.replace("\"", " ")}\"* ") }
+    .Some(out)
+}
+
+/// The index keeps letters and digits only; a word without any would match nothing.
+priv fn has_letters(word: str) -> bool {
+    std.text.find_byte_from(word, 0) { b => b >= 0x80 || std.text.is_ascii_alnum(b) } is .Some(_)
+}

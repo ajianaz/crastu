@@ -1,0 +1,113 @@
+/// Settings: a flat map of dotted keys such as `appearance.theme` to JSON values, in one file that
+/// holds only what the user changed. Secrets go to `Secrets`.
+namespace store
+
+@derive(Eq, Show)
+pub enum SettingsError {
+    Io { kind: std.sys.IoKind }
+    /// The file is not a JSON object; `at` is the byte where reading stopped.
+    NotJson { at: u64 }
+    /// The value stored under `key` has another type than the one asked for.
+    WrongType { key: str }
+}
+
+pub struct Settings {
+    /// `.None` keeps everything in memory, for tests and previews.
+    priv path: Option<str> = .None
+    priv defaults: Map<str, std.json.Value> = Map.new()
+    priv values: Map<str, std.json.Value> = Map.new()
+}
+
+pub fn Settings.in_memory() -> Settings { Settings {} }
+
+/// Reads `path`; a missing file means nothing was changed yet.
+pub fn Settings.load(path: str) -> Settings needs { std.sys.Fs } fails { SettingsError } {
+    let settings = Settings { path: .Some(path.clone()) }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return settings }
+            fail .Io { kind }
+        }
+        std.Malformed { at } => fail .NotJson { at }
+    }
+    let parsed = std.json.Value.parse(text) catch { e => fail .NotJson { at: e.offset() } }
+    let .Object { keys, values } = parsed else { fail .NotJson { at: 0 } }
+    for i in 0..keys.len() { settings.values.insert(keys[i].clone(), values[i].clone()) }
+    settings
+}
+
+/// The value a key has until the user changes it. The part that owns the key registers it.
+pub fn Settings.set_default<T: std.Json>(mut s: Settings, key: str, value: T) {
+    s.defaults.insert(key.clone(), to_value(value))
+}
+
+/// The stored value, else the default, else `.None`.
+pub fn Settings.value(s: Settings, key: str) -> Option<std.json.Value> {
+    if s.values.get_cloned(key) is .Some(v) { return .Some(v) }
+    s.defaults.get_cloned(key)
+}
+
+pub fn Settings.get<T: std.Json>(s: Settings, key: str) -> Option<T> fails { SettingsError } {
+    let .Some(value) = s.value(key) else { return .None }
+    .Some(std.json.decode<T>(value.encode()) catch { _ => fail .WrongType { key: key.clone() } })
+}
+
+/// Changes a setting in memory; `save` writes it. Setting the default again stores nothing.
+pub fn Settings.set<T: std.Json>(mut s: Settings, key: str, value: T) {
+    let new = to_value(value)
+    if s.defaults.get_cloned(key) == .Some(new.clone()) { s.reset(key) } else { s.values.insert(key.clone(), new) }
+}
+
+pub fn Settings.reset(mut s: Settings, key: str) { let _ = s.values.remove(key) }
+
+/// The keys that differ from their defaults, sorted.
+pub fn Settings.changed_keys(s: Settings) -> Vec<str> {
+    let keys = s.values.keys()
+    keys.sort()
+    keys
+}
+
+/// Replaces the file in one step, readable by the user only.
+pub fn Settings.save(s: Settings) needs { std.sys.Fs } fails { SettingsError } {
+    let .Some(path) = s.path else { return }
+    let object = std.json.object()
+    for key in s.changed_keys() { object.push(key, s.values.get(key) ?? std.json.Value.Null) }
+    let text = std.json.format_pretty(std.json.ObjectBuilder.finish(move object).encode()) catch { e => fail .NotJson { at: e.offset() } }
+    try { write_private(path, text)? } catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+}
+
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(dir) { make_data_dir(dir.to_owned())? }
+    // `write` gives a new file mode 0600 and keeps the mode of an old one.
+    if std.sys.Fs.exists(path)? { make_private_file(path)? }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn to_value<T: std.Json>(value: T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(value)) catch { std.json.Bad { .. } => .Null }
+}
+
+/// The setting that turns Offline on (`bool`, off by default).
+pub const OFFLINE_KEY: str = "network.offline"
+/// Overrides it, for the command line and the headless host.
+pub const OFFLINE_ENV: str = "CRASTU_OFFLINE"
+
+/// What `CRASTU_OFFLINE` asks for: `0`, `false`, `no` and `off` in any case mean off, empty leaves
+/// it to the setting, and anything else means on, because a switch that cannot be understood must
+/// not let a request through.
+pub fn offline_from_env() -> Option<bool> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(OFFLINE_ENV) else { return .None }
+    match std.text.ascii_lower_str(raw.trim()) {
+        "" => .None,
+        "0" | "false" | "no" | "off" => .Some(false),
+        _ => .Some(true),
+    }
+}
+
+/// Whether Offline is on: the environment, then the setting, then off. A stored value that is not
+/// a `bool` counts as on.
+pub fn offline_enabled(s: Settings) -> bool needs { std.sys.Env } {
+    if offline_from_env() is .Some(on) { return on }
+    let .Some(value) = s.value(OFFLINE_KEY) else { return false }
+    value.as_bool() ?? true
+}

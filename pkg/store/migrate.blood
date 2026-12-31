@@ -1,0 +1,64 @@
+/// The schema of each part of Crastu, versioned on its own in one database. `sql.migrate` keeps a
+/// single list for the whole database, which parts that do not know each other cannot share.
+namespace store
+
+/// One part's tables. Version N is the first N entries of `steps`; a released step never changes.
+pub struct Schema {
+    /// Stable lower-case name, such as `dictation`.
+    pub part: str
+    /// The statements of each version, one statement per string.
+    pub steps: Vec<Vec<str>>
+}
+
+/// The database was written by a newer Crastu. It is left alone, never downgraded.
+@derive(Eq)
+pub struct NewerSchema { pub part: str, pub current: u64, pub known: u64 }
+
+impl std.Show for NewerSchema {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.part} is at schema version ${x.current}, newer than this version knows (${x.known}); update Crastu")
+    }
+}
+
+/// Applies what is missing of `schema` in one transaction and returns how many versions that was.
+/// Two processes may do this at once: the version is read under the write lock, so the second one
+/// waits and finds nothing to do.
+pub fn migrate(schema: Schema) -> u64 needs { sql.Db } fails { sql.Error, NewerSchema } {
+    let known = schema.steps.len()
+    let current = sql.tx_write(|mut tx: sql.Tx| -> u64 {
+        create_version_table(tx)?
+        let current = version_in(tx, schema.part)?
+        if current < known {
+            for step in current..known {
+                for statement in schema.steps[step] { let _ = tx.exec(sql"${sql.unsafe_raw(statement)}")? }
+            }
+            let _ = tx.exec(sql"INSERT INTO _crastu_migrations (module, version) VALUES (${schema.part}, $known)
+                ON CONFLICT(module) DO UPDATE SET version = excluded.version,
+                applied_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')")?
+        }
+        current
+    })?
+    if current > known { fail NewerSchema { part: schema.part.clone(), current, known } }
+    known - current
+}
+
+/// The version a part is at, 0 when it has never been migrated.
+pub fn schema_version(part: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> u64 {
+        create_version_table(tx)?
+        version_in(tx, part)?
+    })?
+}
+
+/// The table the Rust version of Crastu also used, so its databases carry over.
+priv fn create_version_table(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS _crastu_migrations (
+        module TEXT PRIMARY KEY,
+        version INTEGER NOT NULL,
+        applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    )")?
+}
+
+priv fn version_in(tx: sql.Tx, part: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<u64>(sql"SELECT version FROM _crastu_migrations WHERE module = $part")? ?? 0
+}
