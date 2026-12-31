@@ -1,0 +1,93 @@
+namespace mac_vision
+
+/// A window at `start` seconds that is sure of `column` only.
+fn window(start: f32, column: u64, sure: f32) -> Vec<f32> {
+    let w = Vec.filled(WINDOW, 0.0f32)
+    w[0] = start
+    w[1] = start + 1.0f32
+    w[column] = sure
+    w
+}
+
+fn joined(parts: [Vec<f32>]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for p in parts { out.append_copy(p) }
+    out
+}
+
+fn yes(count: u64) -> Vec<bool> { Vec.filled(count, true) }
+
+test "windows become spans without gaps" {
+    let windows = joined([window(0.0, 2, 0.9), window(0.5, 2, 0.9), window(1.0, 3, 0.9), window(1.5, 3, 0.9), window(2.0, 6, 0.9)])
+    let spans = spans_of(windows, yes(6), 2_900_000)
+    assert spans == [
+        ports.SoundSpan { kind: .Speech, start_us: 0, end_us: 1_000_000 },
+        // Between them nobody is sure enough.
+        ports.SoundSpan { kind: .Noise, start_us: 1_000_000, end_us: 1_500_000 },
+        ports.SoundSpan { kind: .Music, start_us: 1_500_000, end_us: 2_000_000 },
+        ports.SoundSpan { kind: .Noise, start_us: 2_000_000, end_us: 2_500_000 },
+        ports.SoundSpan { kind: .Silence, start_us: 2_500_000, end_us: 2_900_000 },
+    ]
+    assert spans_of(windows, [], 0).is_empty()
+}
+
+test "laughter wins over the speech under it, and speech over music" {
+    let laughing = window(0.0, 2, 0.95)
+    laughing[4] = 0.6
+    assert spans_of(laughing, yes(2), 1_000_000)[0].kind == ports.SoundKind.Laughter
+    let sung = window(0.0, 3, 0.95)
+    sung[2] = 0.6
+    assert spans_of(sung, yes(2), 1_000_000)[0].kind == ports.SoundKind.Speech
+}
+
+test "a quiet step is silence and one that nobody heard is noise" {
+    let spans = spans_of(window(0.0, 3, 0.9), [true, false, true, true], 2_000_000)
+    assert [s.kind for s in spans] == [ports.SoundKind.Music, .Silence, .Noise]
+    assert is_loud([0.1, -0.1])
+    assert !is_loud([0.0005, -0.0005])
+}
+
+/// Four held chords of three notes with overtones, one second each.
+fn tune() -> Vec<f32> {
+    let out: Vec<f32> = []
+    for root in [261.6f64, 349.2, 392.0, 261.6] {
+        for i in 0..16000u64 {
+            let t = i.to_f64() / 16000.0
+            let v: f64 = 0.0
+            for ratio in [1.0f64, 1.26, 1.5] {
+                for overtone in [1.0f64, 2.0, 3.0] {
+                    v = v + std.f64.sin(2.0 * std.f64.PI * root * ratio * overtone * t) / overtone
+                }
+            }
+            out.push((v * 0.08 * std.f64.exp(-1.5 * t)).to_f32())
+        }
+    }
+    out
+}
+
+@target(os: "macos") @timeout(ms: 180000)
+test "macOS tells a tune from silence" {
+    provide { Mac, std.sys.SystemStdio } {
+        let samples = tune()
+        samples.append_copy(Vec.filled(48000, 0.0f32))
+        let spans = ports.SoundSense.sounds(samples)?
+        std.sys.Stdio.eprintln("a tune and silence: ${[s.kind for s in spans]}")
+        assert spans[0].start_us == 0
+        for i in 1..spans.len() { assert spans[i].start_us == spans[i - 1].end_us }
+        let last = spans[spans.len() - 1]
+        assert last.kind == ports.SoundKind.Silence
+        assert last.start_us == 4_000_000 && last.end_us == 7_000_000
+        let music = false
+        for s in spans { music = music || s.kind == .Music }
+        assert music
+    }
+}
+
+@target(os: "macos") @timeout(ms: 180000)
+test "very short sound is answered too" {
+    provide { Mac } {
+        assert ports.SoundSense.sounds([])?.is_empty()
+        let spans = ports.SoundSense.sounds(Vec.filled(100, 0.0f32))?
+        assert spans == [ports.SoundSpan { kind: .Silence, start_us: 0, end_us: 6250 }]
+    }
+}

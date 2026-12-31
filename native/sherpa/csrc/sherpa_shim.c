@@ -25,6 +25,7 @@
 #define LIBRARY_NAME "libsherpa-onnx-c-api.so"
 #endif
 #include "sherpa-onnx/c-api/c-api.h"
+#include "word_model.h"
 
 // The version in pins.json. Another one may lay out the config structs differently.
 #define SHERPA_VERSION "2.0.1"
@@ -40,6 +41,8 @@ enum {
   LOAD_WRONG_LIBRARY = 6,
   LOAD_REJECTED = 7,
   LOAD_MEMORY = 8,
+  LOAD_NO_WORDS = 9, // this model cannot tell when a word was said
+  LOAD_NO_ROOM = 10, // the copy of the decoder for word times could not be written
 };
 enum { RUN_NOT_LOADED = -1, RUN_LANGUAGE = -2, RUN_FAILED = -3, RUN_TOO_LONG = -4 };
 
@@ -60,14 +63,50 @@ typedef struct {
 } Api;
 
 typedef struct {
-  pthread_mutex_t lock; // guards everything below
-  char *library_dir, *encoder, *decoder, *tokens, *provider;
+  // Set by `open` and never changed.
+  char *library_dir, *encoder, *decoder, *word_decoder, *tokens, *provider;
   int32_t threads;
+  // Whose turn it is. Somebody who is dictating goes before a long job: `patient` waits for `idle`
+  // until no other call does. A plain lock could give the model to the long job again and again.
+  pthread_mutex_t turn;
+  pthread_cond_t idle;
+  int busy, urgent;
+  int loaded; // how far, as the last turn left it: 1 for text, 2 for word times too
+  // Everything below belongs to the one whose turn it is.
   Api api;
   const SherpaOnnxOfflineRecognizer *recognizer; // NULL until loaded
+  int has_words;                                 // whether it runs the decoder with word times
+  int times;                                     // whether it is set to give them
+  int text_layers, text_heads;
+  int refuses_words; // the model did not load with word times, and is not tried again
   char language[16];                             // what the recognizer is set to, "" to detect
   char languages[2048];                          // ",en,id,...," from the model
 } Stt;
+
+static void take_turn(Stt *h, int patient) {
+  pthread_mutex_lock(&h->turn);
+  h->urgent += !patient;
+  while (h->busy || (patient && h->urgent)) pthread_cond_wait(&h->idle, &h->turn);
+  h->urgent -= !patient;
+  h->busy = 1;
+  pthread_mutex_unlock(&h->turn);
+}
+
+static void end_turn(Stt *h) {
+  pthread_mutex_lock(&h->turn);
+  h->loaded = h->recognizer ? 1 + h->has_words : 0;
+  h->busy = 0;
+  pthread_cond_broadcast(&h->idle);
+  pthread_mutex_unlock(&h->turn);
+}
+
+// Asked before each clip. A turn for the answer alone would let a long job in between.
+static int is_loaded(Stt *h, int wanted) {
+  pthread_mutex_lock(&h->turn);
+  int loaded = h->loaded;
+  pthread_mutex_unlock(&h->turn);
+  return loaded >= wanted;
+}
 
 static char *copy_text(const uint8_t *s, size_t n) {
   char *out = malloc(n + 1);
@@ -81,9 +120,11 @@ static void free_stt(Stt *h) {
   free(h->library_dir);
   free(h->encoder);
   free(h->decoder);
+  free(h->word_decoder);
   free(h->tokens);
   free(h->provider);
-  pthread_mutex_destroy(&h->lock);
+  pthread_cond_destroy(&h->idle);
+  pthread_mutex_destroy(&h->turn);
   free(h);
 }
 
@@ -94,14 +135,17 @@ uint64_t crastu_stt_open(const uint8_t *library_dir, size_t library_dir_len, con
                          size_t provider_len, int32_t threads) {
   Stt *h = calloc(1, sizeof *h);
   if (!h) return 0;
-  pthread_mutex_init(&h->lock, NULL);
+  pthread_mutex_init(&h->turn, NULL);
+  pthread_cond_init(&h->idle, NULL);
   h->library_dir = copy_text(library_dir, library_dir_len);
   h->encoder = copy_text(encoder, encoder_len);
   h->decoder = copy_text(decoder, decoder_len);
+  h->word_decoder = malloc(decoder_len + sizeof ".words");
+  if (h->word_decoder && h->decoder) sprintf(h->word_decoder, "%s.words", h->decoder);
   h->tokens = copy_text(tokens, tokens_len);
   h->provider = copy_text(provider, provider_len);
   h->threads = threads;
-  if (!h->library_dir || !h->encoder || !h->decoder || !h->tokens || !h->provider) {
+  if (!h->library_dir || !h->encoder || !h->decoder || !h->word_decoder || !h->tokens || !h->provider) {
     free_stt(h);
     return 0;
   }
@@ -166,12 +210,15 @@ static int read_model_info(Stt *h) {
     if (size > 0 && fseek(f, size > TAIL ? size - TAIL : 0, SEEK_SET) == 0) n = fread(buf, 1, TAIL, f);
   }
   fclose(f);
-  static const char *const needed[] = {"n_text_layer", "n_text_ctx", "n_text_state", "sot",
+  static const char *const needed[] = {"n_text_layer", "n_text_head", "n_text_ctx", "n_text_state", "sot",
                                        "eot", "sot_sequence", "is_multilingual"};
   char value[1024] = "";
   int ok = n && metadata(buf, n, "n_mels", value, sizeof value);
-  for (size_t i = 0; ok && i < sizeof needed / sizeof *needed; i++)
+  for (size_t i = 0; ok && i < sizeof needed / sizeof *needed; i++) {
     ok = metadata(buf, n, needed[i], value, sizeof value);
+    if (i == 0) h->text_layers = atoi(value);
+    if (i == 1) h->text_heads = atoi(value);
+  }
   if (ok) {
     if (strcmp(value, "1") == 0) {
       ok = metadata(buf, n, "all_language_codes", value, sizeof value);
@@ -263,9 +310,10 @@ static SherpaOnnxOfflineRecognizerConfig config_of(const Stt *h) {
   c.feat_config.sample_rate = 16000;
   c.feat_config.feature_dim = 80;
   c.model_config.whisper.encoder = h->encoder;
-  c.model_config.whisper.decoder = h->decoder;
+  c.model_config.whisper.decoder = h->has_words ? h->word_decoder : h->decoder;
   c.model_config.whisper.language = h->language;
   c.model_config.whisper.task = "transcribe";
+  c.model_config.whisper.enable_token_timestamps = h->times;
   c.model_config.tokens = h->tokens;
   c.model_config.num_threads = h->threads > 0 ? h->threads : crastu_stt_default_threads();
   c.model_config.provider = h->provider;
@@ -273,30 +321,65 @@ static SherpaOnnxOfflineRecognizerConfig config_of(const Stt *h) {
   return c;
 }
 
-static int32_t load(Stt *h) {
-  if (h->recognizer) return LOAD_OK;
+static int32_t create(Stt *h, int with_words) {
+  h->has_words = with_words;
+  h->times = 0;
+  SherpaOnnxOfflineRecognizerConfig c = config_of(h);
+  h->recognizer = h->api.create(&c);
+  return h->recognizer ? LOAD_OK : LOAD_REJECTED;
+}
+
+// The model for text and, when `words`, for word times too. The second one also serves the first,
+// so there is never more than one in memory. It is taken at once when an earlier run prepared it.
+static int32_t load(Stt *h, int words) {
+  if (h->recognizer && (h->has_words || !words)) return LOAD_OK;
+  if (words && h->refuses_words) return LOAD_NO_WORDS;
   if (!is_file(h->encoder)) return LOAD_NO_ENCODER;
   if (!is_file(h->decoder)) return LOAD_NO_DECODER;
   if (!is_file(h->tokens)) return LOAD_NO_TOKENS;
   if (!read_model_info(h) || !is_whisper_tokens(h->tokens)) return LOAD_NOT_WHISPER;
-  void *lib = open_library(h->library_dir);
-  if (!lib) return LOAD_NO_LIBRARY;
-  if (!bind_api(lib, &h->api)) {
-    dlclose(lib);
-    return LOAD_WRONG_LIBRARY;
+  if (!h->recognizer) {
+    void *lib = open_library(h->library_dir);
+    if (!lib) return LOAD_NO_LIBRARY;
+    if (!bind_api(lib, &h->api)) {
+      dlclose(lib);
+      return LOAD_WRONG_LIBRARY;
+    }
   }
-  SherpaOnnxOfflineRecognizerConfig c = config_of(h);
-  h->recognizer = h->api.create(&c);
-  return h->recognizer ? LOAD_OK : LOAD_REJECTED;
+  if (words) {
+    int made = word_model_make(h->decoder, h->word_decoder, h->text_layers, h->text_heads);
+    if (made != WORD_MODEL_OK) return made == WORD_MODEL_UNKNOWN ? LOAD_NO_WORDS : LOAD_NO_ROOM;
+    if (h->recognizer) h->api.destroy(h->recognizer);
+    h->recognizer = NULL;
+  } else if (!word_model_is_ready(h->decoder, h->word_decoder, h->text_layers, h->text_heads)) {
+    return create(h, 0);
+  }
+  if (create(h, 1) == LOAD_OK) return LOAD_OK;
+  unlink(h->word_decoder); // a decoder built in another way
+  h->refuses_words = words;
+  int32_t code = create(h, 0);
+  return words && code == LOAD_OK ? LOAD_NO_WORDS : code;
 }
 
 // Loads the model once; later calls return at once. Returns one of the LOAD codes.
 int32_t crastu_stt_load(uint64_t handle) {
   Stt *h = (Stt *)(uintptr_t)handle;
   if (!h) return LOAD_MEMORY;
-  pthread_mutex_lock(&h->lock);
-  int32_t code = load(h);
-  pthread_mutex_unlock(&h->lock);
+  if (is_loaded(h, 1)) return LOAD_OK;
+  take_turn(h, 0);
+  int32_t code = load(h, 0);
+  end_turn(h);
+  return code;
+}
+
+// Loads the model with word times. The first call per model writes a copy of the decoder next to it.
+int32_t crastu_stt_load_words(uint64_t handle) {
+  Stt *h = (Stt *)(uintptr_t)handle;
+  if (!h) return LOAD_MEMORY;
+  if (is_loaded(h, 2)) return LOAD_OK;
+  take_turn(h, 1);
+  int32_t code = load(h, 1);
+  end_turn(h);
   return code;
 }
 
@@ -316,49 +399,47 @@ static int is_loud(const float *samples, size_t count) {
   return 0;
 }
 
-static int64_t run(Stt *h, const float *samples, size_t count, const uint8_t *language,
-                   size_t language_len, uint8_t *text, size_t text_cap, uint8_t *heard,
-                   size_t heard_cap) {
-  if (!h->recognizer) return RUN_NOT_LOADED;
-  if (!samples || count < MIN_SAMPLES || count > INT32_MAX) return RUN_FAILED;
-  char code[sizeof h->language] = "";
-  if (language_len >= sizeof code) return RUN_LANGUAGE;
-  if (language_len) memcpy(code, language, language_len);
-  if (language_len && !knows_language(h, code)) return RUN_LANGUAGE;
-  if (strcmp(code, h->language) != 0) {
-    memcpy(h->language, code, sizeof code);
+// Decodes one clip in the wanted language. Returns NULL and sets `code` when that is not possible.
+static const SherpaOnnxOfflineRecognizerResult *decode(Stt *h, const float *samples, size_t count,
+                                                       const uint8_t *language, size_t language_len,
+                                                       int times, int64_t *code) {
+  *code = RUN_NOT_LOADED;
+  if (!h->recognizer || (times && !h->has_words)) return NULL;
+  *code = RUN_FAILED;
+  if (!samples || count < MIN_SAMPLES || count > INT32_MAX) return NULL;
+  char wanted[sizeof h->language] = "";
+  *code = RUN_LANGUAGE;
+  if (language_len >= sizeof wanted) return NULL;
+  if (language_len) memcpy(wanted, language, language_len);
+  if (language_len && !knows_language(h, wanted)) return NULL;
+  if (strcmp(wanted, h->language) != 0 || times != h->times) {
+    memcpy(h->language, wanted, sizeof wanted);
+    h->times = times;
     SherpaOnnxOfflineRecognizerConfig c = config_of(h);
     h->api.set_config(h->recognizer, &c);
   }
+  *code = RUN_FAILED;
   const SherpaOnnxOfflineStream *stream = h->api.create_stream(h->recognizer);
-  if (!stream) return RUN_FAILED;
+  if (!stream) return NULL;
   h->api.accept(stream, 16000, samples, (int32_t)count);
   h->api.decode(h->recognizer, stream);
   const SherpaOnnxOfflineRecognizerResult *r = h->api.result(stream);
-  int64_t out = RUN_FAILED;
-  if (r && r->text) {
-    // English-only models do not report a language.
-    int english_only = strcmp(h->languages, ",en,") == 0;
-    const char *lang = english_only ? "en" : r->lang ? r->lang : "";
-    size_t len = strlen(r->text), lang_len = strlen(lang);
-    // sherpa-onnx catches a failed decode and returns a result without text and language.
-    // On an English-only model that looks like a clip without words, so the loudness decides.
-    if (len == 0 && (english_only ? is_loud(samples, count) : lang_len == 0)) {
-      out = RUN_FAILED;
-    } else if (len > text_cap) {
-      out = RUN_TOO_LONG;
-    } else {
-      memcpy(text, r->text, len);
-      if (heard_cap) {
-        memset(heard, 0, heard_cap);
-        if (lang_len < heard_cap) memcpy(heard, lang, lang_len);
-      }
-      out = (int64_t)len;
-    }
-  }
-  if (r) h->api.destroy_result(r);
   h->api.destroy_stream(stream);
-  return out;
+  return r;
+}
+
+// Writes the language of `r` to `heard`, padded with zeros. False when the decoding failed:
+// sherpa-onnx catches that and returns a result without text and language. English-only models never
+// report a language, so there it looks like a clip without words, and the loudness decides.
+static int was_decoded(const Stt *h, const SherpaOnnxOfflineRecognizerResult *r, const float *samples,
+                       size_t count, uint8_t *heard, size_t heard_cap) {
+  int english_only = strcmp(h->languages, ",en,") == 0;
+  const char *lang = english_only ? "en" : r->lang ? r->lang : "";
+  size_t len = strlen(lang);
+  if (!r->text || (!*r->text && (english_only ? is_loud(samples, count) : len == 0))) return 0;
+  if (heard_cap) memset(heard, 0, heard_cap);
+  if (len < heard_cap) memcpy(heard, lang, len);
+  return 1;
 }
 
 // Transcribes one clip of 0.1 to 29 seconds. `language` is a Whisper code, empty to detect it.
@@ -368,8 +449,52 @@ int64_t crastu_stt_run(uint64_t handle, const float *samples, size_t count, cons
                        size_t heard_cap) {
   Stt *h = (Stt *)(uintptr_t)handle;
   if (!h) return RUN_NOT_LOADED;
-  pthread_mutex_lock(&h->lock);
-  int64_t out = run(h, samples, count, language, language_len, text, text_cap, heard, heard_cap);
-  pthread_mutex_unlock(&h->lock);
+  take_turn(h, 0);
+  int64_t out;
+  const SherpaOnnxOfflineRecognizerResult *r = decode(h, samples, count, language, language_len, 0, &out);
+  if (r && was_decoded(h, r, samples, count, heard, heard_cap)) {
+    size_t len = strlen(r->text);
+    out = len > text_cap ? RUN_TOO_LONG : (int64_t)len;
+    if (len <= text_cap) memcpy(text, r->text, len);
+  }
+  if (r) h->api.destroy_result(r);
+  end_turn(h);
+  return out;
+}
+
+// Like `crastu_stt_run`, for a long job, after `crastu_stt_load_words`: gives way to the other
+// calls. Returns the number of tokens. `text` gets them, each with a zero after it, and `starts`
+// and `ends` when each was said, in seconds. A token may end in the middle of a character.
+int64_t crastu_stt_run_words(uint64_t handle, const float *samples, size_t count,
+                             const uint8_t *language, size_t language_len, uint8_t *text,
+                             size_t text_cap, uint8_t *heard, size_t heard_cap, float *starts,
+                             size_t starts_cap, float *ends, size_t ends_cap) {
+  Stt *h = (Stt *)(uintptr_t)handle;
+  if (!h) return RUN_NOT_LOADED;
+  take_turn(h, 1);
+  int64_t out;
+  const SherpaOnnxOfflineRecognizerResult *r = decode(h, samples, count, language, language_len, 1, &out);
+  if (r && was_decoded(h, r, samples, count, heard, heard_cap)) {
+    size_t n = r->count > 0 ? (size_t)r->count : 0, used = 0;
+    float delay = word_model_delay(h->text_layers, h->text_heads);
+    if (n > 0 && (!r->timestamps || !r->durations || !r->tokens_arr)) {
+      out = RUN_FAILED;
+    } else {
+      out = n > starts_cap || n > ends_cap ? RUN_TOO_LONG : (int64_t)n;
+      for (size_t i = 0; out >= 0 && i < n; i++) {
+        size_t len = strlen(r->tokens_arr[i]) + 1;
+        if (len > text_cap - used) {
+          out = RUN_TOO_LONG;
+          break;
+        }
+        memcpy(text + used, r->tokens_arr[i], len);
+        used += len;
+        starts[i] = r->timestamps[i] + delay;
+        ends[i] = starts[i] + r->durations[i];
+      }
+    }
+  }
+  if (r) h->api.destroy_result(r);
+  end_turn(h);
   return out;
 }
