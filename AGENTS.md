@@ -8,7 +8,7 @@ Read `docs/ARCHITECTURE.md` and `docs/DESIGN.md` before changing code. `docs/ROA
 
 - **Tools.** `sh scripts/ci/install-blood.sh <dir>` installs the pinned compiler. Read `blood guide language`, `blood guide traps` and the topic you need before writing; `blood pkg search` before writing a helper.
 - **Worktree, always.** `git worktree add ../crastu-wt/<slug> -b <type>/<slug> <base>`. Commit there, never in the main checkout.
-- **Gate.** `sh scripts/ci/local-gates.sh` must end with `LOCAL GATES PASSED <sha8>`. It tests the committed `HEAD` in a clean worktree. CI runs the same script on Linux for pull requests, and on macOS for pushes.
+- **Gate.** `sh scripts/ci/local-gates.sh` must end with `LOCAL GATES PASSED <sha8>`. It tests the committed `HEAD` in a clean worktree. CI runs the same script on Linux for pushes and pull requests, and on macOS only by hand or for a `mac-*` tag, once at the end.
 - **Cora, agent as the reviewer, once per change.** `python3 -I scripts/cora-review.py prepare --base <base> --out <dir>`; a fresh agent that did not write the change judges the prompt against the real files; `finalize` gives the verdict. Fix major and critical, note the rest. Documentation-only changes skip it.
 - **Contracts.** `pkg/ports` holds the services between the parts. Lanes build on it in parallel, so a change to it goes through the integrator.
 - **Rules** (`scripts/ci/rules.sh`): files up to 500 lines; every package declares `caps`; features never depend on each other (the clipper may use the timeline); only `pkg/design` and apps depend on `ui`; colours come from `pkg/design`.
