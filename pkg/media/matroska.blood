@@ -1,0 +1,91 @@
+/// Pictures and sound for FFmpeg's one input: a Matroska stream of raw frames and raw samples.
+/// Nothing but our own FFmpeg child reads it.
+namespace media
+
+priv const PICTURE: u8 = 1
+priv const SOUND: u8 = 2
+
+/// The start of the stream. Sound is stereo at `spec.audio_rate`, where that is not 0.
+fn stream_head(spec: ports.WriteSpec) -> std.bytes.Bytes {
+    let head = std.bytes.Bytes.new()
+    let kind = std.bytes.Bytes.new()
+    put_text(mut kind, [0x42, 0x82], "matroska")
+    put_number(mut kind, [0x42, 0x87], 4)
+    put_number(mut kind, [0x42, 0x85], 2)
+    put_part(mut head, [0x1A, 0x45, 0xDF, 0xA3], kind)
+    // The segment goes on until the input ends.
+    head.push_bytes([0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
+    let info = std.bytes.Bytes.new()
+    put_number(mut info, [0x2A, 0xD7, 0xB1], 1_000_000)
+    put_text(mut info, [0x4D, 0x80], "crastu")
+    put_text(mut info, [0x57, 0x41], "crastu")
+    put_part(mut head, [0x15, 0x49, 0xA9, 0x66], info)
+    let tracks = std.bytes.Bytes.new()
+    let size = std.bytes.Bytes.new()
+    put_number(mut size, [0xB0], spec.width.to_u64())
+    put_number(mut size, [0xBA], spec.height.to_u64())
+    put_text(mut size, [0x2E, 0xB5, 0x24], "RGBA")
+    let picture = track_head(PICTURE, "V_UNCOMPRESSED")
+    put_number(mut picture, [0x23, 0xE3, 0x83], 1_000_000_000 * spec.fps_den.to_u64() / spec.fps_num.to_u64())
+    put_part(mut picture, [0xE0], size)
+    put_part(mut tracks, [0xAE], picture)
+    if spec.audio_rate > 0 {
+        let format = std.bytes.Bytes.new()
+        let rate = std.bytes.Bytes.new()
+        rate.push_u64_be(std.f64.to_bits(spec.audio_rate.to_f64()))
+        put_part(mut format, [0xB5], rate)
+        put_number(mut format, [0x9F], 2)
+        put_number(mut format, [0x62, 0x64], 32)
+        let sound = track_head(SOUND, "A_PCM/FLOAT/IEEE")
+        put_part(mut sound, [0xE1], format)
+        put_part(mut tracks, [0xAE], sound)
+    }
+    put_part(mut head, [0x16, 0x54, 0xAE, 0x6B], tracks)
+    head
+}
+
+/// What goes before `bytes` bytes of a frame or of samples shown `at_ms`.
+fn block_head(track: u8, at_ms: u64, bytes: u64) -> std.bytes.Bytes {
+    let cluster = std.bytes.Bytes.new()
+    put_number(mut cluster, [0xE7], at_ms)
+    cluster.push_byte(0xA3)
+    put_size(mut cluster, bytes + 4)
+    // The track, no time beyond the cluster's, and a frame that stands alone.
+    cluster.push_bytes([0x80 | track, 0, 0, 0x80])
+    let head = std.bytes.Bytes.new()
+    head.push_bytes([0x1F, 0x43, 0xB6, 0x75])
+    put_size(mut head, cluster.len() + bytes)
+    head.push_bytes(cluster.view_of())
+    head
+}
+
+priv fn track_head(track: u8, codec: str) -> std.bytes.Bytes {
+    let head = std.bytes.Bytes.new()
+    put_number(mut head, [0xD7], track.to_u64())
+    put_number(mut head, [0x73, 0xC5], track.to_u64())
+    put_number(mut head, [0x83], track.to_u64())
+    put_number(mut head, [0x9C], 0)
+    put_text(mut head, [0x86], codec)
+    head
+}
+
+priv fn put_part(mut into: std.bytes.Bytes, id: [u8], body: std.bytes.Bytes) {
+    into.push_bytes(id)
+    put_size(mut into, body.len())
+    into.push_bytes(body.view_of())
+}
+
+priv fn put_text(mut into: std.bytes.Bytes, id: [u8], text: str) {
+    into.push_bytes(id)
+    put_size(mut into, text.len())
+    into.push_str(text)
+}
+
+priv fn put_number(mut into: std.bytes.Bytes, id: [u8], value: u64) {
+    into.push_bytes(id)
+    put_size(mut into, 8)
+    into.push_u64_be(value)
+}
+
+/// Always in eight bytes.
+priv fn put_size(mut into: std.bytes.Bytes, size: u64) { into.push_u64_be(0x0100_0000_0000_0000 | size) }

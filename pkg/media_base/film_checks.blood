@@ -1,0 +1,153 @@
+/// More of the shared tests: colours beyond BT.709, files that name others, sound that ends early, fewer frames, and
+/// the names of targets.
+namespace media_base
+
+/// HDR, BT.2020 and Display P3 come out as the sRGB they were made from, give or take `WIDE_MOST` of
+/// 255. The hard ones are dark channels of strong colours; greys and bright channels are within 2.
+pub fn check_wide_colours(folder: str) needs { std.r#test.Asserts, ports.Media, std.sys.Fs } fails { ports.Failure, std.sys.IoError } {
+    let films: Vec<(str, str, f64)> = [("hlg", HLG_2020, WIDE_MOST), ("pq", PQ_2020, PQ_MOST), ("sdr", SDR_2020, WIDE_MOST)]
+    for (name, sample, most) in films {
+        let path = "$folder/$name.mp4"
+        write_sample(path, sample)?
+        let assert .Some(video) = ports.Media.probe(path)?.video
+        assert video.matrix == .Bt2020
+        check_shown(first_frame(path, 0)?, 64, [0, 1, 2, 3], most)
+        check_shown(first_frame(path, 32)?, 32, [0, 1, 2, 3], most)
+        let reader = ports.Media.open_video(path, .{ format: .Luma })?
+        let luma: Vec<u8> = []
+        assert ports.Media.next_frame(reader, mut luma)?.is_some()
+        ports.Media.close(reader)
+        assert (luma[40 * 64 + 48].to_f64() - 128.0).abs() <= WIDE_MOST
+        // A copy is still the same picture.
+        copy_all(path, "$folder/$name.mov", 1000)?
+        check_shown(first_frame("$folder/$name.mov", 0)?, 64, [0, 1, 2, 3], COPY_MOST)
+    }
+    let turned = "$folder/turned.mp4"
+    write_sample(turned, TURNED_P3)?
+    let assert .Some(video) = ports.Media.probe(turned)?.video
+    assert video.rotation == 270 && video.full_range && video.width == 48 && video.height == 64
+    check_shown(first_frame(turned, 0)?, 48, [1, 3, 0, 2], WIDE_MOST)
+}
+
+priv const WIDE_MOST: f64 = 6.0
+/// PQ has so many steps for the dark that the colour table is coarse there.
+priv const PQ_MOST: f64 = 12.0
+/// Copies may have 8 bits, and one step of those in PQ is as much again.
+priv const COPY_MOST: f64 = 20.0
+
+/// `order` says which of `SHOWN` is where, row by row.
+priv fn check_shown(pixels: [u8], width: u64, order: [u64], most: f64) needs { std.r#test.Asserts } {
+    let height = pixels.len() / 4 / width
+    let side = std.num.min(width, height) / 8
+    for area in 0..4u64 {
+        let left = area % 2 * (width / 2) + (width / 2 - side) / 2
+        let top = area / 2 * (height / 2) + (height / 2 - side) / 2
+        check_area(pixels, width, left, top, side, SHOWN[order[area]], most)
+    }
+}
+
+/// A film cannot pull in another file of the user, not even one beside it.
+pub fn check_references(folder: str) needs { ports.Media, std.sys.Fs } fails { std.sys.IoError } {
+    write_sample("$folder/plain.mp4", PLAIN_709)?
+    let path = "$folder/refers.mp4"
+    write_sample(path, ELSEWHERE)?
+    let reader = try ports.Media.open_video(path, .{ format: .Rgba })
+    if reader is .Ok(id) {
+        let pixels: Vec<u8> = []
+        assert !((try ports.Media.next_frame(id, mut pixels)) is .Ok(.Some(_)))
+        ports.Media.close(id)
+    }
+    if (try ports.Media.open_copy(path, "$folder/copy.mov", 100)) is .Ok(copy) {
+        while true {
+            match try ports.Media.copy_step(copy) {
+                .Ok(.Some(_)) => (),
+                .Ok(.None) => assert false,
+                .Err(_) => break,
+            }
+        }
+        ports.Media.close(copy)
+    }
+}
+
+/// Sound that ends long before the picture is fine, and so is a picture that ends before the sound.
+pub fn check_short_sound(folder: str) needs { ports.Media } fails { ports.Failure } {
+    for (name, pictures, sounds) in [("sound", 150u64, 30u64), ("picture", 30u64, 150u64), ("silent", 150u64, 0u64)] {
+        let path = "$folder/$name.mp4"
+        let spec = film(DELIVERY, 30, 1, 48000)
+        let writer = ports.Media.create(path, spec)?
+        for i in 0..150u64 {
+            if i < pictures { ports.Media.write_frame(writer, numbered(i, WIDTH, HEIGHT))? }
+            if i < sounds { ports.Media.write_audio(writer, Vec.filled(3200, 0.1f32))? }
+        }
+        ports.Media.finish(writer)?
+        let info = ports.Media.probe(path)?
+        assert info.video.is_some() && close_to(info.duration_us, 5_000_000, 50_000)
+        let reader = ports.Media.open_video(path, .{ format: .Luma, start_us: time_of(pictures - 1, spec) })?
+        let pixels: Vec<u8> = []
+        let assert .Some(last) = ports.Media.next_frame(reader, mut pixels)?
+        assert last.at_us == time_of(pictures - 1, spec) && number_in(pixels, last, 1) == pictures - 1
+        ports.Media.close(reader)
+    }
+}
+
+/// With a highest rate a reader leaves out the frames `is_wanted` says, and the others keep their
+/// pictures and times. The frame at the start comes first, wherever it lies.
+pub fn check_max_fps(folder: str) needs { ports.Media } fails { ports.Failure } {
+    for (num, den, most, given) in [(60u32, 1u32, 30u32, 65u64), (60000, 1001, 30, 65), (50, 1, 30, 78), (30, 1, 30, 130), (25, 1, 30, 130)] {
+        let path = "$folder/most-$num.mp4"
+        let spec = film(DELIVERY, num, den, 0)
+        write_film(path, spec, 130)?
+        for first in [0u64, 41, 42] {
+            for format in [ports.PixelFormat.Luma, ports.PixelFormat.Rgba] {
+                let step: u64 = if format is .Luma { 1 } else { 4 }
+                let want = ports.VideoWant { format, width: 160, start_us: time_of(first, spec) + 1000, max_fps: most }
+                let reader = ports.Media.open_video(path, want)?
+                let pixels: Vec<u8> = []
+                let count: u64 = 0
+                let last: u64 = 0
+                for frame in first..130 {
+                    let at_us = time_of(frame, spec)
+                    if count > 0 && !is_wanted(last, at_us, most) { continue }
+                    let assert .Some(info) = ports.Media.next_frame(reader, mut pixels)?
+                    assert info.at_us == at_us && number_in(pixels, info, step) == frame
+                    last = at_us
+                    count += 1
+                }
+                assert ports.Media.next_frame(reader, mut pixels)?.is_none()
+                assert first > 0 || close_to(count, given, 1)
+                ports.Media.close(reader)
+            }
+        }
+    }
+}
+
+/// The container follows from what is written and never from the name, which may end in anything.
+pub fn check_names(folder: str) needs { ports.Media, std.sys.Fs } fails { ports.Failure, std.sys.IoError } {
+    // A name, whether it is for editing, and whether it has to become a QuickTime file.
+    let cases: Vec<(str, bool)> = [
+        ("clip.mp4.partial", false), ("clip.mov.partial", true), ("wrong.mov", false), ("wrong.mp4", true), ("bare", false),
+    ]
+    for (name, intra) in cases {
+        let path = "$folder/$name"
+        write_film(path, film(if intra { .Intra } else { DELIVERY }, 30, 1, 48000), 12)?
+        assert is_quicktime(path)? == intra
+        let assert .Some(video) = ports.Media.probe(path)?.video
+        assert video.intra_only == intra && video.fps_num == 30
+        assert first_frame(path, 0)?.len() == WIDTH.to_u64() * HEIGHT.to_u64() * 4
+        let copy = "$folder/copy-of-$name.partial"
+        copy_all(path, copy, 1000)?
+        assert is_quicktime(copy)?
+        let assert .Some(copied) = ports.Media.probe(copy)?.video
+        assert copied.intra_only && copied.height == HEIGHT
+    }
+}
+
+/// Whether the file says of itself that it is QuickTime; otherwise it has to be another MP4 kind.
+priv fn is_quicktime(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    assert bytes.slice(4, 8) == std.bytes.of_str("ftyp")
+    bytes.slice(8, 12) == std.bytes.of_str("qt  ")
+}
+
+/// A film in HLG, for tests of a layer's own.
+pub fn write_hlg(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { write_sample(path, HLG_2020)? }

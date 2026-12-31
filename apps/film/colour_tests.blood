@@ -1,0 +1,127 @@
+/// The same colour in three places: on screen, in the frame for the encoder, and in the finished file.
+/// What a colour of a source must become is a matter of the media layers, `media_base` tests it.
+namespace film
+
+/// Keeps the first frame that goes to the encoder.
+priv shareable service Kept {
+    fn keep(rgba: [u8]);
+    fn first() -> Vec<u8>;
+}
+
+priv layer Keeping: Kept {
+    let frame: std.sync.Mutex<Vec<u8>> = no_frame()
+    defer drop_frame(move frame)
+
+    fn keep(rgba: [u8]) { frame.with { mut f => if f.is_empty() { f = rgba.to_vec() } } }
+    fn first() -> Vec<u8> { frame.with { mut f => f.clone() } }
+}
+
+priv layer Watching: ports.Media needs { ports.Media, Kept } {
+    fn write_frame(writer: u64, rgba: [u8]) fails { ports.Failure } {
+        Kept.keep(rgba)
+        ports.Media.write_frame(writer, rgba)?
+    }
+    ..
+}
+
+priv fn no_frame() -> std.sync.Mutex<Vec<u8>> { std.sync.Mutex.new<Vec<u8>>([]) }
+
+priv fn drop_frame(move f: std.sync.Mutex<Vec<u8>>) { let _ = std.sync.Mutex.into_inner(move f) }
+
+/// The mean colour of the middle of stripe `k` of `CHART`, of 255.
+priv fn patch(rgba: [u8], width: u64, k: u64) -> (f64, f64, f64) {
+    let height = rgba.len() / 4 / width
+    let side = width / 48
+    let left = (2 * k + 1) * width / 24 - side / 2
+    let sum: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for y in height / 2..height / 2 + side {
+        for x in left..left + side {
+            let i = (y * width + x) * 4
+            sum = (sum.0 + rgba[i].to_f64(), sum.1 + rgba[i + 1].to_f64(), sum.2 + rgba[i + 2].to_f64())
+        }
+    }
+    let n = (side * side).to_f64()
+    (sum.0 / n, sum.1 / n, sum.2 / n)
+}
+
+priv fn apart(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
+    std.f64.max((a.0 - b.0).abs(), std.f64.max((a.1 - b.1).abs(), (a.2 - b.2).abs()))
+}
+
+/// Of 255 in any channel: the screen against the encoder's frame, and that against the file.
+priv const SCREEN_ERROR: f64 = 1.0
+priv const FILE_ERROR: f64 = 3.0
+
+@tag("ffmpeg")
+@timeout(ms: 180000)
+test "screen, encoder and file agree on every colour, whatever the source is" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = programs()?
+        let folder = std.r#test.TempDir.with_prefix("film-colour")?
+        defer folder.close() ?? ()
+        let f = fonts()?
+        let chart: Vec<u8> = []
+        for i in 0u64..2560 * 1440 {
+            let c = CHART[i % 2560 * 12 / 2560]
+            chart.push_bytes([c.r, c.g, c.b, 255])
+        }
+        let raw = "${folder.path()}/chart.rgba"
+        std.sys.Fs.write(raw, chart)?
+        // Matrix, primaries and curve. Larger than the preview reads, so that it reads another size.
+        let sources: Vec<(str, str, str, str)> = [
+            ("bt601", "smpte170m", "smpte170m", "smpte170m"), ("bt709", "bt709", "bt709", "bt709"),
+            ("bt2020", "bt2020nc", "bt2020", "bt2020-10"), ("bt2020", "bt2020nc", "bt2020", "arib-std-b67"),
+            ("bt2020", "bt2020nc", "bt2020", "smpte2084"),
+        ]
+        // A file whose label is wrong looks wrong, so this test would notice a layer that reads one wrongly.
+        for (label, range) in [("smpte170m", "tv"), ("bt709", "pc")] {
+            let source = "${folder.path()}/wrong-$label.mp4"
+            ffmpeg(p, [
+                "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "2560x1440", "-r", "30", "-stream_loop", "5", "-i", raw.clone(),
+                "-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p,setparams=range=$range:colorspace=$label",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "8", "-colorspace", label.clone(), "-color_range", range.clone(), source.clone(),
+            ])?
+            provide { media.Ffmpeg(p) } {
+                let o = FilmOrder { source, facts: known(source, [])?, start_us: 0, end_us: 200_000, format: .Wide }
+                let screen = still(o, f, 0, 960, 540)?
+                let worst = 0.0
+                for k in 0u64..12 { worst = std.f64.max(worst, apart(patch(screen.pixels, 960, k), (CHART[k].r.to_f64(), CHART[k].g.to_f64(), CHART[k].b.to_f64()))) }
+                assert worst > 3.0 * FILE_ERROR
+            }
+        }
+        for (matrix, space, primaries, curve) in sources {
+            let source = "${folder.path()}/$matrix-$curve.mp4"
+            let ten = matrix == "bt2020"
+            ffmpeg(p, [
+                "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "2560x1440", "-r", "30", "-stream_loop", "5", "-i", raw.clone(),
+                "-vf", "scale=out_color_matrix=$matrix:out_range=tv:flags=accurate_rnd+full_chroma_int,format=${if ten { "yuv420p10le" } else { "yuv420p" }}",
+                "-c:v", if ten { "libx265" } else { "libx264" }, "-preset", "ultrafast", "-crf", "8", "-x265-params", "log-level=none",
+                "-colorspace", space.clone(), "-color_primaries", primaries.clone(), "-color_trc", curve.clone(), "-color_range", "tv", source.clone(),
+            ])?
+            provide { media.Ffmpeg(p) } {
+                let o = FilmOrder { source, facts: known(source, [])?, start_us: 0, end_us: 200_000, format: .Wide }
+                assert width_for_screen(o) == if ten { 1280 } else { 1920 }
+                let screen = still(o, f, 0, 960, 540)?
+                provide { Keeping } {
+                    let made = provide { Watching } { make(o, f, folder.path(), curve, true, { (_stage, _share) -> bool => true })? }
+                    let .Done { path, .. } = made else { fail lost() }
+                    let encoder = Kept.first()
+                    let file = frames_of(path, 0)?
+                    assert file.len() == 6
+                    let seen = 0.0
+                    let written = 0.0
+                    for k in 0u64..12 {
+                        let c = patch(encoder, 1920, k)
+                        seen = std.f64.max(seen, apart(patch(screen.pixels, 960, k), c))
+                        written = std.f64.max(written, apart(patch(file[0], 1920, k), c))
+                        // Of the usual matrices it is known what comes out.
+                        if !ten { assert apart(c, (CHART[k].r.to_f64(), CHART[k].g.to_f64(), CHART[k].b.to_f64())) <= FILE_ERROR }
+                    }
+                    if (std.sys.Env.var("FILM_COLOUR") ?? "") != "" { std.sys.Stdio.eprintln("$matrix $curve: screen $seen, file $written") }
+                    assert seen <= SCREEN_ERROR
+                    assert written <= FILE_ERROR
+                }
+            }
+        }
+    }
+}

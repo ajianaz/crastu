@@ -1,0 +1,96 @@
+namespace sherpa
+
+/// Syllables: 120 ms loud, 80 ms at a tenth of it.
+fn chatter(mut out: Vec<f32>, ms: u64) {
+    for i in 0..ms * 16 {
+        let loud = if i % 3200 < 1920 { 0.3f32 } else { 0.01f32 }
+        out.push(if i % 100 < 50 { loud } else { -loud })
+    }
+}
+
+fn hum(mut out: Vec<f32>, ms: u64, volume: f32) {
+    for i in 0..ms * 16 { out.push(if i % 100 < 50 { volume } else { -volume }) }
+}
+
+fn heard(samples: [f32]) -> Vec<ports.SoundSpan> fails { ports.Failure } {
+    provide { Levels } { ports.SoundSense.sounds(samples)? }
+}
+
+fn near(a: u64, b: u64) -> bool { apart(a, b) <= 100_000 }
+
+test "speech and the pauses between it" {
+    let out: Vec<f32> = []
+    hum(mut out, 1000, 0.0005)
+    chatter(mut out, 2000)
+    hum(mut out, 200, 0.0005)
+    chatter(mut out, 1000)
+    hum(mut out, 1505, 0.0005)
+    let spans = heard(out)?
+    assert [s.kind for s in spans] == [ports.SoundKind.Silence, .Speech, .Silence]
+    assert spans[0].start_us == 0
+    assert near(spans[1].start_us, 1_000_000) && near(spans[1].end_us, 4_200_000)
+    assert spans[2].end_us == 5_705_000
+    for i in 1..spans.len() { assert spans[i].start_us == spans[i - 1].end_us }
+}
+
+test "silence is silence, however it is made" {
+    for volume in [0.0f32, 0.0003f32] {
+        let out: Vec<f32> = []
+        hum(mut out, 3000, volume)
+        assert heard(out)? == [ports.SoundSpan { kind: .Silence, start_us: 0, end_us: 3_000_000 }]
+    }
+    assert heard([])?.is_empty()
+    assert heard([0.5, 0.5])?.is_empty()
+}
+
+test "an even sound is noise and a short pause does not end it" {
+    let out: Vec<f32> = []
+    hum(mut out, 3000, 0.2)
+    assert heard(out)? == [ports.SoundSpan { kind: .Noise, start_us: 0, end_us: 3_000_000 }]
+    hum(mut out, 1000, 0.0003)
+    let spans = heard(out)?
+    assert [s.kind for s in spans] == [ports.SoundKind.Noise, .Silence]
+}
+
+test "broken samples do not break the answer" {
+    let out: Vec<f32> = []
+    chatter(mut out, 1000)
+    for i in 0..500 { out[i] = std.f32.NAN; out[i + 8000] = std.f32.INFINITY }
+    assert heard(out)?.len() > 0
+}
+
+fn mixed(a: [f32], b: [f32]) -> Vec<f32> { [a[i] + b[i] for i in 0..std.num.min(a.len(), b.len())] }
+
+test "speech over loud music is speech" {
+    let speech: Vec<f32> = []
+    chatter(mut speech, 4000)
+    for volume in [0.05f32, 0.1f32, 0.15f32] {
+        let music: Vec<f32> = [volume * 1.41f32 * std.f32.sin(i.to_f32() * 0.17f32) for i in 0..64000]
+        assert [s.kind for s in heard(mixed(speech, music))?] == [ports.SoundKind.Speech]
+    }
+}
+
+test "a low rumble is noise" {
+    let last: f32 = 0.0
+    let out: Vec<f32> = []
+    for s in noise(8000, 0.5) {
+        last = last * 0.99 + s * 0.05
+        out.push(last)
+    }
+    assert heard(out)? == [ports.SoundSpan { kind: .Noise, start_us: 0, end_us: 8_000_000 }]
+}
+
+test "noise is no voice and quiet speech is one" {
+    for volume in [0.0f32, 0.0003, 0.0009, 0.009, 0.1] { assert !may_be_voice(noise(12000, volume)) }
+    // A switch is no voice.
+    let room = noise(12000, 0.002)
+    for i in 100000..100300 { room[i] = 0.4 }
+    assert !may_be_voice(room)
+    // The peak is at -50 dBFS, over a room 15 dB below it.
+    for ms in [300u64, 1000, 12000] {
+        let quiet: Vec<f32> = []
+        chatter(mut quiet, ms)
+        for i in 0..quiet.len() { quiet[i] = quiet[i] * 0.01 }
+        assert may_be_voice(mixed(quiet, noise(ms, 0.001)))
+    }
+}

@@ -8,7 +8,7 @@ priv fn film_at(t: f64, film: str = "film.mp4") -> u8 needs { Frames } fails { p
 }
 
 test "a video read forward stays open and shows every frame at its time" {
-    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20, 0, 0) } {
         for i in 0u64..FILM { assert film_at(i.to_f64() / 30.0)?.to_u64() == i }
         assert MediaControl.world().0 == 2
         // Moments between two frames.
@@ -19,7 +19,7 @@ test "a video read forward stays open and shows every frame at its time" {
 }
 
 test "the same time gives the same frame in any order" {
-    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20, 0, 0) } {
         for i in 0u64..200 {
             let n = i * 37 % 100
             assert film_at(n.to_f64() / 30.0)?.to_u64() == std.num.min(n, FILM - 1)
@@ -27,8 +27,18 @@ test "the same time gives the same frame in any order" {
     }
 }
 
+test "a preview reads smaller frames, and never larger ones than there are" {
+    for (width, want) in [(8u32, 8u32), (0, 16), (400, 16)] {
+        provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20, width, 0) } {
+            let p = Picture {}
+            Frames.load(.Video, "film.mp4", 0.1, mut p)?
+            assert p.width == want && p.pixels[0] == 3
+        }
+    }
+}
+
 test "the last frame stays after the end, however it is reached" {
-    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20, 0, 0) } {
         assert film_at(400.0)? == 89
         assert film_at(3.0)? == 89
         assert film_at(2.9)? == 87
@@ -39,7 +49,7 @@ test "the last frame stays after the end, however it is reached" {
 }
 
 test "two places in one film each keep their reader" {
-    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20, 0, 0) } {
         for i in 0u64..20 {
             assert film_at(i.to_f64() / 30.0)?.to_u64() == i
             assert film_at((i + 66).to_f64() / 30.0)?.to_u64() == i + 66
@@ -51,7 +61,7 @@ test "two places in one film each keep their reader" {
 test "memory stays near the limit, and closing gives everything back" {
     // Room for one reader: two frames of 576 bytes.
     provide { std.sys.MemFs, Direct, FakeMedia } {
-        provide { FileFrames(1200) } {
+        provide { FileFrames(1200, 0, 0) } {
             for i in 0u64..20 {
                 let _ = film_at((i * 29 % 90).to_f64() / 30.0)?
                 assert MediaControl.world().1 <= 1
@@ -62,7 +72,7 @@ test "memory stays near the limit, and closing gives everything back" {
 }
 
 test "an image is decoded once and premultiplied" {
-    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20, 0, 0) } {
         let png = image.png_encode(image.Image { w: 2, h: 1, pixels: [200, 100, 0, 128, 10, 20, 30, 255] })?
         std.sys.Fs.write("a.png", png)?
         let p = Picture {}
@@ -77,7 +87,7 @@ test "an image is decoded once and premultiplied" {
 }
 
 test "a file that is missing or no picture is a failure with a kind" {
-    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20, 0, 0) } {
         std.sys.write_text("text.png", "hello")?
         let p = Picture {}
         for asset in ["none.png", "text.png"] {
@@ -88,7 +98,7 @@ test "a file that is missing or no picture is a failure with a kind" {
 }
 
 test "times rounded to milliseconds neither hide nor repeat a frame" {
-    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20, 0, 0) } {
         for i in 0u64..FILM {
             assert film_at(i.to_f64() / 30.0, "30-1-1000.mp4")?.to_u64() == i
             assert film_at(i.to_f64() / 120.0, "120-1-1000.mp4")?.to_u64() == i
@@ -104,7 +114,7 @@ test "times rounded to milliseconds neither hide nor repeat a frame" {
 }
 
 test "a picture that stands still for long keeps its reader" {
-    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20, 0, 0) } {
         for i in 0u64..1800 { assert film_at(i.to_f64() / 30.0, "held.mp4")?.to_u64() == i / 150 }
         assert MediaControl.world().0 == 2
     }
@@ -115,7 +125,7 @@ test "a clip that starts anywhere goes on by one frame at a time" {
         "24000-1001-1000", "24-1-1000", "25-1-1000", "30000-1001-1000", "30-1-1000", "50-1-1000", "60000-1001-1000", "60-1-1000", "120-1-1000",
         "24000-1001-600", "30000-1001-600", "60000-1001-600", "30000-1001-1000-21000", "30000-1001-90000",
     ]
-    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20, 0, 0) } {
         for film in films {
             let k = film_kind(film)
             let step = k.den.to_f64() / k.num.to_f64()
@@ -130,7 +140,7 @@ test "a clip that starts anywhere goes on by one frame at a time" {
 }
 
 test "a clip that starts at a frame's own time starts with that frame" {
-    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20, 0, 0) } {
         for film in ["30-1-1000", "24000-1001-600", "60000-1001-600", "30000-1001-600-21000", "120-1-1000", "jitter"] {
             let k = film_kind("$film.mp4")
             for i in 0..FILM { assert film_at(film_us(k, i).to_f64() / 1.0e6, "$film.mp4")?.to_u64() == i }
@@ -139,7 +149,7 @@ test "a clip that starts at a frame's own time starts with that frame" {
 }
 
 test "of two frames close together both show" {
-    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20) } {
+    provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20, 0, 0) } {
         // Frames 2 j and 2 j + 1 lie one millisecond before and after j tenths of a second.
         for i in 1u64..FILM / 2 {
             let j = i * 7 % 44 + 1

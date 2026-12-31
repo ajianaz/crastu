@@ -1,0 +1,113 @@
+namespace mac_vision
+
+test "a box turns over and is cut to the picture" {
+    // A quarter of the width, at the lower left in Vision's terms.
+    assert area_of([0.0, 0.0, 0.25, 0.5], 0) == .Some(ports.Area { x: 0.0, y: 0.5, width: 0.25, height: 0.5 })
+    assert area_of([9.0, 9.0, 9.0, 9.0, 0.75, 0.75, 0.5, 0.5], 1) == .Some(ports.Area { x: 0.75, y: 0.0, width: 0.25, height: 0.25 })
+    assert area_of([1.5, 0.0, 0.5, 0.5], 0) is .None
+    assert area_of([0.5, 0.5, 0.0, 0.5], 0) is .None
+    assert area_of([std.f32.NAN, 0.0, 0.5, 0.5], 0) is .None
+}
+
+test "every result code but a count is a failure" {
+    assert failure_of(0) is .None
+    assert failure_of(12) is .None
+    for (code, kind) in [(-1i64, ports.FailureKind.Unsupported), (-2i64, .Internal), (-3i64, .Internal), (-9i64, .Internal)] {
+        let assert .Some(f) = failure_of(code)
+        assert f.kind == kind
+    }
+}
+
+const WIDTH: u32 = 640
+const HEIGHT: u32 = 360
+
+/// The strokes of capital letters in a box of 1 x 2, from the top left. An O is drawn on its own.
+fn strokes(letter: u8) -> Vec<[f32; 4]> {
+    match letter {
+        72 => [[0.0, 0.0, 0.0, 2.0], [1.0, 0.0, 1.0, 2.0], [0.0, 1.0, 1.0, 1.0]],
+        69 => [[0.0, 0.0, 0.0, 2.0], [0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.9, 1.0], [0.0, 2.0, 1.0, 2.0]],
+        76 => [[0.0, 0.0, 0.0, 2.0], [0.0, 2.0, 1.0, 2.0]],
+        84 => [[0.0, 0.0, 1.0, 0.0], [0.5, 0.0, 0.5, 2.0]],
+        78 => [[0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 1.0, 2.0], [1.0, 2.0, 1.0, 0.0]],
+        _ => [],
+    }
+}
+
+fn distance(x: f32, y: f32, s: [f32; 4]) -> f32 {
+    let (dx, dy) = (s[2] - s[0], s[3] - s[1])
+    let t = ((x - s[0]) * dx + (y - s[1]) * dy) / (dx * dx + dy * dy)
+    if t < 0.0f32 { t = 0.0 }
+    if t > 1.0f32 { t = 1.0 }
+    let (ex, ey) = (x - s[0] - t * dx, y - s[1] - t * dy)
+    std.f32.sqrt(ex * ex + ey * ey)
+}
+
+/// Black letters on white, 80 pixels high, with smooth edges.
+fn page(lines: [(str, f32, f32)]) -> Vec<u8> {
+    let out = Vec.filled((WIDTH * HEIGHT * 4).to_u64(), 255u8)
+    let size: f32 = 40.0
+    for (text, left, top) in lines {
+        let nth: f32 = 0.0
+        for letter in std.bytes.of_str(text) {
+            let x0 = left + nth * size * 1.5f32
+            nth = nth + 1.0f32
+            let parts = strokes(letter)
+            for row in (top - 10.0f32).to_u64()..(top + 90.0f32).to_u64() {
+                for column in (x0 - 10.0f32).to_u64()..(x0 + 50.0f32).to_u64() {
+                    let (x, y) = ((column.to_f32() - x0) / size, (row.to_f32() - top) / size)
+                    let near: f32 = 9.0
+                    if letter == 79 {
+                        // An O: the ring of an ellipse, one wide and two high.
+                        let (cx, cy) = ((x - 0.5f32) * 2.0f32, y - 1.0f32)
+                        near = (std.f32.sqrt(cx * cx + cy * cy) - 1.0f32).abs() * 0.65f32
+                    }
+                    for s in parts { near = std.f32.min(near, distance(x, y, s)) }
+                    let ink = (0.14f32 - near) * size + 0.5f32
+                    if ink <= 0.0f32 { continue }
+                    let shade = if ink >= 1.0f32 { 0u8 } else { (255.0f32 * (1.0f32 - ink)).to_u8() }
+                    let at = (row * WIDTH.to_u64() + column) * 4
+                    for c in 0..3u64 { out[at + c] = std.num.min(out[at + c], shade) }
+                }
+            }
+        }
+    }
+    out
+}
+
+@target(os: "macos") @timeout(ms: 120000)
+test "macOS reads the words and says where they are" {
+    provide { Mac } {
+        let lines = ports.PictureSense.texts(WIDTH, HEIGHT, page([("HELLO", 60.0, 40.0), ("NOTE", 300.0, 240.0)]))?
+        assert lines.len() == 2
+        assert lines[0].text.upper() == "HELLO"
+        assert lines[1].text.upper() == "NOTE"
+        // "HELLO" covers x 60 to 340 of 640 and y 40 to 120 of 360.
+        let a = lines[0].area
+        assert (a.x - 0.09f32).abs() < 0.05f32 && (a.width - 0.44f32).abs() < 0.08f32
+        assert (a.y - 0.11f32).abs() < 0.06f32 && (a.height - 0.22f32).abs() < 0.1f32
+        assert lines[1].area.y > 0.6f32 && lines[1].area.x > 0.4f32
+    }
+}
+
+@target(os: "macos") @timeout(ms: 120000)
+test "a picture without faces and text has none, and a wrong size is refused" {
+    provide { Mac } {
+        assert ports.PictureSense.faces(WIDTH, HEIGHT, page([("HELLO", 60.0, 40.0)]))?.is_empty()
+        assert ports.PictureSense.texts(WIDTH, HEIGHT, page([]))?.is_empty()
+        for (width, height) in [(WIDTH, HEIGHT + 1), (0u32, 0u32), (std.u32.MAX, std.u32.MAX)] {
+            assert (try ports.PictureSense.faces(width, height, page([]))) is .Err
+        }
+    }
+}
+
+@target(os: "linux")
+test "other systems say so" {
+    provide { Mac } {
+        let kinds: Vec<Option<ports.FailureKind>> = [
+            try { let _ = ports.PictureSense.faces(1, 1, [0, 0, 0, 0])?; .None } catch { ports.Failure { kind, .. } => .Some(kind) },
+            try { let _ = ports.PictureSense.texts(1, 1, [0, 0, 0, 0])?; .None } catch { ports.Failure { kind, .. } => .Some(kind) },
+            try { let _ = ports.SoundSense.sounds([0.5])?; .None } catch { ports.Failure { kind, .. } => .Some(kind) },
+        ]
+        assert kinds == [.Some(.Unsupported), .Some(.Unsupported), .Some(.Unsupported)]
+    }
+}

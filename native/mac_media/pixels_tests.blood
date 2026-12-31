@@ -1,0 +1,212 @@
+/// The plain C beside the frameworks: colours, turning, scaling and where sound goes.
+namespace mac_media
+
+shareable extern service PixelSys {
+    fn read(
+        @ptr nv12: [u8], in_width: u32, in_height: u32, matrix: u32, rotation: u32, rgba: u32, width: u32, height: u32,
+        @ptr mut out: [u8],
+    ) -> i32 = "crastu_pixels_read_packed"
+    fn read_deep(
+        @ptr p010: [u16], in_width: u32, in_height: u32, matrix: u32, @ptr table: [u16], rotation: u32, rgba: u32, width: u32,
+        height: u32, @ptr mut out: [u8],
+    ) -> i32 = "crastu_pixels_read_deep_packed"
+    fn write(
+        @ptr rgba: [u8], width: u32, height: u32, @ptr mut luma: [u8], luma_stride: u64, @ptr mut chroma: [u8],
+        chroma_stride: u64,
+    ) = "crastu_pixels_write"
+    fn place(at: i64, frames: u64, wanted: i64, slack: u32, mut silence: u64) -> u64 = "crastu_sound_place"
+    fn wanted(before_us: u64, at_us: u64, max_fps: u32) -> i32 = "crastu_pixels_wanted"
+}
+
+const COLOURS: [[u8; 3]; 9] = [
+    [255, 255, 255], [0, 0, 0], [128, 128, 128], [255, 0, 0], [0, 255, 0], [0, 0, 255], [191, 191, 0], [194, 150, 130],
+    [98, 122, 157],
+]
+
+test "a frame is left out by the same rule as in every layer" {
+    provide { PixelSys } {
+        for most in [0u32, 1, 24, 30, 60] {
+            for n in 0u64..400 {
+                let (before, at) = (n * 16_683, n * 16_683 + n * 97)
+                assert (PixelSys.wanted(before, at, most) != 0) == media_base.is_wanted(before, at, most)
+            }
+        }
+    }
+}
+
+/// Full range Y, Cb and Cr of a colour, by the definition of the matrix.
+fn stored(colour: [u8; 3], kr: f64, kb: f64) -> Vec<f64> {
+    let (r, g, b) = (colour[0].to_f64(), colour[1].to_f64(), colour[2].to_f64())
+    let y = kr * r + (1.0 - kr - kb) * g + kb * b
+    [y, 128.0 + (b - y) / (2.0 * (1.0 - kb)), 128.0 + (r - y) / (2.0 * (1.0 - kr))]
+}
+
+fn byte(value: f64) -> u8 { std.num.clamp(value + 0.5, 0.0, 255.0).to_u8() }
+
+fn near(got: u8, want: f64, most: f64) -> bool { (got.to_f64() - want).abs() <= most }
+
+/// A picture of one colour.
+fn plain(width: u64, height: u64, ycc: [f64]) -> Vec<u8> {
+    let nv12 = Vec.filled(width * height, byte(ycc[0]))
+    for _ in 0..(width + 1) / 2 * ((height + 1) / 2) { nv12.append_copy([byte(ycc[1]), byte(ycc[2])]) }
+    nv12
+}
+
+test "each matrix gives the colour it was made from" {
+    provide { PixelSys } {
+        let weights: Vec<(u32, f64, f64)> = [(1, 0.299, 0.114), (2, 0.2126, 0.0722), (3, 0.2627, 0.0593)]
+        for (matrix, kr, kb) in weights {
+            for colour in COLOURS {
+                let out = Vec.filled(32 * 16 * 4, 7u8)
+                assert PixelSys.read(plain(32, 16, stored(colour, kr, kb)), 32, 16, matrix, 0, 1, 32, 16, mut out) != 0
+                for pixel in 0..32 * 16u64 {
+                    for channel in 0..3u64 { assert near(out[pixel * 4 + channel], colour[channel].to_f64(), 2.0) }
+                    assert out[pixel * 4 + 3] == 255
+                }
+            }
+        }
+    }
+}
+
+test "writing stores BT.709 in video range and leaves the padding alone" {
+    provide { PixelSys } {
+        for colour in COLOURS {
+            let rgba: Vec<u8> = []
+            for _ in 0..16 * 8 { rgba.append_copy([colour[0], colour[1], colour[2], 255]) }
+            let luma = Vec.filled(20 * 8, 3u8)
+            let chroma = Vec.filled(24 * 4, 3u8)
+            PixelSys.write(rgba, 16, 8, mut luma, 20, mut chroma, 24)
+            let want = stored(colour, 0.2126, 0.0722)
+            for i in 0..luma.len() {
+                assert if i % 20 < 16 { near(luma[i], 16.0 + want[0] * 219.0 / 255.0, 1.0) } else { luma[i] == 3 }
+            }
+            for i in 0..chroma.len() {
+                let value = 128.0 + (want[1 + i % 2] - 128.0) * 224.0 / 255.0
+                assert if i % 24 < 16 { near(chroma[i], value, 1.0) } else { chroma[i] == 3 }
+            }
+        }
+    }
+}
+
+test "a turn is clockwise and scaling keeps the areas" {
+    provide { PixelSys } {
+        // Four areas of grey: 50 and 100 above 150 and 200.
+        let nv12: Vec<u8> = []
+        for y in 0..48u64 { for x in 0..64u64 { nv12.push((50 + y / 24 * 100 + x / 32 * 50).to_u8()) } }
+        for _ in 0..64 * 24 { nv12.push(128) }
+        let turns: Vec<(u32, [u8; 4])> = [
+            (0, [50, 100, 150, 200]), (90, [150, 50, 200, 100]), (180, [200, 150, 100, 50]), (270, [100, 200, 50, 150]),
+        ]
+        for (rotation, want) in turns {
+            for divisor in [1u32, 2u32, 4u32] {
+                let sideways = rotation == 90 || rotation == 270
+                let width = (if sideways { 48 } else { 64 }) / divisor
+                let height = (if sideways { 64 } else { 48 }) / divisor
+                for (rgba, step) in [(0u32, 1u64), (1u32, 4u64)] {
+                    let out = Vec.filled(width.to_u64() * height.to_u64() * step, 0u8)
+                    assert PixelSys.read(nv12, 64, 48, 2, rotation, rgba, width, height, mut out) != 0
+                    for area in 0..4u64 {
+                        let x = width.to_u64() * (1 + area % 2 * 2) / 4
+                        let y = height.to_u64() * (1 + area / 2 * 2) / 4
+                        assert near(out[(y * width.to_u64() + x) * step], want[area].to_f64(), 1.0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "odd sizes and large ones stay inside their memory" {
+    provide { PixelSys } {
+        for (w, h) in [(1u32, 1u32), (3u32, 5u32), (17u32, 9u32)] {
+            for (width, height) in [(1u32, 1u32), (2u32, 7u32), (40u32, 31u32)] {
+                for rotation in [0u32, 90u32, 180u32, 270u32] {
+                    let nv12 = plain(w.to_u64(), h.to_u64(), [90.0, 128.0, 128.0])
+                    let bytes = width.to_u64() * height.to_u64() * 4
+                    let out = Vec.filled(bytes + 16, 77u8)
+                    assert PixelSys.read(nv12, w, h, 1, rotation, 1, width, height, mut out) != 0
+                    for i in 0..bytes { assert near(out[i], if i % 4 == 3 { 255.0 } else { 90.0 }, 1.0) }
+                    for i in bytes..bytes + 16 { assert out[i] == 77 }
+                }
+            }
+        }
+    }
+}
+
+test "sound that starts early is cut and sound that starts late gets silence" {
+    provide { PixelSys } {
+        // At, frames, wanted, slack; frames to leave out, silence before them.
+        let cases: Vec<(i64, u64, i64, u32, u64, u64)> = [
+            (0, 1024, 0, 0, 0, 0), (100, 1024, 0, 0, 0, 100), (0, 1024, 100, 0, 100, 0), (0, 1024, 5000, 0, 1024, 0),
+            (-2112, 1024, 0, 0, 1024, 0), (-64, 1024, 0, 0, 64, 0), (1025, 1024, 1024, 2, 0, 0),
+            (1022, 1024, 1024, 2, 0, 0), (1027, 1024, 1024, 2, 0, 3),
+        ]
+        for (at, frames, wanted, slack, left_out, silent) in cases {
+            let silence: u64 = 9
+            assert PixelSys.place(at, frames, wanted, slack, mut silence) == left_out && silence == silent
+        }
+    }
+}
+
+/// 10 bits, full range, in the high part of 16. `picture` has 8 bits.
+fn deep(picture: [u8]) -> Vec<u16> {
+    let all = Vec.with_capacity<u16>(picture.len())
+    for v in picture { all.push((v.to_u32() * 1023 / 255 * 64).to_u16()) }
+    all
+}
+
+test "ten bits and a table that changes nothing give what eight bits give" {
+    provide { PixelSys } {
+        let steps = media_base.TABLE_STEPS
+        let same: Vec<u16> = []
+        for b in 0..steps { for g in 0..steps { for r in 0..steps {
+            for v in [r, g, b] { same.push((v * 65535 / (steps - 1)).to_u16()) }
+        } } }
+        for colour in COLOURS {
+            let nv12 = plain(18, 10, stored(colour, 0.2627, 0.0593))
+            for rotation in [0u32, 90u32, 180u32, 270u32] {
+                let out = Vec.filled(7 * 5 * 4 + 8, 77u8)
+                assert PixelSys.read_deep(deep(nv12), 18, 10, 3, same, rotation, 1, 7, 5, mut out) != 0
+                for i in 0..7 * 5 * 4u64 { assert near(out[i], if i % 4 == 3 { 255.0 } else { colour[i % 4].to_f64() }, 2.5) }
+                for i in 7 * 5 * 4..out.len() { assert out[i] == 77 }
+            }
+        }
+        // Areas keep their places, as in the test above.
+        let nv12: Vec<u8> = []
+        for y in 0..48u64 { for x in 0..64u64 { nv12.push((50 + y / 24 * 100 + x / 32 * 50).to_u8()) } }
+        for _ in 0..64 * 24 { nv12.push(128) }
+        let turns: Vec<(u32, [f64; 4])> = [(90, [150.0, 50.0, 200.0, 100.0]), (270, [100.0, 200.0, 50.0, 150.0])]
+        for (rotation, want) in turns {
+            for rgba in [0u32, 1u32] {
+                let step: u64 = if rgba == 1 { 4 } else { 1 }
+                let out = Vec.filled(24 * 32 * step, 0u8)
+                assert PixelSys.read_deep(deep(nv12), 64, 48, 2, same, rotation, rgba, 24, 32, mut out) != 0
+                for area in 0..4u64 {
+                    assert near(out[((8 + area / 2 * 16) * 24 + 6 + area % 2 * 12) * step], want[area], 1.5)
+                }
+            }
+        }
+    }
+}
+
+test "HDR through the table is the sRGB it was made from" {
+    provide { PixelSys } {
+        // (32, 160, 64), (190, 60, 40), (60, 90, 190) and grey 128 in 10 bits of video range, by the
+        // definitions of BT.2100. The same values are in the samples of media_base.
+        let hlg: [[f64; 3]; 4] = [[494.0, 410.0, 430.0], [383.0, 427.0, 651.0], [373.0, 663.0, 486.0], [476.0, 512.0, 512.0]]
+        let pq: [[f64; 3]; 4] = [[446.0, 464.0, 477.0], [386.0, 463.0, 575.0], [384.0, 578.0, 499.0], [439.0, 512.0, 512.0]]
+        let want: [[f64; 3]; 4] = [[32.0, 160.0, 64.0], [190.0, 60.0, 40.0], [60.0, 90.0, 190.0], [128.0, 128.0, 128.0]]
+        let films: Vec<(media_base.Transfer, [[f64; 3]; 4], f64)> = [(.Hlg, hlg, 5.0), (.Pq, pq, 12.0)]
+        for (transfer, stored_values, most) in films {
+            let table = media_base.table_of(media_base.Colour { primaries: .Bt2020, transfer }, 1.0)
+            for i in 0..4u64 {
+                let y = ((stored_values[i][0] - 64.0) * 1023.0 / 876.0 + 0.5).to_u16() * 64
+                let u = ((stored_values[i][1] - 512.0) * 1023.0 / 896.0 + 512.5).to_u16() * 64
+                let v = ((stored_values[i][2] - 512.0) * 1023.0 / 896.0 + 512.5).to_u16() * 64
+                let out = [0u8, 0, 0, 0].to_vec()
+                assert PixelSys.read_deep([y, y, y, y, u, v], 2, 2, 3, table, 0, 1, 1, 1, mut out) != 0
+                for c in 0..3u64 { assert near(out[c], want[i][c], most) }
+            }
+        }
+    }
+}

@@ -14,6 +14,11 @@ pub const TEST_TEXT: str = "um so can you send me the the notes from monday befo
 
 priv const SPEECH_KEY: str = "dictation.model"
 priv const DEFAULT_SPEECH: str = "whisper-small"
+/// A BCP 47 code. Missing: the model detects the language of each recording.
+priv const LANGUAGE_KEY: str = "dictation.language"
+/// The languages to choose from, after "Detect". The recogniser takes one language or none: it cannot
+/// choose among a few. More of them would not fit in one row.
+priv const LANGUAGES: [str; 5] = ["id", "en", "ms", "jv", "su"]
 priv const RULES_KEY: str = "cleanup.rules"
 /// The kind of server. Present only while the model is on.
 priv const PROVIDER_KEY: str = "cleanup.provider"
@@ -39,6 +44,8 @@ priv enum TestState { Idle, Running, Ended { outcome: TestOutcome } }
 pub struct CleanupState {
     /// The catalogue id of the model that dictation uses, installed or not.
     pub speech_model: str = DEFAULT_SPEECH
+    /// The language of every dictation. Empty: detected.
+    pub language: str = ""
     pub rules: bool = true
     pub model_on: bool = false
     pub kind: ServerKind = .OpenAi
@@ -60,6 +67,8 @@ pub struct CleanupState {
 @derive(Eq, Show)
 pub enum CleanupMsg {
     ChooseSpeech { id: str }
+    /// Empty goes back to detecting it.
+    ChooseLanguage { code: str }
     SetRules { on: bool }
     SetModel { on: bool }
     SetKind { kind: ServerKind }
@@ -76,6 +85,7 @@ pub enum CleanupMsg {
 
 priv fn load_cleanup() -> CleanupState needs { Settings } {
     let c = CleanupState { speech_model: text_setting(SPEECH_KEY) ?? DEFAULT_SPEECH }
+    c.language = text_setting(LANGUAGE_KEY) ?? ""
     c.rules = Settings.get(RULES_KEY) != Option.Some("false")
     for k in SERVER_KINDS {
         if text_setting(FORMAT_KEY) == Option.Some(kind_word(k)) { c.kind = k }
@@ -153,6 +163,10 @@ priv fn is_edited(c: CleanupState) -> bool { c.typed_url.trim() != c.url || c.ty
 priv fn update_cleanup(mut s: State, move msg: CleanupMsg) needs { Settings } {
     match move msg {
         .ChooseSpeech { id } => if speech_choices(s).any({ m => m.id == id }) && put(mut s, SPEECH_KEY, .Some(id.clone())) { s.cleanup.speech_model = move id }
+        .ChooseLanguage { code } => {
+            let value: Option<str> = if code.is_empty() { .None } else { .Some(code.clone()) }
+            if put(mut s, LANGUAGE_KEY, value) { s.cleanup.language = move code }
+        }
         .SetRules { on } => {
             // The model works on what the rules made, so it cannot stay on alone.
             if !on && !model_off(mut s) { return }

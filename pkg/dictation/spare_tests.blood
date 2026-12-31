@@ -1,0 +1,367 @@
+/// What was said is never dropped in silence: another key, a lost microphone, a recogniser that fails
+/// and the end of the program, over the fakes.
+namespace dictation.spare_tests
+
+priv fn change(c: dictation.fakes.Change) needs { dictation.fakes.Control } { let _ = dictation.fakes.Control.apply(c) }
+
+priv fn key(event: ports.HotkeyEvent) needs { dictation.fakes.Control } { change(.Key { event }) }
+
+/// The key's clock runs like the driver's. The recogniser answers when the test says so.
+priv struct Rig { d: dictation.Driver, now: u64 = 0, jobs: Vec<dictation.Job> = [] }
+
+priv fn rig() -> Rig { Rig { d: dictation.Driver.new(.RightOption) } }
+
+priv fn Rig.turn(mut r: Rig, ms: u64, move replies: Vec<dictation.Reply> = []) needs { ports.Hotkey, ports.Mic, ports.Inserter } {
+    r.now += ms
+    let jobs = r.d.turn(r.now, move replies)
+    while jobs.try_remove(0) is .Some(job) { r.jobs.push(job.clone()) }
+}
+
+/// Holds the key and speaks for `seconds`, with sound in every second.
+priv fn Rig.talk(mut r: Rig, seconds: u64) needs { ports.Hotkey, ports.Mic, ports.Inserter, dictation.fakes.Control } {
+    key(.Down { at_ms: r.now })
+    r.turn(0)
+    for _ in 0..seconds {
+        change(.Hear { samples: 16_000, level: 0.4 })
+        r.turn(1_000)
+    }
+}
+
+priv fn said(id: u64, text: str) -> Vec<dictation.Reply> { [.Transcribed { id, result: .Ok(dictation.fakes.transcript(text)) }] }
+
+priv fn failed(id: u64) -> Vec<dictation.Reply> {
+    [.Transcribed { id, result: .Err(ports.Failure { kind: .Model, message: "It broke" }) }]
+}
+
+priv fn landed() -> Vec<str> needs { dictation.fakes.Control } { [i.text.clone() for i in dictation.fakes.Control.inserted()] }
+
+test "a key pressed soon is a shortcut, a later one puts the recording aside, and undo inserts it" {
+    provide { dictation.fakes.Fakes } {
+        let r = rig()
+        r.turn(0)
+        r.talk(1)
+        key(.Cancelled { at_ms: r.now + 999 })
+        r.turn(999)
+        assert !r.d.offers_undo() && r.d.spare_ms() is .None && r.d.is_idle()
+
+        r.talk(5)
+        key(.Cancelled { at_ms: r.now })
+        r.turn(10)
+        assert !dictation.fakes.Control.seen().mic_running && r.jobs.is_empty()
+        assert r.d.offers_undo() && r.d.spare_ms() == .Some(5_000) && !r.d.is_idle()
+        // The user went on in another app: the text still goes where the key went down.
+        change(.Focus { app: .None })
+        r.d.undo()
+        r.turn(3_000)
+        assert r.jobs.len() == 1 && r.jobs[0].samples.len() == 80_000 && r.jobs[0].app == "com.example.notes"
+        assert r.d.phase(r.now) == .Transcribing && !r.d.offers_undo()
+        r.turn(10, said(r.jobs[0].id, "five long seconds"))
+        r.turn(10)
+        assert landed() == ["five long seconds"] && r.d.spare_ms() is .None
+    }
+}
+
+test "undo ends with its offer, and the sound stays for the history until its time is over" {
+    provide { dictation.fakes.Fakes } {
+        let r = rig()
+        r.turn(0)
+        r.talk(5)
+        key(.Cancelled { at_ms: r.now })
+        r.turn(0)
+        r.turn(7_999)
+        assert r.d.offers_undo()
+        r.turn(1)
+        assert !r.d.offers_undo()
+        r.d.undo()
+        r.turn(10)
+        assert r.jobs.is_empty() && r.d.spare_ms() == .Some(5_000)
+        // The text goes to the history and can be pasted, but nothing is typed anywhere by itself.
+        r.d.transcribe_again()
+        r.turn(10)
+        assert r.jobs.len() == 1
+        r.turn(10, said(r.jobs[0].id, "late"))
+        for _ in 0..3 { r.turn(100) }
+        assert landed().is_empty() && r.d.last_text() == .Some("late") && r.d.spare_ms() is .None
+        let news = r.d.take_news()
+        assert news.len() == 1 && news[0] is .Spoken { .. }
+
+        r.talk(5)
+        key(.Cancelled { at_ms: r.now })
+        r.turn(0)
+        r.turn(599_999)
+        assert r.d.spare_ms() is .Some(_)
+        r.turn(1)
+        assert r.d.spare_ms() is .None && r.d.clips.is_empty()
+    }
+}
+
+test "the offer waits for a recording that follows, and the newest recording replaces it" {
+    provide { dictation.fakes.Fakes } {
+        let r = rig()
+        r.turn(0)
+        r.talk(3)
+        key(.Cancelled { at_ms: r.now })
+        r.turn(10)
+        r.talk(20)
+        assert r.d.offers_undo() && r.d.phase(r.now) is .Listening { .. }
+        key(.Cancelled { at_ms: r.now })
+        r.turn(10)
+        assert r.d.spare_ms() == .Some(20_000) && r.d.clips.len() == 1
+        r.d.forget_spare()
+        assert r.d.spare_ms() is .None && r.d.clips.is_empty() && !r.d.offers_undo()
+    }
+}
+
+test "a recogniser that fails or never answers leaves the sound for another try" {
+    provide { dictation.fakes.Fakes } {
+        let r = rig()
+        r.turn(0)
+        r.talk(1)
+        key(.Up { at_ms: r.now })
+        r.turn(10)
+        r.turn(10, failed(1))
+        assert r.d.spare_ms() == .Some(1_000) && !r.d.offers_undo()
+        r.d.transcribe_again()
+        r.turn(10)
+        assert r.jobs.len() == 2 && r.jobs[1].samples.len() == 16_000
+        r.turn(10, failed(1))
+        assert r.d.spare_ms() == .Some(1_000)
+        r.d.transcribe_again()
+        r.turn(10)
+        r.turn(300_000)
+        assert r.d.phase(r.now) is .Failed { .. } && r.d.spare_ms() == .Some(1_000)
+        // Its text came after all.
+        r.turn(10, said(1, "at last"))
+        assert r.d.spare_ms() is .None && r.d.clips.is_empty() && r.d.last_text() == .Some("at last")
+    }
+}
+
+test "a microphone that goes silent ends the recording, and what was heard is transcribed" {
+    provide { dictation.fakes.Fakes } {
+        let r = rig()
+        r.turn(0)
+        r.talk(1)
+        r.turn(2_999)
+        assert r.d.is_recording()
+        r.turn(1)
+        assert !r.d.is_recording() && !dictation.fakes.Control.seen().mic_running
+        assert "${r.d.phase(r.now)}".contains("microphone stopped")
+        assert r.jobs.len() == 1 && r.jobs[0].samples.len() == 16_000
+        r.turn(10, said(1, "what was heard"))
+        r.turn(10)
+        // Not while the key is still held.
+        assert landed().is_empty()
+        key(.Up { at_ms: r.now })
+        r.turn(10)
+        assert landed() == ["what was heard"]
+    }
+}
+
+test "a microphone that is slow to start is not lost, and one that never gives sound is" {
+    provide { dictation.fakes.Fakes } {
+        let r = rig()
+        r.turn(0)
+        key(.Down { at_ms: 0 })
+        r.turn(10)
+        // Starting it took four seconds of that turn.
+        r.turn(4_000)
+        assert r.d.is_recording()
+        r.turn(2_999)
+        assert r.d.is_recording()
+        r.turn(1)
+        assert !r.d.is_recording() && r.jobs.is_empty() && "${r.d.phase(r.now)}".contains("No sound")
+        assert r.d.spare_ms() is .None
+    }
+}
+
+test "quitting while speaking keeps a long recording for the history and drops a short one" {
+    for (seconds, texts) in [(1u64, 0u64), (3, 1)] {
+        provide { dictation.fakes.Fakes } {
+            let r = rig()
+            r.turn(0)
+            r.talk(seconds)
+            r.d.stop()
+            assert r.d.pending() == texts && !dictation.fakes.Control.seen().mic_running
+            r.d.stop()
+            r.turn(10)
+            assert r.jobs.len() == texts
+            if texts == 1 { r.turn(10, said(1, "before the end")) }
+            r.turn(10)
+            assert r.d.pending() == 0 && r.d.take_news().len() == texts && landed().is_empty()
+        }
+    }
+}
+
+test "the time from the key to the first sample is measured on the key's own clock" {
+    provide { dictation.fakes.Fakes } {
+        let r = rig()
+        r.d.set_key_clock(50_000)
+        r.turn(1_000)
+        // The event waited 20 ms for its turn, and the first sample came 100 ms before the next turn.
+        key(.Down { at_ms: 51_010 })
+        r.turn(30)
+        r.turn(30)
+        change(.Hear { samples: 1_600, level: 0.4 })
+        r.turn(140)
+        change(.Hear { samples: 16_000, level: 0.4 })
+        r.turn(1_000)
+        key(.Up { at_ms: 52_200 })
+        r.turn(10)
+        assert r.d.take_ended() == [dictation.Ended { first_sample_ms: .Some(90), length_ms: 1_100 }]
+        assert r.d.take_ended().is_empty()
+    }
+}
+
+/// Five seconds that another key cut off, and once more to the recogniser.
+priv fn Rig.retry(mut r: Rig) needs { ports.Hotkey, ports.Mic, ports.Inserter, dictation.fakes.Control } {
+    r.turn(0)
+    r.talk(5)
+    key(.Cancelled { at_ms: r.now })
+    r.turn(10)
+    r.d.transcribe_again()
+    r.turn(10)
+}
+
+test "nothing heard keeps the sound, also after undo, and the next try leaves nothing out" {
+    for undone in [false, true] {
+        provide { dictation.fakes.Fakes } {
+            let r = rig()
+            r.turn(0)
+            r.talk(30)
+            key(if undone { .Cancelled { at_ms: r.now } } else { .Up { at_ms: r.now } })
+            r.turn(10)
+            if undone { r.d.undo() }
+            r.turn(10)
+            assert r.jobs.len() == 1 && !r.jobs[0].again
+            r.turn(10, said(1, ""))
+            assert r.d.spare_ms() == .Some(30_000) && "${r.d.phase(r.now)}".contains("Nothing heard")
+            r.d.transcribe_again()
+            r.turn(10)
+            assert r.jobs.len() == 2 && r.jobs[1].again && r.jobs[1].samples.len() == 480_000
+        }
+    }
+}
+
+test "a hold in silence does not take the place of a longer recording" {
+    provide { dictation.fakes.Fakes } {
+        let r = rig()
+        r.turn(0)
+        r.talk(200)
+        key(.Cancelled { at_ms: r.now })
+        r.turn(10)
+        r.talk(1)
+        key(.Up { at_ms: r.now })
+        r.turn(10)
+        r.turn(10, said(2, ""))
+        assert "${r.d.phase(r.now)}".contains("Nothing heard")
+        assert r.d.spare_ms() == .Some(200_000) && r.d.offers_undo()
+        r.d.undo()
+        r.turn(10)
+        assert r.jobs[r.jobs.len() - 1].samples.len() == 3_200_000
+    }
+}
+
+test "Delete all throws away what the recogniser still answers" {
+    for broken in [false, true] {
+        provide { dictation.fakes.Fakes } {
+            let r = rig()
+            r.retry()
+            r.d.forget_spare()
+            assert r.d.clips.is_empty() && r.d.pending() == 0
+            r.turn(10, if broken { failed(1) } else { said(1, "secret") })
+            assert r.d.take_news().is_empty() && r.d.spare_ms() is .None && r.d.last_text() is .None && r.d.is_idle()
+        }
+        // The same when the answer comes after its time.
+        provide { dictation.fakes.Fakes } {
+            let r = rig()
+            r.retry()
+            r.turn(300_000)
+            r.d.forget_spare()
+            r.turn(10, if broken { failed(1) } else { said(1, "secret") })
+            assert r.d.take_news().is_empty() && r.d.spare_ms() is .None && r.d.kept_count() == 0
+        }
+    }
+}
+
+test "another try does not keep the sound longer" {
+    provide { dictation.fakes.Fakes } {
+        let r = rig()
+        r.turn(0)
+        r.talk(5)
+        key(.Cancelled { at_ms: r.now })
+        r.turn(10)
+        r.turn(500_000)
+        r.d.transcribe_again()
+        r.turn(10)
+        r.turn(10, failed(1))
+        assert r.d.spare_ms() is .Some(_)
+        r.turn(100_000)
+        assert r.d.spare_ms() is .None
+    }
+}
+
+test "a text asked for once more is pasted before an older one that waits" {
+    provide { dictation.fakes.Fakes } {
+        let r = rig()
+        r.turn(0)
+        r.talk(1)
+        key(.Up { at_ms: r.now })
+        r.turn(10)
+        change(.BreakInsert { reason: .Some(ports.Failure { kind: .Internal, message: "x" }) })
+        r.turn(10, said(1, "old"))
+        r.turn(10)
+        change(.BreakInsert { reason: .None })
+        assert r.d.kept_count() == 1
+        r.retry()
+        r.turn(10, said(2, "new"))
+        assert r.d.last_text() == .Some("new")
+        r.d.paste_last()
+        for _ in 0..3 { r.turn(10) }
+        assert landed() == ["new"] && r.d.last_text() == .Some("old") && r.d.kept_count() == 1
+    }
+}
+
+test "the tap that comes after a lost microphone starts nothing, the next one does" {
+    provide { dictation.fakes.Fakes } {
+        let r = rig()
+        let _ = r.d.set_key(.RightOption, false)
+        r.turn(0)
+        key(.Down { at_ms: r.now })
+        r.turn(10)
+        key(.Up { at_ms: r.now })
+        change(.Hear { samples: 16_000, level: 0.4 })
+        r.turn(1_000)
+        r.turn(3_000)
+        assert !r.d.is_recording()
+        key(.Down { at_ms: r.now })
+        r.turn(500)
+        key(.Up { at_ms: r.now })
+        r.turn(10)
+        assert !r.d.is_recording()
+        key(.Down { at_ms: r.now })
+        r.turn(10)
+        assert r.d.is_recording()
+    }
+}
+
+test "a later dictation that landed ends the turn of the text asked for once more" {
+    provide { dictation.fakes.Fakes } {
+        let r = rig()
+        r.turn(0)
+        r.talk(1)
+        key(.Up { at_ms: r.now })
+        r.turn(10)
+        change(.BreakInsert { reason: .Some(ports.Failure { kind: .Internal, message: "x" }) })
+        r.turn(10, said(1, "kept"))
+        r.turn(10)
+        change(.BreakInsert { reason: .None })
+        r.retry()
+        r.turn(10, said(2, "again"))
+        r.talk(1)
+        key(.Up { at_ms: r.now })
+        r.turn(10)
+        r.turn(10, said(3, "landed"))
+        for _ in 0..3 { r.turn(10) }
+        assert landed() == ["landed"] && r.d.last_text() == .Some("kept")
+    }
+}

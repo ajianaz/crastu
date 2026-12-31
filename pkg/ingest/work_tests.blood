@@ -379,6 +379,40 @@ test "a cancel is heard while the ends of the bars are looked for" {
     }
 }
 
+test "a cancel stops the reading for cuts at once, not at the end of the film" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, sql.sqlite.Memory,
+        jobs.Queue.Live, Cinema, Ears, Senses, Desk.Live, OtherWork, Ingester
+    } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        scope {
+            let work = fork { serve() }
+            defer std.tasks.Task.join_ok(move work)
+            let more = fork { serve() }
+            defer std.tasks.Task.join_ok(move more)
+            let queue = fork { jobs.run_jobs(.{ cpu: 2, gpu: 2 }) }
+            defer std.tasks.Task.join_ok(move queue)
+            defer jobs.Queue.close()
+            defer Desk.close()
+            let a = tmp.join("a.mp4")?
+            std.sys.write_text(a, "film 2000 silent")?
+            Booth.hold(.Some(150))
+            let _ = import(a, .None)?
+            wait_for_readers(1)
+            let read = Booth.pictures()
+            cancel(a)
+            Booth.hold(.None)
+            wait_idle()
+            // 3,700 pictures are left.
+            assert Booth.pictures() <= read + 32
+            let .Some(asset) = asset_at(a)? else { assert false; return }
+            assert !done_for(asset)?.contains(.Cuts)
+        }
+    }
+}
+
 test "a file that does not say how long it is gets its faces all the same" {
     provide {
         std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, sql.sqlite.Memory,

@@ -1,5 +1,9 @@
 /// Speech to text with Whisper, through the sherpa-onnx C API. The app provides
-/// `sherpa.Stt` (the C shim) and `sherpa.Whisper(config)` and asks for `ports.Transcriber`.
+/// `sherpa.Stt` (the C shim), `sherpa.Gate.Live` and `sherpa.Whisper(config)` and asks for `ports.Transcriber`.
+///
+/// - `engines.blood`: `SharedWhisper`, for an app that also wants word times from the same model.
+/// - `words.blood`: `Words`, `ports.WordFinder` with the model's own times.
+/// - `levels.blood`: `Levels`, `ports.SoundSense` for speech and silence without any model.
 namespace sherpa
 
 /// Where the model runs. Core ML works on macOS only; elsewhere sherpa-onnx falls back to the CPU.
@@ -32,23 +36,42 @@ pub fn WhisperConfig.for_release(model_dir: str, size: str) -> WhisperConfig {
     }
 }
 
-/// The C shim. Every call takes the handle's lock, so workers may share it.
+/// The C shim. The calls on one handle take turns, so workers may share it. `run` and `load` go
+/// before `run_words` and `load_words`, which are for long jobs.
 pub shareable extern service Stt {
     fn open(library_dir: [u8], encoder: [u8], decoder: [u8], tokens: [u8], provider: [u8], threads: i32) -> u64 = "crastu_stt_open"
     fn load(h: u64) -> i32 = "crastu_stt_load"
     fn run(h: u64, samples: [f32], language: [u8], mut text: [u8], mut heard: [u8]) -> i64 = "crastu_stt_run"
+    fn load_words(h: u64) -> i32 = "crastu_stt_load_words"
+    fn run_words(
+        h: u64, samples: [f32], language: [u8], mut text: [u8], mut heard: [u8], mut starts: [f32], mut ends: [f32],
+    ) -> i64 = "crastu_stt_run_words"
     fn close(h: u64) = "crastu_stt_close"
 }
 
+/// Whether sound that is surely not speech reaches the model too: open it for a recording in which nothing
+/// was heard, when the user asks once more. `ports.SpeechOptions` has no word for that.
+pub shareable service Gate {
+    fn set_open(is: bool);
+    fn is_open() -> bool;
+}
+
+pub layer Gate.Live: Gate {
+    let open: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn set_open(is: bool) { open.store(is, .Release) }
+    fn is_open() -> bool { open.load(.Acquire) }
+}
+
 /// Loads the model on `warm_up` or on the first transcription, keeps it, and frees it with the
-/// layer. Audio without speech gives an empty transcript and never reaches the model.
-pub layer Whisper(config: WhisperConfig): ports.Transcriber needs { Stt } {
+/// layer. Audio without speech gives an empty transcript and never reaches the model, except while the
+/// `Gate` is open.
+pub layer Whisper(config: WhisperConfig): ports.Transcriber needs { Stt, Gate } {
     let h: u64 = open(config)
     defer release(h)
 
     fn warm_up() fails { ports.Failure } { load(h)? }
     fn transcribe(samples: [f32], options: ports.SpeechOptions) -> ports.Transcript fails { ports.Failure } {
-        provide { Handle(h) } { transcribe_pieces(samples, options)? }
+        provide { Handle(h) } { transcribe_pieces(samples, options, Gate.is_open())? }
     }
 }
 
@@ -98,6 +121,8 @@ pub fn load_failure(code: i32) -> Option<ports.Failure> {
         5 => (ports.FailureKind.Internal, "The speech library could not be opened"),
         6 => (ports.FailureKind.Internal, "The speech library has the wrong version"),
         7 => (ports.FailureKind.Model, "The speech model could not be loaded. Its files may be damaged"),
+        9 => (ports.FailureKind.Unsupported, "This speech model cannot tell when each word was said. Choose another one"),
+        10 => (ports.FailureKind.Internal, "The speech model could not be prepared for word times. The disk may be full"),
         _ => (ports.FailureKind.Internal, "The speech model could not be prepared"),
     }
     .Some(ports.Failure { kind, message })
@@ -107,9 +132,9 @@ priv fn load(h: u64) needs { Stt } fails { ports.Failure } {
     if load_failure(Stt.load(h)) is .Some(failure) { fail failure }
 }
 
-priv fn transcribe_pieces(samples: [f32], options: ports.SpeechOptions) -> ports.Transcript needs { Model } fails { ports.Failure } {
+priv fn transcribe_pieces(samples: [f32], options: ports.SpeechOptions, everything: bool = false) -> ports.Transcript needs { Model } fails { ports.Failure } {
     let began = std.perf.now_ns()
-    let pieces = split_speech(samples)
+    let pieces = split_speech(samples, everything)
     let text = ""
     // Set by the caller or by the first piece with words, so one recording stays in one language.
     let language = match options.language { .Some(tag) => whisper_language(tag), .None => "" }
@@ -131,14 +156,25 @@ priv fn run(h: u64, samples: [f32], language: str) -> (str, str) needs { Stt } f
     let text = Vec.filled(TEXT_CAP, 0u8)
     let heard = Vec.filled(LANGUAGE_CAP, 0u8)
     let n = Stt.run(h, samples, std.bytes.of_str(language), mut text, mut heard)
-    if n == -2 {
-        fail ports.Failure { kind: .Unsupported, message: "The speech model does not know this language" }
-    }
-    if n < 0 {
-        fail ports.Failure { kind: .Internal, message: "The speech model could not process the recording" }
-    }
+    if run_failure(n) is .Some(failure) { fail failure }
     text.truncate(n.to_u64())
-    heard.truncate(heard.find_index { b => b == 0 } ?? LANGUAGE_CAP)
     // A token can end in the middle of a character, so the text may not be whole UTF-8.
-    (std.text.from_utf8_lossy(text), std.text.from_utf8_lossy(heard))
+    (std.text.from_utf8_lossy(text), language_of(move heard))
+}
+
+/// The RUN codes of csrc/sherpa_shim.c as failures.
+priv fn run_failure(code: i64) -> Option<ports.Failure> {
+    if code == -2 {
+        return .Some(ports.Failure { kind: .Unsupported, message: "The speech model does not know this language" })
+    }
+    if code < 0 {
+        return .Some(ports.Failure { kind: .Internal, message: "The speech model could not process the recording" })
+    }
+    .None
+}
+
+/// The language that a run wrote, padded with zeros.
+priv fn language_of(move heard: Vec<u8>) -> str {
+    heard.truncate(heard.find_index { b => b == 0 } ?? LANGUAGE_CAP)
+    std.text.from_utf8_lossy(heard)
 }

@@ -1,0 +1,140 @@
+/// Writing a file: raw frames and samples go in as a Matroska stream, FFmpeg encodes them.
+namespace media
+
+struct Writer { child: Running, spec: ports.WriteSpec, frames: u64, samples: u64, failed: bool }
+
+/// The H.264 encoders used, the best one first. Which of them there are depends on the build.
+priv const ENCODERS: [str; 3] = ["h264_videotoolbox", "libx264", "libopenh264"]
+
+fn find_encoder(programs: Programs) -> str needs { std.sys.Process } fails { ports.Failure } {
+    let listed = output(programs.ffmpeg, ["-hide_banner", "-v", "quiet", "-encoders"], 1_000_000)?
+    let text = (listed ?? []).to_str() ?? ""
+    for name in ENCODERS {
+        if text.contains(" $name ") { return name.clone() }
+    }
+    fail media_base.unsupported("This FFmpeg cannot write H.264")
+}
+
+/// Every frame alone, in a quality that a later encoding does not show.
+fn intra_codec(encoder: str, size: media_base.Size, fps: f64) -> Vec<str> {
+    let args: Vec<str> = ["-c:v", encoder.clone(), "-g", "1", "-bf", "0"]
+    if encoder == "libx264" {
+        args.append_move(["-preset", "veryfast", "-crf", "18", "-tune", "fastdecode"])
+    } else {
+        let bits = size.width.to_f64() * size.height.to_f64() * std.num.clamp(fps, 1.0, 240.0) * 0.6
+        args.append_move(["-b:v", "${std.num.clamp(bits, 1_000_000.0, 400_000_000.0).to_u64()}"])
+    }
+    args
+}
+
+priv fn delivery_codec(encoder: str, bits: u32, fps: f64) -> Vec<str> {
+    let args: Vec<str> = [
+        "-c:v", encoder.clone(), "-profile:v", "high", "-b:v", "$bits",
+        "-g", "${std.num.max((fps * 2.0 + 0.5).to_u64(), 1)}",
+    ]
+    if encoder == "libx264" {
+        args.append_move(["-preset", "medium", "-maxrate", "${bits.to_u64() * 3 / 2}", "-bufsize", "${bits.to_u64() * 2}"])
+    }
+    args
+}
+
+/// The names that go with a matrix, for the file and for whoever plays it. `named` and `curve` are
+/// the source's own for the primaries and the transfer, where it has them.
+fn colour_tags(matrix: ports.ColourMatrix, named: str, curve: str) -> Vec<str> {
+    let (space, usual, usual_curve) = match matrix {
+        .Bt601 => ("smpte170m", "smpte170m", "smpte170m"),
+        .Bt709 => ("bt709", "bt709", "bt709"),
+        .Bt2020 => ("bt2020nc", "bt2020", "bt2020-10"),
+    }
+    let primaries = if is_named(named) { named.clone() } else { usual }
+    let transfer = if is_named(curve) { curve.clone() } else { usual_curve }
+    ["-colorspace", space, "-color_primaries", primaries, "-color_trc", transfer, "-color_range", "tv"]
+}
+
+priv fn is_named(name: str) -> bool { name != "" && name != "unknown" && name != "reserved" }
+
+fn sound_codec() -> Vec<str> { ["-c:a", "aac", "-b:a", "192k"] }
+
+/// AAC, and a file that is never one that exists already.
+fn sound_and_target(path: str, sound: bool, format: str) -> Vec<str> {
+    let args: Vec<str> = []
+    if sound { args.append_move(sound_codec()) }
+    args.append_move(["-max_muxing_queue_size", "65536", "-f", format.clone(), "-n", file_name(path)])
+    args
+}
+
+fn open_writer(programs: Programs, encoder: str, path: str, spec: ports.WriteSpec) -> Writer
+    needs { std.sys.Process, std.sys.Fs } fails { ports.Failure } {
+    check_new(path)?
+    let args = quiet()
+    args.append_move(["-protocol_whitelist", "file,pipe", "-f", "matroska", "-i", "pipe:0"])
+    // The times are counted again here: those of the stream are milliseconds.
+    args.append_move([
+        "-map", "0:v:0", "-vf",
+        "settb=${spec.fps_den}/${spec.fps_num},setpts=N,scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_inp,format=yuv420p",
+        "-fps_mode", "passthrough", "-enc_time_base:v", "${spec.fps_den}:${spec.fps_num}",
+    ])
+    let fps = spec.fps_num.to_f64() / spec.fps_den.to_f64()
+    args.append_move(match spec.codec {
+        .H264 { bits_per_second } => delivery_codec(encoder, bits_per_second, fps),
+        .Intra => intra_codec(encoder, media_base.Size { width: spec.width, height: spec.height }, fps),
+    })
+    args.append_move(colour_tags(.Bt709, "", ""))
+    if spec.audio_rate > 0 { args.append_move(["-map", "0:a:0", "-af", "asetpts=N/SR/TB"]) }
+    args.append_move(sound_and_target(path, spec.audio_rate > 0, if spec.codec is .Intra { "mov" } else { "mp4" }))
+    let writer = Writer {
+        child: Running.new(start(programs.ffmpeg, move args, .Pipe, .Null)?), spec, frames: 0, samples: 0, failed: false,
+    }
+    writer.send(stream_head(spec).view_of()) catch { ports.Failure { kind, message } => {
+        writer.stop()
+        fail ports.Failure { kind, message }
+    } }
+    writer
+}
+
+priv fn Writer.send(mut w: Writer, bytes: [u8]) needs { std.sys.Process } fails { ports.Failure } {
+    if w.failed { fail media_base.broken("The file could not be written") }
+    w.child.write(bytes) catch { std.sys.IoError { .. } => {
+        w.child.kill()
+        w.failed = true
+        fail media_base.broken("The file could not be written")
+    } }
+}
+
+fn Writer.stop(move w: Writer) needs { std.sys.Process } {
+    let Writer { child, .. } = move w
+    child.stop()
+}
+
+fn Writer.frame(mut w: Writer, rgba: [u8]) needs { std.sys.Process } fails { ports.Failure } {
+    if rgba.len() != w.spec.width.to_u64() * w.spec.height.to_u64() * 4 {
+        fail media_base.broken("A frame does not have the size of the video")
+    }
+    let at_ms = w.frames * w.spec.fps_den.to_u64() * 1000 / w.spec.fps_num.to_u64()
+    w.send(block_head(PICTURE, at_ms, rgba.len()).view_of())?
+    w.send(rgba)?
+    w.frames += 1
+}
+
+priv const SAMPLES_A_BLOCK: u64 = 8192
+
+fn Writer.sound(mut w: Writer, samples: [f32]) needs { std.sys.Process } fails { ports.Failure } {
+    if w.spec.audio_rate == 0 || samples.len() % 2 != 0 {
+        fail media_base.broken("The sound does not fit the file")
+    }
+    let from: u64 = 0
+    while from < samples.len() {
+        let end = std.num.min(from + SAMPLES_A_BLOCK, samples.len())
+        let bytes = std.bytes.Bytes.with_capacity((end - from) * 4 + 64)
+        bytes.push_bytes(block_head(SOUND, w.samples / 2 * 1000 / w.spec.audio_rate.to_u64(), (end - from) * 4).view_of())
+        for i in from..end { bytes.push_u32_le(std.f32.to_bits(samples[i])) }
+        w.send(bytes.view_of())?
+        w.samples += end - from
+        from = end
+    }
+}
+
+fn Writer.finish(mut w: Writer) needs { std.sys.Process } fails { ports.Failure } {
+    if w.child.finish() && !w.failed && w.frames > 0 { return }
+    fail media_base.broken("The file could not be completed")
+}

@@ -1,0 +1,224 @@
+/// Pictures from FFmpeg. Raw pixels come through its output; the time of each comes through its
+/// error output, as the lines of FFmpeg's `framecrc` format, before the pixels.
+namespace media
+
+priv struct Frame { at_us: u64, pixels: Vec<u8> }
+
+struct Frames {
+    child: Running
+    size: media_base.Size
+    /// Bytes of one picture.
+    bytes: u64
+    /// Pixels read beyond the last picture, less than a pipe holds.
+    rest: Vec<u8>
+    /// The error output not yet read as lines.
+    notes: std.bytes.Bytes
+    /// Read already, not given yet: at most two.
+    held: Vec<Frame>
+    failed: bool
+}
+
+/// How far before the wanted time the pictures begin. One may have been on screen for longer than
+/// the first step.
+priv const BACK_US: [u64; 3] = [1_000_000, 10_000_000, std.u64.MAX]
+
+/// FFmpeg's scaler turns white into 65280 of 65535 when it makes 16 bits of a picture, and the
+/// rest in proportion.
+priv const SCALER_WHITE: f64 = 65280.0 / 65535.0
+
+fn open_frames(programs: Programs, path: str, want: ports.VideoWant) -> Frames
+    needs { std.sys.Process, std.sys.Fs } fails { ports.Failure } {
+    let facts = read_facts(programs, path)?
+    let .Some(picture) = facts.picture else { fail media_base.no_picture() }
+    let near = std.num.min(want.start_us, facts.duration_us)
+    let table = media_base.table_of(picture.colour, SCALER_WHITE)
+    for back in BACK_US {
+        let from = if near > back { near - back } else { 0 }
+        let frames = start_frames(programs, path, facts, picture, table, want, from)?
+        let found = frames.seek(want.start_us, from == 0) catch { ports.Failure { kind, message } => {
+            frames.stop()
+            fail ports.Failure { kind, message }
+        } }
+        if found { return frames }
+        frames.stop()
+    }
+    fail media_base.damaged()
+}
+
+priv fn start_frames(
+    programs: Programs, path: str, facts: Facts, picture: Picture, table: [u16], want: ports.VideoWant, from: u64,
+) -> Frames needs { std.sys.Process } fails { ports.Failure } {
+    let size = media_base.fit(picture.info, want.width)
+    let args = quiet()
+    args.append_move(["-noautorotate", "-noaccurate_seek", "-copyts"])
+    if from > 0 && facts.seeks_well { args.append_move(["-ss", seconds(from)]) }
+    only_file(mut args, path)
+    let pixels = if want.format is .Rgba { "rgba" } else { "gray" }
+    let head = "[0:${picture.index}]settb=1/1000000,setpts=PTS-(${facts.start_us}),select=gte(t\\,${seconds(from)})${fewer(want)}"
+    let graph = "$head,${picture_chain(picture.info, size, "out_range=pc,format=$pixels")}[out]"
+    if table.len() > 0 {
+        // The table is a picture that comes through the input, from before the first frame on.
+        let side = media_base.TABLE_STEPS * 8
+        args.append_move(["-f", "rawvideo", "-pix_fmt", "rgb48le", "-s", "${side}x$side", "-i", "pipe:0"])
+        let last = if want.format is .Rgba { "format=rgba" } else { "scale=out_color_matrix=bt709:out_range=pc,format=gray" }
+        graph = "[1:0]settb=1/1000000,setpts=-1000000000000[table];$head,${picture_chain(picture.info, size, "out_range=pc,format=rgb48le")}[in];[in][table]haldclut,$last[out]"
+    }
+    args.append_move([
+        "-filter_complex", graph, "-map", "[out]",
+        "-fps_mode", "passthrough", "-enc_time_base:v", "1:1000000", "-c:v", "rawvideo",
+        "-f", "tee", "[f=framecrc:flush_packets=1]pipe:2|[f=rawvideo]pipe:1",
+    ])
+    let frames = Frames {
+        child: Running.new(start(programs.ffmpeg, move args, if table.len() > 0 { .Pipe } else { .Null }, .Capture)?), size,
+        bytes: size.width.to_u64() * size.height.to_u64() * (if want.format is .Rgba { 4 } else { 1 }),
+        rest: [], notes: std.bytes.Bytes.new(), held: [], failed: false,
+    }
+    if table.len() > 0 {
+        let bytes = std.bytes.Bytes.with_capacity(table.len() * 2)
+        for value in table { bytes.push_u16_le(value) }
+        // The next read says that the file could not be read.
+        frames.child.write(bytes.view_of()) catch { std.sys.IoError { .. } => frames.failed = true }
+        frames.child.end_input()
+    }
+    frames
+}
+
+/// The filter that leaves out what `media_base.is_wanted` does, before anything that takes long.
+/// Frames up to the start stay, because one of them is the first that is given.
+priv fn fewer(want: ports.VideoWant) -> str {
+    if want.max_fps == 0 { return "" }
+    let step = "floor((t+0.001)*${want.max_fps})"
+    let before = "floor((prev_selected_t+0.001)*${want.max_fps})"
+    ",select=isnan(prev_selected_t)+lte(t\\,${seconds(want.start_us)})+gt($step\\,$before)"
+}
+
+/// `micros` as FFmpeg reads a time.
+fn seconds(micros: u64) -> str {
+    let part = "${micros % 1_000_000 + 1_000_000}"
+    "${micros / 1_000_000}.${part[1..7]}"
+}
+
+/// The filters that fit a picture into `size` as it is shown, with the matrix the file has. `out`
+/// ends the options of the scaler.
+fn picture_chain(info: ports.VideoInfo, size: media_base.Size, out: str) -> str {
+    let sideways = info.rotation == 90 || info.rotation == 270
+    let (width, height) = if sideways { (size.height, size.width) } else { (size.width, size.height) }
+    let matrix = matrix_name(info.matrix)
+    let range = if info.full_range { "pc" } else { "tv" }
+    let turn = match info.rotation {
+        90 => "transpose=clock,",
+        180 => "hflip,vflip,",
+        270 => "transpose=cclock,",
+        _ => "",
+    }
+    let flags = "flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp"
+    "${turn}scale=${if sideways { height } else { width }}:${if sideways { width } else { height }}:$flags:in_color_matrix=$matrix:in_range=$range:$out"
+}
+
+fn matrix_name(matrix: ports.ColourMatrix) -> str {
+    match matrix { .Bt601 => "bt601", .Bt709 => "bt709", .Bt2020 => "bt2020" }
+}
+
+fn Frames.stop(move f: Frames) needs { std.sys.Process } {
+    let Frames { child, .. } = move f
+    child.stop()
+}
+
+/// Puts the picture shown at `wanted` in `held`. False when the pictures begin after it, and an
+/// earlier start may show one: `whole` says that there is none.
+priv fn Frames.seek(mut f: Frames, wanted: u64, whole: bool) -> bool
+    needs { std.sys.Process } fails { ports.Failure } {
+    while true {
+        let pixels: Vec<u8> = []
+        let .Some(at_us) = f.read(mut pixels)? else { break }
+        let late = at_us > wanted
+        if !late { f.held.clear() }
+        f.held.push(Frame { at_us, pixels: move pixels })
+        if at_us >= wanted { break }
+    }
+    whole || (f.held.len() > 0 && f.held[0].at_us <= wanted)
+}
+
+fn Frames.next(mut f: Frames, mut pixels: Vec<u8>) -> Option<ports.FrameInfo>
+    needs { std.sys.Process } fails { ports.Failure } {
+    let size = f.size
+    if f.held.len() > 0 {
+        let Frame { at_us, pixels: ready } = f.held.remove(0) catch { std.NotFound => fail media_base.damaged() }
+        pixels = move ready
+        return .Some(ports.FrameInfo { at_us, width: size.width, height: size.height })
+    }
+    let .Some(at_us) = f.read(mut pixels)? else { return .None }
+    .Some(ports.FrameInfo { at_us, width: size.width, height: size.height })
+}
+
+/// Reads one picture into `pixels` and returns its time.
+priv fn Frames.read(mut f: Frames, mut pixels: Vec<u8>) -> Option<u64>
+    needs { std.sys.Process } fails { ports.Failure } {
+    if f.failed { fail media_base.damaged() }
+    let into = std.bytes.Bytes.from_vec(std.mem.take(mut pixels))
+    into.clear()
+    let whole = f.fill(mut into) catch { std.sys.IoError { .. } => {
+        f.child.kill()
+        f.failed = true
+        false
+    } }
+    if !whole {
+        // The end of the output is only a good end between two pictures.
+        if !f.child.finish() || into.len() > 0 { f.failed = true }
+        into.clear()
+        pixels = into.into_vec()
+        if f.failed { fail media_base.damaged() }
+        return .None
+    }
+    f.rest.clear()
+    if into.len() > f.bytes {
+        f.rest = into.view_of()[f.bytes..into.len()].to_vec()
+        into.truncate(f.bytes)
+    }
+    pixels = into.into_vec()
+    let time = f.time() catch { std.sys.IoError { .. } => .None }
+    if time.is_none() {
+        f.failed = true
+        fail media_base.broken("FFmpeg did not say when a frame is shown")
+    }
+    time
+}
+
+/// False when the output ended before the picture was whole.
+priv fn Frames.fill(mut f: Frames, mut into: std.bytes.Bytes) -> bool fails { std.sys.IoError } {
+    into.reserve(f.bytes + PIPE_BYTES)
+    into.push_bytes(f.rest)
+    while into.len() < f.bytes {
+        if f.child.read(mut into)? == 0 { return false }
+    }
+    true
+}
+
+/// What one read of a pipe gives at most.
+priv const PIPE_BYTES: u64 = 65536
+
+/// The time of the oldest picture without one.
+priv fn Frames.time(mut f: Frames) -> Option<u64> fails { std.sys.IoError } {
+    while true {
+        let end = std.slice.find_index(f.notes.view_of()) { b => b == 10u8 }
+        if end is .Some(at) {
+            let line = f.notes.view_of()[0..at].to_vec()
+            f.notes = std.bytes.Bytes.from_vec(f.notes.view_of()[at + 1..f.notes.len()].to_vec())
+            let time = time_of_line(line.to_str() ?? "")
+            if time.is_some() { return time }
+            continue
+        }
+        if f.child.read_notes(mut f.notes)? == 0 { return .None }
+    }
+    .None
+}
+
+/// `0, <decode time>, <time>, <duration>, <bytes>, <checksum>` in microseconds. Other lines are
+/// the header.
+fn time_of_line(line: str) -> Option<u64> {
+    if !line.starts_with("0,") { return .None }
+    let parts = line.split(",")
+    if parts.len() < 6 { return .None }
+    let at = std.num.parse_i64(parts[2].trim()) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(if at > 0 { at.to_u64() } else { 0 })
+}

@@ -1,0 +1,246 @@
+/// A film on screen: play, pause and seek, with a picture that follows the clock of the sound.
+namespace film
+
+@derive(Eq, Show)
+pub struct PlayerState {
+    /// Counts the calls of `load`, so that a state is known to be about the newest clip.
+    pub clip: u64 = 0
+    /// Still opening the clip, or making its sound ready after `play`.
+    pub loading: bool = false
+    pub playing: bool = false
+    /// In the film, not in the source.
+    pub position_us: u64 = 0
+    pub duration_us: u64 = 0
+    /// The number of the newest picture, 0 for none.
+    pub picture: u64 = 0
+    /// Why it does not play, as a sentence without a path.
+    pub problem: Option<str> = .None
+}
+
+/// RGBA, rows top first without padding, opaque.
+@derive(Eq)
+pub struct Shown { pub number: u64, pub width: u32, pub height: u32, pub pixels: Vec<u8> }
+
+/// The one player of the app. Every call returns at once; `run_player` does the work in its own tasks.
+pub shareable service Player {
+    /// Shows the first frame of another clip, paused, or nothing with `.None`. An order for the same
+    /// source and stretch keeps its position and goes on playing, so captions and layout can change
+    /// while it plays.
+    fn load(order: Option<FilmOrder>);
+    fn play();
+    fn pause();
+    fn seek(us: u64);
+    /// The size of the place on screen in pixels. Pictures are no larger than it needs.
+    fn fit(width: u32, height: u32);
+    fn state() -> PlayerState;
+    /// The newest picture when its number is higher than `after`.
+    fn picture(after: u64) -> Option<Shown>;
+    /// Ends `run_player`.
+    fn close();
+}
+
+/// What `run_player` asks and tells. Nobody else needs it.
+priv shareable service Booth {
+    /// What to do now. The order comes along when the clip is not `seen`. A wait for a place in the
+    /// film goes to the sound, once.
+    fn sound_wish(seen: u64) -> Wish;
+    fn picture_wish(seen: u64) -> Wish;
+    /// Waits for a new wish, at most this long. False: end the work.
+    fn sound_wait(ms: u64) -> bool;
+    fn picture_wait(ms: u64) -> bool;
+    /// The sound of `clip` is here.
+    fn heard(clip: u64, position_us: u64);
+    /// Whether `clip` is still the one, and is to play.
+    fn is_wanted(clip: u64) -> bool;
+    /// The sound of `clip` is being made ready, or no longer.
+    fn tuning(clip: u64, on: bool);
+    /// The sound of `clip` ended, or could not go on.
+    fn stopped(clip: u64, problem: Option<str>);
+    fn show(clip: u64, picture: render.Surface);
+    fn unseen(clip: u64, problem: str);
+}
+
+/// The size of the place on screen, 0 by 0 when nobody has said it.
+@derive(Copy, Eq)
+struct Fit { width: u32 = 0, height: u32 = 0 }
+
+struct Wish {
+    closed: bool
+    clip: u64
+    order: Option<FilmOrder>
+    playing: bool
+    seek: Option<u64>
+    position_us: u64
+    /// Changes with every leap to another place.
+    leap: u64
+    fit: Fit
+}
+
+priv struct Desk {
+    state: PlayerState = PlayerState {}
+    order: Option<FilmOrder> = .None
+    /// Not yet passed on to the sound.
+    seek: Option<u64> = .None
+    leap: u64 = 0
+    tuning: bool = false
+    fit: Fit = Fit {}
+    shown: Option<Shown> = .None
+    /// The number of the last picture of any clip.
+    last: u64 = 0
+    closed: bool = false
+}
+
+pub layer Player.Live(): Player, Booth {
+    let desk: std.sync.Mutex<Desk> = new_desk()
+    // One for each task: a wish rings it, so that nothing has to look all the time.
+    let sound: std.sync.Channel<u8> = new_bell()
+    let picture: std.sync.Channel<u8> = new_bell()
+    defer drop_bell(move picture)
+    defer drop_bell(move sound)
+    defer drop_desk(move desk)
+
+    fn load(order: Option<FilmOrder>) {
+        desk.with { mut d => d.load(order) }
+        ring(sound)
+        ring(picture)
+    }
+    fn play() {
+        desk.with { mut d =>
+            if d.order is .None || d.state.playing { return }
+            d.state.playing = true
+            d.state.problem = .None
+            if d.state.position_us >= d.state.duration_us { d.go_to(0) }
+        }
+        ring(sound)
+        ring(picture)
+    }
+    fn pause() {
+        desk.with { mut d => d.state.playing = false }
+        ring(sound)
+        ring(picture)
+    }
+    fn seek(us: u64) {
+        desk.with { mut d => if d.order is .Some(_) { d.go_to(std.num.min(us, d.state.duration_us)) } }
+        ring(sound)
+        ring(picture)
+    }
+    fn fit(width: u32, height: u32) {
+        desk.with { mut d => d.fit = Fit { width, height } }
+        ring(picture)
+    }
+    fn state() -> PlayerState {
+        desk.with { mut d => PlayerState { loading: d.state.loading || (d.tuning && d.state.playing), ..d.state.clone() } }
+    }
+    fn picture(after: u64) -> Option<Shown> {
+        desk.with { mut d =>
+            if d.shown is .Some(s) && s.number > after {
+                .Some(Shown { number: s.number, width: s.width, height: s.height, pixels: s.pixels.clone() })
+            } else {
+                .None
+            }
+        }
+    }
+    fn close() {
+        desk.with { mut d => d.closed = true }
+        ring(sound)
+        ring(picture)
+    }
+
+    fn sound_wish(seen: u64) -> Wish {
+        desk.with { mut d =>
+            let w = d.wish(seen)
+            w.seek = d.seek
+            d.seek = .None
+            w
+        }
+    }
+    fn picture_wish(seen: u64) -> Wish { desk.with { mut d => d.wish(seen) } }
+    fn sound_wait(ms: u64) -> bool { wait_for(sound, ms) }
+    fn picture_wait(ms: u64) -> bool { wait_for(picture, ms) }
+    fn heard(clip: u64, position_us: u64) {
+        desk.with { mut d => if d.state.clip == clip && d.seek is .None { d.state.position_us = std.num.min(position_us, d.state.duration_us) } }
+    }
+    fn is_wanted(clip: u64) -> bool { desk.with { mut d => !d.closed && d.state.clip == clip && d.state.playing } }
+    fn tuning(clip: u64, on: bool) { desk.with { mut d => d.tuning = on && d.state.clip == clip } }
+    fn stopped(clip: u64, problem: Option<str>) {
+        desk.with { mut d =>
+            if d.state.clip != clip || d.seek is .Some(_) { return }
+            d.state.playing = false
+            if problem is .Some(_) { d.state.problem = problem.clone() } else { d.state.position_us = d.state.duration_us }
+        }
+        ring(picture)
+    }
+    fn show(clip: u64, picture: render.Surface) {
+        desk.with { mut d =>
+            if d.state.clip != clip { return }
+            d.last += 1
+            d.state.picture = d.last
+            d.state.loading = false
+            d.shown = .Some(Shown { number: d.last, width: picture.width, height: picture.height, pixels: picture.pixels.clone() })
+        }
+    }
+    fn unseen(clip: u64, problem: str) {
+        desk.with { mut d =>
+            if d.state.clip != clip { return }
+            d.state.loading = false
+            d.state.problem = .Some(problem.clone())
+        }
+    }
+}
+
+priv fn new_desk() -> std.sync.Mutex<Desk> { std.sync.Mutex.new(Desk {}) }
+
+priv fn drop_desk(move desk: std.sync.Mutex<Desk>) { let _ = std.sync.Mutex.into_inner(move desk) }
+
+priv fn new_bell() -> std.sync.Channel<u8> { std.sync.Channel.new<u8>(1) }
+
+priv fn drop_bell(move bell: std.sync.Channel<u8>) { std.sync.Channel.release(move bell) }
+
+/// A bell that already rings needs no second ring.
+priv fn ring(bell: std.sync.Channel<u8>) { let _ = bell.try_send(1) }
+
+priv fn wait_for(bell: std.sync.Channel<u8>, ms: u64) -> bool {
+    match bell.recv_timeout(ms * 1_000_000) { .Ok(_) | .Err(.Timeout) => true, .Err(.Closed) => false }
+}
+
+priv fn Desk.load(mut d: Desk, order: Option<FilmOrder>) {
+    let clip = d.state.clip + 1
+    if order is .Some(new) && d.order is .Some(old) && is_same_stretch(new, old) {
+        d.state.clip = clip
+        d.state.problem = .None
+        d.state.loading = d.shown is .None
+        d.order = .Some(new.clone())
+        return
+    }
+    d.state = PlayerState { clip }
+    d.order = .None
+    d.seek = .None
+    d.tuning = false
+    d.shown = .None
+    let .Some(new) = order else { return }
+    let length = stretch_of(new).length()
+    if length > 0.0 {
+        d.state.duration_us = (length * 1.0e6).to_u64()
+        d.state.loading = true
+        d.order = .Some(new.clone())
+    } else {
+        d.state.problem = .Some("There is nothing to play")
+    }
+}
+
+priv fn is_same_stretch(a: FilmOrder, b: FilmOrder) -> bool {
+    a.source == b.source && a.facts.fingerprint == b.facts.fingerprint && a.start_us == b.start_us && a.end_us == b.end_us
+}
+
+priv fn Desk.go_to(mut d: Desk, us: u64) {
+    d.state.position_us = us
+    d.seek = .Some(us)
+    d.leap += 1
+}
+
+priv fn Desk.wish(d: Desk, seen: u64) -> Wish {
+    Wish {
+        closed: d.closed, clip: d.state.clip, order: if d.state.clip == seen { .None } else { d.order.clone() },
+        playing: d.state.playing, seek: .None, position_us: d.state.position_us, leap: d.leap, fit: d.fit,
+    }
+}

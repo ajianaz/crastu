@@ -1,0 +1,194 @@
+/// `ports.Media` over an FFmpeg program.
+namespace media
+
+/// Reads and writes with the programs at the given paths. Where they are missing, every call fails
+/// with `Unsupported`.
+///
+/// Each reader, writer and copy is one FFmpeg process, which ends with its handle or with this
+/// layer. A reader holds the frame it gives and up to a pipe of the next one.
+pub layer Ffmpeg(programs: Programs): ports.Media needs { std.sys.Process, std.sys.Fs } {
+    let table: std.sync.Mutex<Table> = new_desk()
+    defer clear(move table)
+
+    fn probe(path: str) -> ports.MediaInfo fails { ports.Failure } { probe(programs, path)? }
+    fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } { open_video(programs, table, path, want)? }
+    fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
+        next_frame(table, reader, mut pixels)?
+    }
+    fn open_audio(path: str, rate: u32, channels: u32, start_us: u64) -> u64 fails { ports.Failure } {
+        open_audio(programs, table, path, rate, channels, start_us)?
+    }
+    fn read_audio(reader: u64, mut out: Vec<f32>, most: u64) -> u64 fails { ports.Failure } {
+        read_audio(table, reader, mut out, most)?
+    }
+    fn create(path: str, spec: ports.WriteSpec) -> u64 fails { ports.Failure } { create(programs, table, path, spec)? }
+    fn write_frame(writer: u64, rgba: [u8]) fails { ports.Failure } { write_frame(table, writer, rgba)? }
+    fn write_audio(writer: u64, samples: [f32]) fails { ports.Failure } { write_audio(table, writer, samples)? }
+    fn finish(writer: u64) fails { ports.Failure } { finish(table, writer)? }
+    fn open_copy(source: str, target: str, max_height: u32) -> u64 fails { ports.Failure } {
+        open_copy(programs, table, source, target, max_height)?
+    }
+    fn copy_step(copy: u64) -> Option<f32> fails { ports.Failure } { copy_step(table, copy)? }
+    fn close(id: u64) { close(table, id) }
+}
+
+enum Session { Frames(Frames), Sound(Sound), Writer(Writer), Copy(Copying) }
+
+struct Slot { id: u64, session: Session }
+
+/// A call takes its session out of the table and puts it back, so a long one holds nobody else up.
+struct Table { next: u64, open: Vec<Slot>, encoder: Option<str> }
+
+fn new_desk() -> std.sync.Mutex<Table> { std.sync.Mutex.new(Table { next: 1, open: [], encoder: .None }) }
+
+fn clear(move desk: std.sync.Mutex<Table>) needs { std.sys.Process } {
+    let Table { open, .. } = std.sync.Mutex.into_inner(move desk)
+    for slot in move open {
+        let Slot { session, .. } = move slot
+        session.stop()
+    }
+}
+
+fn Session.stop(move s: Session) needs { std.sys.Process } {
+    match move s {
+        .Frames(f) => f.stop(),
+        .Sound(o) => o.stop(),
+        .Writer(w) => w.stop(),
+        .Copy(c) => c.stop(),
+    }
+}
+
+priv fn add(desk: std.sync.Mutex<Table>, move session: Session) -> u64 {
+    desk.with { mut t =>
+        let id = t.next
+        t.next += 1
+        t.open.push_linear(Slot { id, session: move session })
+        id
+    }
+}
+
+priv fn put_back(desk: std.sync.Mutex<Table>, id: u64, move session: Session) {
+    desk.with { mut t => t.open.push_linear(Slot { id, session: move session }) }
+}
+
+priv fn take(desk: std.sync.Mutex<Table>, id: u64) -> Option<Session> {
+    desk.with { mut t =>
+        let .Some(at) = std.slice.find_index(t.open.view_linear(), { slot => slot.id == id }) else { return .None }
+        let .Some(slot) = t.open.try_remove(at) else { return .None }
+        let Slot { session, .. } = move slot
+        .Some(move session)
+    }
+}
+
+/// The encoder of this FFmpeg, looked up once.
+priv fn encoder(programs: Programs, desk: std.sync.Mutex<Table>) -> str needs { std.sys.Process } fails { ports.Failure } {
+    if desk.with({ mut t => t.encoder.clone() }) is .Some(name) { return name.clone() }
+    let name = find_encoder(programs)?
+    desk.with { mut t => t.encoder = .Some(name.clone()) }
+    name
+}
+
+fn open_video(programs: Programs, desk: std.sync.Mutex<Table>, path: str, want: ports.VideoWant) -> u64
+    needs { std.sys.Process, std.sys.Fs } fails { ports.Failure } {
+    add(desk, .Frames(open_frames(programs, path, want)?))
+}
+
+fn open_audio(programs: Programs, desk: std.sync.Mutex<Table>, path: str, rate: u32, channels: u32, start_us: u64) -> u64
+    needs { std.sys.Process, std.sys.Fs } fails { ports.Failure } {
+    add(desk, .Sound(open_sound(programs, path, rate, channels, start_us)?))
+}
+
+fn create(programs: Programs, desk: std.sync.Mutex<Table>, path: str, spec: ports.WriteSpec) -> u64
+    needs { std.sys.Process, std.sys.Fs } fails { ports.Failure } {
+    media_base.check_spec(spec)?
+    add(desk, .Writer(open_writer(programs, encoder(programs, desk)?, path, spec)?))
+}
+
+fn open_copy(programs: Programs, desk: std.sync.Mutex<Table>, source: str, target: str, max_height: u32) -> u64
+    needs { std.sys.Process, std.sys.Fs } fails { ports.Failure } {
+    add(desk, .Copy(start_copy(programs, encoder(programs, desk)?, source, target, max_height)?))
+}
+
+/// Gives a session back that the call was not meant for.
+priv fn wrong(desk: std.sync.Mutex<Table>, id: u64, move other: Session) -> ports.Failure {
+    put_back(desk, id, move other)
+    media_base.not_open()
+}
+
+fn next_frame(desk: std.sync.Mutex<Table>, id: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo>
+    needs { std.sys.Process } fails { ports.Failure } {
+    let .Some(session) = take(desk, id) else { fail media_base.not_open() }
+    match move session {
+        .Frames(f) => {
+            let result = try f.next(mut pixels)
+            put_back(desk, id, .Frames(move f))
+            result?
+        }
+        other => fail wrong(desk, id, move other),
+    }
+}
+
+fn read_audio(desk: std.sync.Mutex<Table>, id: u64, mut out: Vec<f32>, most: u64) -> u64
+    needs { std.sys.Process } fails { ports.Failure } {
+    let .Some(session) = take(desk, id) else { fail media_base.not_open() }
+    match move session {
+        .Sound(s) => {
+            let result = try s.read(mut out, most)
+            put_back(desk, id, .Sound(move s))
+            result?
+        }
+        other => fail wrong(desk, id, move other),
+    }
+}
+
+fn write_frame(desk: std.sync.Mutex<Table>, id: u64, rgba: [u8]) needs { std.sys.Process } fails { ports.Failure } {
+    let .Some(session) = take(desk, id) else { fail media_base.not_open() }
+    match move session {
+        .Writer(w) => {
+            let result = try w.frame(rgba)
+            put_back(desk, id, .Writer(move w))
+            result?
+        }
+        other => fail wrong(desk, id, move other),
+    }
+}
+
+fn write_audio(desk: std.sync.Mutex<Table>, id: u64, samples: [f32]) needs { std.sys.Process } fails { ports.Failure } {
+    let .Some(session) = take(desk, id) else { fail media_base.not_open() }
+    match move session {
+        .Writer(w) => {
+            let result = try w.sound(samples)
+            put_back(desk, id, .Writer(move w))
+            result?
+        }
+        other => fail wrong(desk, id, move other),
+    }
+}
+
+fn finish(desk: std.sync.Mutex<Table>, id: u64) needs { std.sys.Process } fails { ports.Failure } {
+    let .Some(session) = take(desk, id) else { fail media_base.not_open() }
+    match move session {
+        .Writer(w) => {
+            let result = try w.finish()
+            w.stop()
+            result?
+        }
+        other => fail wrong(desk, id, move other),
+    }
+}
+
+fn copy_step(desk: std.sync.Mutex<Table>, id: u64) -> Option<f32> needs { std.sys.Process } fails { ports.Failure } {
+    let .Some(session) = take(desk, id) else { fail media_base.not_open() }
+    match move session {
+        .Copy(c) => {
+            let result = try c.step()
+            put_back(desk, id, .Copy(move c))
+            result?
+        }
+        other => fail wrong(desk, id, move other),
+    }
+}
+
+fn close(desk: std.sync.Mutex<Table>, id: u64) needs { std.sys.Process } {
+    if take(desk, id) is .Some(session) { session.stop() }
+}

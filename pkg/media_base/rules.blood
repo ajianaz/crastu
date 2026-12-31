@@ -1,0 +1,117 @@
+/// Rules that every layer of `ports.Media` follows, so that a file gives the same answers
+/// whichever of them reads it.
+namespace media_base
+
+pub fn unsupported(move message: str) -> ports.Failure { ports.Failure { kind: .Unsupported, message } }
+pub fn broken(move message: str) -> ports.Failure { ports.Failure { kind: .Internal, message } }
+pub fn unreadable() -> ports.Failure { unsupported("Crastu cannot read this file") }
+pub fn missing() -> ports.Failure { broken("The file is not there") }
+pub fn damaged() -> ports.Failure { broken("The file is damaged") }
+pub fn exists() -> ports.Failure { broken("There is a file with this name already") }
+pub fn not_open() -> ports.Failure { broken("This file is not open any more") }
+pub fn no_picture() -> ports.Failure { unsupported("The file has no picture") }
+pub fn no_sound() -> ports.Failure { unsupported("The file has no sound") }
+
+@derive(Copy, Eq, Show)
+pub struct Size { pub width: u32, pub height: u32 }
+
+/// The size of frames that are `want` wide, or of the file for 0. The height is the nearest one
+/// that keeps the shape.
+pub fn fit(info: ports.VideoInfo, want: u32) -> Size {
+    if want == 0 { return Size { width: info.width, height: info.height } }
+    Size { width: want, height: std.num.max(scaled(info.height, want, info.width), 1) }
+}
+
+/// `value * by / of`, rounded.
+priv fn scaled(value: u32, by: u32, of: u32) -> u32 {
+    if of == 0 { return 0 }
+    let whole = of.to_u64()
+    ((value.to_u64() * by.to_u64() * 2 + whole) / (whole * 2)).to_u32()
+}
+
+/// Whether a frame at `at_us` comes after one at `before_us`, see `ports.VideoWant.max_fps`. Files round
+/// times to a millisecond, so a frame counts as that much later. `native/mac_media/c/pixels.c` and the
+/// FFmpeg filter in `pkg/media` say the same.
+pub fn is_wanted(before_us: u64, at_us: u64, max_fps: u32) -> bool {
+    max_fps == 0 || (at_us + ROUNDED_US) * max_fps.to_u64() / 1_000_000 > (before_us + ROUNDED_US) * max_fps.to_u64() / 1_000_000
+}
+
+priv const ROUNDED_US: u64 = 1000
+
+/// The size of a copy no taller than `max_height`: even numbers, never larger than the source
+/// except for a missing pixel.
+pub fn copy_size(info: ports.VideoInfo, max_height: u32) -> Size {
+    let height = std.num.max(std.num.min(info.height, max_height) / 2 * 2, 2)
+    let width = if height + 1 >= info.height { info.width } else { scaled(info.width, height, info.height) }
+    Size { width: std.num.max((width + 1) / 2 * 2, 2), height }
+}
+
+/// Where a file does not say how its colours are stored: high definition is BT.709.
+pub fn untagged(width: u32, height: u32) -> ports.ColourMatrix {
+    if std.num.min(width, height) >= 720 { .Bt709 } else { .Bt601 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rate { pub num: u32, pub den: u32 }
+
+priv const RATES: [Rate; 12] = [
+    Rate { num: 24000, den: 1001 }, Rate { num: 24, den: 1 }, Rate { num: 25, den: 1 },
+    Rate { num: 30000, den: 1001 }, Rate { num: 30, den: 1 }, Rate { num: 48, den: 1 },
+    Rate { num: 50, den: 1 }, Rate { num: 60000, den: 1001 }, Rate { num: 60, den: 1 },
+    Rate { num: 100, den: 1 }, Rate { num: 120000, den: 1001 }, Rate { num: 120, den: 1 },
+]
+
+fn Rate.value(r: Rate) -> f64 { r.num.to_f64() / r.den.to_f64() }
+
+/// The rate of a stream that says `named` and shows `average` frames per second. A camera that
+/// drops frames names a rate it does not keep; then the usual rate next to the average counts.
+/// Neither known is 30.
+pub fn frame_rate(named: Rate, average: f64) -> Rate {
+    let known = named.num > 0 && named.den > 0
+    if !(average > 0.0 && average < 1000.0) {
+        return if known { named.reduced() } else { Rate { num: 30, den: 1 } }
+    }
+    if known && (named.value() - average).abs() < average * 0.005 { return named.reduced() }
+    let best = RATES[0]
+    for rate in RATES {
+        if (rate.value() - average).abs() < (best.value() - average).abs() { best = rate }
+    }
+    if (best.value() - average).abs() < average * 0.005 { return best }
+    Rate { num: std.num.max((average * 1000.0 + 0.5).to_u32(), 1), den: 1000 }.reduced()
+}
+
+fn Rate.reduced(r: Rate) -> Rate {
+    let (a, b) = (r.num, r.den)
+    while b > 0 {
+        let rest = a % b
+        a = b
+        b = rest
+    }
+    Rate { num: r.num / a, den: r.den / a }
+}
+
+/// Refuses what no writer here takes.
+pub fn check_spec(spec: ports.WriteSpec) fails { ports.Failure } {
+    let sizes = [spec.width, spec.height]
+    for size in sizes {
+        if size == 0 || size % 2 != 0 || size > 16384 { fail broken("A video needs an even width and height") }
+    }
+    if spec.fps_num == 0 || spec.fps_den == 0 || spec.fps_num > 1_000_000 || spec.fps_den > 1_000_000 {
+        fail broken("A video needs a frame rate")
+    }
+    if spec.codec is .H264 { bits_per_second } && bits_per_second == 0 { fail broken("A video needs a bit rate") }
+    if spec.audio_rate != 0 && !std.slice.any(SOUND_RATES, { r => r == spec.audio_rate }) {
+        fail broken("Sound cannot be written at this rate")
+    }
+}
+
+/// The rates AAC sound is written at.
+priv const SOUND_RATES: [u32; 9] = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000]
+
+/// The rate sound is copied at: the source's own where that can be written.
+pub fn copy_rate(rate: u32) -> u32 { if rate == 44100 { 44100 } else { 48000 } }
+
+pub fn check_sound(rate: u32, channels: u32) fails { ports.Failure } {
+    if rate < 1000 || rate > 384_000 { fail broken("Sound cannot be read at this rate") }
+    if channels != 1 && channels != 2 { fail broken("Sound is read with one or two channels") }
+}
