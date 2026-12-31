@@ -1,0 +1,74 @@
+/// Removes sounds that carry no meaning, and a few phrases when commas set them off.
+namespace text
+
+/// Left out on purpose, because they can mean something: "ah", "eh", "oh", "er", "em" ("em dash").
+priv const FILLERS: [str; 15] = [
+    "um", "umm", "ummm", "uh", "uhh", "uhm", "erm", "hmm", "hmmm",
+    "ehm", "emm", "emmm", "eee", "eeee", "eem",
+]
+
+/// Words that can be fillers and can be content, so they go only between two commas.
+priv const ASIDES: [[str; 2]; 3] = [["you", "know"], ["apa", "ya"], ["apa", "namanya"]]
+priv const ASIDE_WORDS: [str; 2] = ["like", "anu"]
+
+/// Before one of these the next word is being talked about, not used.
+priv const MENTIONS: [str; 2] = ["word", "kata"]
+
+priv fn drop_fillers(mut words: Words, vocabulary: [str]) {
+    let i: u64 = 0
+    while i < words.items.len() {
+        let count = filler_len(words, i, vocabulary)
+        if count == 0 || count == words.items.len() {
+            i += 1
+        } else {
+            drop_filler(mut words, i, count)
+            // What stood before the filler can now be the start of a phrase.
+            i = if i > 1 { i - 2 } else { 0 }
+        }
+    }
+}
+
+/// How many words from `at` are one filler, 0 when there is none.
+priv fn filler_len(words: Words, at: u64, vocabulary: [str]) -> u64 {
+    let w = words.items[at]
+    if w.lead != "" || is_own_word(w.core, vocabulary) { return 0 }
+    if at > 0 && one_of(std.text.lower(words.items[at - 1].core), MENTIONS) { return 0 }
+    let starts = starts_sentence(words, at)
+    if one_of(if starts { std.text.lower(w.core) } else { w.core.clone() }, FILLERS) {
+        // "UM" is a name, not a sound; "Um" is a sound only where a sentence starts.
+        let sound = w.core == std.text.lower(w.core) || (starts && w.core != std.text.upper(w.core))
+        return if sound && plain_marks(w.trail) { 1 } else { 0 }
+    }
+    if at == 0 || w.breaks > 0 || words.items[at - 1].core == "" || words.items[at - 1].trail != "," { return 0 }
+    if one_of(w.core, ASIDE_WORDS) && w.trail == "," { return 1 }
+    for aside in ASIDES {
+        if phrase_at(words, at, aside) && words.items[at + 1].trail == "," { return 2 }
+    }
+    0
+}
+
+/// Marks that can go or move to the word before with the filler: no quotes and no brackets.
+priv fn plain_marks(marks: str) -> bool { one_of(marks, ["", ",", ".", "...", "…", "?", "!", ";", ":"]) }
+
+priv fn drop_filler(mut words: Words, at: u64, count: u64) {
+    let last = words.items[at + count - 1].trail.clone()
+    if at > 0 && words.items[at].breaks == 0 && words.items[at - 1].core != "" {
+        let before = words.items[at - 1].trail.clone()
+        if before == "," && last == "," {
+            // "I, um, think": both commas belonged to the filler.
+            words.items[at - 1].trail = ""
+        } else if (before == "" && last != ",") || (before == "," && last != "") {
+            words.items[at - 1].trail = last
+        }
+    }
+    remove_words(mut words, at, count)
+}
+
+/// Whether `core` is, on its own, an entry of the user's vocabulary.
+priv fn is_own_word(core: str, vocabulary: [str]) -> bool {
+    let word = std.text.lower(core)
+    for entry in vocabulary {
+        if std.text.lower(entry) == word { return true }
+    }
+    false
+}

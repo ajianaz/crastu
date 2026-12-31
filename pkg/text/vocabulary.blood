@@ -1,0 +1,102 @@
+/// The user's spellings. An entry matches whatever its case. A single word is also repaired when
+/// it is clearly a misheard entry: split in two ("git hub"), or one letter off in a long word.
+namespace text
+
+/// Shorter words are too often another word: "nation" and "Notion", "docked" and "Docker".
+priv const NEAR_MIN_LEN: u64 = 8
+
+priv fn spell_vocabulary(mut words: Words, vocabulary: [str]) {
+    if vocabulary.len == 0 { return }
+    let i: u64 = 0
+    while i < words.items.len() {
+        repair_word(mut words, i, vocabulary)
+        i += 1
+    }
+    i = 0
+    while i < words.items.len() {
+        i += spell_entry(mut words, i, vocabulary)
+    }
+}
+
+/// Writes the longest entry that starts at `at` in the user's spelling; returns how many words to
+/// step over.
+priv fn spell_entry(mut words: Words, at: u64, vocabulary: [str]) -> u64 {
+    let best: Vec<str> = []
+    for entry in vocabulary {
+        let parts = split_words(entry)
+        let phrase = [std.text.lower(p.core) for p in parts.items]
+        if phrase.len() > best.len() && entry_at(words, at, phrase) {
+            best = [p.core.clone() for p in parts.items]
+        }
+    }
+    for k in 0..best.len() {
+        let w = words.items[at + k].core.clone()
+        // Keep an English possessive: "crastu's".
+        words.items[at + k].core = "${best[k]}${w[stem_len(w)..w.len()]}"
+        words.items[at + k].fixed = true
+    }
+    if best.len() > 0 { best.len() } else { 1 }
+}
+
+/// `phrase_at`, where the last word may carry an English possessive.
+priv fn entry_at(words: Words, at: u64, phrase: [str]) -> bool {
+    if phrase_at(words, at, phrase) { return true }
+    let last = at + phrase.len - 1
+    if last >= words.items.len() { return false }
+    let w = words.items[last]
+    let stem = std.text.lower(w.core[0..stem_len(w.core)])
+    if stem != phrase[phrase.len - 1] { return false }
+    if phrase.len == 1 { return true }
+    w.breaks == 0 && w.lead == "" && words.items[last - 1].trail == "" && phrase_at(words, at, phrase[0..phrase.len - 1])
+}
+
+/// The length of `core` without a possessive `'s`.
+priv fn stem_len(core: str) -> u64 {
+    if core.ends_with("'s") {
+        core.len() - 2
+    } else if core.ends_with("’s") {
+        core.len() - "’s".len()
+    } else {
+        core.len()
+    }
+}
+
+priv fn repair_word(mut words: Words, at: u64, vocabulary: [str]) {
+    let word = std.text.lower(words.items[at].core)
+    if word == "" || is_own_word(word, vocabulary) { return }
+    for entry in vocabulary {
+        let target = std.text.lower(entry)
+        if is_near(word, target) {
+            words.items[at].core = entry.clone()
+            return
+        }
+        // Capitals inside an entry (GitHub, TypeScript) say that it is made of two words.
+        if has_inner_capital(entry) && at + 1 < words.items.len() {
+            let next = words.items[at + 1]
+            if next.breaks == 0 && next.lead == "" && words.items[at].trail == ""
+                && "$word${std.text.lower(next.core)}" == target
+            {
+                words.items[at + 1].core = entry.clone()
+                words.items[at + 1].lead = words.items[at].lead.clone()
+                remove_words(mut words, at, 1)
+                return
+            }
+        }
+    }
+}
+
+/// One edit apart, in a long word, with the same first and last letter: a different ending is
+/// usually another form of the word.
+priv fn is_near(word: str, target: str) -> bool {
+    if word.len() < NEAR_MIN_LEN || target.len() < NEAR_MIN_LEN || target.contains(" ") { return false }
+    if word.byte(0) != target.byte(0) || word.byte(word.len() - 1) != target.byte(target.len() - 1) { return false }
+    is_plain(word) && std.text.damerau_levenshtein(word, target, 1) is .Some(_)
+}
+
+priv fn has_inner_capital(entry: str) -> bool {
+    if entry.contains(" ") { return false }
+    for i in 1..entry.len() {
+        if std.text.is_ascii_upper(entry.byte(i)) { return true }
+    }
+    false
+}
