@@ -1,0 +1,38 @@
+/// Texts that could not be inserted, and pasting them again.
+namespace dictation
+
+fn Machine.keep(mut m: Machine, move k: Kept) {
+    m.kept.push(move k)
+    m.last_first = false
+    if m.kept.len() > m.limits.max_kept { let _ = m.kept.remove(0) ?? return }
+}
+
+/// Puts the text of `last_text` first in line. It is inserted once no key is held, like any other, and
+/// kept again if that fails.
+fn Machine.paste_last(mut m: Machine, now_ms: u64, move target: Option<ports.FocusTarget>) {
+    if m.last_text() is .None { return }
+    let .Some(app) = move target else {
+        m.fail_with(now_ms, ports.Failure { kind: .Unsupported, message: "Click into an app first" })
+        return
+    }
+    // A kept text goes on under its own id, so that its history entry learns that it landed.
+    let newer = std.mem.replace(mut m.last_first, false)
+    let taken: Option<Kept> = if newer { std.mem.replace(mut m.last, .None) } else { m.kept.try_pop() }
+    if taken is .None && m.last is .Some(k) {
+        taken = .Some(Kept { id: m.next_id, text: k.text.clone() })
+        m.next_id += 1
+    }
+    let .Some(k) = move taken else { return }
+    let Kept { id, text } = move k
+    m.notice = .None
+    let line: Vec<Utterance> = [Utterance { id, target: move app, stage: .Ready { text: move text, since_ms: now_ms } }]
+    let behind = std.mem.take(mut m.waiting)
+    for u in move behind { line.push(move u) }
+    m.waiting = move line
+}
+
+/// Lets go of the newest kept text, once the user has it another way.
+pub fn Machine.release_last(mut m: Machine) {
+    if std.mem.replace(mut m.last_first, false) { return }
+    let _ = m.kept.pop() ?? return
+}

@@ -6,7 +6,10 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
+#include <pthread.h>
 #include <stdbool.h>
+#include <stdlib.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -38,9 +41,23 @@ void crastu_input_spin(uint32_t ms) {
 
 int32_t crastu_input_secure(void) { return IsSecureEventInputEnabled() ? 1 : 0; }
 
-int32_t crastu_input_can_post(void) {
-    return AXIsProcessTrusted() || CGPreflightPostEventAccess() ? 1 : 0;
+/* "27.3.1" as 2703, or 0. */
+static uint32_t version_of(const char *name) {
+    char text[64] = {0};
+    size_t size = sizeof text - 1;
+    if (sysctlbyname(name, text, &size, NULL, 0) != 0) return 0;
+    char *rest = text;
+    unsigned long major = strtoul(text, &rest, 10);
+    unsigned long minor = *rest == '.' ? strtoul(rest + 1, NULL, 10) : 0;
+    return major < 10000 && minor < 100 ? (uint32_t)(major * 100 + minor) : 0;
 }
+
+uint32_t crastu_input_product_version(void) { return version_of("kern.osproductversion"); }
+uint32_t crastu_input_kernel_version(void) { return version_of("kern.osrelease"); }
+
+int32_t crastu_input_can_post(void) { return CGPreflightPostEventAccess() ? 1 : 0; }
+
+int32_t crastu_input_trusted(void) { return AXIsProcessTrusted() ? 1 : 0; }
 
 /* Copies whole characters only, so a cut name is still valid UTF-8. */
 static uint64_t copy_utf8(NSString *_Nullable text, uint8_t *out, size_t cap) {
@@ -97,6 +114,7 @@ int32_t crastu_input_responsive(int32_t pid) {
     if (value != NULL) CFRelease(value);
     CFRelease(element);
     /* Only what the app itself can have said counts; a timeout is kAXErrorCannotComplete. */
+    if (error == kAXErrorAPIDisabled) return 2;
     return error == kAXErrorSuccess || error == kAXErrorNoValue || error == kAXErrorAttributeUnsupported ? 1 : 0;
 }
 
@@ -124,8 +142,36 @@ static int32_t post_press(CGKeyCode code, CGEventFlags flags, const uint16_t *un
     return ready ? CRASTU_INPUT_OK : CRASTU_INPUT_FAILED;
 }
 
-int32_t crastu_input_post_paste(void) {
-    return post_press((CGKeyCode)kVK_ANSI_V, kCGEventFlagMaskCommand, NULL, 0);
+int32_t crastu_input_command_keys(uint16_t *typed, size_t cap) {
+    if (typed == NULL) return CRASTU_INPUT_FAILED;
+    for (size_t i = 0; i < cap; i++) typed[i] = 0;
+    /* The Text Input Sources API works on the main thread only, and ends the process elsewhere. */
+    if (pthread_main_np() == 0) return CRASTU_INPUT_FAILED;
+    TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
+    CFDataRef data = source != NULL ? TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) : NULL;
+    if (data == NULL) {
+        if (source != NULL) CFRelease(source);
+        source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+        data = source != NULL ? TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) : NULL;
+    }
+    if (data != NULL) {
+        const UCKeyboardLayout *layout = (const UCKeyboardLayout *)(const void *)CFDataGetBytePtr(data);
+        for (size_t code = 0; code < cap && code < 128; code++) {
+            UInt32 dead = 0;
+            UniChar out[4] = {0};
+            UniCharCount len = 0;
+            OSStatus status = UCKeyTranslate(layout, (UInt16)code, kUCKeyActionDown, (cmdKey >> 8) & 0xFF, LMGetKbdType(),
+                                             kUCKeyTranslateNoDeadKeysMask, &dead, 4, &len, out);
+            if (status == noErr && len == 1) typed[code] = out[0];
+        }
+    }
+    if (source != NULL) CFRelease(source);
+    return data != NULL ? CRASTU_INPUT_OK : CRASTU_INPUT_FAILED;
+}
+
+int32_t crastu_input_post_paste(uint32_t key) {
+    if (key > 127) return CRASTU_INPUT_FAILED;
+    return post_press((CGKeyCode)key, kCGEventFlagMaskCommand, NULL, 0);
 }
 
 int32_t crastu_input_post_text(const uint16_t *units, size_t len) {
