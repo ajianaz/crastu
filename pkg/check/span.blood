@@ -1,0 +1,118 @@
+/// Joins what is seen frame by frame into stretches of time.
+namespace check
+
+/// One thing wrong in one frame: where, and how bad (more is worse).
+@derive(Copy)
+priv struct Hit { place: ports.Area, worst: f64 }
+
+@derive(Copy)
+priv struct Seen { start: f64, end: f64, place: ports.Area, worst: f64 }
+
+/// Hits in frames that follow each other are a run. A run shorter than `least` is dropped, and only
+/// then are runs at most `gap` seconds apart joined: many short moments do not add up to a long one.
+priv struct Tracker {
+    least: f64
+    gap: f64
+    run: Option<Seen> = .None
+    kept: Option<Seen> = .None
+    done: Vec<Seen> = []
+}
+
+/// `t` to `until` is how long this frame shows.
+priv fn track(mut tr: Tracker, t: f64, until: f64, hit: Option<Hit>) {
+    let .Some(h) = hit else { return }
+    let next = Seen { start: t, end: until, place: h.place, worst: h.worst }
+    // Half a frame of tolerance: times are rounded to microseconds.
+    if tr.run is .Some(s) && t - s.end <= (until - t) / 2.0 {
+        tr.run = .Some(both(s, next))
+        return
+    }
+    close(mut tr)
+    tr.run = .Some(next)
+}
+
+priv fn both(a: Seen, b: Seen) -> Seen {
+    Seen { start: a.start, end: b.end, place: union(a.place, b.place), worst: std.f64.max(a.worst, b.worst) }
+}
+
+priv fn close(mut tr: Tracker) {
+    let .Some(run) = tr.run else { return }
+    tr.run = .None
+    if run.end - run.start < tr.least - 1.0e-6 { return }
+    if tr.kept is .Some(k) {
+        if run.start - k.end <= tr.gap {
+            tr.kept = .Some(both(k, run))
+            return
+        }
+        tr.done.push(k)
+    }
+    tr.kept = .Some(run)
+}
+
+priv fn stretches(mut tr: Tracker) -> Vec<Seen> {
+    close(mut tr)
+    if tr.kept is .Some(k) { tr.done.push(k) }
+    tr.kept = .None
+    std.mem.take(mut tr.done)
+}
+
+/// The worse of two hits, over both places.
+priv fn worse(a: Option<Hit>, b: Hit) -> Hit {
+    match a { .Some(h) => Hit { place: union(h.place, b.place), worst: std.f64.max(h.worst, b.worst) }, .None => b }
+}
+
+priv fn union(a: ports.Area, b: ports.Area) -> ports.Area {
+    // Without rounding when nothing moved.
+    if a == b { return a }
+    let x = std.f32.min(a.x, b.x)
+    let y = std.f32.min(a.y, b.y)
+    ports.Area {
+        x, y, width: std.f32.max(a.x + a.width, b.x + b.width) - x, height: std.f32.max(a.y + a.height, b.y + b.height) - y,
+    }
+}
+
+/// The area two boxes share.
+priv fn shared(a: ports.Area, b: ports.Area) -> f64 {
+    let w = std.f32.min(a.x + a.width, b.x + b.width) - std.f32.max(a.x, b.x)
+    let h = std.f32.min(a.y + a.height, b.y + b.height) - std.f32.max(a.y, b.y)
+    if w > 0.0 && h > 0.0 { w.to_f64() * h.to_f64() } else { 0.0 }
+}
+
+priv const WHOLE: ports.Area = ports.Area { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
+
+priv fn area_of(r: render.Rect) -> ports.Area { ports.Area { x: r.x.to_f32(), y: r.y.to_f32(), width: r.w.to_f32(), height: r.h.to_f32() } }
+
+/// Whether something is hidden by a layer above it. `Maybe` is an image: a photo hides everything, a
+/// frame with a logo nothing, and which it is cannot be known here.
+@derive(Copy, Eq)
+priv enum Hidden { No, Maybe, Yes }
+
+/// What the layers above layer `i` do to the part of `area` that is inside the picture at `t`.
+priv fn hidden(layers: [render.Layer], i: u64, area: ports.Area, t: f64) -> Hidden {
+    let visible = shared(area, WHOLE)
+    if visible <= 0.0 { return .No }
+    let out: Hidden = .No
+    // What is left of the box inside the frame.
+    let x = std.f32.max(area.x, 0.0)
+    let y = std.f32.max(area.y, 0.0)
+    let inside = ports.Area { x, y, width: std.f32.min(area.x + area.width, 1.0) - x, height: std.f32.min(area.y + area.height, 1.0) - y }
+    for k in i + 1..layers.len() {
+        if !layers[k].is_active(t) || layers[k].opacity < 1.0 { continue }
+        let (over, sure) = match layers[k].kind {
+            .Solid { color } => if color.a == 255 { (WHOLE, true) } else { continue },
+            .Video { area: a, .. } => (area_of(a), true),
+            .Image { area: a, .. } => (area_of(a), false),
+            .Title { .. } | .Caption { .. } => continue,
+        }
+        if shared(over, inside) < visible * 0.99 { continue }
+        if sure { return .Yes }
+        out = .Maybe
+    }
+    out
+}
+
+/// Whether anybody can see the layer at all.
+priv fn is_visible(l: render.Layer) -> bool { l.opacity > 0.05 }
+
+/// What a rule lacks when it would fire on something behind an image.
+priv const BEHIND_IMAGE: str = "whether the image in front lets it be seen"

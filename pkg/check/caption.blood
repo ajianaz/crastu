@@ -1,0 +1,70 @@
+/// The rules about how a caption is divided: what stands through a pause, and what stands together.
+namespace check
+
+/// For each word of a caption, whether a sentence ends with it. The caption's own mark counts, and
+/// that of the spoken word, because many caption styles leave the marks out.
+priv fn sentence_ends(captions: [render.WordTiming], spoken: Option<Vec<ports.Word>>) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0..captions.len() {
+        let next: Option<str> = if i + 1 < captions.len() { .Some(captions[i + 1].text.clone()) } else { .None }
+        out.push(stop_after(captions[i].text, next) is .Yes)
+    }
+    if spoken is .Some(words) {
+        for pair in matched(captions, words) {
+            let next: Option<str> = if pair.spoken + 1 < words.len() { .Some(words[pair.spoken + 1].text.clone()) } else { .None }
+            if stop_after(words[pair.spoken].text, next) is .Yes { out[pair.caption] = true }
+        }
+    }
+    // An emoji after the end belongs to the sentence before it.
+    for i in 1..out.len() {
+        if out[i - 1] && bare(captions[i].text).is_empty() {
+            out[i - 1] = false
+            out[i] = true
+        }
+    }
+    out
+}
+
+/// The first word of the page that `render` shows at `t`.
+priv fn page_start(captions: [render.WordTiming], pages: [u64], t: f64) -> u64 {
+    let page: u64 = 0
+    for at in pages {
+        if captions[at].start > t { break }
+        page = at
+    }
+    page
+}
+
+/// Words that share a line with the start of the next sentence, by their place in the caption.
+priv fn joining(shown: [Shown], ends: [bool]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 1..shown.len() {
+        if shown[i - 1].word is .Some(w) && w < ends.len() && ends[w] && (shown[i].area.y - shown[i - 1].area.y).abs() < shown[i].area.height / 2.0 {
+            out.push(w)
+        }
+    }
+    out
+}
+
+/// A page that stays while nobody speaks: between two of its words, or after its last one.
+priv fn check_pauses(captions: [render.WordTiming], style: render.CaptionStyle, l: render.Layer, layer: u64, p: Preset, mut report: Report) {
+    let pages = style.pages(captions)
+    let page: u64 = 0
+    let r = style.area
+    let place = ports.Area { x: r.x.to_f32(), y: r.y.to_f32(), width: r.w.to_f32(), height: r.h.to_f32() }
+    let seen = Tracker { least: 0.0, gap: 2.0 }
+    for i in 0..captions.len() {
+        while page < pages.len() && pages[page] <= i { page += 1 }
+        let last_of_page = i + 1 == captions.len() || (page < pages.len() && pages[page] == i + 1)
+        let quiet = captions[i].end
+        let next = if i + 1 < captions.len() { captions[i + 1].start } else { l.start + l.duration }
+        let until = std.f64.min(l.start + l.duration, if last_of_page { std.f64.min(next, quiet + style.linger) } else { next })
+        if until - quiet > p.caption_pause { track(mut seen, quiet, until, .Some(Hit { place, worst: until - quiet })) }
+    }
+    for s in stretches(mut seen) {
+        report.findings.push(text_finding(
+            .P2, .CaptionInPause, s, layer, "A caption stands still for ${short(s.worst)} s while nobody speaks.",
+            "Start a new caption after the pause and let this one go with its last word.",
+        ))
+    }
+}

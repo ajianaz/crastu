@@ -1,0 +1,80 @@
+namespace check
+
+test "a clean clip has no findings and every rule ran" {
+    let r = check_moving(clean())
+    std.test.assert_eq("findings", r.to_json(), "{\"findings\":[],\"skipped\":[]}")
+    assert !blocks(r.findings)
+}
+
+/// The test of issue #29.
+test "a loud bed, a caption under the Shorts interface and one second late: one finding for each" {
+    let clip = clean()
+    for s in mut clip.music { s = s * 4.0 }
+    clip.comp.layers[2].kind = captions(1.0, 0.82)
+    for only_shorts in [true, false] {
+        let preset = Preset.new()
+        if only_shorts { preset.interfaces = [Interface.shorts()] }
+        let r = checked(clip, preset, { n => moving(W, H, n) })
+        std.test.assert_eq("rules", rules(r), "MusicOverVoice TextUnderInterface TextOffWord")
+        for f in r.findings {
+            assert f.severity is .P1
+            assert f.end_us > f.start_us && !f.fix.is_empty()
+        }
+        assert r.findings[1].layer == Option.Some(2u64)
+        assert r.findings[1].message.contains("Shorts")
+        // The first caption is shown at 1.3 seconds.
+        assert r.findings[1].start_us == 1_300_000
+        assert r.findings[0].message.contains("dB under it")
+        assert r.findings[2].message.contains("1.0 s late")
+        assert r.findings[2].fix == "Move these captions 1.0 s earlier."
+        assert r.skipped.is_empty()
+    }
+}
+
+test "without the parts a rule needs, the report says so" {
+    let clip = clean()
+    let c = Checker.new(Subject { composition: clip.comp.clone(), words: .None, faces: .None }, Preset.new(), 48000)
+    let r = c.finish()
+    assert r.findings.is_empty()
+    for rule in [
+        Rule.Loudness, Rule.TruePeak, Rule.MusicOverVoice, Rule.LoudWithoutVoice, Rule.HardStop, Rule.Frozen, Rule.Flashing,
+        Rule.TextOffFrame, Rule.TextUnderInterface, Rule.TextOverFace, Rule.TextOffWord, Rule.TextOverText, Rule.TextContrast,
+        Rule.CaptionJoins, Rule.StrayShot, Rule.BlackBars, Rule.StartsInWord, Rule.StartsInSentence, Rule.EndsInWord,
+        Rule.EndsInSentence,
+    ] {
+        let times: u64 = 0
+        for s in r.skipped { if s.rule == rule { times += 1 } }
+        assert times == 1
+    }
+}
+
+test "only P0 blocks, and findings are sorted" {
+    let f = Finding { severity: .P2, rule: .Frozen, start_us: 5, end_us: 6, place: .None, layer: .None, message: "", fix: "" }
+    let all: Vec<Finding> = [f.clone(), Finding { severity: .P1, start_us: 9, ..f.clone() }, Finding { start_us: 1, ..f.clone() }]
+    assert !blocks(all)
+    all.push(Finding { severity: .P0, start_us: 99, ..f.clone() })
+    assert blocks(all)
+    sort_findings(mut all)
+    assert [a.start_us for a in all] == [99, 9, 1, 5]
+    // Loudness comes after everything else of its level, but before the next level.
+    all.push(Finding { severity: .P1, rule: .Loudness, start_us: 0, ..f.clone() })
+    sort_findings(mut all)
+    assert [a.start_us for a in all] == [99, 9, 0, 1, 5]
+}
+
+test "a preset survives JSON and an unknown field is refused" {
+    let p = Preset { loudness: -16.0, interfaces: [Interface.reels()], ..Preset.new() }
+    assert Preset.from_json(p.to_json())? == p
+    assert (try Preset.from_json("{\"interfaces\":[],\"loudnes\":1}")).is_err()
+    // What is missing keeps its default.
+    assert Preset.from_json("{\"interfaces\":[]}")? == Preset { interfaces: [] }
+}
+
+test "findings are JSON an agent can read" {
+    let f = Finding {
+        severity: .P0, rule: .TextOffFrame, start_us: 1, end_us: 2, place: .Some(ports.Area { x: 0.5, y: 0.0, width: 1.0, height: 0.25 }),
+        layer: .Some(3), message: "m", fix: "f",
+    }
+    std.test.assert_eq("json", Report { findings: [f], skipped: [] }.to_json(),
+        "{\"findings\":[{\"severity\":\"P0\",\"rule\":\"text_off_frame\",\"start_us\":1,\"end_us\":2,\"place\":{\"x\":0.5,\"y\":0.0,\"width\":1.0,\"height\":0.25},\"layer\":3,\"message\":\"m\",\"fix\":\"f\"}],\"skipped\":[]}")
+}
