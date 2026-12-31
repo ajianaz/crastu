@@ -1,0 +1,79 @@
+/// `Films` over `apps/film`.
+namespace clips
+
+/// What the player was asked for last.
+priv struct Asked { clip: Option<str> = .None, playing: bool = false }
+
+/// `fonts` are those of the captions.
+pub layer RealFilms(move fonts: render.Fonts): Films needs { film.Player, jobs.Queue, ports.Media, std.sys.Fs, std.tasks.Tasks } {
+    let asked: std.sync.Mutex<Asked> = nobody_asked()
+
+    fn make(piece: Piece, folder: str, name: str, anyway: bool, job: core.Id<core.Job>) -> Made fails { ports.Failure } {
+        let length_us = piece.end_us - std.num.min(piece.start_us, piece.end_us)
+        let made = film.make(order_for(piece), fonts, folder, name, anyway, { (stage, share) -> bool => report(job, .Rendering { part: part_of(stage, share) }) })?
+        match made {
+            .Done { path, report: found } => .Written { path: path.clone(), findings: problems_of(found.findings, length_us) }
+            .Stopped { report: found } => .Stopped { findings: problems_of(found.findings, length_us) }
+            .Cancelled => .Cancelled
+        }
+    }
+    fn judge(piece: Piece) -> check.Report fails { ports.Failure } {
+        let found = film.judge(order_for(piece), fonts, { (_stage, _share) -> bool => true })?
+        found ?? fail trouble("The check was stopped")
+    }
+    fn play(clip: str, piece: Piece) {
+        asked.with { mut a => a = Asked { clip: .Some(clip.clone()), playing: true } }
+        film.Player.load(.Some(order_for(piece)))
+        film.Player.play()
+    }
+    fn pause() {
+        asked.with { mut a => a.playing = false }
+        film.Player.pause()
+    }
+    fn now() -> Playing {
+        let s = film.Player.state()
+        let (clip, wanted) = asked.with { mut a => (a.clip.clone(), a.playing) }
+        Playing {
+            clip, playing: wanted && s.problem is .None && (s.playing || s.loading), at_ms: s.position_us / 1000, picture: s.picture, failed: s.problem.clone()
+        }
+    }
+    fn picture(after: u64) -> Option<Picture> {
+        let .Some(p) = film.Player.picture(after) else { return .None }
+        .Some(Picture { number: p.number, width: p.width, height: p.height, pixels: p.pixels.clone() })
+    }
+}
+
+priv fn nobody_asked() -> std.sync.Mutex<Asked> { std.sync.Mutex.new(Asked {}) }
+
+priv fn order_for(p: Piece) -> film.FilmOrder {
+    let corrections: Vec<film.Correction> = []
+    for word in p.corrections.keys_view() { corrections.push(film.Correction { word, text: p.corrections.lookup(word) ?? "" }) }
+    film.FilmOrder {
+        source: p.path.clone(), proxy: p.proxy.clone(), facts: p.facts.clone(), start_us: p.start_us, end_us: p.end_us, corrections,
+        format: match p.format { .Tall => .Tall, .Square => .Square, .Wide => .Wide },
+        captions: match p.captions { .Bold => .Bold, .Highlight => .Highlight, .Karaoke => .Karaoke, .Off => .Off },
+        layout: match p.layout { .OneFace => .OneFace, .TwoFaces => .TwoFaces, .Whole => .Whole },
+    }
+}
+
+/// Drawing takes nearly all of the time.
+priv fn part_of(stage: film.Stage, share: f32) -> f32 {
+    match stage { .Listening => share * 0.05, .Drawing => 0.05 + share * 0.9, .Finishing => 0.95 + share * 0.05 }
+}
+
+/// The worst first, then as they come in the clip.
+priv fn problems_of(found: [check.Finding], length_us: u64) -> Vec<shell.Problem> {
+    let out: Vec<shell.Problem> = []
+    for level in [check.Severity.P0, .P1, .P2, .P3] {
+        for f in found {
+            if f.severity != level { continue }
+            // Something about the whole clip has no place in it.
+            let whole = f.start_us == 0 && f.end_us + 100_000 >= length_us
+            out.push(shell.Problem {
+                severity: match level { .P0 => .P0, .P1 => .P1, .P2 => .P2, .P3 => .P3 }, at_ms: if whole { .None } else { .Some(f.start_us / 1000) }
+                text: sentence(f.message), fix: sentence(f.fix)
+            })
+        }
+    }
+    out
+}

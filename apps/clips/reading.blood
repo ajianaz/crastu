@@ -1,0 +1,198 @@
+/// The films, and how far each is read: from the database and from the queue.
+namespace clips
+
+priv const NOT_FOR_THIS_FILE: str = "This is not possible for this file on this computer."
+
+/// Every stage as the page shows it. What is stored counts more than what the queue says.
+priv fn stages_for(f: Film) -> Vec<shell.Stage> {
+    let out: Vec<shell.Stage> = []
+    for i in 0..ingest.STAGES.len() {
+        let kind = ingest.STAGES[i]
+        let done = if f.facts is .Some(known) { known.done.contains(kind) } else { false }
+        let state: shell.StageState = if done { .Done } else {
+            match f.seen[i] {
+                .Some(.Running { part }) => if f.stopped { shell.StageState.Cancelled } else { .Running { part } }
+                .Some(.Failed { reason }) => .Failed { reason: reason.clone() }
+                // It ended and there is nothing.
+                .Some(.Done) => .Failed { reason: NOT_FOR_THIS_FILE }
+                .Some(.Cancelled) => .Cancelled
+                .Some(.Waiting) | .None => if f.active && !f.stopped { shell.StageState.Waiting } else { .Cancelled }
+            }
+        }
+        out.push(shell.Stage { kind, state })
+    }
+    out
+}
+
+priv fn place_of_stage(s: ports.FactStage) -> u64 {
+    for i in 0..ingest.STAGES.len() { if ingest.STAGES[i] == s { return i } }
+    0
+}
+
+/// Reads the list of films again. Those that came or changed get their facts and clips.
+priv fn reload_films(mut b: Book) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let all = ingest.assets()?
+    let there: Set<str> = Set.new()
+    for i in 0..all.len() {
+        // The newest file of a content counts, unless it is gone and an older one is not.
+        let a = all[all.len() - 1 - i].clone()
+        if there.contains(a.fingerprint) {
+            if film_with(b, a.fingerprint) is .Some(at) && b.films[at].gone && !is_gone(a) {
+                b.films[at].path = a.path.clone()
+                b.films[at].gone = false
+                b.films[at].stamp = .Some(stamp_for(a))
+            }
+            continue
+        }
+        let _ = there.insert(a.fingerprint.clone())
+        let rank = a.id.uuid.text()
+        let at = match film_with(b, a.fingerprint) {
+            .Some(at) => at
+            .None => match nameless(b, a.path) {
+                .Some(at) => { b.films[at].fingerprint = .Some(a.fingerprint.clone()); at }
+                .None => { b.films.push(Film { id: a.fingerprint.clone(), fingerprint: .Some(a.fingerprint.clone()), path: a.path.clone(), rank: rank.clone() }); b.films.len() - 1 }
+            }
+        }
+        b.films[at].path = a.path.clone()
+        b.films[at].rank = move rank
+        b.films[at].stamp = .Some(stamp_for(a))
+        b.films[at].gone = is_gone(a)
+        if b.films[at].facts is .None {
+            b.films[at].facts = ingest.facts(a.fingerprint)?
+            b.films[at].finding = search_of(a.fingerprint)?
+            reload_clips(mut b, at)?
+        }
+    }
+    // The file turned out to have a known content, or its content is not there any more.
+    b.films.retain { f => match f.fingerprint { .Some(p) => there.contains(p), .None => !all.any({ a => !a.lost && a.path == f.path }) } }
+    b.films.sort_by({ (x: Film, y: Film) -> Ordering => y.rank.cmp(x.rank) })
+}
+
+priv fn stamp_for(a: ingest.Asset) -> proxy.Stamp { proxy.Stamp { bytes: a.bytes(), modified_ns: a.modified_ns() } }
+
+priv fn is_gone(a: ingest.Asset) -> bool needs { std.sys.Fs } { a.lost || !is_file(a.path) }
+
+/// One that cannot be looked at counts as there.
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(s) => s.kind is .File, .Err(e) => !(e.kind is .NotFound) }
+}
+
+/// Takes in what the queue did since the last time.
+priv fn follow_queue(mut b: Book) needs { sql.Db, std.sys.Fs, jobs.Queue } fails { sql.Error } {
+    // A job that ends or begins while this looks must not make a film look idle, so it counts when it
+    // was there before or after. The next look has the change.
+    let busy = orders_at_work()
+    let news = jobs.Queue.changes(b.cursor)
+    if news.jobs.is_empty() { return }
+    let found = false
+    let read: Set<str> = Set.new()
+    for j in news.jobs {
+        if ingest.order_of(j) is .Some(o) {
+            let stage = ingest.stage_of(j)
+            if stage is .None && j.status is .Done { .. } { found = true }
+            for f in mut b.films {
+                if is_about(o, f) { hear_reading(mut f, j, stage) }
+            }
+            if stage is .Some(_) && j.status.is_finished() { let _ = read.insert(o.fingerprint.clone()) }
+        } else { hear_work(mut b, j) }
+    }
+    if found { reload_films(mut b)? }
+    for i in 0..b.films.len() {
+        if b.films[i].fingerprint is .Some(p) && read.contains(p) {
+            b.films[i].facts = ingest.facts(p)?
+            reload_clips(mut b, i)?
+        }
+    }
+    for o in orders_at_work() { busy.push(o.clone()) }
+    for f in mut b.films { f.active = busy.any({ o => is_about(o, f) }) }
+    b.cursor = news.cursor
+}
+
+/// Of the jobs that read a film. The full hash is nothing the user waits for.
+priv fn orders_at_work() -> Vec<ingest.Order> needs { jobs.Queue } {
+    let out: Vec<ingest.Order> = []
+    for j in jobs.Queue.active() { if j.kind != "ingest-hash" && ingest.order_of(j) is .Some(o) { out.push(o.clone()) } }
+    out
+}
+
+priv fn is_about(o: ingest.Order, f: Film) -> bool {
+    o.path == f.path || o.fingerprint != "" && f.fingerprint == .Some(o.fingerprint.clone())
+}
+
+/// A film that is still being found.
+priv fn nameless(b: Book, path: str) -> Option<u64> {
+    for i in 0..b.films.len() { if b.films[i].fingerprint is .None && b.films[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn film_from(b: Book, path: str) -> Option<u64> {
+    for i in 0..b.films.len() { if b.films[i].path == path && !b.films[i].gone { return .Some(i) } }
+    .None
+}
+
+priv fn hear_reading(mut f: Film, j: jobs.Job, stage: Option<ports.FactStage>) {
+    let old = if f.since is .Some(id) { j.id < id } else { false }
+    let state: Option<shell.StageState> = match j.status {
+        .Queued => .Some(.Waiting)
+        .Running { progress, .. } => .Some(.Running { part: progress })
+        .Done { .. } => .Some(.Done)
+        .Failed { reason } => if old { .None } else { .Some(.Failed { reason: sentence(reason) }) }
+        .Cancelled | .Interrupted => if old { .None } else { .Some(.Cancelled) }
+    }
+    if stage is .Some(s) {
+        if state is .Some(_) { f.seen[place_of_stage(s)] = state }
+    } else if j.kind == "ingest-find" {
+        // Finding the file is the first thing of the first stage. That it was found is not all of it.
+        if !(state is .Some(.Done) | .None) { f.seen[0] = state } else if f.seen[0] is .Some(.Running { .. }) { f.seen[0] = .None }
+    }
+}
+
+/// A message as the page shows it.
+priv fn sentence(message: str) -> str {
+    let m = message.trim()
+    if m == "" || ends_sentence(m) { m } else { "$m." }
+}
+
+/// Begins to read a file, or goes on with what is missing.
+priv fn read_file(mut b: Book, path: str) needs { jobs.Queue } fails { ports.Failure } {
+    let job = ingest.import(path, .None)?
+    let at = match film_from(b, path) {
+        .Some(at) => at
+        .None => {
+            let id = "new-${job.uuid.text()}"
+            // Ids of jobs and of files sort by time alike.
+            b.films.insert(0, Film { id, path: path.clone(), rank: job.uuid.text() }) ?? ()
+            0
+        }
+    }
+    b.films[at].since = .Some(job)
+    b.films[at].stopped = false
+    b.films[at].active = true
+    for i in 0..b.films[at].seen.len() { if !(b.films[at].seen[i] is .Some(.Running { .. })) { b.films[at].seen[i] = .None } }
+}
+
+/// What nobody waits for: files that went away, proxies for films that are read.
+priv fn look_around(mut b: Book) needs { sql.Db, std.sys.Fs, jobs.Queue, proxy.Proxies, std.Log } fails { sql.Error } {
+    for f in mut b.films {
+        if f.fingerprint is .None { continue }
+        let gone = !is_file(f.path)
+        // Whether a file that is back is still this one, the next reading finds out.
+        if gone != f.gone && !(f.gone && ingest.assets()?.any({ a => a.lost && a.path == f.path })) { f.gone = gone }
+        if f.proxied || f.active || f.gone || f.stopped { continue }
+        if proxy_source(f) is .Some(s) {
+            f.proxied = true
+            let _ = proxy.request(s) catch { ports.Failure { message, .. } => {
+                std.Log.log(.Warn, "clips", "no proxy was asked for", [.Str("why", message)])
+                .None
+            } }
+        }
+    }
+}
+
+/// `.None` when the file is not known well enough for a proxy.
+priv fn proxy_source(f: Film) -> Option<proxy.Source> {
+    let .Some(fingerprint) = f.fingerprint.clone() else { return .None }
+    let .Some(known) = f.facts.clone() else { return .None }
+    let .Some(stamp) = f.stamp else { return .None }
+    .Some(proxy.Source { path: f.path.clone(), fingerprint, info: known.info.clone(), stamp })
+}

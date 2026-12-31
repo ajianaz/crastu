@@ -1,0 +1,252 @@
+/// What the threads share: the page asks and looks, the worker answers. Nobody holds the lock while
+/// working, so the interface never waits for a database or a file.
+namespace clips
+
+/// What the worker has to do next.
+priv enum Task {
+    Order { number: u64, order: shell.ClipOrder }
+    /// The answer of the file dialog.
+    Chosen { paths: Vec<str>, failed: Option<str> }
+    /// A search has ended.
+    Searched { ticket: u64, source: str, by: clipper.Decider, suggestions: clipper.Suggestions }
+    /// An export has ended.
+    Exported { ticket: u64, result: Result<Made, ports.Failure> }
+    /// Somebody else changed the clips of a source.
+    Changed { source: str }
+    ClearProxies
+}
+
+/// What a job works on. It never goes into the job itself: the queue is stored, and this is what was
+/// said and what the user wrote.
+priv enum Load {
+    Search { source: str, by: clipper.Decider, facts: ports.Facts, options: clipper.SuggestOptions, liked: clipper.Preferences }
+    /// Made in `work`, and then moved to `folder`.
+    Export { piece: Piece, folder: str, work: str, name: str, anyway: bool }
+}
+
+/// The player as the user asked for it, until the worker has told the player.
+priv struct Wanted { number: u64, clip: Option<str>, playing: bool }
+
+priv struct Notes {
+    /// All but the sources.
+    head: shell.ClipsSnapshot
+    /// The ids of the sources, the newest first.
+    ids: Vec<str> = []
+    sources: Map<str, shell.Source> = Map.new()
+    /// A copy of each source that changed since the page last looked. It is handed over as it is, so the
+    /// interface's thread copies nothing.
+    news: Map<str, shell.Source> = Map.new()
+    revision: u64 = 0
+    problems: Vec<str> = []
+    wanted: Option<Wanted> = .None
+    usage: shell.StorageUse = shell.StorageUse {}
+    clearing: u64 = 0
+    asked_dialog: bool = false
+    ticket: u64 = 0
+    loads: Map<u64, Load> = Map.new()
+    /// Searches whose clips are in the database.
+    saved: Set<u64> = Set.new()
+}
+
+/// Between the page, the worker, the file dialog and the jobs.
+pub shareable service Board {
+    /// Ends `work` and `ask_files` after what they are at.
+    fn close();
+
+    // For the page.
+    priv fn order(number: u64, o: shell.ClipOrder);
+    priv fn revision() -> u64;
+    priv fn snapshot(all: bool) -> shell.ClipsSnapshot;
+    priv fn wanted() -> Option<(Option<str>, bool)>;
+    priv fn take_problem() -> Option<str>;
+    priv fn usage() -> shell.StorageUse;
+    priv fn clear_proxies();
+
+    // For the worker.
+    priv fn next(wait_ms: u64) -> Option<Task>;
+    priv fn is_closed() -> bool;
+    /// `changed` are the sources that are new or not as they were.
+    priv fn publish(head: shell.ClipsSnapshot, ids: Vec<str>, changed: Vec<shell.Source>);
+    priv fn say(problem: str);
+    /// The player has been told what order `number` wants.
+    priv fn told_player(number: u64);
+    priv fn put_usage(u: shell.StorageUse, cleared: bool);
+    priv fn open_dialog();
+
+    // For the jobs and for agents.
+    priv fn tell(t: Task);
+    priv fn deposit(l: Load) -> u64;
+    priv fn take_load(ticket: u64) -> Option<Load>;
+    priv fn put_saved(ticket: u64);
+    priv fn is_saved(ticket: u64) -> bool;
+    /// For the dialog's thread. `.None` when nobody asked in that time.
+    priv fn wants_dialog(wait_ms: u64) -> bool;
+}
+
+pub layer Board.Live: Board {
+    let tasks: std.sync.Channel<Task> = open_line()
+    defer release_line(move tasks)
+    let dialogs: std.sync.Channel<u64> = open_bell()
+    defer release_bell(move dialogs)
+    let notes: std.sync.Mutex<Notes> = blank_notes()
+
+    fn close() {
+        tasks.close()
+        dialogs.close()
+    }
+
+    fn order(number: u64, o: shell.ClipOrder) {
+        notes.with { mut n =>
+            match o {
+                .Play { clip, .. } => n.wanted = .Some(Wanted { number, clip: .Some(clip.clone()), playing: true })
+                .Pause => n.wanted = .Some(Wanted { number, clip: .None, playing: false })
+                _ => ()
+            }
+        }
+        let _ = tasks.try_send(.Order { number, order: o.clone() })
+    }
+    fn revision() -> u64 { notes.with { mut n => n.revision } }
+    fn snapshot(all: bool) -> shell.ClipsSnapshot {
+        notes.with { mut n =>
+            let out = n.head.clone()
+            let news = std.mem.take(mut n.news)
+            if all {
+                for id in n.ids { if n.sources.lookup(id) is .Some(x) { out.sources.push(move x) } }
+            } else {
+                let changed = (move news).into_entries()
+                for (_, x) in move changed { out.sources.push(move x) }
+                out.order = .Some(n.ids.clone())
+            }
+            out
+        }
+    }
+    fn wanted() -> Option<(Option<str>, bool)> {
+        notes.with { mut n => if n.wanted is .Some(w) { .Some((w.clip.clone(), w.playing)) } else { .None } }
+    }
+    fn take_problem() -> Option<str> { notes.with { mut n => if n.problems.is_empty() { .None } else { n.problems.try_remove(0) } } }
+    fn usage() -> shell.StorageUse {
+        notes.with { mut n =>
+            let u = n.usage.clone()
+            u.clearing = n.clearing > 0
+            u
+        }
+    }
+    fn clear_proxies() {
+        notes.with { mut n => n.clearing += 1 }
+        let _ = tasks.try_send(.ClearProxies)
+    }
+
+    fn next(wait_ms: u64) -> Option<Task> { (tasks.recv_timeout(wait_ms * 1_000_000)).ok() }
+    fn is_closed() -> bool { tasks.is_closed() }
+    fn publish(head: shell.ClipsSnapshot, ids: Vec<str>, changed: Vec<shell.Source>) {
+        // The copies are made before the lock is taken.
+        let (own, theirs) = (changed.clone(), changed.clone())
+        notes.with { mut n =>
+            if own.is_empty() && n.head == head && n.ids == ids { return }
+            n.head = head.clone()
+            if n.ids != ids {
+                n.sources.retain { id, _ => ids.contains(id) }
+                n.news.retain { id, _ => ids.contains(id) }
+                n.ids = ids.clone()
+            }
+            let mine = std.mem.take(mut own)
+            for x in move mine { n.sources.insert(x.id.clone(), move x) }
+            let news = std.mem.take(mut theirs)
+            for x in move news { n.news.insert(x.id.clone(), move x) }
+            n.revision += 1
+        }
+    }
+    fn say(problem: str) { notes.with { mut n => if !n.problems.contains(problem) { n.problems.push(problem.clone()) } } }
+    fn told_player(number: u64) {
+        notes.with { mut n => if n.wanted is .Some(w) && w.number <= number { n.wanted = .None } }
+    }
+    fn put_usage(u: shell.StorageUse, cleared: bool) {
+        notes.with { mut n =>
+            n.usage = u.clone()
+            if cleared && n.clearing > 0 { n.clearing -= 1 }
+        }
+    }
+    fn open_dialog() { let _ = dialogs.try_send(1) }
+
+    fn tell(t: Task) { let _ = tasks.try_send(t.clone()) }
+    fn deposit(l: Load) -> u64 {
+        notes.with { mut n =>
+            n.ticket += 1
+            n.loads.insert(n.ticket, l.clone())
+            n.ticket
+        }
+    }
+    fn take_load(ticket: u64) -> Option<Load> { notes.with { mut n => n.loads.remove(ticket) } }
+    fn put_saved(ticket: u64) { notes.with { mut n => let _ = n.saved.insert(ticket) } }
+    fn is_saved(ticket: u64) -> bool { notes.with { mut n => n.saved.remove(ticket) } }
+    fn wants_dialog(wait_ms: u64) -> bool { dialogs.recv_timeout(wait_ms * 1_000_000).is_ok() }
+}
+
+priv fn open_line() -> std.sync.Channel<Task> { std.sync.Channel.unbounded() }
+priv fn release_line(move line: std.sync.Channel<Task>) { std.sync.Channel.release(move line) }
+priv fn open_bell() -> std.sync.Channel<u64> { std.sync.Channel.unbounded() }
+priv fn release_bell(move line: std.sync.Channel<u64>) { std.sync.Channel.release(move line) }
+priv fn blank_notes() -> std.sync.Mutex<Notes> {
+    std.sync.Mutex.new(Notes { head: shell.ClipsSnapshot { text_model: .NotKnown, orders_seen: 0 } })
+}
+
+/// The picture that is on screen now.
+@derive(Copy)
+priv struct OnScreen { window: u64 = 0, number: u64 = 0, raw: u32 = 0 }
+
+priv fn nothing_shown() -> std.sync.Mutex<OnScreen> { std.sync.Mutex.new(OnScreen {}) }
+
+/// Brings the newest picture on screen. 0 while there is none of this clip.
+priv fn on_screen(shown: std.sync.Mutex<OnScreen>, p: Playing) -> u32 needs { Films, Screen } {
+    let window = Screen.window()
+    if window == 0 || p.picture == 0 { return 0 }
+    let old = shown.with { mut s =>
+        // The images of a window that was closed are gone.
+        if s.window != window { s = OnScreen { window } }
+        s
+    }
+    if p.picture <= old.number { return old.raw }
+    let .Some(next) = Films.picture(old.number) else { return old.raw }
+    let number = next.number
+    let raw = Screen.show(next)
+    if raw != 0 { shown.with { mut s => s = OnScreen { window, number, raw } } }
+    raw
+}
+
+/// The Clip page.
+pub layer PageClips: shell.Clips needs { Board, Films, Screen } {
+    let shown: std.sync.Mutex<OnScreen> = nothing_shown()
+
+    fn revision() -> u64 { Board.revision() }
+    fn snapshot(all: bool) -> shell.ClipsSnapshot { Board.snapshot(all) }
+    fn playback() -> shell.Playback {
+        let p = Films.now()
+        let out = shell.Playback { clip: p.clip.clone(), playing: p.playing, at_ms: p.at_ms, picture: on_screen(shown, p) }
+        if Board.wanted() is .Some((clip, playing)) {
+            // The player has not heard of it yet.
+            if clip is .Some(id) && p.clip != .Some(id.clone()) { out = shell.Playback { clip: .Some(id.clone()) } }
+            out.playing = playing
+        }
+        out
+    }
+    fn order(number: u64, o: shell.ClipOrder) { Board.order(number, o) }
+    fn take_problem() -> Option<str> { Board.take_problem() }
+}
+
+/// Settings, Storage.
+pub layer PageStorage: shell.Storage needs { Board } {
+    fn usage() -> shell.StorageUse { Board.usage() }
+    fn clear_proxies() { Board.clear_proxies() }
+}
+
+/// Opens the dialog when the user asks for it, until `Board.close`. It has a thread of its own,
+/// because the user may take their time.
+pub fn ask_files() needs { Board, FileDialog } {
+    while !Board.is_closed() {
+        if !Board.wants_dialog(500) { continue }
+        match try FileDialog.choose() {
+            .Ok(paths) => Board.tell(.Chosen { paths, failed: .None })
+            .Err(f) => Board.tell(.Chosen { paths: [], failed: .Some(f.message) })
+        }
+    }
+}

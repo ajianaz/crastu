@@ -5,7 +5,7 @@ Which moments of a long video to suggest, how good they are, what the user decid
 ## A run
 
 1. `suggest(facts, options)` finds spans between words, near sentence ends, pauses and cuts, and marks them with rules that need no model. Parts of a video without any of these still get clips. `suggest_with_model` also asks the user's model (`provider.TextModel`), one clip at a time. After `limit` clips the next `extra` ones come along, marked `below_line`.
-2. `save_clips` stores them. `list_clips`, `decide`, `move_clip` and `scoring_status` are what the Clipper page and Settings, Clipper need.
+2. `save_clips` stores them. `list_clips`, `decide`, `take_back`, `move_clip` and `scoring_status` are what the Clipper page and Settings, Clipper need.
 3. For the next run, pass `decided_spans(source)` in `SuggestOptions.decided`, and `preferences()` to `Preferences.applied` and to `suggest_with_model`.
 
 The app runs `store.migrate(clips_schema())` once, provides `provider.TextModel` with the purpose "clip scoring" and a timeout of its own (a dictation's two seconds are too short), and calls `suggest` when no model is set.

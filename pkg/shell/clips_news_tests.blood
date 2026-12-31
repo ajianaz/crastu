@@ -1,0 +1,39 @@
+/// A snapshot that has only what changed.
+namespace shell
+
+priv fn news(order: Vec<str>, sources: Vec<Source>, seen: u64) -> ClipsSnapshot {
+    ClipsSnapshot { sources: sources.clone(), order: .Some(order.clone()), text_model: .None, orders_seen: seen }
+}
+
+test "sources that did not change stay, changed ones take their place, and missing ones go" {
+    let c = ClipsState {}
+    take_snapshot(mut c, ClipsSnapshot { sources: [video("b", [candidate("b1", 50, 1)]), video("a", [candidate("a1", 50, 1)])], text_model: .None, orders_seen: 0 })
+    assert c.source == .Some("b")
+    let changed = video("a", [candidate("a1", 10, 1), candidate("a2", 90, 5)])
+    take_snapshot(mut c, news(["b", "a"], [changed.clone()], 0))
+    assert [x.id.clone() for x in c.known.sources] == ["b", "a"] && c.known.order is .None
+    // Cleaned and sorted, also when the app forgot to.
+    assert [k.id.clone() for k in c.known.sources[1].clips] == ["a2", "a1"] && c.known.sources[0].clips[0].id == "b1" && c.source == .Some("b")
+    // A new one comes first and on screen, whatever the order of what is sent.
+    take_snapshot(mut c, news(["new", "b"], [video("new", [])], 0))
+    assert [x.id.clone() for x in c.known.sources] == ["new", "b"] && c.source == .Some("new")
+}
+
+test "an order that did nothing is taken back by the source it was about" {
+    let c = ClipsState {}
+    let a = video("a", [candidate("a1", 50, 1)])
+    take_snapshot(mut c, ClipsSnapshot { sources: [a.clone()], text_model: .None, orders_seen: 0 })
+    order(mut c, .Decide { clip: "a1", decision: .Accepted })
+    // Something else is news: the order is still on its way and shows.
+    take_snapshot(mut c, news(["a"], [], 0))
+    assert c.known.sources[0].clips[0].decision is .Accepted
+    take_snapshot(mut c, news(["a"], [a.clone()], 1))
+    assert c.known.sources[0].clips[0].decision is .Open && c.unseen.is_empty()
+}
+
+test "a tidy source is taken as it is" {
+    let x = video("a", [candidate("low", 10, 1), candidate("high", 90, 1)])
+    x.clips[0].title = "Turned\u{202E}around"
+    let once = tidy(x.clone())
+    assert once.clips[0].id == "high" && !once.clips[1].title.contains("\u{202E}") && tidy(once.clone()) == once
+}

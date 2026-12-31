@@ -1,0 +1,99 @@
+/// The words of a clip and those around it, and what a clip is called.
+namespace clips
+
+priv const SENTENCE_ENDS: [str; 6] = [".", "!", "?", "…", "。", "？"]
+
+/// At least so many words either side, and never more than `MOST_AROUND`.
+priv const AROUND: u64 = 40
+priv const MOST_AROUND: u64 = 400
+
+/// Air around the words of a clip by hand, where the pause allows it. As the clipper has it.
+priv const LEAD_US: u64 = 150_000
+priv const TAIL_US: u64 = 300_000
+
+priv const TITLE_CHARS: u64 = 60
+
+/// Quotes and brackets may come after the mark.
+priv fn ends_sentence(word: str) -> bool {
+    let w = word.trim()
+    for close in ["\"", "'", ")", "”", "’", "»"] { if w.ends_with(close) { w = w[0..w.len() - close.len()].clone() } }
+    for m in SENTENCE_ENDS { if w.ends_with(m) { return true } }
+    false
+}
+
+/// The words `from` to `to` with a whole sentence and more on both sides.
+priv fn words_around(words: [ports.Word], texts: Map<u64, str>, from: u64, to: u64) -> Option<shell.ClipWords> {
+    if from > to || to >= words.len { return .None }
+    let first = from
+    while first > 0 {
+        // The word before ends a sentence, so one begins at `first`.
+        if from - first >= MOST_AROUND || from - first >= AROUND && ends_sentence(words[first - 1].text) { break }
+        first -= 1
+    }
+    let last = to
+    while last + 1 < words.len {
+        if last - to >= MOST_AROUND || last - to >= AROUND && ends_sentence(words[last].text) { break }
+        last += 1
+    }
+    let list: Vec<shell.ClipWord> = []
+    for i in first..last + 1 {
+        let w = words[i]
+        list.push(shell.ClipWord {
+            text: texts.lookup(i) ?? w.text.clone(), heard: w.text.clone(), start_ms: w.start_us / 1000, end_ms: w.end_us / 1000
+        })
+    }
+    .Some(shell.ClipWords { first, list, from, to })
+}
+
+/// The words that are said between two times, at least for the most part.
+priv fn words_in(words: [ports.Word], start_us: u64, end_us: u64) -> Option<(u64, u64)> {
+    let found: Option<(u64, u64)> = .None
+    for i in 0..words.len {
+        let middle = words[i].start_us + (std.num.max(words[i].end_us, words[i].start_us) - words[i].start_us) / 2
+        if middle < start_us || middle >= end_us { continue }
+        found = if found is .Some((a, _)) { .Some((a, i)) } else { .Some((i, i)) }
+    }
+    found
+}
+
+/// From the first word to the last with some air, but not into the words next to them.
+priv fn span_with_air(words: [ports.Word], from: u64, to: u64) -> (u64, u64) {
+    let start = words[from].start_us - std.num.min(words[from].start_us, LEAD_US)
+    if from > 0 { start = std.num.min(std.num.max(start, words[from - 1].end_us), words[from].start_us) }
+    let end = words[to].end_us + TAIL_US
+    if to + 1 < words.len { end = std.num.max(std.num.min(end, words[to + 1].start_us), words[to].end_us) }
+    (start, end)
+}
+
+priv fn said(words: [ports.Word], from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to + 1 {
+        if out != "" { out.push(" ") }
+        out.push(words[i].text.trim())
+    }
+    out
+}
+
+/// The first sentence of what is said, or its beginning.
+priv fn title_of(text: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for w in text.split_whitespace() {
+        let n: u64 = 0
+        for _ in w.chars() { n += 1 }
+        if count > 0 && count + 1 + n > TITLE_CHARS { return "$out…" }
+        if count > 0 { out.push(" "); count += 1 }
+        if n > TITLE_CHARS { for c in w.chars() { if count >= TITLE_CHARS { return "$out…" }; std.text.push_char(mut out, c); count += 1 } } else { out.push(w); count += n }
+        if ends_sentence(w) { break }
+    }
+    out
+}
+
+/// How long people speak, by the words.
+priv fn speech_ms(f: ports.Facts) -> u64 {
+    let us: u64 = 0
+    if f.done.contains(.Sounds) { for s in f.sounds { if s.kind == .Speech { us += s.end_us - std.num.min(s.start_us, s.end_us) } } }
+    let spoken: u64 = 0
+    for w in f.words { spoken += w.end_us - std.num.min(w.start_us, w.end_us) }
+    std.num.max(us, spoken) / 1000
+}

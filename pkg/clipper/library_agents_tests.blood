@@ -212,3 +212,37 @@ test "clips of an agent's run that the user rejects do not block the user's next
         assert everything()?.any({ c => c.state == .Open })
     }
 }
+
+test "a decision that is taken back counts for nothing" {
+    provide { Fresh } {
+        let _ = store.migrate(clips_schema())?
+        save_clips("a", clips_like(3, judge(), 5), .User)?
+        let all = list_clips("a", judge(), true)?.clips
+        let before = preferences()?
+        // Changed once before it is taken back: neither of the two may be left.
+        assert decides(all[0].id, true, .User)? && decides(all[0].id, false, .User)? && decides(all[1].id, true, .User)?
+        assert agreement(current_rubric().version, judge())?.decisions() == 2
+        assert take_back(all[0].id)? == .Done { clip: all[0].id }
+        let a = agreement(current_rubric().version, judge())?
+        assert a.accepted() == 1 && a.rejected() == 0 && preferences()?.accepted == 1 && preferences()?.rejected == 0
+        assert take_back(all[1].id)? == .Done { clip: all[1].id } && preferences()? == before
+        // It is still the user's.
+        assert decide(all[0].id, true, .Agent)? == .UsersClip
+        save_clips("a", [], .User)?
+        let left = list_clips("a", judge(), true)?.clips
+        assert left.len() == 2 && !left.any({ c => c.state != .Open })
+        assert take_back(999)? == .NoClip
+    }
+}
+
+test "taking back leaves what an agent decided in the log" {
+    provide { Fresh } {
+        let _ = store.migrate(clips_schema())?
+        save_clips("a", clips_like(1, judge(), 5), .User)?
+        let clip = list_clips("a", judge(), true)?.clips[0].id
+        assert decides(clip, true, .Agent)? && decides(clip, false, .User)?
+        assert take_back(clip)? == .Done { clip }
+        assert sql"SELECT count(*) FROM clip_decisions WHERE decider = 'agent'".scalar<i64>()? == 1
+        assert agreement(current_rubric().version, judge())?.decisions() == 0 && list_clips("a", judge(), true)?.clips[0].state == .Open
+    }
+}

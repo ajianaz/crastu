@@ -1,0 +1,58 @@
+/// The small rules, each by itself.
+namespace clips
+
+test "only a loopback address is this computer" {
+    for url in ["http://localhost:11434/v1", "http://127.0.0.1:8080", "http://127.1.2.3/v1", "http://[::1]:1234/v1", "http://LOCALHOST/v1"] { assert place_of(url) is .OnThisComputer }
+    for url in ["https://127.0.0.1.example.com/v1", "https://127.example.com", "https://localhost.example.com/v1", "https://api.example.com", "http://192.168.1.2/v1", "https://127.0.0.x"] {
+        assert place_of(url) is .Elsewhere { .. }
+    }
+    assert place_of("not an address") is .NotKnown && place_of("") is .NotKnown
+}
+
+test "a file name has nothing that a disk refuses" {
+    assert file_name("/a/b/My talk.final.mp4", "Why: a/b?", .Tall) == "My talk.final - Why ab 9x16"
+    assert file_name("/a/..mp4", "...", .Wide) == "Clip - Clip 16x9"
+    assert file_name("/a/.mp4", "\u{202e}evil\n", .Square) == "mp4 - evil 1x1"
+    assert plain_name("é".repeat(200), 60) == "é".repeat(60)
+}
+
+test "a title is the first sentence or its beginning" {
+    assert title_of("So what? He left.") == "So what?" && title_of("  ") == ""
+    let long = title_of("word ".repeat(40))
+    assert long.ends_with("word…") && long.len() <= 60 + 3
+    assert title_of("é".repeat(100)) == "${"é".repeat(60)}…"
+}
+
+priv fn row_of(n: u64) -> Vec<ports.Word> {
+    [ports.Word { text: if i % 10 == 9 { "end$i." } else { "w$i" }, start_us: i * 500_000, end_us: i * 500_000 + 300_000 } for i in 0..n]
+}
+
+test "the words around a clip begin and end with a sentence" {
+    let words = row_of(300)
+    let texts: Map<u64, str> = Map.new()
+    texts.insert(105, "RIGHT")
+    let assert .Some(w) = words_around(words, texts, 105, 121)
+    assert w.first == 60 && w.first + w.list.len() == 170 && w.from == 105 && w.to == 121
+    assert w.list[45].text == "RIGHT" && w.list[45].heard == "w105"
+    let assert .Some(all) = words_around(row_of(12), texts, 0, 11)
+    assert all.first == 0 && all.list.len() == 12
+    assert words_around(words, texts, 5, 300) is .None && words_around(words, texts, 6, 5) is .None && words_around([], texts, 0, 0) is .None
+    // Without any mark it stops somewhere.
+    let plain = [ports.Word { text: "w", start_us: i * 10, end_us: i * 10 + 5 } for i in 0..2000]
+    let assert .Some(some) = words_around(plain, texts, 1000, 1001)
+    assert some.list.len() == 2 * MOST_AROUND + 2
+}
+
+test "air never reaches into the next word" {
+    let words = row_of(3)
+    assert span_with_air(words, 1, 1) == (350_000, 1_000_000) && span_with_air(words, 0, 2) == (0, 1_600_000)
+    assert words_in(words, 400_000, 1_000_000) == .Some((1, 1)) && words_in(words, 320_000, 480_000) is .None && words_in(words, 0, 9_000_000) == .Some((0, 2))
+}
+
+test "the length that the user wants leaves a choice" {
+    let none = clipper.Preferences {}
+    for (seconds, shortest) in [(20u32, 13_333_332u64), (30, 15_000_000), (60, 15_000_000)] {
+        let o = options_for(.Upto { seconds }, " a wish ", [], none)
+        assert o.longest_us == seconds.to_u64() * 1_000_000 && o.shortest_us == shortest && o.target_us <= o.longest_us && o.wish == "a wish"
+    }
+}
