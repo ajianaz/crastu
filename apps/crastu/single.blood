@@ -1,0 +1,36 @@
+/// One Crastu at a time: two would both type each text, and write over each other's side file.
+namespace crastu.single
+
+const LOCK_FILE: str = "app.lock"
+
+/// The right to run in a data folder, until `release` or the end of the process, however it ends.
+pub linear struct Claim {
+    priv lock: Option<std.os.Fd>
+    /// Another Crastu runs there.
+    pub taken: bool
+}
+
+/// Without a folder, or when it cannot be locked, nothing is claimed and Crastu runs all the same.
+pub fn claim(dir: Option<str>) -> Claim needs { std.sys.Fs } {
+    let .Some(folder) = dir else { return Claim { lock: .None, taken: false } }
+    match try open_lock(folder) {
+        .Ok(lock) => match try std.sys.Fs.lock(lock, .ExclusiveNonBlocking) {
+            .Ok(_) => Claim { lock: .Some(move lock), taken: false }
+            .Err(e) => {
+                std.sys.close_quiet(move lock)
+                Claim { lock: .None, taken: e.kind is .WouldBlock }
+            }
+        }
+        .Err(_) => Claim { lock: .None, taken: false }
+    }
+}
+
+fn open_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    store.make_data_dir(dir)?
+    store.open_private(std.path.join(dir, LOCK_FILE))?
+}
+
+pub fn Claim.release(move c: Claim) needs { std.sys.Fs } {
+    let Claim { lock, .. } = move c
+    if move lock is .Some(l) { std.sys.close_quiet(move l) }
+}

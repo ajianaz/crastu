@@ -13,8 +13,11 @@ const IDLE_MS: u64 = 500
 /// Between two rounds of `chores`.
 const CHORES_MS: u64 = 5_000
 
+/// Between two looks for a damaged side file that is old enough to go.
+const TIDY_MS: u64 = 3_600_000
+
 /// What the desk keeps between two openings of the database.
-struct State { book: crastu.history.Book, recovered: bool = false, saved: u64 = 0, chores_at: u64 = 0 }
+struct State { book: crastu.history.Book, recovered: bool = false, saved: u64 = 0, chores_at: u64 = 0, tidy_at: u64 = 0 }
 
 /// Works until the desk is closed. What was dictated is in the database or in the side file by then.
 pub fn run(folder: Option<str>) needs { crastu.desk.Desk, jobs.Queue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
@@ -58,8 +61,23 @@ fn serve(dir: str, owner: Option<jobs.Owner>)
             _ => warn(mut trouble, "a statement failed")
         }
         if ended { return }
-        let _ = s.book.save_waiting(dir)
+        save_side(mut s.book, dir)
         if wait_without(mut s.book, .Some(dir.clone())) { return }
+    }
+}
+
+/// Without this file a text is in memory alone, so a failure is said, once.
+priv fn save_side(mut book: crastu.history.Book, dir: str) needs { std.sys.Fs, std.Log } {
+    try {
+        book.save_waiting(dir)?
+        book.refused = false
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let why = kind.message()
+            let waiting = book.waiting.len()
+            if !book.refused { std.Log.log(.Error, "desk", "texts are in memory only: the side file cannot be written", [.Str("why", why), .Uint("waiting", waiting)]) }
+            book.refused = true
+        }
     }
 }
 
@@ -84,6 +102,12 @@ priv fn work(mut s: State, owner: Option<jobs.Owner>, dir: str) -> bool
         if now >= s.chores_at {
             s.chores_at = now + CHORES_MS
             chores(mut s, owner)?
+            // Also tries again to remove a side file whose texts are stored.
+            let _ = s.book.store_all(dir)?
+            if now >= s.tidy_at {
+                s.tidy_at = now + TIDY_MS
+                crastu.history.forget_damaged(dir)
+            }
         }
         let .Some(ask) = crastu.desk.Desk.next(IDLE_MS) else {
             if !crastu.desk.Desk.is_closed() { continue }
@@ -102,9 +126,9 @@ priv fn work(mut s: State, owner: Option<jobs.Owner>, dir: str) -> bool
             .History => read_history()?
             .Agents => crastu.desk.Desk.put_agents(read_agents())
             .Deed { ticket, deed } => if crastu.desk.Desk.begin(ticket) {
-                let result = carry_out(deed)
+                let result = carry_out(deed, mut s.book, dir)
                 // The page reads the answers right after the click, so they come first.
-                let read = try { if deed is .Delete { .. } { read_history()? } else { crastu.desk.Desk.put_agents(read_agents()) } }
+                let read = try { if deed is .Delete { .. } | .Clear { read_history()? } else { crastu.desk.Desk.put_agents(read_agents()) } }
                 crastu.desk.Desk.finish(ticket, result)
                 read?
             }
@@ -139,11 +163,14 @@ priv fn read_agents() -> Result<shell.AgentsSnapshot, ports.Failure> needs { sql
     }
 }
 
-priv fn carry_out(deed: crastu.desk.Deed) -> Result<crastu.desk.Outcome, ports.Failure> needs { sql.Db, std.sys.Random } {
+priv fn carry_out(deed: crastu.desk.Deed, mut book: crastu.history.Book, dir: str) -> Result<crastu.desk.Outcome, ports.Failure>
+    needs { sql.Db, std.sys.Fs, std.sys.Random } {
     try {
         if deed is .Delete { id } {
             if !crastu.history.delete(id)? { fail ports.Failure { kind: .Internal, message: "it was deleted already" } }
             .Ok(.Done)
+        } else if deed is .Clear {
+            .Ok(.Answer { yes: book.clear(dir)? > 0 })
         } else {
             .Ok(provide { agents.SqlStore } { crastu.agents_desk.carry_out(deed)? })
         }
@@ -158,7 +185,7 @@ priv fn no_database() -> ports.Failure { ports.Failure { kind: .Internal, messag
 
 /// Answers for a while without a database. True when the desk was closed.
 priv fn wait_without(mut book: crastu.history.Book, dir: Option<str>) -> bool
-    needs { crastu.desk.Desk, std.sys.Fs, std.sys.Clock } {
+    needs { crastu.desk.Desk, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     let until = std.sys.Clock.now() + RETRY_MS * 1_000_000
     crastu.desk.Desk.put_entries(.Err(no_database()))
     crastu.desk.Desk.put_agents(.Err(no_database()))
@@ -171,7 +198,7 @@ priv fn wait_without(mut book: crastu.history.Book, dir: Option<str>) -> bool
             .News { news } => {
                 book.hear(news)
                 if news is .Placed { id, how } { book.placed_waiting(id, how) }
-                if dir is .Some(d) { let _ = book.save_waiting(d) }
+                if dir is .Some(d) { save_side(mut book, d) }
             }
             .History => crastu.desk.Desk.put_entries(.Err(no_database()))
             .Agents => crastu.desk.Desk.put_agents(.Err(no_database()))
