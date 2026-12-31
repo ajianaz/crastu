@@ -1,0 +1,32 @@
+namespace ingest
+
+/// Waits for at most five seconds.
+fn wait_for_all() needs { jobs.Queue, std.sys.Clock } {
+    for _ in 0..500 {
+        if jobs.Queue.active().is_empty() { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+test "while no thread can serve, jobs are answered and keep no place" {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, jobs.Queue.Live, Desk.Live, OtherWork, Ingester
+    } {
+        let why = ports.Failure { kind: .Internal, message: "no database" }
+        scope {
+            let away = fork { while !Desk.is_closed() { turn_away(why, 50) } }
+            defer std.tasks.Task.join_ok(move away)
+            let queue = fork { jobs.run_jobs(.{ cpu: 1, gpu: 1 }) }
+            defer std.tasks.Task.join_ok(move queue)
+            defer jobs.Queue.close()
+            defer Desk.close()
+            let first = import("/a.mp4", .None)?
+            let last = import("/b.mp4", .None)?
+            wait_for_all()
+            for id in [first, last] {
+                let assert .Some(j) = jobs.Queue.job(id)
+                assert j.status is .Failed { reason } && reason.contains("no database")
+            }
+        }
+    }
+}
