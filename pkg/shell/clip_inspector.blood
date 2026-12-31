@@ -1,0 +1,131 @@
+/// The right sidebar of the Clip page: the player, why the clip was picked and what the export check
+/// found.
+namespace shell
+
+@derive(Eq)
+pub struct ClipInspector {
+    pub id: str
+    pub title: str
+    /// Width by height of the picture.
+    pub shape: (f32, f32)
+    /// The `raw` of a `ui.ImageId`, or 0 for none.
+    pub picture: u32
+    pub play: Button
+    pub playing: bool
+    /// `00:14 / 00:48`.
+    pub time: str
+    pub transcript_title: str
+    pub transcript: str
+    pub why_title: str
+    pub why: str
+    pub criteria: Vec<CriterionLine>
+    /// Who scored it, and with which rubric.
+    pub scorer: str
+    pub check: Option<CheckPart>
+    /// Accept or take back, then reject or restore.
+    pub decide: Vec<Button>
+    /// Why the decision cannot change now.
+    pub blocked: Option<str>
+}
+
+@derive(Eq)
+pub struct CriterionLine { pub name: str, pub score: str, pub part: f32, pub reason: str }
+
+@derive(Eq)
+pub struct ProblemLine { pub badge: Badge, pub at: str, pub text: str, pub fix: str }
+
+@derive(Eq)
+pub struct CheckPart {
+    pub title: str
+    pub status: str
+    pub tone: Tone
+    pub problems: Vec<ProblemLine>
+    pub buttons: Vec<Button>
+}
+
+priv fn clip_inspector(s: State) -> Option<ClipInspector> {
+    let c = s.clips
+    let .Some(x) = selected_clip(c) else { return .None }
+    let here = c.playback.clip == Option.Some(x.id.clone())
+    let length = x.end_ms - std.num.min(x.start_ms, x.end_ms)
+    let playing = here && c.playback.playing
+    .Some(ClipInspector {
+        id: x.id.clone()
+        title: x.title.clone()
+        shape: c.format.shape()
+        picture: if here && c.playback.picture != 0 { c.playback.picture } else { x.picture }
+        play: Button { label: if playing { "Pause" } else { "Play" }, ..clip_button(s, .Secondary, .PlayPause) }
+        playing
+        time: "${clock(if here { std.num.min(c.playback.at_ms, length) } else { 0 })} / ${clock(length)}"
+        transcript_title: "Transcript"
+        transcript: if x.transcript.is_empty() { "Not known." } else { x.transcript.clone() }
+        why_title: match x.score { .Some(n) => "Why this clip: $n of 100", .None => "Why this clip: being scored" }
+        why: x.reason.clone()
+        criteria: [criterion_line(k) for k in x.criteria]
+        scorer: match x.model {
+            .Some(name) => "Scored by $name with rubric ${x.rubric}. A score is advice."
+            .None => "Scored by heuristic, without a language model, with rubric ${x.rubric}. A score is advice."
+        }
+        check: check_part(c, x)
+        decide: [
+            clip_button(s, if x.decision == Decision.Accepted { .Secondary } else { .Primary }, .Accept)
+            clip_button(s, .Secondary, .Reject)
+        ]
+        blocked: if is_exporting(x) { .Some("It is being exported.") } else { .None }
+    })
+}
+
+priv fn criterion_line(k: Criterion) -> CriterionLine {
+    CriterionLine {
+        name: k.name.clone()
+        score: "${k.score} of ${k.out_of}"
+        part: if k.out_of == 0 { 0.0 } else { std.num.min(k.score, k.out_of).to_f32() / k.out_of.to_f32() }
+        reason: k.reason.clone()
+    }
+}
+
+priv fn check_part(c: ClipsState, x: Clip) -> Option<CheckPart> {
+    let .Some(e) = x.export else { return .None }
+    let buttons: Vec<Button> = []
+    let (status, tone) = match e.state {
+        .Waiting => ("It waits for its turn.", Tone.Neutral)
+        .Running { part } => ("Exporting, ${share(part)}.", Tone.Neutral)
+        .Checking => ("The finished clip is being measured.", Tone.Neutral)
+        .Failed { reason } => ("The export failed: ${clean(reason, DETAIL_MAX)}", Tone.Danger)
+        .Cancelled => ("The export was cancelled.", Tone.Warn)
+        .Stopped => {
+            if is_stopped(c, x) {
+                buttons.push(Button { label: "Export anyway", kind: .Danger, enabled: !any_exporting(c), msg: .Clips(.ExportAnyway(x.id.clone())) })
+                ("Not exported: a P0 problem breaks this clip.", Tone.Danger)
+            } else { ("It was not exported in this format: a P0 problem breaks it there.", Tone.Warn) }
+        }
+        .Done { file } => {
+            buttons.push(button(.Secondary, "Show the file", .Clips(.ShowFile(x.id.clone()))))
+            let name = clean(file, DETAIL_MAX)
+            if e.anyway { ("Exported as $name because you said so, with a P0 problem.", Tone.Warn) }
+            else if e.findings.is_empty() { ("Exported as $name. The check found nothing.", Tone.Accent) }
+            else { ("Exported as $name.", Tone.Accent) }
+        }
+    }
+    .Some(CheckPart {
+        title: "Export check, ${e.format.label()}"
+        status
+        tone
+        problems: [problem_line(p) for p in e.findings]
+        buttons
+    })
+}
+
+priv fn problem_line(p: Problem) -> ProblemLine {
+    ProblemLine {
+        badge: match p.severity {
+            .P0 => Badge { label: "P0, breaks it", tone: .Danger }
+            .P1 => Badge { label: "P1, serious", tone: .Warn }
+            .P2 => Badge { label: "P2, noticeable", tone: .Neutral }
+            .P3 => Badge { label: "P3, polish", tone: .Neutral }
+        }
+        at: match p.at_ms { .Some(ms) => "at ${clock(ms)}", .None => "all of it" }
+        text: p.text.clone()
+        fix: if p.fix.is_empty() { "" } else { "Fix: ${p.fix}" }
+    }
+}

@@ -1,0 +1,262 @@
+/// The Clip page and its settings, with the pointer and the keyboard, over the fake services.
+namespace views
+
+priv layer Studio = { shell.Fake, shell.FakeClips }
+
+priv const CONTENT: str = "window/main/body/content"
+priv const SIDE: str = "window/main/body/sidebar"
+priv const RIGHT: str = "window/main/body/inspector"
+
+priv fn edit_clips(edit: |mut shell.ClipsWorld| -> ()) needs { shell.FakeClipsControl } {
+    let w = shell.FakeClipsControl.clips_world()
+    edit(mut w)
+    shell.FakeClipsControl.set_clips_world(w)
+}
+
+priv fn candidate(id: str, title: str, score: u32, start_s: u64) -> shell.Clip {
+    shell.Clip {
+        id: id.clone(), title: title.clone(), start_ms: start_s * 1000, end_ms: start_s * 1000 + 48_000, score: .Some(score)
+        reason: "Strong hook, clear payoff.", rubric: "v1", transcript: "Many say that three months are enough."
+        criteria: [shell.Criterion { name: "Hook", score: 4, out_of: 5, reason: "Starts with a claim." }]
+    }
+}
+
+priv fn video(id: str, clips: Vec<shell.Clip>) -> shell.Source {
+    let kinds: Vec<ports.FactStage> = [.Probe, .Cuts, .Words, .Sounds, .Faces, .Texts]
+    shell.Source {
+        id: id.clone(), name: "$id.mp4", duration_ms: 3_504_000, clips: clips.clone()
+        finding: if clips.is_empty() { .Idle } else { .Done }
+        stages: [shell.Stage { kind: k, state: .Done } for k in kinds]
+        levels: [(i % 9).to_f32() / 9.0 for i in 0..200u64]
+    }
+}
+
+priv fn three() -> Vec<shell.Clip> {
+    [candidate("one", "Six months of savings, not three", 91, 724), candidate("two", "Gold is not an investment", 71, 1300), candidate("three", "One small daily habit", 30, 3300)]
+}
+
+priv fn studio(width: f32, height: f32) -> Desk needs { Studio } {
+    furnish()
+    let d = desk(width, height)
+    turn(mut d)
+    tell(mut d, .Do(.Go(.Clip)))
+    d
+}
+
+/// One turn of the loop.
+priv fn turn(mut d: Desk) needs { Studio } {
+    let _ = shell.exchange_clips(mut d.state)
+    show(mut d)
+}
+
+priv fn tell(mut d: Desk, msg: shell.Msg) needs { Studio } { send(mut d, msg); turn(mut d) }
+
+priv fn press(mut d: Desk, path: str) -> bool needs { Studio } { let hit = click(mut d, path); turn(mut d); hit }
+
+priv fn key(mut d: Desk, k: ui.KeyIn, mods: ui.Mods) needs { Studio } { press_key(mut d, k, mods); turn(mut d) }
+
+priv fn orders() -> Vec<str> needs { shell.FakeClipsControl } { shell.FakeClipsControl.clips_world().orders.clone() }
+
+priv fn decision(i: u64) -> shell.Decision needs { shell.FakeClipsControl } { shell.FakeClipsControl.clips_world().known.sources[0].clips[i].decision }
+
+test "a video is added from the page, read and searched" {
+    provide { shell.Fake, shell.FakeClips } {
+        edit_clips() { mut w =>
+            let fresh = video("new", [])
+            for t in mut fresh.stages { t.state = .Waiting }
+            w.files = [move fresh]
+            w.finds = three()
+        }
+        let d = studio(WIDTH, HEIGHT)
+        assert is_shown(d, "$CONTENT/list/start/button")
+        assert press(mut d, "$SIDE/sources-head/add")
+        assert is_shown(d, "$CONTENT/list/reading/5/name")
+        // Not while it is being read.
+        assert press(mut d, "$CONTENT/top/head/find")
+        assert orders().len() == 1
+        for _ in 0..7u64 { shell.FakeClipsControl.step(1.0); turn(mut d) }
+        for _ in 0..6u64 { shell.FakeClipsControl.step(1.0); turn(mut d) }
+        assert press(mut d, "$CONTENT/list/start/button")
+        assert is_shown(d, "$CONTENT/list/working/head/cancel")
+        shell.FakeClipsControl.step(1.0)
+        turn(mut d)
+        assert is_shown(d, "$CONTENT/list/cards/three") && is_shown(d, "$CONTENT/line-place/line/wave")
+    }
+}
+
+test "a clip is chosen, played, accepted and taken back from the keyboard" {
+    provide { shell.Fake, shell.FakeClips } {
+        edit_clips() { mut w => w.known.sources = [video("a", three())] }
+        let d = studio(WIDTH, HEIGHT)
+        assert !is_shown(d, "$RIGHT/decide") && is_shown(d, "$RIGHT/nothing")
+        input(mut d, .Focus { id: at("$CONTENT/list/cards/two") })
+        key(mut d, .Enter, ui.Mods {})
+        assert is_shown(d, "$RIGHT/clip-two/title")
+        input(mut d, .Focus { id: at("$RIGHT/clip-two/player/transport/play") })
+        key(mut d, .Space, ui.Mods {})
+        assert d.state.clips.playback.playing
+        input(mut d, .Focus { id: at("$RIGHT/decide/0/button") })
+        key(mut d, .Enter, ui.Mods {})
+        assert decision(1) == shell.Decision.Accepted && is_shown(d, "$SIDE/lists/accepted/0/row")
+        // The button keeps the focus and takes it back.
+        assert has_focus(d, "$RIGHT/decide/0/button")
+        key(mut d, .Enter, ui.Mods {})
+        assert decision(1) == shell.Decision.Open
+        key(mut d, .Char('z'), CMD)
+        assert decision(1) == shell.Decision.Accepted
+        assert press(mut d, "$CONTENT/top/head/undo")
+        assert decision(1) == shell.Decision.Open && !is_shown(d, "$CONTENT/top/head/undo")
+    }
+}
+
+test "accepted clips are exported, and the check stops one until the user says so" {
+    provide { shell.Fake, shell.FakeClips } {
+        edit_clips() { mut w =>
+            w.known.sources = [video("a", three())]
+            w.problems = [shell.Problem { severity: .P0, at_ms: .Some(12_000), text: "The caption is under the buttons.", fix: "Move it up." }]
+        }
+        let d = studio(WIDTH, HEIGHT)
+        assert press(mut d, "$CONTENT/list/cards/one")
+        assert press(mut d, "$RIGHT/decide/0/button")
+        assert press(mut d, "$SIDE/export/button")
+        assert d.state.clips_page().export.label == "Cancel export"
+        for _ in 0..4u64 { shell.FakeClipsControl.step(1.0); turn(mut d) }
+        assert is_shown(d, "$RIGHT/clip-one/check/0/row/badge")
+        assert press(mut d, "$RIGHT/clip-one/check/buttons/0/button")
+        for _ in 0..4u64 { shell.FakeClipsControl.step(1.0); turn(mut d) }
+        assert press(mut d, "$RIGHT/clip-one/check/buttons/0/button")
+        let all = orders()
+        assert all[all.len() - 1].contains("ShowFile")
+    }
+}
+
+test "the arrows choose the format" {
+    provide { shell.Fake, shell.FakeClips } {
+        edit_clips() { mut w => w.known.sources = [video("a", three())] }
+        let d = studio(WIDTH, HEIGHT)
+        assert press(mut d, "$CONTENT/top/choices/format/choice/0/option")
+        key(mut d, .Right, ui.Mods {})
+        assert d.state.clips.format == shell.ClipFormat.Square && has_focus(d, "$CONTENT/top/choices/format/choice/1/option")
+    }
+}
+
+test "low scores are hidden from the settings and shown from the list" {
+    provide { shell.Fake, shell.FakeClips } {
+        edit_clips() { mut w => w.known.sources = [video("a", three())] }
+        let d = studio(WIDTH, HEIGHT)
+        tell(mut d, .Do(.OpenSettings(.Clipper)))
+        assert press(mut d, "$CONTENT/Clipper/page/hide/switch/track")
+        assert !d.state.clips.hide_low
+        edit_clips() { mut w => w.known.calibration = shell.Calibration { agreement: .Some(88), decisions: 41, may_hide: true } }
+        turn(mut d)
+        assert press(mut d, "$CONTENT/Clipper/page/hide/switch/track")
+        tell(mut d, .Do(.Go(.Clip)))
+        assert !is_shown(d, "$CONTENT/list/cards/three")
+        assert press(mut d, "$CONTENT/list/hidden/button")
+        assert is_shown(d, "$CONTENT/list/cards/three")
+    }
+}
+
+test "the proxies are cleared after a question, and Enter by habit clears nothing" {
+    provide { shell.Fake, shell.FakeClips } {
+        edit_clips() { mut w => w.storage = shell.StorageUse { proxies: .Some(12_400_000_000), facts: .Some(3_200_000) } }
+        let d = studio(WIDTH, HEIGHT)
+        tell(mut d, .Do(.OpenSettings(.Storage)))
+        assert press(mut d, "$CONTENT/Storage/page/clear/button")
+        key(mut d, .Enter, ui.Mods {})
+        assert orders().is_empty() && has_focus(d, "$CONTENT/Storage/page/clear/button")
+        assert press(mut d, "$CONTENT/Storage/page/clear/button")
+        assert press(mut d, "$DIALOG/confirm")
+        assert orders() == ["clear_proxies"]
+    }
+}
+
+/// Every state of the page, by name.
+priv fn clip_states() -> Vec<(str, shell.ClipsWorld)> {
+    let reading = video("a", [])
+    for t in mut reading.stages { t.state = .Waiting }
+    reading.stages[0].state = .Done
+    reading.stages[1].state = .Running(0.4)
+    let gaps = video("a", three())
+    gaps.stages[4].state = .Failed("the picture is too small")
+    gaps.stages[5].state = .Cancelled
+    let finding = video("a", [])
+    finding.finding = .Running(0.4)
+    let failed = video("a", [])
+    failed.finding = .Failed(LONG)
+    failed.stages[2].state = .Failed(LONG)
+    let none = video("a", [])
+    none.finding = .Done
+    let full = video("a", three())
+    let findings: Vec<shell.Problem> = [
+        shell.Problem { severity: .P0, at_ms: .Some(12_000), text: LONG, fix: LONG }
+        shell.Problem { severity: .P1, at_ms: .None, text: "It is too quiet.", fix: "" }
+        shell.Problem { severity: .P2, at_ms: .Some(1_000), text: "A word is late.", fix: "" }
+        shell.Problem { severity: .P3, at_ms: .Some(1_000), text: "A cut is hard.", fix: "" }
+    ]
+    let ends: Vec<shell.ExportState> = [.Stopped, .Running(0.4), .Done("one.mp4")]
+    for i in 0..3u64 {
+        full.clips[i].decision = .Accepted
+        full.clips[i].export = .Some(shell.Export { format: .Tall, captions: .Bold, state: ends[i].clone(), findings: findings.clone(), anyway: i == 2 })
+    }
+    let long = video("a", three())
+    long.name = LONG
+    long.clips[0].title = LONG
+    long.clips[0].reason = LONG
+    long.clips[0].transcript = "$LONG $LONG $LONG"
+    long.clips[0].model = .Some(LONG)
+    long.clips[0].criteria = [shell.Criterion { name: LONG, score: 1, out_of: 5, reason: LONG }]
+    long.clips[1].decision = .Rejected
+    long.clips[2].score = .None
+    let quiet = shell.ClipsWorld {}
+    quiet.known.calibration = shell.Calibration { agreement: .Some(88), decisions: 41, may_hide: true }
+    quiet.known.sources = [video("a", three())]
+    [
+        ("no video", shell.ClipsWorld {}), ("reading", with(reading)), ("gaps", with(gaps)), ("finding", with(finding))
+        ("failed", with(failed)), ("nothing found", with(none)), ("exports", with(full)), ("long", with(long)), ("candidates", quiet)
+    ]
+}
+
+priv fn with(x: shell.Source) -> shell.ClipsWorld {
+    let w = shell.ClipsWorld { storage: shell.StorageUse { proxies: .Some(1), problem: .Some(LONG) } }
+    w.known.sources = [x.clone()]
+    w
+}
+
+priv fn look_at_all(width: f32, height: f32, looks: Vec<shell.Msg>) needs { std.test.Asserts } {
+    let states = clip_states()
+    for i in 0..states.len() {
+        let (name, world) = states[i].clone()
+        provide { shell.Fake, shell.FakeClips } {
+            shell.FakeClipsControl.set_clips_world(world)
+            let d = studio(width, height)
+            for m in looks { tell(mut d, m) }
+            tell(mut d, .Clips(.SelectClip("one")))
+            report(findings(name, d))
+            for p in [shell.SettingsPage.Clipper, .Storage] {
+                tell(mut d, .Do(.OpenSettings(p)))
+                report(findings("$name, settings", d))
+            }
+        }
+    }
+}
+
+test "every state of the Clip page is sound in every theme" {
+    for theme in [shell.Theme.Graphite, .Paper, .Signal] { look_at_all(WIDTH, HEIGHT, [.Do(.SetTheme(theme))]) }
+}
+
+test "every state of the Clip page is sound in the smallest window with large controls" {
+    look_at_all(MIN_WIDTH, MIN_HEIGHT, [.Do(.SetDensity(.Comfortable)), .Clips(.SetFormat(.Wide))])
+}
+
+test "the Clip page is sound with the sidebars folded" {
+    look_at_all(MIN_WIDTH, MIN_HEIGHT, [.Do(.ToggleSidebar), .Do(.ToggleInspector), .Clips(.SetFormat(.Square))])
+}
+
+test "many candidates are drawn to the last one" {
+    provide { shell.Fake, shell.FakeClips } {
+        edit_clips() { mut w => w.known.sources = [video("a", [candidate("c$i", "Title $i", 99 - i.to_u32() % 90, i * 60) for i in 0..150u64])] }
+        let d = studio(WIDTH, HEIGHT)
+        for i in 0..150u64 { assert is_shown(d, "$CONTENT/list/cards/c$i") }
+    }
+}

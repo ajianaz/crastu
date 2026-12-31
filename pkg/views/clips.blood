@@ -1,0 +1,277 @@
+/// The Clip page: sources and accepted clips on the left, the candidates of one source in the middle.
+/// `clip_inspector.blood` has the right side.
+namespace views
+
+priv const CARD_MIN: f32 = 236.0
+priv const CARD_COLUMNS: u64 = 3
+priv const CARD_PICTURE: f32 = 66.0
+priv const LINE_HEIGHT: f32 = 60.0
+/// How many bars of loudness are drawn, and how many candidates are marked among them.
+priv const BARS: u64 = 120
+priv const MARKS: u64 = 48
+/// The choices are above each other in a narrower window.
+priv const CHOICES_WIDTH: f32 = 640.0
+priv const STAGE_WIDTH: f32 = 140.0
+priv const ADD_SIZE: f32 = 24.0
+
+priv fn clips_page(mut v: ui.View<shell.Msg>, s: shell.State, l: Look) {
+    let page = s.clips_page()
+    if s.nav.sidebar_open { sidebar(mut v, l) { mut v => clip_sidebar(mut v, page, l) } }
+    let width = v.width() - design.SHELL_RAIL - LINE - design.SPACE_24 * 2.0
+        - (if s.nav.sidebar_open { design.SHELL_SIDEBAR + LINE } else { 0.0 })
+        - (if s.nav.inspector_open { design.SHELL_INSPECTOR + LINE } else { 0.0 })
+    v.col("content", ui.Box { h: .Fill }) { mut v => candidates(mut v, page, width, l) }
+    if s.nav.inspector_open {
+        upright(mut v, "inspector-edge", l)
+        clip_inspector(mut v, page, l)
+    }
+}
+
+priv fn clip_sidebar(mut v: ui.View<shell.Msg>, page: shell.ClipsPage, l: Look) {
+    v.row("sources-head", ui.Box { align: .Center }) { mut v =>
+        prose(mut v, "title", page.sources_title, l.f.strong(), l.t.text)
+        v.describe_heading()
+        icon_button(mut v, "add", "plus", page.add, ADD_SIZE, button_style(.Secondary, l), l)
+    }
+    if page.no_sources is .Some(text) { hint(mut v, "no-sources", text, l) }
+    v.scroll("lists", ui.Box { h: .Fill, gap: design.SPACE_16 }) { mut v =>
+        if !page.sources.is_empty() {
+            v.col("sources", ui.Box { gap: design.SPACE_4 * 0.5 }) { mut v =>
+                for i in 0..page.sources.len() { v.row_ix(i, ui.Box {}) { mut v => source_row(mut v, page.sources[i], l) } }
+            }
+        }
+        divider(mut v, l)
+        prose(mut v, "accepted-title", page.accepted_title, l.f.strong(), l.t.text)
+        v.describe_heading()
+        if page.no_accepted is .Some(text) { hint(mut v, "no-accepted", text, l) }
+        v.col("accepted", ui.Box { gap: design.SPACE_8 }) { mut v =>
+            for i in 0..page.accepted.len() { v.row_ix(i, ui.Box {}) { mut v => accepted_row(mut v, page.accepted[i], l) } }
+        }
+    }
+    v.col("export", ui.Box { gap: design.SPACE_8 }) { mut v =>
+        if page.export_about is .Some(text) { hint(mut v, "about", text, l) }
+        button_wide(mut v, "button", page.export, .Fill, l)
+    }
+}
+
+/// How a row of a sidebar looks, chosen or not.
+priv fn row_style(selected: bool, l: Look) -> ui.Style {
+    ui.Style {
+        bg: .Some(if selected { l.t.raised } else { ui.Color.clear() })
+        hover_bg: .Some(l.t.raised)
+        radius: design.RADIUS_CONTROL
+        clip_children: true
+    }
+}
+
+priv fn source_row(mut v: ui.View<shell.Msg>, r: shell.SourceRow, l: Look) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: design.SPACE_8, bottom: 0.0 }, ..row_style(r.selected, l) })
+    v.row("row", ui.Box { min_h: l.hit + design.SPACE_4, align: .Center, gap: design.SPACE_8, style: st }) { mut v =>
+        clickable(mut v, r.msg)
+        v.describe(if r.selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.describe_label(r.label)
+        let mark = v.style(ui.Style { bg: .Some(if r.selected { l.t.accent } else { ui.Color.clear() }) })
+        v.col("mark", ui.Box { w: .Fixed(MARK_WIDTH), h: .Fill, style: mark }) { mut _v => }
+        prose(mut v, "name", r.name, if r.selected { l.f.strong() } else { l.f.body() }, l.t.text)
+        words(mut v, "detail", r.detail, l.f.figures(), tone_ink(r.tone, l))
+    }
+}
+
+priv fn accepted_row(mut v: ui.View<shell.Msg>, r: shell.AcceptedRow, l: Look) {
+    let st = v.style(ui.Style {
+        bg: .Some(l.t.raised)
+        hover_bg: .Some(l.t.border)
+        border_w: LINE
+        border: .Some(if r.selected { l.t.accent } else { l.t.raised })
+        radius: design.SPACE_8
+        pad: ui.Insets.all(design.SPACE_8)
+    })
+    v.col("row", ui.Box { gap: design.SPACE_4, style: st }) { mut v =>
+        clickable(mut v, r.msg)
+        v.describe(if r.selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.describe_label("${r.title}, ${r.detail}")
+        prose(mut v, "title", r.title, l.f.body(), l.t.text)
+        prose(mut v, "detail", r.detail, l.f.label(), tone_ink(r.tone, l))
+        if r.part is .Some(part) { progress(mut v, "part", part, l) }
+    }
+}
+
+priv fn candidates(mut v: ui.View<shell.Msg>, page: shell.ClipsPage, width: f32, l: Look) {
+    v.col("top", ui.Box { gap: design.SPACE_12, pad: ui.Insets.xy(design.SPACE_24, design.SPACE_16) }) { mut v =>
+        v.row("head", ui.Box { gap: design.SPACE_12, align: .Center }) { mut v =>
+            page_title(mut v, page.title, page.about, l)
+            if page.undo is .Some(b) { button(mut v, "undo", b, l) }
+            button(mut v, "find", page.find, l)
+        }
+        if width >= CHOICES_WIDTH {
+            v.row("choices", ui.Box { gap: design.SPACE_16, align: .Center }) { mut v => clip_choices(mut v, page, l) }
+        } else {
+            v.col("choices", ui.Box { gap: design.SPACE_8 }) { mut v => clip_choices(mut v, page, l) }
+        }
+    }
+    v.scroll("list", ui.Box { h: .Fill, gap: design.SPACE_12, pad: ui.Insets { left: design.SPACE_24, top: 0.0, right: design.SPACE_24, bottom: design.SPACE_24 } }) { mut v =>
+        for i in 0..page.notices.len() { v.row_ix(i, ui.Box {}) { mut v => notice(mut v, "notice", page.notices[i], l) } }
+        if page.reading is .Some(r) { reading(mut v, r, l) }
+        if page.working is .Some(w) { working(mut v, w, l) }
+        if page.hidden is .Some((text, b)) {
+            v.row("hidden", ui.Box { gap: design.SPACE_4, align: .Center }) { mut v =>
+                words(mut v, "text", text, l.f.label(), l.t.text_2)
+                button(mut v, "button", b, l)
+            }
+        }
+        if page.start is .Some(e) { start_card(mut v, e, l) }
+        if !page.cards.is_empty() {
+            let fits = ((width + design.SPACE_12) / (CARD_MIN + design.SPACE_12)).to_u64()
+            let tracks = [ui.GridTrack.Fr(1.0) for _ in 0..std.num.max(1, std.num.min(fits, CARD_COLUMNS))]
+            v.grid("cards", ui.Box { gap: design.SPACE_12 }, tracks) { mut v =>
+                for c in page.cards { clip_card(mut v, c, page.shape, l) }
+            }
+        }
+    }
+    if page.line is .Some(x) {
+        v.row("line-place", ui.Box { pad: ui.Insets { left: design.SPACE_24, top: design.SPACE_12, right: design.SPACE_24, bottom: design.SPACE_16 } }) { mut v =>
+            source_line(mut v, x, width, l)
+        }
+    }
+}
+
+priv fn clip_choices(mut v: ui.View<shell.Msg>, page: shell.ClipsPage, l: Look) {
+    for (key, c) in [("format", page.format.clone()), ("captions", page.captions.clone())] {
+        v.row(key, ui.Box { w: .Hug, gap: design.SPACE_8, align: .Center }) { mut v =>
+            words(mut v, "label", c.title, l.f.label(), l.t.text_2)
+            segments(mut v, "choice", c, l)
+        }
+    }
+}
+
+priv fn reading(mut v: ui.View<shell.Msg>, r: shell.ReadingPart, l: Look) {
+    let st = card_style(mut v, l)
+    v.col("reading", ui.Box { gap: design.SPACE_12, style: st }) { mut v =>
+        v.row("head", ui.Box { gap: design.SPACE_12, align: .Center }) { mut v =>
+            v.col("text", ui.Box { gap: design.SPACE_4 }) { mut v =>
+                prose(mut v, "title", r.title, l.f.strong(), l.t.text)
+                v.describe_live_polite()
+                hint(mut v, "about", r.about, l)
+            }
+            if r.button is .Some(b) { button(mut v, "button", b, l) }
+        }
+        for i in 0..r.stages.len() {
+            let x = r.stages[i]
+            v.row_ix(i, ui.Box { gap: design.SPACE_12, align: .Center }) { mut v =>
+                let name = v.style(ui.Style { font: l.f.body(), color: .Some(l.t.text) })
+                v.text_box("name", x.name, .Fixed(STAGE_WIDTH), .Hug, name)
+                if x.part is .Some(part) { v.row("bar", ui.Box {}) { mut v => progress(mut v, "part", part, l) } }
+                if x.part is .Some(_) { words(mut v, "status", x.status, l.f.figures(), tone_ink(x.tone, l)) } else {
+                    prose(mut v, "status", x.status, l.f.label(), tone_ink(x.tone, l))
+                }
+            }
+        }
+    }
+}
+
+priv fn working(mut v: ui.View<shell.Msg>, w: shell.Working, l: Look) {
+    let st = card_style(mut v, l)
+    v.col("working", ui.Box { gap: design.SPACE_12, style: st }) { mut v =>
+        v.row("head", ui.Box { gap: design.SPACE_12, align: .Center }) { mut v =>
+            prose(mut v, "text", w.text, l.f.strong(), l.t.text)
+            button(mut v, "cancel", w.cancel, l)
+        }
+        progress(mut v, "part", w.part, l)
+    }
+}
+
+priv fn start_card(mut v: ui.View<shell.Msg>, e: shell.Start, l: Look) {
+    let st = card_style(mut v, l)
+    v.col("start", ui.Box { gap: design.SPACE_12, style: st, align: .Center }) { mut v =>
+        words(mut v, "title", e.title, l.f.strong(), l.t.text)
+        let text = v.style(ui.Style { font: ui.Font.aligned(design.TYPE_BODY, l.f.regular, .Center), color: .Some(l.t.text_2) })
+        v.text_box("text", e.text, .Fill, .Hug, text)
+        if e.action is .Some(b) { button(mut v, "button", b, l) }
+    }
+}
+
+/// A picture, or a sign for one while there is none.
+priv fn picture<Msg>(mut v: ui.View<Msg>, key: str, image: u32, w: f32, h: f32, l: Look) {
+    let st = v.style(ui.Style { bg: .Some(l.t.media_bg), radius: design.RADIUS_CONTROL, clip_children: true })
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center, style: st }) { mut v =>
+        if image != 0 { v.image("image", ui.Size.new(w, h), ui.ImageId { raw: image }) } else {
+            icon(mut v, "none", "someone", std.num.min(std.num.min(w, h) * 0.5, design.SPACE_32 * 1.5), l.t.media_icon)
+        }
+        v.decorative()
+    }
+}
+
+priv fn clip_card(mut v: ui.View<shell.Msg>, c: shell.ClipCard, shape: (f32, f32), l: Look) {
+    let edge = if c.selected || c.accepted { l.t.accent } else { l.t.border }
+    let st = v.style(ui.Style {
+        bg: .Some(l.t.surface)
+        hover_bg: .Some(l.t.raised)
+        border_w: if c.selected { LINE * 2.0 } else { LINE }
+        border: .Some(edge)
+        radius: design.RADIUS_CARD
+        pad: ui.Insets.all(if c.selected { design.SPACE_12 - LINE } else { design.SPACE_12 })
+    })
+    v.row(c.id, ui.Box { h: .Fill, gap: design.SPACE_12, style: st }) { mut v =>
+        clickable(mut v, c.msg)
+        v.describe(if c.selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.describe_label(c.label)
+        let (w, h) = shape
+        picture(mut v, "picture", c.picture, CARD_PICTURE, CARD_PICTURE * h / w, l)
+        let ink = if c.rejected { l.t.text_2 } else { l.t.text }
+        v.col("text", ui.Box { gap: design.SPACE_4 }) { mut v =>
+            v.row("score", ui.Box { gap: design.SPACE_8, align: .Center }) { mut v =>
+                words(mut v, "number", c.score, l.f.score(), if c.is_high && !c.rejected { l.t.accent } else { ink })
+                words(mut v, "word", "score", l.f.label(), l.t.text_2)
+            }
+            prose(mut v, "title", c.title, l.f.strong(), ink)
+            words(mut v, "range", c.range, l.f.figures(), l.t.text_2)
+            prose(mut v, "reason", c.reason, l.f.label(), l.t.text_2)
+            if c.badge is .Some(b) { badge(mut v, "badge", b, l) }
+        }
+    }
+}
+
+/// The whole source from left to right: how loud it is, and where the candidates are.
+priv fn source_line(mut v: ui.View<shell.Msg>, x: shell.SourceLine, width: f32, l: Look) {
+    let st = v.style(ui.Style { bg: .Some(l.t.surface), border_w: LINE, border: .Some(l.t.border), radius: design.RADIUS_CARD, pad: ui.Insets.all(design.SPACE_12) })
+    v.col("line", ui.Box { gap: design.SPACE_8, style: st }) { mut v =>
+        v.row("ticks", ui.Box {}) { mut v =>
+            for i in 0..x.ticks.len() {
+                if i > 0 { v.spacer("space-$i", .Fill, .Hug) }
+                words(mut v, "tick-$i", x.ticks[i], l.f.figures(), l.t.text_2)
+            }
+        }
+        let size = ui.Size.new(std.num.max(width - design.SPACE_12 * 2.0 - LINE * 2.0, 1.0), LINE_HEIGHT)
+        v.canvas("wave", size) { mut c, _ => paint_line(x, size, l, mut c) }
+        v.describe_image(x.label)
+    }
+}
+
+priv fn paint_line(x: shell.SourceLine, size: ui.Size, l: Look, mut c: ui.canvas.Ctx) {
+    let middle = size.h * 0.5
+    let step = size.w / BARS.to_f32()
+    let bar = ui.canvas.StrokeStyle { width: std.num.max(step * 0.5, LINE), ink: l.t.wave, caps: ui.CAP_ROUND }
+    if !x.levels.is_empty() {
+        for i in 0..BARS {
+            let level = std.num.min(std.num.max(x.levels[i * x.levels.len() / BARS], 0.0), 1.0)
+            let half = std.num.max(level * (middle - design.SPACE_4), LINE)
+            let at = (i.to_f32() + 0.5) * step
+            c.line(ui.canvas.Pt.new(at, middle - half), ui.canvas.Pt.new(at, middle + half), bar)
+        }
+    }
+    for i in 0..std.num.min(x.marks.len(), MARKS) {
+        let m = x.marks[i]
+        let from = m.from * size.w
+        let to = std.num.max(m.to * size.w, from + design.SPACE_4)
+        let fill = (if m.selected { l.t.accent } else { l.t.text_3 }).with_alpha(0.3)
+        let edge = ui.canvas.StrokeStyle { width: LINE, ink: if m.selected { l.t.accent } else { l.t.text_3 } }
+        c.tri_solid(ui.canvas.Pt.new(from, 0.0), ui.canvas.Pt.new(to, 0.0), ui.canvas.Pt.new(from, size.h), fill, 0)
+        c.tri_solid(ui.canvas.Pt.new(to, 0.0), ui.canvas.Pt.new(to, size.h), ui.canvas.Pt.new(from, size.h), fill, 0)
+        c.line(ui.canvas.Pt.new(from, 0.0), ui.canvas.Pt.new(from, size.h), edge)
+        c.line(ui.canvas.Pt.new(to, 0.0), ui.canvas.Pt.new(to, size.h), edge)
+    }
+    if x.playhead is .Some(at) {
+        let ink = ui.canvas.StrokeStyle { width: LINE * 2.0, ink: l.t.accent }
+        c.line(ui.canvas.Pt.new(at * size.w, 0.0), ui.canvas.Pt.new(at * size.w, size.h), ink)
+    }
+}
