@@ -45,8 +45,9 @@ pub struct Driver {
     priv started_ms: u64
     /// From the key down to the first sample, once there is one.
     priv first_sample_ms: Option<u64>
-    /// When the microphone last gave sound.
-    priv heard_ms: u64
+    /// When the microphone last gave sound. `.None` until the first turn after its start, because starting
+    /// can take seconds of its own turn.
+    priv heard_ms: Option<u64>
     /// What the key's clock said when the driver's clock was 0.
     priv key_clock_ms: Option<u64>
     priv ended: Vec<Ended>
@@ -92,7 +93,7 @@ pub fn Driver.new(key: ports.HotkeyKey, limits: Limits = Limits {}) -> Driver {
         pressed_ms: 0
         started_ms: 0
         first_sample_ms: .None
-        heard_ms: 0
+        heard_ms: .None
         key_clock_ms: .None
         ended: []
         paste_asked: false
@@ -224,7 +225,7 @@ pub fn Driver.turn(mut d: Driver, now_ms: u64, move replies: Vec<Reply>) -> Vec<
         let got = ports.Mic.drain(mut d.live)
         level = ports.Mic.level()
         d.note_sound(now_ms, got)
-        if now_ms >= d.heard_ms + MIC_SILENT_MS { d.handle(now_ms, .MicLost, mut jobs) }
+        if since(now_ms, d.heard_ms ?? now_ms) >= MIC_SILENT_MS { d.handle(now_ms, .MicLost, mut jobs) }
     }
     d.focus_before = .None
     d.handle(now_ms, .Tick { level }, mut jobs)
@@ -296,8 +297,8 @@ priv fn Driver.time_of(d: Driver, now_ms: u64, at_ms: u64) -> u64 {
 
 /// Notes that the microphone gave `got` samples in this turn.
 priv fn Driver.note_sound(mut d: Driver, now_ms: u64, got: u64) {
+    if now_ms > d.started_ms && (got > 0 || d.heard_ms is .None) { d.heard_ms = .Some(now_ms) }
     if got == 0 { return }
-    d.heard_ms = now_ms
     // Starting the microphone takes a part of its turn, so that turn's time is too early to count from.
     if d.first_sample_ms is .Some(_) || now_ms == d.started_ms { return }
     d.first_sample_ms = .Some(since(since(now_ms, length_ms(d.live.len())), d.pressed_ms))
@@ -371,7 +372,7 @@ priv fn Driver.carry_out(mut d: Driver, now_ms: u64, move command: Command, mut 
             d.live.clear()
             d.first_sample_ms = .None
             d.started_ms = now_ms
-            d.heard_ms = now_ms
+            d.heard_ms = .None
             let result: Result<(), ports.Failure> = try ports.Mic.start()
             match move result {
                 .Ok(_) => .None
