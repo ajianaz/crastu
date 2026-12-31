@@ -1,0 +1,88 @@
+/// Lists, downloads and removes models by hand:
+///
+///     blood run models.cli.main -- list DIR
+///     blood run models.cli.main -- download DIR ID
+///     blood run models.cli.main -- verify DIR ID
+///     blood run models.cli.main -- remove DIR ID
+///
+/// Ctrl-C keeps the part; the next `download` resumes it. `HTTPS_PROXY` is honoured.
+namespace models.cli
+
+priv const USAGE: str = "usage: list DIR | download DIR ID | verify DIR ID | remove DIR ID"
+
+/// Whoever types the command asks for the request, so there is no Offline switch here.
+priv layer Asked: ports.NetGate {
+    fn check(_what: str, _url: str) fails { ports.Failure } {}
+}
+
+/// What the client and the downloader use of the machine.
+priv bundle Machine = {
+    std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live
+    std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live
+}
+
+pub fn main() -> u8 {
+    provide { Machine, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
+        try { run(std.os.args())? } catch {
+            e => {
+                std.sys.Stdio.eprintln(e.failure().message)
+                1
+            }
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { Machine, std.tasks.Tasks, tls.Tls } fails { models.Error } {
+    let catalogue = models.Catalogue.builtin()?
+    if args.len() == 2 && args[0] == "list" {
+        for m in catalogue.all() {
+            let state = if models.is_present(m, args[1]) { "installed" } else { "-" }
+            say("${m.id}  $state  ${m.size_bytes() / 1000} kB  ${m.licence}  ${m.name}")
+        }
+        return 0
+    }
+    if args.len() == 3 && catalogue.get(args[2]) is .Some(m) {
+        if args[0] == "download" {
+            say(download(m, args[1])?)
+            return 0
+        }
+        if args[0] == "verify" {
+            say(models.require_installed(m, args[1])?)
+            return 0
+        }
+        if args[0] == "remove" {
+            models.remove(m, args[1])?
+            return 0
+        }
+    }
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}
+
+priv fn download(m: models.Model, dir: str) -> str needs { Machine, std.tasks.Tasks, tls.Tls } fails { models.Error } {
+    let shown: u64 = 0
+    if std.sys.Env.var("HTTPS_PROXY") is .Some(text) {
+        let .Some(proxy) = proxy_address(text) else {
+            fail models.Error.Network { host: "the proxy", problem: "HTTPS_PROXY is not usable", timed_out: false }
+        }
+        let hosts = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer { let _ = std.sync.Shared.release_mutex(move hosts) }
+        let config = http.ClientReactorConfig { allow_private_ips: true }
+        return provide { Tickets(hosts), Tunnels(hosts, proxy), http.Client.Reactor(config), Asked } {
+            models.download(m, dir) { p => show(p, mut shown) }?
+        }
+    }
+    provide { http.DnsLookup, http.Client.Live, Asked } { models.download(m, dir) { p => show(p, mut shown) }? }
+}
+
+/// One line per tenth of the model.
+priv fn show(p: models.Progress, mut shown: u64) -> models.Step needs { std.sys.Stdio } {
+    let tenth = p.done * 10 / p.total
+    if tenth > shown {
+        shown = tenth
+        std.sys.Stdio.eprintln("${tenth * 10}%")
+    }
+    .Continue
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
