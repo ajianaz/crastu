@@ -21,40 +21,72 @@ priv fn page_at(words: [WordTiming], style: CaptionStyle, t: f64) -> [WordTiming
 priv fn page_end(words: [WordTiming], at: u64, style: CaptionStyle) -> u64 {
     let full = at + std.num.min(std.num.max(style.words_per_page, 1), words.len() - at)
     for i in at + 1..full {
-        if style.break_at_sentences && ends_sentence(words[i - 1].text) { return i }
+        if style.break_at_sentences && ends_sentence(words[i - 1].text, words[i].text) { return i }
         if finite(words[i].start) - finite(words[i - 1].end) > std.f64.max(finite(style.max_pause), 0.0) { return i }
     }
     full
 }
 
-/// Whether a word ends in `.`, `!`, `?` or `…`, also with quotes or brackets closed after it.
-priv fn ends_sentence(word: str) -> bool {
-    let last = false
+/// Words that end in a full stop in the middle of a sentence: titles and the like, in English and
+/// Indonesian, in lower case.
+priv const SHORT_FORMS: [str; 22] = [
+    "dr", "drs", "dra", "mr", "mrs", "ms", "prof", "st", "jr", "sr", "vs", "ir", "bpk", "sdr", "tn", "ny", "hj",
+    "jl", "kh", "gen", "col", "capt",
+]
+
+priv fn is_short_form(word: str) -> bool {
+    for s in SHORT_FORMS { if s == word { return true } }
+    false
+}
+
+/// Whether a sentence ends between two words. `!` and `?` always end one. After a full stop or an
+/// ellipsis it goes on when the next word is in lower case, and after a short form or an initial.
+priv fn ends_sentence(word: str, next: str) -> bool {
+    let mark: u32 = 0
+    let stem = ""
     for c in word.chars() {
         let u: u32 = c
-        let closing = u == '"' || u == '\'' || u == ')' || u == ']' || u == 0x201D || u == 0x2019 || u == 0xBB
-        if !closing { last = u == '.' || u == '!' || u == '?' || u == 0x2026 }
+        let closing = u == '"' || u == '\'' || u == ')' || u == ']' || u == 0x201D || u == 0x2019 || u == 0xBB || u == 0x300D || u == 0x300F
+        if !closing { mark = u }
+        if u >= 'A' && u <= 'Z' || u >= 'a' && u <= 'z' { stem.push_byte(u.to_u8()) }
     }
-    last
+    if mark == '!' || mark == '?' || mark == 0x3002 || mark == 0xFF01 || mark == 0xFF1F { return true }
+    if mark != '.' && mark != 0x2026 { return false }
+    let short = std.text.lower(stem)
+    if mark == '.' && (is_short_form(short) || word.len() == 2 && stem.len() == 1) { return false }
+    let first: u32 = 0
+    for c in next.chars() {
+        let u: u32 = c
+        first = u
+        break
+    }
+    // "No. 5", but not the answer "No."
+    if short == "no" && first >= '0' && first <= '9' { return false }
+    !(first >= 'a' && first <= 'z')
 }
 
 priv fn draw_caption<L: TextLayout>(words: [WordTiming], style: CaptionStyle, t: f64, opacity: f64, frame: Rect, layout: L, mut ops: Vec<Op>) {
     let page = page_at(words, style, t)
-    // The page as one text, so it wraps and kerns as a sentence, and where each word starts in it.
+    // The page as one text, so it wraps and kerns as a sentence, and where each word is in it.
     let text = ""
-    let starts: Vec<u64> = []
+    let pieces: Vec<Piece> = []
+    let last_wide = false
     for w in page {
         let word = w.text.trim()
-        if text.len() > 0 && word.len() > 0 { text.push(" ") }
-        starts.push(text.len())
+        let (first, last) = edges_wide(word)
+        // Chinese and Japanese words stand side by side.
+        if text.len() > 0 && word.len() > 0 && !(last_wide && first) { text.push(" ") }
+        pieces.push(Piece { start: text.len(), end: text.len() + word.len(), breaks: false })
         text.push(word)
+        if word.len() > 0 { last_wide = last }
     }
+    let shown = pieces.filter { p => p.end > p.start }
     let font_size = std.f64.max(finite(style.font_size), 0.0)
-    let lines = lay_out(layout, style.font, text, font_size, to_pixels(style.area, frame))
+    let lines = lay_out(layout, style.font, text, shown, font_size, to_pixels(style.area, frame))
     let line: u64 = 0
     for i in 0..page.len() {
         let word = page[i].text.trim()
-        let at = starts[i]
+        let at = pieces[i].start
         while line < lines.len() && lines[line].end <= at { line += 1 }
         if word.len() == 0 || line == lines.len() { continue }
         let row = lines[line]
@@ -91,4 +123,15 @@ priv fn draw_word(style: CaptionStyle, move run: TextRun, t: f64, start: f64, en
         if t >= start { run.color = k.fill }
     }
     ops.push(.Text { run })
+}
+
+/// Whether the first and the last character of a word are Chinese or Japanese.
+priv fn edges_wide(word: str) -> (bool, bool) {
+    let first: Option<bool> = .None
+    let last = false
+    for c in word.chars() {
+        last = is_wide(c)
+        if first is .None { first = .Some(last) }
+    }
+    (first ?? false, last)
 }

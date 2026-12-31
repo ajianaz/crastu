@@ -31,7 +31,9 @@ test "the export and the preview show the same bytes, forward and in any order" 
             assert export(c, f, "out.mp4", SPEC, { (_done, _all) -> bool => true })? == ExportEnd.Done { frames: 90 }
             let film = MediaControl.frames()
             assert film.len() == 90
-            assert film[10] != film[60]
+            // The corner shows the film itself, half a second in; from one second on a colour lies over it.
+            for i in 0u64..30 { assert film[i][0].to_u64() == i + 15 }
+            for i in 60u64..90 { assert film[i][0].to_u64() == std.num.min(i + 15, FILM - 1) }
             let p = Preview.new(1 << 22)
             for i in 0u64..120 {
                 let n = i * 37 % 90
@@ -79,6 +81,33 @@ test "an export has its name only when it is complete" {
             assert std.sys.Fs.read_text("out.mp4")? == "older"
             assert !std.sys.Fs.exists("out.mp4.partial")?
             assert MediaControl.world().2 == 0
+
+            MediaControl.break_at(1000)
+            MediaControl.break_finish()
+            assert refused(c, f) == "disk full at the end"
+            assert std.sys.Fs.read_text("out.mp4")? == "older"
+            assert !std.sys.Fs.exists("out.mp4.partial")?
+        }
+    }
+}
+
+test "the sound of an uneven rate stays in step with the frames" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = inter()?
+        provide { std.sys.MemFs, Direct, FakeMedia, FileFrames(1 << 20), Counting } {
+            let c = Composition { fps: 30000, fps_den: 1001, ..film_page() }
+            c.layers = [Layer.new(0.0, 3.0, .Video { asset: "ntsc.mp4", area: WHOLE, source_start: 0.0, crop: [] })]
+            assert export(c, f, "out.mp4", ExportSpec { audio_rate: 48000, ..SPEC }, { (_done, _all) -> bool => true })? == ExportEnd.Done { frames: 90 }
+            let film = MediaControl.frames()
+            for i in 0u64..90 { assert film[i][0].to_u64() == i }
+            // 1601.6 samples a frame: after every frame the sound is less than one sample behind.
+            let heard: u64 = 0
+            let pieces = MediaControl.pieces()
+            for i in 0..pieces.len() {
+                heard += pieces[i]
+                assert heard == (i + 1) * 48048 / 30
+            }
+            assert heard == 144144
         }
     }
 }

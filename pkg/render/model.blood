@@ -7,6 +7,15 @@ pub const COMPOSITION_VERSION: u32 = 1
 /// The largest frame side.
 pub const MAX_SIDE: u32 = 16384
 
+// Limits far beyond what a video needs, so that a composition from outside cannot stall the renderer.
+priv const MAX_LAYERS: u64 = 1000
+priv const MAX_TITLE: u64 = 2000
+priv const MAX_WORD: u64 = 200
+priv const MAX_PAGE: u64 = 50
+priv const MAX_SCALE: f64 = 10.0
+/// How far an area may reach from the frame's corner, in frames.
+priv const MAX_REACH: f64 = 4.0
+
 /// Why a composition or a style cannot be used. `at` says where.
 @derive(Eq, Show)
 pub enum Invalid {
@@ -15,6 +24,8 @@ pub enum Invalid {
     EmptyFrame
     TooLarge
     BadFps
+    /// Longer than a video needs, in bytes, words or layers.
+    TooMuch { at: str }
     /// Not finite, or negative where that makes no sense.
     BadNumber { at: str }
     /// Before the key in front of it, or not inside the picture.
@@ -29,7 +40,8 @@ pub fn Invalid.message(e: Invalid) -> str {
         .Version { version } => "version $version is not supported by this build",
         .EmptyFrame => "the frame has no width or no height",
         .TooLarge => "a frame side is over $MAX_SIDE pixels",
-        .BadFps => "the frame rate must be at least 1",
+        .TooMuch { at } => "too long: $at",
+        .BadFps => "the frame rate must be 1 to 1000",
         .BadNumber { at } => "not a usable number: $at",
         .BadCrop { at } => "a crop is out of order or outside the picture: $at",
         .BadWord { at } => "a word is out of order or contains a space: $at",
@@ -47,7 +59,9 @@ pub struct Composition {
     pub version: u32
     pub width: u32
     pub height: u32
+    /// Frames a second are `fps / fps_den`, such as 30000 / 1001.
     pub fps: u32
+    pub fps_den: u32 = 1
     pub duration: f64
     /// Drawn bottom to top.
     pub layers: Vec<Layer>
@@ -107,18 +121,21 @@ pub fn Composition.to_json(c: Composition) -> str { std.json.encode<Composition>
 
 /// The time of frame `index`.
 pub fn Composition.frame_time(c: Composition, index: u64) -> f64 {
-    if c.fps == 0 { 0.0 } else { index.to_f64() / c.fps.to_f64() }
+    if c.fps == 0 { 0.0 } else { index.to_f64() * c.fps_den.to_f64() / c.fps.to_f64() }
 }
 
-/// The frame on screen at `t` seconds.
+/// The frame on screen at `t` seconds; at the end and after it, the last one.
 pub fn Composition.frame_at(c: Composition, t: f64) -> u64 {
     // A little over, because the time of a frame is rounded.
-    std.f64.floor(std.f64.max(finite(t), 0.0) * c.fps.to_f64() + 1.0e-6).to_u64()
+    if c.fps_den == 0 { return 0 }
+    let n = std.f64.floor(std.f64.max(finite(t), 0.0) * c.fps.to_f64() / c.fps_den.to_f64() + 1.0e-6).to_u64()
+    std.num.min(n, c.frames().saturating_sub(1))
 }
 
 /// How many frames the composition is long.
 pub fn Composition.frames(c: Composition) -> u64 {
-    std.f64.ceil(std.f64.max(finite(c.duration), 0.0) * c.fps.to_f64() - 1.0e-6).to_u64()
+    if c.fps_den == 0 { return 0 }
+    std.f64.ceil(std.f64.max(finite(c.duration), 0.0) * c.fps.to_f64() / c.fps_den.to_f64() - 1.0e-6).to_u64()
 }
 
 /// What an editor should refuse. Rendering is safe without it: bad numbers count as 0 there.
@@ -126,8 +143,10 @@ pub fn Composition.validate(c: Composition) fails { Invalid } {
     if c.version == 0 || c.version > COMPOSITION_VERSION { fail Invalid.Version { version: c.version } }
     if c.width == 0 || c.height == 0 { fail Invalid.EmptyFrame }
     if c.width > MAX_SIDE || c.height > MAX_SIDE { fail Invalid.TooLarge }
-    if c.fps == 0 { fail Invalid.BadFps }
+    // The upper limit of the numbers keeps the count of sound samples within 64 bits.
+    if c.fps_den == 0 || c.fps < c.fps_den || c.fps > 1_000_000 || c.fps / c.fps_den > 1000 { fail Invalid.BadFps }
     if !is_time(c.duration) { fail Invalid.BadNumber { at: "composition duration" } }
+    if c.layers.len() > MAX_LAYERS { fail Invalid.TooMuch { at: "the list of layers" } }
     for i in 0..c.layers.len() {
         let layer = c.layers[i]
         if !is_time(layer.start) || !is_time(layer.duration) || !layer.opacity.is_finite() {
@@ -136,6 +155,12 @@ pub fn Composition.validate(c: Composition) fails { Invalid } {
         if layer.kind is .Caption { words, style } {
             check_style_version(style)?
             check_words(words, i)?
+            if style.words_per_page > MAX_PAGE { fail Invalid.TooMuch { at: "layer $i words per page" } }
+            check_pop(style.pop_in, i)?
+        }
+        if layer.kind is .Title { text, enter, .. } {
+            if text.len() > MAX_TITLE { fail Invalid.TooMuch { at: "layer $i text" } }
+            check_pop(enter, i)?
         }
         check_place(layer.kind, i)?
         if layer.kind is .Image { crop, .. } | .Video { crop, .. } { check_crop(crop, i)? }
@@ -147,6 +172,7 @@ priv fn check_words(words: [WordTiming], layer: u64) fails { Invalid } {
     for i in 0..words.len() {
         let w = words[i]
         if !is_time(w.start) || !is_time(w.end) { fail Invalid.BadNumber { at: "layer $layer word $i" } }
+        if w.text.len() > MAX_WORD { fail Invalid.TooMuch { at: "layer $layer word $i" } }
         if w.end < w.start || w.start < last || has_space(w.text) {
             fail Invalid.BadWord { at: "layer $layer word $i" }
         }
@@ -162,9 +188,21 @@ priv fn check_place(kind: LayerKind, layer: u64) fails { Invalid } {
         .Title { area, font_size, .. } => (area, font_size),
         .Caption { style, .. } => (style.area, style.font_size),
     }
-    if !(font_size > 0.0) || !font_size.is_finite() { fail Invalid.BadNumber { at: "layer $layer font size" } }
-    let sound = area.x.is_finite() && area.y.is_finite() && is_time(area.w) && is_time(area.h) && area.w > 0.0 && area.h > 0.0
+    if !(font_size > 0.0 && font_size <= MAX_SIDE.to_f64()) { fail Invalid.BadNumber { at: "layer $layer font size" } }
+    let sound = area.x.abs() <= MAX_REACH && area.y.abs() <= MAX_REACH
+        && area.w > 0.0 && area.w <= MAX_REACH && area.h > 0.0 && area.h <= MAX_REACH
     if !sound { fail Invalid.BadNumber { at: "layer $layer area" } }
+}
+
+priv fn check_pop(pop: Option<PopIn>, layer: u64) fails { Invalid } {
+    let .Some(p) = pop else { return }
+    let sound = p.from_scale >= 0.0 && p.from_scale <= MAX_SCALE
+    let curve = match p.curve {
+        .Ease { easing: .BackOut { overshoot }, duration } => overshoot.abs() <= MAX_SCALE && is_time(duration),
+        .Ease { duration, .. } => is_time(duration),
+        .Spring { spring } => is_time(spring.duration) && spring.bounce.is_finite(),
+    }
+    if !sound || !curve { fail Invalid.BadNumber { at: "layer $layer pop-in" } }
 }
 
 priv fn check_crop(keys: [CropKey], layer: u64) fails { Invalid } {

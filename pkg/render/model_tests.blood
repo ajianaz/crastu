@@ -12,6 +12,12 @@ priv fn video(move crop: Vec<CropKey>) -> Composition {
     comp([Layer.new(0.0, 5.0, .Video { asset: "a", area: WHOLE, source_start: 0.0, crop })])
 }
 
+/// A title whose area is `reach` frames wide.
+priv fn title_layer(text: str, reach: f64, enter: Option<PopIn>) -> Layer {
+    let area = Rect.new(0.0, 0.0, reach, 1.0)
+    Layer.new(0.0, 5.0, .Title { text: text.clone(), font: .None, font_size: 10.0, color: Rgba.rgb(1, 1, 1), area, enter })
+}
+
 priv fn refusal(c: Composition) -> Option<Invalid> {
     try { c.validate()?; .None } catch { e => .Some(e) }
 }
@@ -38,6 +44,42 @@ test "sizes, rates and times are checked" {
     assert refusal(Composition { duration: -1.0, ..comp([]) }) is .Some(Invalid.BadNumber { .. })
     let nan = Layer.new(std.f64.NAN, 1.0, .Solid { color: Rgba.rgb(0, 0, 0) })
     assert refusal(comp([nan])) == .Some(Invalid.BadNumber { at: "layer 0 start, duration or opacity" })
+}
+
+test "a rate can be a fraction, and an hour of it stays in step" {
+    let c = Composition { fps: 30000, fps_den: 1001, duration: 3600.0, ..comp([]) }
+    c.validate()?
+    assert c.frames() == 107893
+    for n in 0u64..107893 {
+        let t = c.frame_time(n)
+        assert c.frame_at(t) == n
+        // A file with that rate has the same frame at that time, to the microsecond.
+        assert (t * 1.0e6 - (n * 1_001_000 / 30).to_f64()).abs() <= 1.0
+    }
+    for (fps, fps_den) in [(0u32, 1u32), (30, 0), (1, 2), (5000, 1), (2_000_000, 2000)] {
+        assert refusal(Composition { fps, fps_den, ..comp([]) }) == .Some(Invalid.BadFps)
+    }
+}
+
+test "the end of a composition shows its last frame" {
+    let c = comp([])
+    assert c.frame_at(9.99) == 299
+    assert c.frame_at(10.0) == 299
+    assert c.frame_at(500.0) == 299
+    assert Composition { duration: 0.0, ..comp([]) }.frame_at(1.0) == 0
+}
+
+test "what no video needs is refused" {
+    let long = "word "
+    while long.len() <= MAX_TITLE { long.push("word ") }
+    assert refusal(comp([title_layer(long, 1.0, .None)])) == .Some(Invalid.TooMuch { at: "layer 0 text" })
+    assert refusal(comp([title_layer("a", 1000.0, .None)])) == .Some(Invalid.BadNumber { at: "layer 0 area" })
+    let ease = Curve.Ease { easing: .Linear, duration: 1.0 }
+    assert refusal(comp([title_layer("a", 1.0, .Some(PopIn { from_scale: 1.0e9, curve: ease }))])) == .Some(Invalid.BadNumber { at: "layer 0 pop-in" })
+    let wild = Curve.Ease { easing: .BackOut { overshoot: 1.0e9 }, duration: 1.0 }
+    assert refusal(comp([title_layer("a", 1.0, .Some(PopIn { from_scale: 1.0, curve: wild }))])) == .Some(Invalid.BadNumber { at: "layer 0 pop-in" })
+    assert refusal(captions([], CaptionStyle { words_per_page: 51, ..CaptionStyle.new() })) == .Some(Invalid.TooMuch { at: "layer 0 words per page" })
+    assert refusal(captions([WordTiming.new(long.replace(" ", ""), 0.0, 1.0)])) == .Some(Invalid.TooMuch { at: "layer 0 word 0" })
 }
 
 test "words must be in order and in one piece" {
@@ -105,6 +147,8 @@ test "the JSON of the Rust version still reads" {
 test "default captions stay clear of what apps cover on a tall video" {
     let tall = CaptionStyle.for_frame(1080, 1920).area
     assert tall.y + tall.h < 0.65
+    for (w, h) in [(720u32, 1280u32), (608, 1080), (2160, 3840)] { assert CaptionStyle.for_frame(w, h).area == tall }
+    assert CaptionStyle.new().area == tall
     for (w, h) in [(1080u32, 1080u32), (1920, 1080), (1080, 1350)] { assert CaptionStyle.for_frame(w, h).area == Rect.new(0.1, 0.65, 0.8, 0.2) }
 }
 
