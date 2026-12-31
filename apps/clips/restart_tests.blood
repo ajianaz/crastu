@@ -5,19 +5,22 @@ namespace clips
 priv fn works(film: str) needs { Stage, shell.Clips, std.sys.Clock } {
     let p = Page {}
     let clips = searched(mut p, film).sources[0].clips.clone()
-    assert clips.len() >= 4
+    assert clips.len() >= 6
     let source = shell.Clips.snapshot().sources[0].id.clone()
     let ids = [c.id.clone() for c in clips]
     let assert .Some(w) = clips[1].words.clone()
     ask(mut p, .Decide { clip: ids[0].clone(), decision: .Rejected })
     ask(mut p, .Cut { clip: ids[1].clone(), from: w.from, to: w.to - 1 })
+    let assert .Some(v) = clips[5].words.clone()
+    ask(mut p, .Correct { clip: ids[5].clone(), word: v.from + 40, text: shell.Private { text: "TIMBUKTU" } })
     ask(mut p, .Correct { clip: ids[1].clone(), word: w.from, text: shell.Private { text: "ZANZIBAR" } })
     ask(mut p, .SetLayout { clip: ids[2].clone(), layout: .TwoFaces })
     ask(mut p, .Decide { clip: ids[3].clone(), decision: .Accepted })
     ask(mut p, .Decide { clip: ids[3].clone(), decision: .Open })
     ask(mut p, .MarkClip { source, from_ms: 1_000, to_ms: 5_000 })
-    ask(mut p, .Export { clips: [ids[2].clone()], format: .Square, captions: .Karaoke, anyway: false })
-    let s = until(p) { x => export_state(x, ids[2]) is .Some(.Done { .. }) }
+    // One clip has a layout only, one is only exported.
+    ask(mut p, .Export { clips: [ids[4].clone()], format: .Square, captions: .Karaoke, anyway: false })
+    let s = until(p) { x => export_state(x, ids[4]) is .Some(.Done { .. }) }
     Stage.set(.Said { words: [std.json.encode(view_of(s))] })
 }
 
@@ -37,18 +40,25 @@ priv fn work_is_kept() needs { Stage, shell.Clips, std.sys.Clock } {
     let before = std.json.decode<Vec<Kept>>(Stage.props().said[0]) ?? []
     let s = until(Page {}) { x => !x.sources.is_empty() }
     assert view_of(s) == before && before.len() > 4
-    assert before.any({ k => k.words.contains("ZANZIBAR") && k.changed }) && before.any({ k => k.layout == "two" && k.export == "square karaoke true" })
+    assert before.any({ k => k.words.contains("ZANZIBAR") && k.changed }) && before.any({ k => k.layout == "two" && k.export == "" }) && before.any({ k => k.export == "square karaoke true" && !k.changed })
     assert before.any({ k => k.by_hand }) && s.sources[0].finding is .Done
     assert s.calibration.rejected == 1
     // Another search leaves what the user worked on.
     let p = Page {}
     ask(mut p, .FindClips { source: s.sources[0].id.clone(), brief: shell.Private { text: "" }, length: .Auto })
     let again = view_of(until(p, has_clips))
-    for k in before { if k.changed || k.by_hand || k.decision != "open" { assert again.contains(k) } }
+    for k in before { if is_worked_on(k) { assert again.contains(k) } }
+    // Also one that does not find them: they are all longer than this.
+    ask(mut p, .FindClips { source: s.sources[0].id.clone(), brief: shell.Private { text: "" }, length: .Upto { seconds: 20 } })
+    let short = view_of(until(p, has_clips))
+    for k in before { if is_worked_on(k) { assert short.contains(k) } }
+    assert before.any({ k => !is_worked_on(k) && !short.any({ x => x.id == k.id }) })
 }
 
+priv fn is_worked_on(k: Kept) -> bool { k.changed || k.by_hand || k.export != "" || k.decision == "rejected" }
+
 test "what the user did to clips is there after a restart and another search" {
-    provide { Machine, StageLive } { check_film("film 170", false, { film => .Work { film: film.clone() } }, [.WorkIsKept]) }
+    provide { Machine, StageLive } { check_film("film 410", false, { film => .Work { film: film.clone() } }, [.WorkIsKept]) }
 }
 
 priv fn stop_reading(film: str) needs { Stage, shell.Clips, std.sys.Clock } {

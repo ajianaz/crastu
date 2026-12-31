@@ -1,0 +1,75 @@
+/// The result of a search, step by step and without a worker.
+namespace clips
+
+priv fn read_facts() -> ports.Facts {
+    let words: Vec<ports.Word> = []
+    for i in 0..400 { words.push(ports.Word { text: if i % 10 == 9 { "end$i." } else { "word$i" }, start_us: i * 400_000, end_us: i * 400_000 + 300_000 }) }
+    ports.Facts {
+        version: ports.FACTS_VERSION, fingerprint: "f", done: [.Probe, .Words], info: ports.MediaInfo { duration_us: 160_000_000, video: .None, audio: .None }
+        picture: .None, cuts_us: [], words, sounds: [], faces: [], texts: []
+    }
+}
+
+test "what a cancelled search found is dropped, and so is that of the search before" {
+    provide { Machine, sql.sqlite.Memory, jobs.Queue.Live, Board.Live } {
+        let _ = store.migrate(clipper.clips_schema())?
+        let _ = store.migrate(kept_schema())?
+        let facts = read_facts()
+        let found = clipper.Suggestions { candidates: clipper.suggest(facts, .{})?, model_failure: .None }
+        assert !found.candidates.is_empty()
+        let b = Book { films: [Film { id: "f", fingerprint: .Some("f"), path: "/a.mp4", rank: "1", facts: .Some(facts) }] }
+        find_clips(mut b, 0, "", .Auto)?
+        let assert .Some(first) = b.films[0].search
+        end_search(mut b.films[0])
+        take_search(mut b, first.ticket, "f", .User, found)?
+        assert b.films[0].clips.is_empty() && b.films[0].finding is .Idle
+        find_clips(mut b, 0, "", .Auto)?
+        take_search(mut b, first.ticket, "f", .User, found)?
+        assert b.films[0].clips.is_empty() && b.films[0].finding is .Running { .. }
+        let assert .Some(second) = b.films[0].search
+        take_search(mut b, second.ticket, "f", .User, found)?
+        assert b.films[0].clips.len() == found.candidates.len() && b.films[0].finding is .Done
+    }
+}
+
+test "a search ends only when its clips are stored" {
+    provide { Machine, StageLive, core.NetGate(false), jobs.Queue.Live, FakeApp, FakeFilms, Board.Live, NoOthers, ClipJobs } {
+        let s = begin_search(.Agent, read_facts(), .{}, .{})?
+        scope {
+            let queue = fork { jobs.run_jobs(.{}) }
+            let ticket: u64 = 0
+            if Board.next(10_000) is .Some(.Searched { ticket: t, .. }) { ticket = t }
+            wait_ms(100)
+            let assert .Some(running) = jobs.Queue.job(s.job)
+            assert ticket == s.ticket && !running.status.is_finished()
+            Board.put_saved(ticket)
+            wait_idle()
+            let assert .Some(ended) = jobs.Queue.job(s.job)
+            assert ended.status is .Done { .. }
+            Board.close()
+            jobs.Queue.close()
+            std.tasks.Task.join_ok(move queue)
+        }
+    }
+}
+
+test "two clips with the same words have two names, and each keeps its own" {
+    provide { Machine, sql.sqlite.Memory } {
+        let _ = store.migrate(clipper.clips_schema())?
+        let _ = store.migrate(kept_schema())?
+        let facts = read_facts()
+        clipper.save_clips("f", clipper.suggest(facts, .{})?, .User)?
+        let all = clipper.list_clips("f", .Heuristic, true)?.clips
+        let (a, b) = (all[0].clone(), all[1].clone())
+        let _ = names_for("f", all)?
+        // An agent moves a copy of the second onto the words of the first.
+        let assert .Done { clip: copy } = clipper.move_clip(b.id, a.first_word, a.last_word, facts, .Agent)?
+        let more = clipper.list_clips("f", .Heuristic, true)?.clips
+        let names = names_for("f", more)?
+        assert names.len() == all.len() + 1 && names.lookup(a.id).is_some() && names.lookup(copy).is_some()
+        let seen: Set<str> = Set.new()
+        for n in names.values_view() { assert seen.insert(n.name.clone()) }
+        let again = names_for("f", more)?
+        for c in more { assert again.lookup(c.id).map({ move n => n.name }) == names.lookup(c.id).map({ move n => n.name }) }
+    }
+}
