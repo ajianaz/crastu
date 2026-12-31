@@ -1,0 +1,328 @@
+namespace shell
+
+/// A window on Settings, Dictation with Whisper installed, after the first `exchange`.
+priv fn open_cleanup() -> State needs { Ready } {
+    change() { mut w => w.installed = ["whisper-small", "silero-vad"] }
+    let s = open_window()
+    send(mut s, .Do(.OpenSettings(.Dictation)))
+    let _ = exchange(mut s, 0)
+    s
+}
+
+priv fn cleaning(s: State) -> CleanupPart {
+    let assert .Some(p) = s.dictation_settings().cleanup
+    p
+}
+
+priv fn use_server(mut s: State, url: str, model: str) needs { Ready } {
+    send(mut s, .Cleanup(.UrlTyped(url.clone())))
+    send(mut s, .Cleanup(.ModelTyped(model.clone())))
+    send(mut s, .Cleanup(.SaveServer))
+}
+
+priv fn save_a_key(mut s: State) needs { Ready } {
+    send(mut s, .Cleanup(.KeyTyped(Secret.new(" sk-secret "))))
+    send(mut s, .Cleanup(.SaveKey))
+    let _ = exchange(mut s, 0)
+}
+
+priv const HOME: str = "https://api.example.com/v1"
+
+test "the speech model is a choice among the installed ones" {
+    provide { Fake } {
+        change() { mut w =>
+            w.catalogue.push(fake_model("whisper-large", "Whisper Large", .SpeechToText, 1))
+            w.catalogue.push(fake_model("whisper-tiny", "Whisper Tiny", .SpeechToText, 1))
+            w.installed = ["whisper-small", "whisper-large", "silero-vad"]
+        }
+        let s = open_window()
+        send(mut s, .Do(.OpenSettings(.Dictation)))
+        let assert .Some(c) = s.dictation_settings().speech.choice
+        assert c.labels == ["Whisper Small", "Whisper Large"] && c.selected == 0
+        assert s.dictation_settings().speech.notice is .None
+        send(mut s, c.msgs[1].clone())
+        assert stored("dictation.model") == Option<str>.Some("whisper-large")
+        assert start().cleanup.speech_model == "whisper-large"
+        // One that is not there cannot be chosen.
+        send(mut s, .Cleanup(.ChooseSpeech("whisper-tiny")))
+        assert s.cleanup.speech_model == "whisper-large"
+    }
+}
+
+test "without an installed speech model the page leads to Models" {
+    provide { Fake } {
+        let s = open_window()
+        send(mut s, .Do(.OpenSettings(.Dictation)))
+        let part = s.dictation_settings().speech
+        assert part.choice is .None
+        let assert .Some(n) = part.notice
+        assert n.title == "No speech model is installed."
+        let assert .Some(b) = n.action
+        send(mut s, b.msg.clone())
+        assert s.nav.shows(.Models)
+    }
+}
+
+test "a chosen model that is gone is named, and none is marked" {
+    provide { Fake } {
+        change() { mut w => w.settings.push(line("dictation.model", "whisper-large")) }
+        let s = open_cleanup()
+        let part = s.dictation_settings().speech
+        let assert .Some(c) = part.choice
+        assert c.selected == c.labels.len()
+        let assert .Some(n) = part.notice
+        assert n.title == "whisper-large is chosen but not installed."
+    }
+}
+
+test "the cleanup is not shown before the app exchanges" {
+    provide { Fake } {
+        let s = open_window()
+        assert s.dictation_settings().cleanup is .None && s.agents_page().host is .None
+        assert exchange(mut s, 0)
+        assert s.dictation_settings().cleanup is .Some(_) && s.agents_page().host is .Some(_)
+        assert !exchange(mut s, 0)
+    }
+}
+
+test "the rules are on and the language model is off at first" {
+    provide { Fake } {
+        let s = open_cleanup()
+        let p = cleaning(s)
+        assert p.rules.on && !p.server.model.on && !p.server.model.enabled
+        assert p.server.note == Option<str>.Some("Save an address and a model name to turn it on.")
+        // Nothing turns it on without a server.
+        send(mut s, .Cleanup(.SetModel(true)))
+        assert !s.cleanup.model_on && stored("cleanup.provider") is .None
+    }
+}
+
+test "a saved server can be turned on, and the page says where the text goes" {
+    provide { Fake } {
+        let s = open_cleanup()
+        use_server(mut s, " $HOME ", "small-model")
+        assert stored("cleanup.base_url") == Option<str>.Some(HOME) && stored("cleanup.model") == Option<str>.Some("small-model")
+        assert !cleaning(s).server.model.on && cleaning(s).server.model.enabled
+        send(mut s, cleaning(s).server.model.msg.clone())
+        assert stored("cleanup.provider") == Option<str>.Some("openai")
+        assert cleaning(s).server.sends.contains("the text of each dictation is sent to api.example.com. Turning Offline on stops that")
+        send(mut s, .Cleanup(.SetKind(.Anthropic)))
+        assert stored("cleanup.provider") == Option<str>.Some("anthropic")
+        let again = start()
+        assert again.cleanup.model_on && again.cleanup.kind == ServerKind.Anthropic && again.cleanup.url == HOME
+        send(mut s, .Do(.SetOffline(true)))
+        assert cleaning(s).server.note == Option<str>.Some("Offline is on: nothing is sent.")
+        send(mut s, .Cleanup(.SetModel(false)))
+        assert stored("cleanup.provider") is .None
+        // Which kind it was is remembered.
+        assert !start().cleanup.model_on && start().cleanup.kind == ServerKind.Anthropic
+    }
+}
+
+test "turning the rules off turns the language model off first" {
+    provide { Fake } {
+        let s = open_cleanup()
+        use_server(mut s, HOME, "m")
+        send(mut s, .Cleanup(.SetModel(true)))
+        send(mut s, .Cleanup(.SetRules(false)))
+        assert stored("cleanup.provider") is .None && stored("cleanup.rules") == Option<str>.Some("false")
+        assert !start().cleanup.rules
+        assert !cleaning(s).server.model.enabled
+        send(mut s, .Cleanup(.SetModel(true)))
+        assert !s.cleanup.model_on
+    }
+}
+
+test "only an address that the request accepts can be saved" {
+    provide { Fake } {
+        for bad in ["api.example.com", "http://api.example.com", "https://me:pw@x.org", "https://x.org/v1?key=1", "https://x.org/#a", "ftp://x.org", "http://127.evil.org"] {
+            let s = open_cleanup()
+            use_server(mut s, bad, "m")
+            assert cleaning(s).server.url.error is .Some(_) && !cleaning(s).server.save.enabled
+            assert stored("cleanup.base_url") is .None
+        }
+        for good in ["https://x.org", "http://localhost:11434/v1", "http://127.0.0.1:1234/v1", "http://[::1]:80/v1"] {
+            let s = open_cleanup()
+            use_server(mut s, good, "m")
+            assert stored("cleanup.base_url") == Option<str>.Some(good.clone())
+            change() { mut w => w.settings.retain { l => l.label != "cleanup.base_url" } }
+        }
+        let s = open_cleanup()
+        use_server(mut s, "http://localhost:11434/v1", "m")
+        assert cleaning(s).server.sends.contains("localhost, a server on this computer")
+    }
+}
+
+test "a key is written once and never shown again" {
+    provide { Fake } {
+        let s = open_cleanup()
+        assert cleaning(s).server.key.status == "No key is saved." && !cleaning(s).server.key.buttons[0].enabled
+        let msg = Msg.Cleanup(.KeyTyped(Secret.new("sk-secret")))
+        assert !"$msg".contains("sk-secret")
+        send(mut s, .Cleanup(.KeyTyped(Secret.new(" sk-secret "))))
+        send(mut s, .Cleanup(.SaveKey))
+        // The key store may be slow: until it answers, nothing is claimed and nothing is shown.
+        assert cleaning(s).server.key.status == "Asking the system's key store" && cleaning(s).server.key.field is .None
+        assert exchange(mut s, 0)
+        assert last(calls()) == "save_key of 9"
+        let k = cleaning(s).server.key
+        assert k.status == "A key is saved." && k.field is .None
+        assert [b.label.clone() for b in k.buttons] == ["Replace", "Remove"]
+        send(mut s, .Cleanup(.ReplaceKey))
+        let assert .Some(f) = cleaning(s).server.key.field
+        assert f.text == ""
+        // Leaving the page forgets what was typed.
+        send(mut s, .Cleanup(.KeyTyped(Secret.new("half"))))
+        send(mut s, .Do(.OpenSettings(.About)))
+        send(mut s, .Do(.OpenSettings(.Dictation)))
+        assert cleaning(s).server.key.field is .None
+        for l in FakeControl.world().settings { assert !l.value.contains("sk-secret") }
+    }
+}
+
+test "removing the key asks first" {
+    provide { Fake } {
+        let s = open_cleanup()
+        save_a_key(mut s)
+        send(mut s, .Cleanup(.AskRemoveKey))
+        assert s.dialog() is .Some(_)
+        send(mut s, .Cancel)
+        let _ = exchange(mut s, 0)
+        assert s.cleanup.key.state == KeyState.Saved
+        send(mut s, .Cleanup(.AskRemoveKey))
+        send(mut s, .Confirm)
+        let _ = exchange(mut s, 0)
+        assert last(calls()) == "remove_key" && s.cleanup.key.state == KeyState.Absent
+    }
+}
+
+test "a problem of the key store is shown" {
+    provide { Fake } {
+        let s = open_cleanup()
+        change() { mut w => w.key = KeyStatus { state: .Absent, problem: .Some("the keychain is locked") } }
+        assert exchange(mut s, 0)
+        assert cleaning(s).server.key.problem == Option<str>.Some("the keychain is locked")
+    }
+}
+
+test "a key never goes to another server" {
+    provide { Fake } {
+        let s = open_cleanup()
+        use_server(mut s, HOME, "m")
+        save_a_key(mut s)
+        send(mut s, .Cleanup(.SetModel(true)))
+        // Another path or model on the same server keeps it.
+        use_server(mut s, "https://api.example.com/v2", "other")
+        assert s.cleanup.model_on && s.cleanup.key.state == KeyState.Saved
+        // Another port is another server.
+        use_server(mut s, "https://api.example.com:8443/v2", "other")
+        assert !s.cleanup.model_on && stored("cleanup.provider") is .None
+        assert only_toast(s).contains("the saved key was removed and the language model is off")
+        // Not even while the key store has not answered yet.
+        assert s.cleanup.key.state == KeyState.Busy
+        let _ = exchange(mut s, 0)
+        assert last(calls()) == "remove_key"
+    }
+}
+
+test "the old server stays when the model cannot be turned off" {
+    provide { Fake } {
+        let s = open_cleanup()
+        use_server(mut s, HOME, "m")
+        save_a_key(mut s)
+        send(mut s, .Cleanup(.SetModel(true)))
+        change() { mut w => w.broken = ["put"] }
+        use_server(mut s, "https://other.example.org", "m")
+        assert s.cleanup.url == HOME && s.cleanup.model_on && stored("cleanup.base_url") == Option<str>.Some(HOME)
+        assert last(toast_texts(s)) == "The language model is still on. Turn Offline on to stop sending dictations."
+        let _ = exchange(mut s, 0)
+        assert s.cleanup.key.state == KeyState.Saved
+    }
+}
+
+test "a switch that cannot be saved stays where it is" {
+    provide { Fake } {
+        let s = open_cleanup()
+        use_server(mut s, HOME, "m")
+        change() { mut w => w.broken = ["put"] }
+        send(mut s, .Cleanup(.SetModel(true)))
+        assert !s.cleanup.model_on
+        send(mut s, .Cleanup(.SetRules(false)))
+        assert s.cleanup.rules
+        s.settings_readable = false
+        send(mut s, .Cleanup(.SetModel(true)))
+        assert !s.cleanup.model_on
+    }
+}
+
+test "the test asks once and shows the answer to that question only" {
+    provide { Fake } {
+        let s = open_cleanup()
+        assert !cleaning(s).server.trial.button.enabled
+        use_server(mut s, HOME, "m")
+        assert cleaning(s).server.trial.button.enabled && cleaning(s).server.trial.sentence == TEST_TEXT
+        send(mut s, .Cleanup(.Test))
+        send(mut s, .Cleanup(.Test))
+        let first = s.cleanup.run
+        let _ = exchange(mut s, 0)
+        assert last(calls()) == "test $first"
+        assert cleaning(s).server.trial.button.label == "Testing" && !cleaning(s).server.trial.button.enabled
+        // Another model name: the running test is about something else now.
+        use_server(mut s, HOME, "m2")
+        change() { mut w => w.tests = [TestResult { run: first, outcome: .Edited("late") }] }
+        assert !exchange(mut s, 0)
+        assert cleaning(s).server.trial.result is .None
+        send(mut s, .Cleanup(.Test))
+        change() { mut w => w.tests = [TestResult { run: s.cleanup.run, outcome: .Failed("The key was refused") }] }
+        assert exchange(mut s, 0)
+        assert cleaning(s).server.trial.result == Option<(Tone, str)>.Some((.Danger, "It does not work: The key was refused"))
+        send(mut s, .Cleanup(.Test))
+        change() { mut w => w.tests = [TestResult { run: s.cleanup.run, outcome: .Edited("Can you\u{202E} send me the notes?") }] }
+        let _ = exchange(mut s, 0)
+        assert cleaning(s).server.trial.result == Option<(Tone, str)>.Some((.Accent, "It works. The answer: Can you send me the notes?"))
+    }
+}
+
+test "Offline and unsaved changes stop the test" {
+    provide { Fake } {
+        let s = open_cleanup()
+        use_server(mut s, HOME, "m")
+        send(mut s, .Cleanup(.ModelTyped("m2")))
+        assert !cleaning(s).server.trial.button.enabled
+        send(mut s, .Cleanup(.ModelTyped("m")))
+        assert cleaning(s).server.trial.button.enabled
+        send(mut s, .Do(.SetOffline(true)))
+        assert !cleaning(s).server.trial.button.enabled
+        send(mut s, .Cleanup(.Test))
+        let _ = exchange(mut s, 0)
+        assert !calls().any({ c => c.starts_with("test") })
+    }
+}
+
+test "the host switch is stored and shows what the host does" {
+    provide { Fake } {
+        let s = open_cleanup()
+        let assert .Some(off) = s.agents_page().host
+        assert !off.switch.on && off.badge.label == "Off"
+        send(mut s, off.switch.msg.clone())
+        assert stored("agents.host") == Option<str>.Some("true") && start().agents.host_wanted
+        let assert .Some(asked) = s.agents_page().host
+        // Wanted is not running.
+        assert asked.switch.on && asked.badge.label == "Off"
+        assert exchange(mut s, 0)
+        let assert .Some(on) = s.agents_page().host
+        assert on.badge == Badge { label: "Running", tone: .Accent }
+        change() { mut w => w.broken = ["host"]; w.host = .Failed("another Crastu answers already") }
+        assert exchange(mut s, 0)
+        let assert .Some(failed) = s.agents_page().host
+        let assert .Some(n) = failed.problem
+        assert failed.badge.label == "Failed" && n.text == "another Crastu answers already"
+        let assert .Some(again) = n.action
+        send(mut s, again.msg.clone())
+        let _ = exchange(mut s, 0)
+        assert last(calls()) == "set_host true"
+        send(mut s, failed.switch.msg.clone())
+        let _ = exchange(mut s, 0)
+        assert s.agents.host == HostStatus.Off && stored("agents.host") == Option<str>.Some("false")
+    }
+}

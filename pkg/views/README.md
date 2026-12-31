@@ -8,6 +8,8 @@ The main window, drawn from `shell.State`. Views decide nothing: every text, bad
 |---|---|
 | `views.window_spec(s)` | The window's options: 1280 by 800, at least 1120 by 640, light or dark and reduced motion from the appearance settings. Declare it on every turn |
 | `views.draw(s, mut v)` | Draws the whole window and binds its keys. Sends `shell.Msg` |
+| `views.approval_spec(s)` | The options of the small window for a request of an agent, `.None` while none waits |
+| `views.draw_approval(s, mut v)` | Draws that window. Sends `shell.Msg` |
 | `views.focus_id(focus, under)` | The control for the focus that `shell.update` returned |
 
 ```blood
@@ -29,6 +31,31 @@ v.scope("main", |move m: shell.Msg| -> Msg { .Main(move m) }) { mut v => views.d
 cmds.focus(views.focus_id(f, ui.key("main")))
 ```
 
+## The window for a request
+
+Declare it apart from the main window, so that it is there when that one is closed. Closing it denies.
+
+```blood
+if views.approval_spec(s) is .Some(spec) {
+    sh.window_with(.Approval, "Crastu: an agent asks", spec)
+    sh.on_close(.Approvals(.DenyShown))
+}
+```
+
+It floats above other windows and never takes the keyboard, so nothing typed for another app answers it. For the keyboard and screen readers the same card is at the top of Settings, Agents: Space on Allow once allows, Enter only says so. Without `origin` the system places it.
+
+## Fonts
+
+`pkg/design/fonts.blood` gives each file of the three pairings a slot of its own in `ui`. The app:
+
+1. ships the files of `design.font_files()` with their `OFL.txt` (they are in `crates/ui/crastu-ui/assets/fonts` today)
+2. registers each one before the first window: `r.font(f.face, "$folder/${f.path}")`. The path needs a slash in it, or `ui` takes it for a family name
+3. sets `AboutInfo.has_fonts` only when every file is there. `Runner.font` does not say whether it worked; `Window.font` does
+
+From then on the views use the pairing of the Appearance page, and that page offers the choice. Without `has_fonts` everything stays in the system's fonts. A weight is a file: `ui` cannot make another one from it. The pill uses the system's fonts until it takes `design.fonts(..)` too.
+
+This was looked at on Linux only. The Mac code of `ui` reads files the same way.
+
 ## Keys
 
 `draw` binds these itself: ⌘K palette, ⌘B sidebar, ⌥⌘B inspector, ⌘, Settings; up, down, Enter and Escape in the palette; Escape in a question; Enter in the agent name; left and right in a row of choices. The system-wide shortcuts belong to the app.
@@ -38,7 +65,8 @@ cmds.focus(views.focus_id(f, ui.key("main")))
 ```sh
 blood run views.demo.main                         # the window with sample data
 blood run views.demo.main -- --setup              # the first run
-blood run views.demo.main -- --pictures FOLDER    # a PNG of every screen
+blood run views.demo.main -- --ask                # with two requests of an agent
+blood run views.demo.main -- --pictures FOLDER [--fonts crates/ui/crastu-ui/assets/fonts]    # a PNG of every screen
 ```
 
 On Linux the pictures need clang 19, wgpu-native v29 in `/usr/local` and a Vulkan driver (Mesa's `lavapipe` will do), and `--headless-daemon` at the end when there is no display.

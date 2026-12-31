@@ -1,0 +1,254 @@
+/// Settings, Dictation: the speech model, the cleanup by rules and the language model that the user
+/// may bring to edit the text.
+///
+/// The language model sends every dictation to a server, so it is off until the user turns it on, and
+/// what the page says is always what is stored: when a change cannot be saved, the switch stays where
+/// it is. A saved key belongs to one server. Saving another server turns the model off and removes the
+/// key first, so that no key ever goes to a server it was not meant for.
+namespace shell
+
+/// What the test sends in place of a dictation.
+pub const TEST_TEXT: str = "um so can you send me the the notes from monday before lunch"
+
+priv const SPEECH_KEY: str = "dictation.model"
+priv const DEFAULT_SPEECH: str = "whisper-small"
+priv const RULES_KEY: str = "cleanup.rules"
+/// The kind of server. Present only while the model is on.
+priv const PROVIDER_KEY: str = "cleanup.provider"
+/// The same, also while it is off.
+priv const FORMAT_KEY: str = "cleanup.format"
+priv const URL_KEY: str = "cleanup.base_url"
+priv const MODEL_KEY: str = "cleanup.model"
+
+/// The protocol the server speaks.
+@derive(Copy, Eq, Show)
+pub enum ServerKind { OpenAi, Anthropic }
+
+priv const SERVER_KINDS: [ServerKind; 2] = [.OpenAi, .Anthropic]
+
+pub fn ServerKind.label(k: ServerKind) -> str { match k { .OpenAi => "OpenAI-compatible", .Anthropic => "Anthropic" } }
+
+priv fn kind_word(k: ServerKind) -> str { match k { .OpenAi => "openai", .Anthropic => "anthropic" } }
+
+@derive(Eq)
+priv enum TestState { Idle, Running, Ended { outcome: TestOutcome } }
+
+/// It can hold a key that is being typed and the answer of a test: no `Show`.
+pub struct CleanupState {
+    /// The catalogue id of the model that dictation uses, installed or not.
+    pub speech_model: str = DEFAULT_SPEECH
+    pub rules: bool = true
+    pub model_on: bool = false
+    pub kind: ServerKind = .OpenAi
+    /// As stored.
+    pub url: str = ""
+    pub model: str = ""
+    pub key: KeyStatus = KeyStatus {}
+    /// What is typed in the fields.
+    priv typed_url: str = ""
+    priv typed_model: str = ""
+    priv typed_key: Secret = Secret { token: "" }
+    /// The field for a new key is open while one is saved.
+    priv replacing: bool = false
+    priv trial: TestState = .Idle
+    /// The number of the last test. The outcome of an older one is ignored.
+    priv run: u64 = 0
+}
+
+@derive(Eq, Show)
+pub enum CleanupMsg {
+    ChooseSpeech { id: str }
+    SetRules { on: bool }
+    SetModel { on: bool }
+    SetKind { kind: ServerKind }
+    UrlTyped { text: str }
+    ModelTyped { text: str }
+    SaveServer
+    KeyTyped { text: Secret }
+    SaveKey
+    ReplaceKey
+    KeepKey
+    AskRemoveKey
+    Test
+}
+
+priv fn load_cleanup() -> CleanupState needs { Settings } {
+    let c = CleanupState { speech_model: text_setting(SPEECH_KEY) ?? DEFAULT_SPEECH }
+    c.rules = Settings.get(RULES_KEY) != Option.Some("false")
+    for k in SERVER_KINDS {
+        if text_setting(FORMAT_KEY) == Option.Some(kind_word(k)) { c.kind = k }
+    }
+    for k in SERVER_KINDS {
+        if text_setting(PROVIDER_KEY) == Option.Some(kind_word(k)) { c.kind = k; c.model_on = true }
+    }
+    c.url = text_setting(URL_KEY) ?? ""
+    c.model = text_setting(MODEL_KEY) ?? ""
+    c.typed_url = c.url.clone()
+    c.typed_model = c.model.clone()
+    c
+}
+
+/// `.None` also for a blank text.
+priv fn text_setting(key: str) -> Option<str> needs { Settings } {
+    let .Some(text) = Settings.get(key) else { return .None }
+    if text.trim().is_empty() { .None } else { .Some(text.trim()) }
+}
+
+/// Where a server is. `origin` tells two servers apart.
+@derive(Eq)
+priv struct Server { host: str, origin: str, local: bool }
+
+/// The same rules as the request itself: https, or http to this computer, and nothing but a path.
+priv fn read_address(text: str) -> Result<Server, str> {
+    let .Ok(url) = try std.url.parse(text.trim()) else { return .Err(ADDRESS_RULE) }
+    if url.host.is_empty() || !url.userinfo.is_empty() || url.query is .Some(_) || url.fragment is .Some(_) { return .Err(ADDRESS_RULE) }
+    let local = is_this_computer(url.host)
+    if url.scheme != "https" && !(url.scheme == "http" && local) { return .Err("Use an https address. Only a server on this computer may use http.") }
+    let port = match url.port { .Some(p) => ":$p", .None => "" }
+    .Ok(Server { host: url.host.clone(), origin: "${url.scheme}://${url.host}$port", local })
+}
+
+priv const ADDRESS_RULE: str = "Use a plain address such as https://host/v1."
+
+priv fn is_this_computer(host: str) -> bool {
+    if host == "localhost" || host == "[::1]" { return true }
+    if !host.starts_with("127.") { return false }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b != '.' && !(b >= '0' && b <= '9') { return false }
+    }
+    true
+}
+
+/// The stored server, when it can be used.
+priv fn server_of(c: CleanupState) -> Option<Server> {
+    if c.model.is_empty() { return .None }
+    read_address(c.url).ok()
+}
+
+/// Something is typed that is not saved.
+priv fn is_edited(c: CleanupState) -> bool { c.typed_url.trim() != c.url || c.typed_model.trim() != c.model }
+
+// What the messages do
+
+priv fn update_cleanup(mut s: State, move msg: CleanupMsg) needs { Settings } {
+    match move msg {
+        .ChooseSpeech { id } => if speech_choices(s).any({ m => m.id == id }) && put(mut s, SPEECH_KEY, .Some(id.clone())) { s.cleanup.speech_model = move id }
+        .SetRules { on } => {
+            // The model works on what the rules made, so it cannot stay on alone.
+            if !on && !model_off(mut s) { return }
+            if put(mut s, RULES_KEY, .Some("$on")) { s.cleanup.rules = on }
+        }
+        .SetModel { on } => if on { model_on(mut s) } else { let _ = model_off(mut s) }
+        .SetKind { kind } => {
+            if kind == s.cleanup.kind || !put(mut s, FORMAT_KEY, .Some(kind_word(kind))) { return }
+            if s.cleanup.model_on && !put(mut s, PROVIDER_KEY, .Some(kind_word(kind))) { return }
+            s.cleanup.kind = kind
+            forget_test(mut s.cleanup)
+        }
+        .UrlTyped { text } => { s.cleanup.typed_url = move text; forget_test(mut s.cleanup) }
+        .ModelTyped { text } => { s.cleanup.typed_model = move text; forget_test(mut s.cleanup) }
+        .SaveServer => save_server(mut s)
+        .KeyTyped { text } => s.cleanup.typed_key = move text
+        .SaveKey => {
+            let key = s.cleanup.typed_key.reveal().trim()
+            if key.is_empty() || s.cleanup.key.state == KeyState.Busy { return }
+            s.wishes.push(.SaveKey(Secret.new(key)))
+            wait_for_key(mut s.cleanup)
+        }
+        .ReplaceKey => s.cleanup.replacing = true
+        .KeepKey => forget_typed_key(mut s.cleanup)
+        .AskRemoveKey => if s.cleanup.key.state == KeyState.Saved { ask(mut s, .RemoveKey) }
+        .Test => {
+            if !can_test(s) { return }
+            s.cleanup.run += 1
+            s.cleanup.trial = .Running
+            s.wishes.push(.Test { run: s.cleanup.run })
+        }
+    }
+}
+
+/// Stores a setting that matters for what is sent. False, with a word about it, when that failed.
+priv fn put(mut s: State, key: str, value: Option<str>) -> bool needs { Settings } {
+    if !s.settings_readable {
+        complain(mut s, "Settings could not be read, so this cannot be changed. Fix settings.json and restart Crastu.")
+        return false
+    }
+    try { Settings.put(key, value)?; true } catch { e => { complain(mut s, "Could not save the setting, so nothing changed: ${e.message}"); false } }
+}
+
+priv fn model_on(mut s: State) needs { Settings } {
+    let c = s.cleanup
+    if c.model_on || !c.rules || is_edited(c) || server_of(c) is .None { return }
+    let word = kind_word(c.kind)
+    if put(mut s, PROVIDER_KEY, .Some(word)) { s.cleanup.model_on = true }
+}
+
+/// False when it is still on.
+priv fn model_off(mut s: State) -> bool needs { Settings } {
+    if !s.cleanup.model_on { return true }
+    if !put(mut s, PROVIDER_KEY, .None) {
+        complain(mut s, "The language model is still on. Turn Offline on to stop sending dictations.")
+        return false
+    }
+    s.cleanup.model_on = false
+    true
+}
+
+priv fn save_server(mut s: State) needs { Settings } {
+    let (url, model) = (s.cleanup.typed_url.trim(), s.cleanup.typed_model.trim())
+    let .Ok(server) = read_address(url) else { return }
+    if model.is_empty() || !is_edited(s.cleanup) { return }
+    let same = match read_address(s.cleanup.url) { .Ok(old) => old.origin == server.origin, .Err(_) => false }
+    // Unless it is known that there is no key, it may be one for the old server.
+    let drop_key = !same && s.cleanup.key.state != KeyState.Absent
+    let was_on = s.cleanup.model_on
+    if drop_key && !model_off(mut s) { return }
+    if !put(mut s, URL_KEY, .Some(url.clone())) { return }
+    s.cleanup.url = move url
+    forget_test(mut s.cleanup)
+    if drop_key {
+        s.wishes.push(.RemoveKey)
+        wait_for_key(mut s.cleanup)
+        complain(mut s, if was_on {
+            "This is another server, so the saved key was removed and the language model is off. Save its key, then turn it on."
+        } else { "This is another server, so the saved key was removed. Save its own key." })
+    }
+    if put(mut s, MODEL_KEY, .Some(model.clone())) { s.cleanup.model = move model }
+}
+
+/// The answer to the question about the key.
+priv fn remove_key(mut s: State) {
+    s.wishes.push(.RemoveKey)
+    wait_for_key(mut s.cleanup)
+}
+
+/// Until the store says how it went.
+priv fn wait_for_key(mut c: CleanupState) {
+    c.key = KeyStatus {}
+    forget_typed_key(mut c)
+    forget_test(mut c)
+}
+
+priv fn forget_typed_key(mut c: CleanupState) {
+    c.typed_key = Secret.new("")
+    c.replacing = false
+}
+
+/// The outcome was about other settings.
+priv fn forget_test(mut c: CleanupState) {
+    c.trial = .Idle
+    c.run += 1
+}
+
+priv fn can_test(s: State) -> bool {
+    let c = s.cleanup
+    s.connected && !s.offline && server_of(c) is .Some(_) && !is_edited(c) && c.key.state != KeyState.Busy && !(c.trial is .Running)
+}
+
+/// True when it belongs to the test on screen.
+priv fn finish_test(mut c: CleanupState, r: TestResult) -> bool {
+    if r.run != c.run || !(c.trial is .Running) { return false }
+    c.trial = .Ended { outcome: r.outcome.clone() }
+    true
+}

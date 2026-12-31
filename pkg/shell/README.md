@@ -18,9 +18,54 @@ r.next(mut s,
 - **Views decide nothing.** Every `Button`, `Switch`, `Choices` and `NavItem` has its label, its state and the message it sends. Text fields send the whole new text.
 - **Services** are in `services.blood`, plus `ports.Permissions`. The app provides them over the real packages; `shell.Fake` provides them in memory, with `shell.FakeControl` to set the scene.
 - **`update` returns the focus** when it has to move: the palette field, a dialog, the token box, or the control that opened what just closed. For the last one a control names itself with `Msg.By`.
-- **`Desktop.about()` tells the window about the app**: `executable`, the full path for the command that adds Crastu to an agent, and `has_fonts`, true once the font pairings are bundled. Until then no font choice is shown.
+- **`Desktop.about()` tells the window about the app**: `executable`, the full path for the command that adds Crastu to an agent, and `has_fonts`, true once every file of `design.font_files()` is registered. Until then no font choice is shown.
 - **A finished dictation** is announced with `.History(.Refresh)`.
 - **Never log `State` text**: it holds dictations. The types that hold one have no `Show` for that reason, and `Secret` shows a placeholder.
+
+## Services that answer later
+
+`update` calls only the services of `services.blood`. The key store, the test of the language model, the agent host and the requests of agents are in `outside.blood`, and one function talks to them:
+
+```blood
+// Once per turn of the loop, also while the main window is closed.
+if shell.exchange(mut s, elapsed_ms) { /* draw the windows again */ }
+```
+
+Until the first `exchange`, the pages do not show the parts that need it, so an app without it promises nothing. None of these calls may block: they start work on another thread or return what is known.
+
+| Call | When | The app |
+|---|---|---|
+| `Cleanup.key_status()` | every `exchange` | Returns what the key thread last knew: `.Busy`, `.Absent`, `.Saved`, and a `problem` without the key |
+| `Cleanup.save_key(key)` | Save key | Is `.Busy` at once, then writes the system's key store on another thread: a keychain can wait for the user |
+| `Cleanup.remove_key()` | Remove, and a new server | The same. Finish it before a later `save_key` |
+| `Cleanup.test_cleanup(run, text)` | Test | One request with the stored settings on another thread, also while the model is off, with a time limit. `.Failed` when the answer is not an edited text |
+| `Cleanup.take_test()` | every `exchange` | Each outcome once, with its `run` |
+| `AgentHost.host_status()` | every `exchange` | The real state: `.Running` only once the socket listens |
+| `AgentHost.set_host(on)` | the switch, Try again | Starts or stops the host on another thread. At start the app itself starts it when `agents.host` is `true` |
+| `Approvals.waiting()` | every `exchange` | The ids that still wait, oldest first. Leave one out as soon as its call was cancelled or the host stopped |
+| `Approvals.details(id)` | once per id | The request. `about` is the tool's own description, never text from the caller |
+| `Approvals.answer(id, allow)` | once per id | Wakes the thread that waits. Ignored for an id that is gone |
+
+Settings these pages write, through `Settings.put`:
+
+| Key | Value |
+|---|---|
+| `dictation.model` | The catalogue id of the speech model |
+| `cleanup.rules` | `false`: paste the text as it was recognised, and ask no model either. Missing is on |
+| `cleanup.provider` | `openai` or `anthropic` while the language model is on, missing while it is off |
+| `cleanup.format` | The same word, kept while it is off. The test uses it |
+| `cleanup.base_url`, `cleanup.model` | The server. They can be there while the model is off, and without a key: a local server often needs none |
+| `agents.host` | Whether this app answers agents |
+
+- **A key belongs to one server.** Saving an address with another scheme, host or port first turns the model off and removes the key.
+- **The key while it is typed** can be read: `ui` has no masked field. It is forgotten when the page is left and never shown once it is saved.
+- **A request is allowed only by its button**, and not in the first 0.8 s it is on screen. Time never answers it. Closing its window denies it.
+
+## At start
+
+The app calls `shell.start()` and looks at `s.onboarding`. When it is present, the setup is not finished: open the main window, which shows it. Otherwise open nothing: Crastu waits for its key, and the main window opens when the user asks for it (`OpenMain` in the app). A failure at start waits as a toast in the main window. The approval window does not depend on any of this: it is there whenever a request waits, also during the setup.
+
+## Keys
 
 Keys the views bind: ⌘K `.Palette(.Open)`, ⌘B `.Do(.ToggleSidebar)`, ⌥⌘B `.Do(.ToggleInspector)`, ⌘, `.Do(.Go(.Settings))`; in the palette up, down, Enter and Escape are `.Up`, `.Down`, `.Enter` and `.Close`.
 
@@ -49,6 +94,8 @@ Keys the views bind: ⌘K `.Palette(.Open)`, ⌘B `.Do(.ToggleSidebar)`, ⌥⌘B
 | Dictation: filter, list, inspector | `s.dictation_page()` | `HistoryState` | `.History(HistoryMsg)` |
 | Settings sidebar | `s.settings_sidebar()` | `Nav` | `.Do(.OpenSettings(page))` |
 | Settings, Appearance | `s.appearance_page()` | `Appearance` | `.Do(.SetTheme(..))`, `.SetFont`, `.SetDensity`, `.SetMotion` |
+| Settings, Dictation | `s.dictation_settings()` | `CleanupState` | `.Cleanup(CleanupMsg)` |
+| Request of an agent, when one waits | `s.approval()` | `ApprovalsState` | `.Approvals(ApprovalsMsg)` |
 | Settings, Models and licences | `s.models_page()` | `ModelsState` | `.Models(ModelsMsg)` |
 | Settings, Agents | `s.agents_page()` | `AgentsState` | `.Agents(AgentsMsg)` |
 | Settings, Shortcuts | `s.shortcuts_page()` | `Shortcut` | `.Do(.SetHotkey(key))`, `.Do(.SetHold(on))` |

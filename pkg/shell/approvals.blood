@@ -1,0 +1,201 @@
+/// The requests of agents that need a yes, one at a time.
+///
+/// Only the Allow button allows, for one call. Enter does not, nor does Escape, closing the window or
+/// waiting. A request that has just come up cannot be allowed for a moment, so that a click that was
+/// meant for something else, or for the request before, does not.
+namespace shell
+
+/// How long a request is on screen before it can be allowed.
+priv const ARM_MS: u32 = 800
+/// The longest value shown, in characters, and the most arguments.
+priv const VALUE_MAX: u64 = 400
+priv const ARGS_MAX: u64 = 12
+
+/// A request, prepared once for drawing. No `Show`: it holds the arguments.
+priv struct Pending { id: u64, agent: str, paired: bool, tool: str, about: str, kind: CallKind, args: Vec<Argument>, left_out: u64 }
+
+/// A value with its control characters visible. `cut` says how much is not shown.
+@derive(Eq)
+pub struct Argument { pub name: str, pub value: str, pub cut: Option<str> = .None }
+
+pub struct ApprovalsState {
+    priv queue: Vec<Pending> = []
+    /// Answered, but still in the list of the app.
+    priv answered: Vec<u64> = []
+    /// How long the first request has been on screen.
+    priv shown_ms: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum ApprovalsMsg {
+    AllowOnce { id: u64 }
+    Deny { id: u64 }
+    /// The window was closed.
+    DenyShown
+    /// Enter on the Allow button.
+    EnterOnAllow
+}
+
+@derive(Eq)
+pub struct ApprovalView {
+    pub id: u64
+    pub title: str
+    pub badge: Badge
+    /// What the caller wants, in plain words.
+    pub what: str
+    pub tool: str
+    pub effect: str
+    /// About a caller without a token.
+    pub warning: Option<str>
+    pub args_title: str
+    pub args: Vec<Argument>
+    pub args_note: Option<str>
+    /// How many wait behind this one.
+    pub queue: Option<str>
+    pub deny: Button
+    pub allow: Button
+    /// What Enter on `allow` sends.
+    pub enter: Msg
+}
+
+/// The request to show; `.None` when nothing waits.
+pub fn State.approval(s: State) -> Option<ApprovalView> {
+    let q = s.approvals.queue
+    if q.is_empty() { return .None }
+    let r = q[0]
+    let behind = q.len() - 1
+    .Some(ApprovalView {
+        id: r.id
+        title: if r.paired { "${r.agent} wants to use Crastu" } else { "\"${r.agent}\" (not paired) wants to use Crastu" }
+        badge: if r.paired { Badge { label: "Paired", tone: .Accent } } else { Badge { label: "Not paired", tone: .Warn } }
+        what: r.about.clone()
+        tool: "Tool: ${r.tool}"
+        effect: match r.kind {
+            .Change => "It creates or changes something."
+            .Delete => "It deletes or overwrites something."
+        }
+        warning: if r.paired { .None } else { .Some("This caller has no token. The name is only what it calls itself; any program on this computer can use it.") }
+        args_title: if r.args.is_empty() { "It gives no further details." } else { "With" }
+        args: r.args.clone()
+        args_note: match r.left_out { 0 => .None, 1 => .Some("1 more argument is not shown."), n => .Some("$n more arguments are not shown.") }
+        queue: match behind { 0 => .None, 1 => .Some("1 more request is waiting."), n => .Some("$n more requests are waiting.") }
+        deny: button(.Secondary, "Deny", .Approvals(.Deny(r.id)))
+        allow: Button {
+            label: "Allow once"
+            kind: if r.kind == CallKind.Delete { .Danger } else { .Primary }
+            enabled: s.approvals.shown_ms >= ARM_MS
+            msg: .Approvals(.AllowOnce(r.id))
+        }
+        enter: .Approvals(.EnterOnAllow)
+    })
+}
+
+priv fn update_approvals(mut s: State, msg: ApprovalsMsg) {
+    match msg {
+        .AllowOnce { id } => {
+            // Only the request on screen, and only after it could be read.
+            let ready = s.approvals.shown_ms >= ARM_MS && !s.approvals.queue.is_empty() && s.approvals.queue[0].id == id
+            if ready { answer(mut s, id, true) }
+        }
+        .Deny { id } => answer(mut s, id, false)
+        .DenyShown => if !s.approvals.queue.is_empty() { let id = s.approvals.queue[0].id; answer(mut s, id, false) }
+        .EnterOnAllow => complain(mut s, "Enter does not allow a request. Click Allow once, or press Space on it.")
+    }
+}
+
+/// Takes the request off the screen and notes the answer. Nothing for one that is gone.
+priv fn answer(mut s: State, id: u64, allow: bool) {
+    let .Some(i) = s.approvals.queue.find_index({ r => r.id == id }) else { return }
+    let _ = s.approvals.queue.try_remove(i)
+    if i == 0 { s.approvals.shown_ms = 0 }
+    s.approvals.answered.push(id)
+    s.wishes.push(.Answer { id, allow })
+}
+
+/// Compares the queue with what still waits. True when the screen changes.
+priv fn follow_requests(mut a: ApprovalsState, elapsed_ms: u32) -> bool needs { Approvals } {
+    let ids = Approvals.waiting()
+    let before = a.queue.len()
+    let first: Option<u64> = if a.queue.is_empty() { .None } else { .Some(a.queue[0].id) }
+    let was_ready = a.shown_ms >= ARM_MS
+    a.answered.retain { id => ids.contains(id) }
+    a.queue.retain { r => ids.contains(r.id) }
+    let moved = a.queue.len() != before
+    for id in ids {
+        if a.answered.contains(id) || a.queue.any({ r => r.id == id }) { continue }
+        if Approvals.details(id) is .Some(r) { a.queue.push(prepare(id, r)); moved = true }
+    }
+    let now: Option<u64> = if a.queue.is_empty() { .None } else { .Some(a.queue[0].id) }
+    if now is .None || now != first {
+        a.shown_ms = 0
+        return moved
+    }
+    a.shown_ms = std.num.min(a.shown_ms, ARM_MS) + std.num.min(elapsed_ms, ARM_MS)
+    moved || (!was_ready && a.shown_ms >= ARM_MS)
+}
+
+priv fn prepare(id: u64, r: ApprovalRequest) -> Pending {
+    let agent = clean(r.agent.trim(), LABEL_MAX)
+    let tool = clean(r.tool, LABEL_MAX)
+    let (args, left_out) = arguments(r.args)
+    Pending {
+        id
+        agent: if agent.trim().is_empty() { "A caller without a name" } else { move agent }
+        paired: r.paired
+        about: if r.about.trim().is_empty() { "Use the tool $tool. Crastu has no description of it." } else { clean(r.about, VALUE_MAX) }
+        tool: move tool
+        kind: r.kind
+        args
+        left_out
+    }
+}
+
+/// The arguments to show, and how many there are besides. A name that is there twice is shown twice.
+priv fn arguments(v: std.json.Value) -> (Vec<Argument>, u64) {
+    match v {
+        .Null => ([], 0)
+        .Object { keys, values } => {
+            let out: Vec<Argument> = []
+            let count = std.num.min(keys.len(), values.len())
+            for i in 0..std.num.min(count, ARGS_MAX) { out.push(argument(keys[i], values[i])) }
+            (out, count - out.len())
+        }
+        other => ([argument("arguments", other)], 0)
+    }
+}
+
+priv fn argument(name: str, v: std.json.Value) -> Argument {
+    let (value, more) = match v { .Str { value: text } => visible(text, VALUE_MAX), other => visible(other.encode(), VALUE_MAX) }
+    let (label, _) = visible(name, LABEL_MAX)
+    Argument {
+        name: label
+        value: if value.is_empty() { "(empty)" } else { move value }
+        cut: match more { 0 => .None, 1 => .Some("1 more character is not shown."), n => .Some("$n more characters are not shown.") }
+    }
+}
+
+/// At most `max` characters of `raw`, and how many are left out. A line break shows as ↵ and any other
+/// character that hides or reorders text as its code, such as <U+202E>.
+priv fn visible(raw: str, max: u64) -> (str, u64) {
+    let out = ""
+    let count: u64 = 0
+    for c in raw.chars() {
+        count += 1
+        if count > max { continue }
+        if c == '\n' { out.push("↵") } else if is_hidden(c) { out.push("<U+${hex(c)}>") } else { out.push_char(c) }
+    }
+    (out, if count > max { count - max } else { 0 })
+}
+
+/// At least four digits, as code points are written.
+priv fn hex(c: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let started = false
+    for i in 0..6u32 {
+        let d = (c >> (20 - 4 * i)) & 0xF
+        started = started || d != 0 || i >= 2
+        if started { out.push(digits[d.to_u64()..d.to_u64() + 1]) }
+    }
+    out
+}

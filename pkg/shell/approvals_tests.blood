@@ -1,0 +1,139 @@
+namespace shell
+
+priv fn request(id: u64, agent: str, args: str) -> FakeRequest {
+    FakeRequest {
+        id
+        request: ApprovalRequest {
+            agent: agent.clone(), paired: true, tool: "job_cancel", about: "Cancel a background job.", kind: .Change
+            args: std.json.Value.parse(args) ?? std.json.Value.Null
+        }
+    }
+}
+
+priv fn wait_for(list: Vec<FakeRequest>) needs { FakeControl } { change() { mut w => w.requests = list.clone() } }
+
+priv fn shown(s: State) -> ApprovalView {
+    let assert .Some(a) = s.approval()
+    a
+}
+
+priv fn answers() -> Vec<str> needs { FakeControl } { [c.clone() for c in calls() if c.starts_with("allow") || c.starts_with("deny")] }
+
+test "a request is shown in plain words and allowed once" {
+    provide { Fake } {
+        let s = open_window()
+        assert !exchange(mut s, 0) || s.approval() is .None
+        wait_for([request(7, "claude-code", "{\"job\":\"abc\",\"force\":true}")])
+        assert exchange(mut s, 30)
+        let a = shown(s)
+        assert a.title == "claude-code wants to use Crastu" && a.badge.label == "Paired" && a.warning is .None
+        assert a.what == "Cancel a background job." && a.tool == "Tool: job_cancel" && a.queue is .None
+        assert ["${x.name}=${x.value}" for x in a.args] == ["job=abc", "force=true"]
+        assert exchange(mut s, 800)
+        send(mut s, shown(s).allow.msg.clone())
+        assert s.approval() is .None
+        let _ = exchange(mut s, 30)
+        assert answers() == ["allow 7"]
+        // The details were read once, and nothing is sent twice.
+        for _ in 0..3u64 { assert !exchange(mut s, 30) }
+        assert [c.clone() for c in calls() if c.starts_with("details")] == ["details 7"] && answers().len() == 1
+    }
+}
+
+test "a request that has just come up cannot be allowed" {
+    provide { Fake } {
+        let s = open_window()
+        wait_for([request(1, "a", "{}"), request(2, "b", "{}")])
+        let _ = exchange(mut s, 5000)
+        assert !shown(s).allow.enabled && shown(s).deny.enabled
+        send(mut s, .Approvals(.AllowOnce(1)))
+        assert shown(s).id == 1
+        assert !exchange(mut s, 799)
+        // Only the last moment changes the button.
+        assert exchange(mut s, 1) && shown(s).allow.enabled
+        // A second click of a double click lands on the next request, or on the old one: neither counts.
+        send(mut s, .Approvals(.AllowOnce(1)))
+        assert shown(s).id == 2 && !shown(s).allow.enabled
+        send(mut s, .Approvals(.AllowOnce(2)))
+        send(mut s, .Approvals(.AllowOnce(1)))
+        let _ = exchange(mut s, 30)
+        assert shown(s).id == 2 && answers() == ["allow 1"]
+    }
+}
+
+test "only the button allows: not Enter, closing, Escape or time" {
+    provide { Fake } {
+        let s = open_window()
+        wait_for([request(1, "a", "{}"), request(2, "b", "{}")])
+        for _ in 0..100u64 { let _ = exchange(mut s, 60_000) }
+        assert shown(s).id == 1 && answers().is_empty()
+        send(mut s, shown(s).enter.clone())
+        send(mut s, .Cancel)
+        send(mut s, .Confirm)
+        let _ = exchange(mut s, 30)
+        assert shown(s).id == 1 && answers().is_empty()
+        assert only_toast(s).starts_with("Enter does not allow a request")
+        send(mut s, .Approvals(.DenyShown))
+        let _ = exchange(mut s, 30)
+        assert shown(s).id == 2 && answers() == ["deny 1"]
+        send(mut s, .Approvals(.DenyShown))
+        send(mut s, .Approvals(.DenyShown))
+        let _ = exchange(mut s, 30)
+        assert s.approval() is .None && answers() == ["deny 1", "deny 2"]
+    }
+}
+
+test "requests queue, and one that was withdrawn goes away" {
+    provide { Fake } {
+        let s = open_window()
+        wait_for([request(1, "a", "{}"), request(2, "b", "{}"), request(3, "c", "{}")])
+        let _ = exchange(mut s, 0)
+        let _ = exchange(mut s, 800)
+        assert shown(s).queue == Option<str>.Some("2 more requests are waiting.") && shown(s).allow.enabled
+        // One behind it leaves: the one on screen stays ready.
+        wait_for([request(1, "a", "{}"), request(3, "c", "{}")])
+        assert exchange(mut s, 30)
+        assert shown(s).queue == Option<str>.Some("1 more request is waiting.") && shown(s).allow.enabled
+        // The one on screen leaves: the next has to be read first.
+        wait_for([request(3, "c", "{}")])
+        assert exchange(mut s, 30)
+        assert shown(s).id == 3 && !shown(s).allow.enabled
+        wait_for([])
+        assert exchange(mut s, 30)
+        assert s.approval() is .None && answers().is_empty()
+    }
+}
+
+test "a caller without a token cannot look like a paired agent" {
+    provide { Fake } {
+        let s = open_window()
+        let r = request(1, " claude-code\u{202E}\n ", "null")
+        r.request.paired = false
+        r.request.kind = .Delete
+        r.request.about = ""
+        wait_for([r])
+        let _ = exchange(mut s, 0)
+        let a = shown(s)
+        assert a.title == "\"claude-code\" (not paired) wants to use Crastu" && a.badge == Badge { label: "Not paired", tone: .Warn }
+        assert a.warning is .Some(_) && a.allow.kind == ButtonKind.Danger
+        assert a.what == "Use the tool job_cancel. Crastu has no description of it."
+        assert a.args.is_empty() && a.args_title == "It gives no further details."
+    }
+}
+
+test "long values are cut and hidden characters are visible" {
+    assert visible("a\nb\t\u{202E}c\u{200B}\u{E0041}é", 400) == ("a↵b<U+0009><U+202E>c<U+200B><U+E0041>é", 0)
+    assert visible("abcdef", 4) == ("abcd", 2)
+    let long = ""
+    for _ in 0..500u64 { long.push("x") }
+    let a = argument("text", .Str { value: long })
+    assert a.value.len() == 400 && a.cut == Option<str>.Some("100 more characters are not shown.")
+    assert argument("", .Str { value: "" }).value == "(empty)"
+    let many = std.json.object()
+    for i in 0..14u64 { many.push("k$i", .Bool { value: true }) }
+    let (list, left_out) = arguments(many.finish())
+    assert list.len() == 12 && left_out == 2
+    // Both of a name that is there twice, and what is inside another value.
+    let (twice, _) = arguments(std.json.Value.parse("{\"to\":\"a\",\"to\":{\"b\":[1,\"\\u202e\"]}}")?)
+    assert twice.len() == 2 && twice[1].value == "{\"b\":[1,\"<U+202E>\"]}"
+}

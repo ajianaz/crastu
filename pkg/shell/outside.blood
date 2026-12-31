@@ -1,0 +1,124 @@
+/// The services that answer later: the cleanup by a language model, the agent host and the requests
+/// that need a yes. `update` never calls them. It notes what the user asked for, and `exchange`
+/// passes that on and reads the news.
+///
+/// The app calls `exchange` once per turn of its loop, also while the main window is closed. Until
+/// the first call, the page parts that need these services are not shown.
+///
+/// Like the services in `services.blood`, every call runs on the UI thread and must return at once.
+/// The keychain, the network and the host's start belong on another thread.
+namespace shell
+
+/// The language model that may edit dictations after the rules. Where it is comes from the settings
+/// (README.md lists the keys); the key is only ever in the system's secret store.
+pub service Cleanup {
+    /// What is known about the stored key, never the key itself.
+    fn key_status() -> KeyStatus;
+    /// Starts to store the key, replacing the old one. `key_status` is `.Busy` until that is done.
+    fn save_key(key: Secret);
+    /// Starts to delete the key, also when there may be none.
+    fn remove_key();
+    /// Starts to clean `text` with the server in the settings, also while the model is switched off.
+    /// Every test ends with an outcome, at the latest when its request times out.
+    fn test_cleanup(run: u64, text: str);
+    /// The outcome of a test, once.
+    fn take_test() -> Option<TestResult>;
+}
+
+/// What answers `crastu mcp` inside the app.
+pub service AgentHost {
+    fn host_status() -> HostStatus;
+    /// Starts or stops it. `host_status` tells how that went. The setting is already stored.
+    fn set_host(on: bool);
+}
+
+/// Calls of agents that wait for a yes.
+pub service Approvals {
+    /// The ids that still wait, oldest first. An id that is gone was withdrawn or answered; it is
+    /// never used again.
+    fn waiting() -> Vec<u64>;
+    /// Asked once per id. `.None` when it is gone by now.
+    fn details(id: u64) -> Option<ApprovalRequest>;
+    /// Sent once per id. The app ignores it for a request that is gone.
+    fn answer(id: u64, allow: bool);
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyState {
+    /// Being read, stored or deleted.
+    Busy
+    Absent
+    Saved
+}
+
+@derive(Eq, Show)
+pub struct KeyStatus {
+    pub state: KeyState = .Busy
+    /// Why the last read, save or removal did not work, without the key.
+    pub problem: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct TestResult { pub run: u64, pub outcome: TestOutcome }
+
+@derive(Eq)
+pub enum TestOutcome {
+    /// The model edited the text.
+    Edited { text: str }
+    /// The model was not reached, or its answer is not an edited text.
+    Failed { reason: str }
+}
+
+@derive(Eq, Show)
+pub enum HostStatus {
+    Off
+    Starting
+    Running
+    Stopping
+    Failed { reason: str }
+}
+
+/// One call that waits for a yes. It has no `Show`: the arguments belong in the dialog, not in a log.
+@derive(Eq)
+pub struct ApprovalRequest {
+    /// The paired agent's name, or the name an unpaired caller gave itself.
+    pub agent: str
+    pub paired: bool
+    pub tool: str
+    /// What the tool does, in the words of its own description. Never text from the caller.
+    pub about: str
+    pub kind: CallKind
+    pub args: std.json.Value
+}
+
+/// What `exchange` still has to pass on. It can hold a key: no `Show`.
+priv enum Wish {
+    SaveKey { key: Secret }
+    RemoveKey
+    Test { run: u64 }
+    Host { on: bool }
+    Answer { id: u64, allow: bool }
+}
+
+/// Passes on what the user asked for and reads the news. True when a window has something new to
+/// show. `elapsed_ms` is the time since the last call.
+pub fn exchange(mut s: State, elapsed_ms: u32) -> bool needs { Cleanup, AgentHost, Approvals } {
+    let moved = !s.connected
+    s.connected = true
+    for wish in std.mem.take(mut s.wishes) {
+        match wish {
+            .SaveKey { key } => Cleanup.save_key(key)
+            .RemoveKey => Cleanup.remove_key()
+            .Test { run } => Cleanup.test_cleanup(run, TEST_TEXT)
+            .Host { on } => AgentHost.set_host(on)
+            .Answer { id, allow } => Approvals.answer(id, allow)
+        }
+    }
+    let key = Cleanup.key_status()
+    if key != s.cleanup.key { s.cleanup.key = move key; moved = true }
+    while Cleanup.take_test() is .Some(result) { if finish_test(mut s.cleanup, result) { moved = true } }
+    let host = AgentHost.host_status()
+    if host != s.agents.host { s.agents.host = move host; moved = true }
+    if follow_requests(mut s.approvals, elapsed_ms) { moved = true }
+    moved
+}

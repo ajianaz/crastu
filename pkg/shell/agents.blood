@@ -8,6 +8,9 @@ namespace shell
 /// The variable the MCP shim reads the token from.
 pub const TOKEN_ENV: str = "CRASTU_AGENT_TOKEN"
 
+/// Whether the app answers agents. Off unless it is `true`.
+priv const HOST_KEY: str = "agents.host"
+
 priv const NAME_MAX: u64 = 64
 
 /// The open token box. `rotated`: the agent had a token before, which stopped working.
@@ -24,6 +27,9 @@ pub struct AgentsState {
     /// What is typed in the name field.
     pub name: str = ""
     pub issued: Option<Issued> = .None
+    /// What the switch says, and what the host does.
+    pub host_wanted: bool = false
+    pub host: HostStatus = .Off
 }
 
 @derive(Eq, Show)
@@ -38,6 +44,7 @@ pub enum AgentsMsg {
     CopyToken
     CloseToken
     Refresh
+    SetHost { on: bool }
 }
 
 priv fn AgentsState.is_active(a: AgentsState, name: str) -> bool {
@@ -83,9 +90,14 @@ pub struct AgentCard {
 pub struct CallLine { pub at: str, pub who: str, pub tool: str, pub result: str }
 
 @derive(Eq, Show)
+pub struct HostPart { pub switch: Switch, pub badge: Badge, pub about: str, pub problem: Option<Notice> }
+
+@derive(Eq, Show)
 pub struct AgentsPage {
     pub about: str
     pub notices: Vec<Notice>
+    /// `.None` until the app has called `exchange`.
+    pub host: Option<HostPart>
     pub pair_title: str
     /// What is typed in the field.
     pub name: str
@@ -116,6 +128,7 @@ pub fn State.agents_page(s: State) -> AgentsPage {
     AgentsPage {
         about: "AI agents reach Crastu through MCP. Each paired agent has its own token; a caller without one only ever gets the default policy."
         notices: agents_notices(a)
+        host: if s.connected { .Some(host_part(a)) } else { .None }
         pair_title: "Pair an agent"
         name: a.name.clone()
         agents_title: "Paired agents"
@@ -136,6 +149,29 @@ pub fn State.agents_page(s: State) -> AgentsPage {
         calls: [call_line(c) for c in snap.recent]
         no_calls: if a.known && snap.recent.is_empty() { .Some("No agent has called Crastu yet.") } else { .None }
         refresh: button(.Ghost, "Refresh", .Agents(.Refresh))
+    }
+}
+
+priv fn host_part(a: AgentsState) -> HostPart {
+    HostPart {
+        switch: Switch { label: "Let agents connect to this app", on: a.host_wanted, enabled: true, msg: .Agents(.SetHost(!a.host_wanted)) }
+        badge: match a.host {
+            .Off => Badge { label: "Off", tone: .Neutral }
+            .Starting => Badge { label: "Starting", tone: .Neutral }
+            .Running => Badge { label: "Running", tone: .Accent }
+            .Stopping => Badge { label: "Stopping", tone: .Neutral }
+            .Failed { .. } => Badge { label: "Failed", tone: .Danger }
+        }
+        about: "While this is on, agents reach this app as long as it runs, and it asks you when a call needs a yes. While it is off, `crastu mcp` starts a host of its own, which refuses such calls."
+        problem: match a.host {
+            .Failed { reason } => .Some(Notice {
+                tone: .Danger
+                title: "Agents cannot reach this app."
+                text: reason.clone()
+                action: if a.host_wanted { .Some(button(.Secondary, "Try again", .Agents(.SetHost(true)))) } else { .None }
+            })
+            _ => .None
+        }
     }
 }
 
@@ -246,7 +282,7 @@ priv fn call_line(c: Call) -> CallLine {
 
 // What the messages do
 
-priv fn update_agents(mut s: State, move msg: AgentsMsg) needs { Agents, Desktop } {
+priv fn update_agents(mut s: State, move msg: AgentsMsg) needs { Settings, Agents, Desktop } {
     match move msg {
         .NameTyped { text } => s.agents.name = move text
         .Pair => pair_agent(mut s)
@@ -285,6 +321,11 @@ priv fn update_agents(mut s: State, move msg: AgentsMsg) needs { Agents, Desktop
         }
         .CloseToken => s.agents.issued = .None
         .Refresh => refresh_agents(mut s)
+        .SetHost { on } => {
+            s.agents.host_wanted = on
+            save(mut s, HOST_KEY, .Some("$on"))
+            s.wishes.push(.Host { on })
+        }
     }
 }
 
