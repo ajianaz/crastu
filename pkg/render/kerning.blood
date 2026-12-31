@@ -15,7 +15,15 @@ priv fn u16_at(b: [u8], at: u64) -> u64 {
     if at + 2 <= b.len() { std.bytes.load_u16_be(b, at).to_u64() } else { 0 }
 }
 
+/// The count at `at`, or fewer when the table ends before that many records of `size` bytes.
+priv fn count_at(b: [u8], at: u64, size: u64) -> u64 {
+    if at + 2 > b.len() { 0 } else { std.num.min(u16_at(b, at), (b.len() - at - 2) / size) }
+}
+
 priv fn tag_at(b: [u8], at: u64) -> u64 { (u16_at(b, at) << 16) | u16_at(b, at + 2) }
+
+/// Lookups and pair tables read from one font. Inter has 1 and 11; a crafted font may claim billions.
+priv const MAX_TABLES: u64 = 4096
 
 priv const LATN: u64 = 0x6C61_746E
 priv const DFLT: u64 = 0x4446_4C54
@@ -30,16 +38,21 @@ priv fn read_kerning(gpos: [u8]) -> Kerning {
     if script == 0 { return kerning }
     let language = script + u16_at(gpos, script)
     let wanted: Vec<u64> = []
-    for i in 0..u16_at(gpos, language + 4) {
+    for i in 0..count_at(gpos, language + 4, 2) {
         let record = features + 2 + 6 * u16_at(gpos, language + 6 + 2 * i)
         if tag_at(gpos, record) != KERN { continue }
         let feature = features + u16_at(gpos, record + 4)
-        for j in 0..u16_at(gpos, feature + 2) { wanted.push(u16_at(gpos, feature + 4 + 2 * j)) }
+        for j in 0..count_at(gpos, feature + 2, 2) {
+            if wanted.len() == MAX_TABLES { break }
+            wanted.push(u16_at(gpos, feature + 4 + 2 * j))
+        }
     }
     wanted.sort()
+    let room = MAX_TABLES
     for i in 0..wanted.len() {
         if i > 0 && wanted[i] == wanted[i - 1] { continue }
-        let pairs = pair_tables(gpos, lookups + u16_at(gpos, lookups + 2 + 2 * wanted[i]))
+        let pairs = pair_tables(gpos, lookups + u16_at(gpos, lookups + 2 + 2 * wanted[i]), room)
+        room -= pairs.len()
         if pairs.len() > 0 { kerning.lookups.push(move pairs) }
     }
     kerning
@@ -47,7 +60,7 @@ priv fn read_kerning(gpos: [u8]) -> Kerning {
 
 /// The offset of a script's table.
 priv fn find_script(gpos: [u8], scripts: u64, tag: u64) -> Option<u64> {
-    for i in 0..u16_at(gpos, scripts) {
+    for i in 0..count_at(gpos, scripts, 6) {
         let record = scripts + 2 + 6 * i
         if tag_at(gpos, record) == tag { return .Some(scripts + u16_at(gpos, record + 4)) }
     }
@@ -55,10 +68,11 @@ priv fn find_script(gpos: [u8], scripts: u64, tag: u64) -> Option<u64> {
 }
 
 /// The pair adjustment subtables of a lookup (type 2, or type 9 wrapping type 2).
-priv fn pair_tables(gpos: [u8], lookup: u64) -> Vec<u64> {
+priv fn pair_tables(gpos: [u8], lookup: u64, room: u64) -> Vec<u64> {
     let tables: Vec<u64> = []
     let kind = u16_at(gpos, lookup)
-    for i in 0..u16_at(gpos, lookup + 4) {
+    for i in 0..count_at(gpos, lookup + 4, 2) {
+        if tables.len() == room { break }
         let table = lookup + u16_at(gpos, lookup + 6 + 2 * i)
         if kind == 2 {
             tables.push(table)
