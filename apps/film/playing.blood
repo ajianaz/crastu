@@ -1,10 +1,14 @@
 /// The work behind `Player`: one task for the sound, whose clock leads, and one for the picture, which
 /// always draws the frame of now. A frame that would come late is never drawn, and the sound waits
 /// for nothing.
+///
+/// After every stretch of playing the log says how it went: frames shown and dropped, and the time to
+/// read and draw one.
 namespace film
 
 /// Plays what `Player` is asked for until `Player.close`. It blocks, so give it a task of its own.
-pub fn run_player(fonts: render.Fonts) needs { Player, Booth, ports.Media, mix.Speaker, std.sys.Fs, std.tasks.Tasks } {
+pub fn run_player(fonts: render.Fonts) 
+    needs { Player, Booth, ports.Media, mix.Speaker, std.sys.Fs, std.sys.Clock, std.Log, std.tasks.Tasks } {
     scope {
         let picture = fork { show_pictures(fonts) }
         play_sound()
@@ -88,30 +92,43 @@ priv fn to_samples(us: u64) -> u64 { us * RATE.to_u64() / 1_000_000 }
 /// The file that the player reads.
 priv fn played(o: FilmOrder) -> str { o.proxy.clone() ?? o.source.clone() }
 
-priv fn show_pictures(fonts: render.Fonts) needs { Booth, ports.Media, std.sys.Fs, std.tasks.Tasks } {
+priv fn show_pictures(fonts: render.Fonts) needs { Booth, ports.Media, std.sys.Fs, std.sys.Clock, std.Log, std.tasks.Tasks } {
     while true {
         let w = Booth.picture_wish(0)
         if w.closed { return }
         if w.order is .Some(o) {
             // Its readers close with it when another file is shown.
-            provide { OneFile(played(o)), render.FileFrames(HELD) } { show_file(o, fonts) }
+            provide { OneFile(played(o)), render.FileFrames(HELD, width_for_screen(o)) } { show_file(o, fonts) }
         } else if !Booth.picture_wait(REST) {
             return
         }
     }
 }
 
+/// The longer side of a video on screen, in pixels. A larger one is read smaller: half a window has no
+/// more to show, and a 4K film would not keep up.
+priv const LONG_SIDE: f64 = 1920.0
+
+priv fn width_for_screen(o: FilmOrder) -> u32 {
+    let .Some(v) = o.facts.info.video else { return 0 }
+    let long = std.num.max(v.width, v.height).to_f64()
+    if long <= LONG_SIDE { 0 } else { std.f64.round(v.width.to_f64() * LONG_SIDE / long / 2.0).to_u32() * 2 }
+}
+
 /// Finished frames to go back to, in bytes.
 priv const SCRUB: u64 = 64 << 20
 
 /// Draws from the file of `first` until another one is wished for.
-priv fn show_file(first: FilmOrder, fonts: render.Fonts) needs { Booth, render.Frames, std.tasks.Tasks } {
+priv fn show_file(first: FilmOrder, fonts: render.Fonts) needs { Booth, render.Frames, std.sys.Clock, std.Log, std.tasks.Tasks } {
     let preview = render.Preview.new(SCRUB)
     let seen: u64 = 0
     let whole = composition_of(first)
     let comp = whole.clone()
     let fit = Fit {}
     let drawn: Option<u64> = .None
+    let clock = PictureClock {}
+    let pace = Pace {}
+    defer tell(mut pace)
     while true {
         let w = Booth.picture_wish(seen)
         if w.closed { return }
@@ -126,18 +143,42 @@ priv fn show_file(first: FilmOrder, fonts: render.Fonts) needs { Booth, render.F
             comp = fitted(whole, fit)
             drawn = .None
         }
+        let leapt = w.leap != clock.leap
+        let at_us = clock.at(w, std.sys.Clock.now())
         // A microsecond more, because the time of a frame is cut to whole ones.
-        let t = (w.position_us + 1).to_f64() / 1.0e6
+        let t = (at_us + 1).to_f64() / 1.0e6
         let frame = comp.frame_at(t)
         if drawn != .Some(frame) {
+            let begin = std.sys.Clock.now()
+            let before = drawn
             drawn = .Some(frame)
             match (try preview.at(comp, t, fonts)) {
                 .Ok(picture) => Booth.show(seen, picture),
                 .Err(e) => Booth.unseen(seen, e.message),
             }
+            if w.playing {
+                if before is .Some(b) && !leapt { pace.dropped += frame.saturating_sub(b + 1) }
+                pace.count((std.sys.Clock.now() - begin) / 1000)
+            }
         }
+        if !w.playing { tell(mut pace) }
         if !Booth.picture_wait(if w.playing { LOOK } else { REST }) { return }
     }
+}
+
+/// How a stretch of playing went.
+priv struct Pace { shown: u64 = 0, dropped: u64 = 0, sum_us: u64 = 0, worst_us: u64 = 0 }
+
+priv fn Pace.count(mut p: Pace, us: u64) {
+    p.shown += 1
+    p.sum_us += us
+    p.worst_us = std.num.max(p.worst_us, us)
+}
+
+priv fn tell(mut p: Pace) needs { std.Log } {
+    if p.shown == 0 { return }
+    std.Log.log(.Info, "film", "played", [.Uint("shown", p.shown), .Uint("dropped", p.dropped), .Uint("frame_us", p.sum_us / p.shown), .Uint("worst_us", p.worst_us)])
+    p = Pace {}
 }
 
 /// The composition no larger than `fit` in pixels, in its own shape. 0 by 0: as it is.
@@ -159,7 +200,7 @@ priv fn fitted(comp: render.Composition, fit: Fit) -> render.Composition {
 pub fn still(order: FilmOrder, fonts: render.Fonts, at_us: u64, width: u32, height: u32) -> Shown
     needs { ports.Media, std.sys.Fs, std.tasks.Tasks } fails { ports.Failure } {
     let comp = fitted(composition_of(order), Fit { width, height })
-    provide { OneFile(played(order)), render.FileFrames(HELD) } {
+    provide { OneFile(played(order)), render.FileFrames(HELD, width_for_screen(order)) } {
         let raster = render.Rasterizer.new()
         render.draw_frame(mut raster, comp, comp.frame_at((at_us + 1).to_f64() / 1.0e6), fonts)?
         Shown { number: 1, width: comp.width, height: comp.height, pixels: std.mem.take(mut raster.surface.pixels) }

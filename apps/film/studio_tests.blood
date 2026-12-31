@@ -1,10 +1,10 @@
 /// Films and a file system in memory. "talk.mp4" is a minute at 30 frames a second of 64 by 36 pixels:
 /// the shade says which frame it is, a bright square wanders so that nothing stands still, and there is
-/// a tone. "proxy.mp4" is the same, blue. "mute.mp4" has no sound.
+/// a tone. "proxy.mp4" is the same, blue. "mute.mp4" has no sound. "chart.mp4" shows `CHART` in upright stripes.
 namespace film
 
 @derive(Copy)
-priv struct Open { id: u64, next: u64, blue: bool }
+priv struct Open { id: u64, next: u64, blue: bool, chart: bool = false }
 
 priv struct Room {
     last: u64 = 0
@@ -14,6 +14,8 @@ priv struct Room {
     frames: Vec<u8> = []
     sound: Vec<f32> = []
     spec: Option<ports.WriteSpec> = .None
+    /// The first frame that was written.
+    picture: Vec<u8> = []
     finish_fails: bool = false
     /// How long the next frame that is read takes, once, in milliseconds.
     pause_ms: u64 = 0
@@ -24,6 +26,7 @@ priv struct Room {
 priv shareable service RoomControl {
     fn paths() -> Vec<str>;
     fn frames() -> Vec<u8>;
+    fn first_frame() -> Vec<u8>;
     fn sound() -> Vec<f32>;
     fn spec() -> Option<ports.WriteSpec>;
     /// Readers and writers that nobody closed.
@@ -33,6 +36,16 @@ priv shareable service RoomControl {
     fn break_reading(broken: bool);
     fn set_tone(level: f32);
 }
+
+/// The bars of a test picture at 75 %, and four tones of skin.
+priv const CHART: [render.Rgba; 12] = [
+    render.Rgba { r: 191, g: 191, b: 191, a: 255 }, render.Rgba { r: 191, g: 191, b: 0, a: 255 },
+    render.Rgba { r: 0, g: 191, b: 191, a: 255 }, render.Rgba { r: 0, g: 191, b: 0, a: 255 },
+    render.Rgba { r: 191, g: 0, b: 191, a: 255 }, render.Rgba { r: 191, g: 0, b: 0, a: 255 },
+    render.Rgba { r: 0, g: 0, b: 191, a: 255 }, render.Rgba { r: 16, g: 16, b: 16, a: 255 },
+    render.Rgba { r: 255, g: 219, b: 172, a: 255 }, render.Rgba { r: 224, g: 172, b: 105, a: 255 },
+    render.Rgba { r: 141, g: 85, b: 36, a: 255 }, render.Rgba { r: 75, g: 46, b: 30, a: 255 },
+]
 
 priv const LONG: u64 = 1800
 priv const WRITER: u64 = 1_000_000
@@ -46,6 +59,7 @@ priv layer Studio: ports.Media, RoomControl needs { std.sys.Fs, std.tasks.Tasks 
 
     fn paths() -> Vec<str> { room.with { mut r => r.paths.clone() } }
     fn frames() -> Vec<u8> { room.with { mut r => r.frames.clone() } }
+    fn first_frame() -> Vec<u8> { room.with { mut r => r.picture.clone() } }
     fn sound() -> Vec<f32> { room.with { mut r => r.sound.clone() } }
     fn spec() -> Option<ports.WriteSpec> { room.with { mut r => r.spec } }
     fn left_open() -> u64 { room.with { mut r => r.open.len() } }
@@ -63,7 +77,7 @@ priv layer Studio: ports.Media, RoomControl needs { std.sys.Fs, std.tasks.Tasks 
         room.with { mut r =>
             r.last += 1
             r.paths.push(path.clone())
-            r.open.push(Open { id: r.last, next: want.start_us * 30 / 1_000_000, blue: path == "proxy.mp4" })
+            r.open.push(Open { id: r.last, next: want.start_us * 30 / 1_000_000, blue: path == "proxy.mp4", chart: path == "chart.mp4" })
             r.last
         }
     }
@@ -78,6 +92,13 @@ priv layer Studio: ports.Media, RoomControl needs { std.sys.Fs, std.tasks.Tasks 
             if n >= LONG { return .None }
             r.open[i].next = n + 1
             pixels.clear()
+            if r.open[i].chart {
+                for k in 0u64..36 * 64 {
+                    let c = CHART[k % 64 * 12 / 64]
+                    pixels.push_bytes([c.r, c.g, c.b, 255])
+                }
+                return .Some(ports.FrameInfo { at_us: n * 1_000_000 / 30, width: 64, height: 36 })
+            }
             let s = shade(n)
             for y in 0u64..36 {
                 for x in 0u64..64 {
@@ -125,6 +146,7 @@ priv layer Studio: ports.Media, RoomControl needs { std.sys.Fs, std.tasks.Tasks 
     fn write_frame(_writer: u64, rgba: [u8]) fails { ports.Failure } {
         room.with { mut r =>
             let width = if r.spec is .Some(s) { s.width.to_u64() } else { 0 }
+            if r.frames.is_empty() { r.picture = rgba.to_vec() }
             r.frames.push(rgba[width / 2 * 4])
         }
     }

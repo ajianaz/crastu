@@ -1,0 +1,35 @@
+# film
+
+A clip as ordered in, a playing picture or a finished file out. It joins `render`, `mix` and `check`, which do not know each other. The programs that use it are elsewhere.
+
+```blood
+let order = film.FilmOrder { source, proxy, facts, start_us, end_us, corrections, format, captions, layout }
+
+// On screen. `run_player` has a task of its own, `Player` answers at once from anywhere.
+fork { film.run_player(fonts) }
+film.Player.fit(540, 960)
+film.Player.load(.Some(order))
+film.Player.play()
+let state = film.Player.state()
+if film.Player.picture(last) is .Some(p) { last = p.number }   // RGBA for an image
+
+// Into a file, on a worker.
+match film.make(order, fonts, folder, "My clip", false, { (stage, share) -> bool => go_on })? {
+    .Done { path, report } => ..,       // `path` has a number behind the name when that was taken
+    .Stopped { report } => ..,          // breaks a rule of level P0: no file, unless `anyway`
+    .Cancelled => ..,
+}
+film.judge(order, fonts, keep_going)?   // the report without a file
+film.still(order, fonts, at_us, 270, 480)?
+```
+
+| File | Holds |
+|---|---|
+| `order`, `panes`, `caption` | From an order to a `render.Composition`: frames on the beat of the source, one still crop for each shot, captions with corrections |
+| `sound` | The sound of the clip, at the loudness of social media |
+| `make`, `files`, `watched`, `subject` | The file, its name, and the export check, which sees every frame and sample that is written |
+| `player`, `playing`, `clock` | The player: what it is asked, its two tasks, and the clock for the picture |
+
+What the preview promises and how to measure it: [docs/PREVIEW.md](../../docs/PREVIEW.md).
+
+`make` always reads the original. The player reads the proxy when the order has one.

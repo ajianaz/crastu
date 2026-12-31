@@ -50,7 +50,7 @@ priv fn listen(frames: u64) needs { Player, mix.Speaker, mix.fakes.Control, std.
 test "it shows the first frame, plays by the clock of the sound, pauses and jumps" {
     provide { std.sys.Host, std.tasks.PoolTasks, mix.fakes.World.Live([]) } {
         let f = fonts()?
-        provide { std.sys.MemFs, Studio, Player.Live } {
+        provide { std.sys.MemFs, Studio, std.Log.Null, Player.Live } {
             scope {
                 let work = fork { run_player(f) }
                 Player.fit(200, 100)
@@ -101,10 +101,38 @@ test "it shows the first frame, plays by the clock of the sound, pauses and jump
     }
 }
 
+test "the picture runs evenly between the steps of the device" {
+    let c = PictureClock {}
+    let wish = Wish { closed: false, clip: 1, order: .None, playing: true, seek: .None, position_us: 0, leap: 0, fit: Fit {} }
+    // Nothing moves before the sound does.
+    for ms in 0u64..40 { assert c.at(wish, ms * 1_000_000) == 0 }
+    // The device in steps of 21 ms, looked at every 4 ms: 60 frames a second and none left out.
+    let last: u64 = 0
+    let frames: Vec<u64> = []
+    for i in 10u64..500 {
+        let ms = i * 4
+        wish.position_us = (ms - 40) / 21 * 21_000
+        let at = c.at(wish, ms * 1_000_000)
+        assert at >= last
+        last = at
+        if ms > 200 && (frames.is_empty() || frames[frames.len() - 1] != at * 60 / 1_000_000) { frames.push(at * 60 / 1_000_000) }
+    }
+    for i in 1..frames.len() { assert frames[i] == frames[i - 1] + 1 }
+    assert frames.len() > 100 && (last.to_f64() - wish.position_us.to_f64()).abs() < 25_000.0
+    // The sound stands still, leaps, or pauses: the picture is where the sound is.
+    assert c.at(wish, 2_200_000_000) == wish.position_us
+    wish.leap = 1
+    wish.position_us -= 30_000
+    assert c.at(wish, 2_204_000_000) == wish.position_us
+    wish.playing = false
+    wish.position_us += 7
+    assert c.at(wish, 2_208_000_000) == wish.position_us
+}
+
 test "a late picture is dropped and the sound does not wait for it" {
     provide { std.sys.Host, std.tasks.PoolTasks, mix.fakes.World.Live([]) } {
         let f = fonts()?
-        provide { std.sys.MemFs, Studio, Player.Live } {
+        provide { std.sys.MemFs, Studio, std.Log.Null, Player.Live } {
             scope {
                 let work = fork { run_player(f) }
                 Player.fit(64, 64)
@@ -129,7 +157,7 @@ test "a late picture is dropped and the sound does not wait for it" {
 test "another look keeps the place, another clip starts anew" {
     provide { std.sys.Host, std.tasks.PoolTasks, mix.fakes.World.Live([]) } {
         let f = fonts()?
-        provide { std.sys.MemFs, Studio, Player.Live } {
+        provide { std.sys.MemFs, Studio, std.Log.Null, Player.Live } {
             scope {
                 let work = fork { run_player(f) }
                 Player.fit(64, 64)
@@ -169,7 +197,7 @@ test "another look keeps the place, another clip starts anew" {
 test "what cannot be read or heard is said, and can be tried again" {
     provide { std.sys.Host, std.tasks.PoolTasks, mix.fakes.World.Live([]) } {
         let f = fonts()?
-        provide { std.sys.MemFs, Studio, Player.Live } {
+        provide { std.sys.MemFs, Studio, std.Log.Null, Player.Live } {
             RoomControl.break_reading(true)
             scope {
                 let work = fork { run_player(f) }
@@ -196,7 +224,7 @@ test "what cannot be read or heard is said, and can be tried again" {
 test "a film without sound still plays" {
     provide { std.sys.Host, std.tasks.PoolTasks, mix.fakes.World.Live([]) } {
         let f = fonts()?
-        provide { std.sys.MemFs, Studio, Player.Live } {
+        provide { std.sys.MemFs, Studio, std.Log.Null, Player.Live } {
             let o = FilmOrder { source: "mute.mp4", proxy: .None, ..long_order() }
             o.facts.info.audio = .None
             scope {
@@ -209,6 +237,46 @@ test "a film without sound still plays" {
                 assert comes_to(true, 120_000) && Player.state().problem is .None
                 Player.close()
                 std.tasks.Task.join_ok(move work)
+            }
+        }
+    }
+}
+
+/// How far apart one channel of a colour may be on screen and in the file, of 255.
+priv const COLOUR_ERROR: i32 = 1
+
+test "a colour on screen is the colour in the file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mix.fakes.World.Live([]) } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio, std.Log.Null, Player.Live } {
+            std.sys.Fs.make_dir_all("out")?
+            let o = FilmOrder { source: "chart.mp4", proxy: .None, format: .Wide, captions: .Off, ..short_order() }
+            let _ = make(o, f, "out", "chart", true, { (_stage, _share) -> bool => true })?
+            let written = RoomControl.first_frame()
+            assert written.len() == 1920 * 1080 * 4
+            let seen: Vec<u8> = []
+            scope {
+                let work = fork { run_player(f) }
+                Player.fit(480, 480)
+                Player.load(.Some(o))
+                for _ in 0u64..2000 {
+                    if Player.picture(0) is .Some(p) { seen = p.pixels.clone(); break }
+                    a_moment()
+                }
+                Player.close()
+                std.tasks.Task.join_ok(move work)
+            }
+            assert seen.len() == 480 * 270 * 4
+            for k in 0u64..12 {
+                // In the middle of the stripe and of the picture.
+                let share = (k.to_f64() + 0.5) / 12.0
+                let a = ((share * 480.0).to_u64() + 135 * 480) * 4
+                let b = ((share * 1920.0).to_u64() + 540 * 1920) * 4
+                let c = CHART[k]
+                for (i, true_value) in [(0u64, c.r), (1, c.g), (2, c.b)] {
+                    assert (seen[a + i].to_i32() - written[b + i].to_i32()).abs() <= COLOUR_ERROR
+                    assert (written[b + i].to_i32() - true_value.to_i32()).abs() <= COLOUR_ERROR
+                }
             }
         }
     }

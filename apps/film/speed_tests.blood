@@ -1,0 +1,131 @@
+/// How well the player keeps up, without a window and with a device that runs on the real clock.
+/// `FILM_SPEED=5 blood test --release apps/film -k 'player keeps up' --show-output` plays five seconds
+/// of each size and prints it; without the variable this only checks that it plays. The films are in
+/// memory, so the time to decode is not in it.
+namespace film
+
+/// Prints what the player logs.
+priv layer Says(aloud: bool): std.Log needs { std.Log, std.sys.Stdio } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { aloud }
+    fn emit(_level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "$target: $msg"
+        for x in fields { if x is .Uint(name, n) { line.push(" $name=$n") } }
+        std.sys.Stdio.eprintln(line)
+    }
+    ..
+}
+
+/// Plays silence as fast as time goes by.
+priv struct Wall { started: Option<u64> = .None, written: u64 = 0 }
+
+priv layer RealTime: mix.Speaker needs { std.sys.Clock } {
+    let wall: std.sync.Mutex<Wall> = new_wall()
+    defer drop_wall(move wall)
+
+    fn start(_rate: u32) fails { ports.Failure } { wall.with { mut w => w = Wall { started: .Some(std.sys.Clock.now()) } } }
+    fn write(samples: [f32]) -> u64 {
+        wall.with { mut w =>
+            let n = std.num.min(samples.len() / 2, (48_000 + w.heard()).saturating_sub(w.written))
+            w.written += n
+            n
+        }
+    }
+    /// In steps, as a device tells it.
+    fn position() -> u64 { wall.with { mut w => w.heard() / 512 * 512 } }
+    fn underruns() -> u64 { 0 }
+    fn stop() { wall.with { mut w => w = Wall {} } }
+}
+
+fn Wall.heard(w: Wall) -> u64 needs { std.sys.Clock } {
+    let .Some(from) = w.started else { return 0 }
+    std.num.min((std.sys.Clock.now() - from) * 48 / 1_000_000, w.written)
+}
+
+priv fn new_wall() -> std.sync.Mutex<Wall> { std.sync.Mutex.new(Wall {}) }
+
+priv fn drop_wall(move wall: std.sync.Mutex<Wall>) { let _ = std.sync.Mutex.into_inner(move wall) }
+
+/// A film of two pictures in turn at 60 frames a second, in the width that is asked for: `small` holds
+/// the same at 1920 pixels.
+priv layer Reel(large: Vec<Vec<u8>>, small: Vec<Vec<u8>>, width: u32, height: u32): ports.Media {
+    let at: std.sync.Mutex<(u64, bool)> = new_count()
+    defer drop_count(move at)
+
+    fn probe(_path: str) -> ports.MediaInfo fails { ports.Failure } { info(width, height, 60, 1) }
+    fn open_video(_path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } {
+        at.with { mut n => n = (want.start_us * 60 / 1_000_000, want.width > 0) }
+        1
+    }
+    fn next_frame(_reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
+        let (n, less) = at.with { mut n =>
+            n.0 += 1
+            (n.0 - 1, n.1)
+        }
+        pixels.clear()
+        pixels.push_bytes(if less { small[n % 2] } else { large[n % 2] })
+        .Some(ports.FrameInfo { at_us: n * 1_000_000 / 60, width: if less { 1920 } else { width }, height: if less { 1080 } else { height } })
+    }
+    fn open_audio(_path: str, _rate: u32, _channels: u32, _start_us: u64) -> u64 fails { ports.Failure } { fail lost() }
+    fn read_audio(_reader: u64, mut _out: Vec<f32>, _most: u64) -> u64 fails { ports.Failure } { fail lost() }
+    fn create(_path: str, _spec: ports.WriteSpec) -> u64 fails { ports.Failure } { fail lost() }
+    fn write_frame(_writer: u64, _rgba: [u8]) fails { ports.Failure } { fail lost() }
+    fn write_audio(_writer: u64, _samples: [f32]) fails { ports.Failure } { fail lost() }
+    fn finish(_writer: u64) fails { ports.Failure } { fail lost() }
+    fn close(_id: u64) {}
+    fn open_copy(_source: str, _target: str, _max_height: u32) -> u64 fails { ports.Failure } { fail lost() }
+    fn copy_step(_copy: u64) -> Option<f32> fails { ports.Failure } { fail lost() }
+}
+
+priv fn new_count() -> std.sync.Mutex<(u64, bool)> { std.sync.Mutex.new((0, false)) }
+
+priv fn drop_count(move n: std.sync.Mutex<(u64, bool)>) { let _ = std.sync.Mutex.into_inner(move n) }
+
+priv fn grain(width: u32, height: u32, seed: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for y in 0..height { for x in 0..width { out.push_bytes([(((x + seed) ^ y) % 256).to_u8(), (x * 3 / 7 % 256).to_u8(), ((y / 2 + seed) % 256).to_u8(), 255]) } }
+    out
+}
+
+@timeout(ms: 120000)
+test "the player keeps up" {
+    for (width, height) in [(1920u32, 1080u32), (3840, 2160)] {
+        let large: Vec<Vec<u8>> = [grain(width, height, 0), grain(width, height, 3)]
+        let small: Vec<Vec<u8>> = [grain(1920, 1080, 0), grain(1920, 1080, 3)]
+        provide { std.sys.Host, std.tasks.PoolTasks } {
+            let seconds = std.num.parse_u64(std.sys.Env.var("FILM_SPEED") ?? "") ?? 0
+            let f = fonts()?
+            let facts = facts()
+            facts.info = info(width, height, 60, 1)
+            facts.info.audio = .None
+            let o = FilmOrder { source: "reel", captions: .Karaoke, ..order(facts) }
+            provide { std.Log.Null, Says(seconds > 0), RealTime, Reel(large, small, width, height), Player.Live } {
+                scope {
+                    let work = fork { run_player(f) }
+                    // Half the height of the finished film: a tall clip in a window on a laptop.
+                    Player.fit(540, 960)
+                    Player.load(.Some(o))
+                    Player.play()
+                    let hand_us: u64 = 0
+                    let taken: u64 = 0
+                    let last: u64 = 0
+                    let until = std.sys.Clock.now() + if seconds > 0 { seconds * 1_000_000_000 } else { 200_000_000 }
+                    while std.sys.Clock.now() < until {
+                        let begin = std.sys.Clock.now()
+                        if Player.picture(last) is .Some(p) {
+                            last = p.number
+                            taken += 1
+                            hand_us += (std.sys.Clock.now() - begin) / 1000
+                        }
+                        let _ = try std.tasks.sleep(std.time.millis(4))
+                    }
+                    assert taken > 0
+                    if seconds > 0 { std.sys.Stdio.eprintln("${width}x$height at 60 a second, $seconds s, ${std.tasks.Tasks.width()} threads: $taken pictures taken, ${hand_us / taken} us to hand one over") }
+                    Player.pause()
+                    a_moment()
+                    Player.close()
+                    std.tasks.Task.join_ok(move work)
+                }
+            }
+        }
+    }
+}

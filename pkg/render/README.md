@@ -18,7 +18,7 @@ render.apply_edits(comp, render.edits_from_json(json)?)?  // all or nothing, wit
 | `font`, `kerning`, `ink`, `surface`, `raster` | Drawing, in bands on all threads |
 | `preview`, `export` | The frame cache, and the way to a file |
 
-The app provides `Assets` (asset id to path) and `Sound` (the mix); `FileFrames(limit)` is the layer that reads pictures.
+The app provides `Assets` (asset id to path) and `Sound` (the mix); `FileFrames(limit, width)` is the layer that reads pictures, video at most `width` pixels wide for a preview and in its own size with 0.
 
 A video rate can be a fraction (`fps` over `fps_den`). A caption page ends at a sentence, before a pause and when it is full, and goes away a moment after its last word. `CaptionStyle.for_frame` puts captions where apps do not cover them.
 
