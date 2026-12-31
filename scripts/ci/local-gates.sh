@@ -15,7 +15,7 @@ else
         exit 1
     fi
     logs=$(mktemp -d)
-    trap 'git -C "$root" worktree remove --force "$logs/tree" 2>/dev/null || true; rm -rf "$logs"' EXIT
+    trap 'cd "$root"; git worktree remove --force "$logs/tree" 2>/dev/null || true; rm -rf "$logs"' EXIT
     git -C "$root" worktree add -q --detach "$logs/tree" HEAD
     cd "$logs/tree"
 fi
