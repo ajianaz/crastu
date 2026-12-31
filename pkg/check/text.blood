@@ -1,0 +1,246 @@
+/// The rules about titles and captions as they stand in the picture, one text layer at a time: a
+/// layer is what the user would move.
+namespace check
+
+priv struct TextLayer {
+    index: u64
+    /// The composition with this layer alone.
+    alone: render.Composition
+    off: Tracker
+    /// One for each platform of the preset.
+    under: Vec<Tracker>
+    face: Tracker
+    faint: Tracker
+    over_text: Tracker
+    /// The same behind an image.
+    over_unseen: Tracker
+    /// Whether a sentence ends with each word of a caption.
+    ends: Vec<bool>
+    /// The first word of each page of a caption.
+    pages: Vec<u64>
+    joins: Tracker
+    /// The words after which a line goes on with another sentence.
+    joined_at: Vec<u64>
+}
+
+priv fn text_layers(comp: render.Composition, words: Option<Vec<ports.Word>>, p: Preset) -> Vec<TextLayer> {
+    let out: Vec<TextLayer> = []
+    for i in 0..comp.layers.len() {
+        if !(comp.layers[i].kind is .Title | .Caption) { continue }
+        // Where a layer stands does not change between its pages: one place is one problem.
+        let standing = Tracker { least: p.text_least, gap: 1.0e9 }
+        let passing = Tracker { least: p.text_least, gap: 2.0 }
+        let (ends, pages): (Vec<bool>, Vec<u64>) = if comp.layers[i].kind is .Caption { words: captions, style } {
+            (sentence_ends(captions, words), style.pages(captions))
+        } else {
+            ([], [])
+        }
+        out.push(TextLayer {
+            index: i, alone: render.Composition { layers: [comp.layers[i].clone()], ..comp.clone() },
+            off: standing.clone(), under: [standing.clone() for _ in p.interfaces], face: passing.clone(), faint: passing.clone(),
+            over_text: passing.clone(), over_unseen: move passing, ends, pages, joins: move standing, joined_at: [],
+        })
+    }
+    out
+}
+
+/// A word or a line in the picture.
+@derive(Copy)
+priv struct Shown {
+    area: ports.Area, color: render.Rgba, opacity: f64
+    /// Its place among the words of a caption.
+    word: Option<u64> = .None
+}
+
+priv fn shown_at<L: render.TextLayout>(l: TextLayer, t: f64, layout: L) -> Vec<Shown> {
+    let out: Vec<Shown> = []
+    let frame = render.render_at(l.alone, t, layout)
+    let w = frame.width.to_f64()
+    let h = frame.height.to_f64()
+    let last: Option<render.Rect> = .None
+    // `render` draws the words of a page in order and leaves out empty ones.
+    let captions: [render.WordTiming] = if l.alone.layers[0].kind is .Caption { words, .. } { words } else { [] }
+    let next = page_start(captions, l.pages, t)
+    for op in frame.ops {
+        let .Text { run } = op else { continue }
+        // A karaoke word is drawn in two halves with the same box.
+        if last is .Some(r) && r == run.rect { continue }
+        last = .Some(run.rect)
+        while next < captions.len() && captions[next].text.trim().is_empty() { next += 1 }
+        let word: Option<u64> = if next < captions.len() { .Some(next) } else { .None }
+        next += 1
+        let opacity = run.opacity * run.color.a.to_f64() / 255.0
+        if opacity < 0.05 { continue }
+        let r = run.rect.scaled(run.scale)
+        let area = ports.Area { x: (r.x / w).to_f32(), y: (r.y / h).to_f32(), width: (r.w / w).to_f32(), height: (r.h / h).to_f32() }
+        out.push(Shown { area, color: run.color, opacity, word })
+    }
+    out
+}
+
+/// Half a percent of the picture: rounding, not a mistake.
+priv const SLACK: f32 = 0.005
+
+priv fn is_off(a: ports.Area) -> bool {
+    a.x < -SLACK || a.y < -SLACK || a.x + a.width > 1.0 + SLACK || a.y + a.height > 1.0 + SLACK
+}
+
+priv fn is_vertical(c: render.Composition) -> bool { (c.width.to_f64() / c.height.to_f64() - 0.5625).abs() < 0.02 }
+
+/// Whether a platform's interface covers part of the box.
+priv fn is_under(a: ports.Area, i: Interface) -> bool {
+    a.x < i.left.to_f32() - SLACK || a.y < i.top.to_f32() - SLACK
+        || a.x + a.width > 1.0 - i.right.to_f32() + SLACK || a.y + a.height > 1.0 - i.bottom.to_f32() + SLACK
+}
+
+/// `other` is the text of all layers, which is not background; `below` the text the source shows.
+priv fn see_text(mut l: TextLayer, shown: [Shown], other: [ports.Area], p: Preset, faces: [ports.FaceSpan], below: [ports.Area], unseen: [ports.Area], t: f64, until: f64, view: View) {
+    let off: Option<Hit> = .None
+    let under: Vec<Option<Hit>> = [Option<Hit>.None for _ in p.interfaces]
+    let faint: Option<Hit> = .None
+    for s in shown {
+        if is_off(s.area) {
+            // Text that leaves the picture is one problem, not also one of the interface.
+            off = .Some(worse(off, Hit { place: s.area, worst: 0.0 }))
+        } else if is_vertical(l.alone) {
+            for k in 0..p.interfaces.len() {
+                if !is_under(s.area, p.interfaces[k]) { continue }
+                under[k] = .Some(worse(under[k], Hit { place: s.area, worst: 0.0 }))
+            }
+        }
+        // Words not spoken yet and text fading in are faint on purpose.
+        if s.opacity >= 0.5 && contrast_around(s, other, view) is .Some(ratio) && ratio < p.contrast {
+            faint = .Some(worse(faint, Hit { place: s.area, worst: -ratio }))
+        }
+    }
+    track(mut l.off, t, until, off)
+    for k in 0..under.len() { track(mut l.under[k], t, until, under[k]) }
+    track(mut l.faint, t, until, faint)
+    let face: Option<Hit> = .None
+    for f in faces {
+        if t < to_seconds(f.start_us) || t >= to_seconds(f.end_us) { continue }
+        let size = f.area.width.to_f64() * f.area.height.to_f64()
+        if !(size > 0.0) { continue }
+        let sum = 0.0
+        for s in shown { sum = sum + shared(s.area, f.area) }
+        if sum / size > p.face_share { face = .Some(worse(face, Hit { place: f.area, worst: sum / size })) }
+    }
+    track(mut l.face, t, until, face)
+    track(mut l.over_text, t, until, covered_text(shown, below, p))
+    track(mut l.over_unseen, t, until, covered_text(shown, unseen, p))
+    let joins = joining(shown, l.ends)
+    if joins.is_empty() { return }
+    for w in joins { if !l.joined_at.contains(w) { l.joined_at.push(w) } }
+    let place = shown[0].area
+    for s in shown { place = union(place, s.area) }
+    track(mut l.joins, t, until, .Some(Hit { place, worst: 0.0 }))
+}
+
+priv fn covered_text(shown: [Shown], below: [ports.Area], p: Preset) -> Option<Hit> {
+    let over: Option<Hit> = .None
+    for s in shown {
+        for b in below {
+            let size = std.f64.min(b.width.to_f64() * b.height.to_f64(), s.area.width.to_f64() * s.area.height.to_f64())
+            if size > 0.0 && shared(s.area, b) / size > p.text_share { over = .Some(worse(over, Hit { place: b, worst: 0.0 })) }
+        }
+    }
+    over
+}
+
+// Contrast
+
+/// A frame of pixels.
+@derive(Copy)
+priv struct View { width: u32, height: u32, rgba: [u8], table: [f32] }
+
+priv fn light_of(r: f32, g: f32, b: f32) -> f64 { (0.2126 * r + 0.7152 * g + 0.0722 * b).to_f64() }
+
+/// The contrast after WCAG between a text and the pixels close around it, the median. The pixels under
+/// the letters cannot be seen, and those around them are what the eye compares with. `.None` when
+/// there is hardly any.
+priv fn contrast_around(s: Shown, other: [ports.Area], v: View) -> Option<f64> {
+    let ratios: Vec<f64> = []
+    let mx = s.area.height * 0.25 * v.height.to_f32() / v.width.to_f32()
+    let my = s.area.height * 0.25
+    let across: u64 = 16
+    let down: u64 = 8
+    for iy in 0..down {
+        let y = s.area.y - my + (s.area.height + 2.0 * my) * (iy.to_f32() + 0.5) / down.to_f32()
+        for ix in 0..across {
+            let x = s.area.x - mx + (s.area.width + 2.0 * mx) * (ix.to_f32() + 0.5) / across.to_f32()
+            if x < 0.0 || y < 0.0 || x >= 1.0 || y >= 1.0 { continue }
+            let inside = false
+            for a in other { if x >= a.x && y >= a.y && x < a.x + a.width && y < a.y + a.height { inside = true } }
+            if inside { continue }
+            let i = ((y * v.height.to_f32()).to_u64() * v.width.to_u64() + (x * v.width.to_f32()).to_u64()) * 4
+            if i + 3 >= v.rgba.len() { continue }
+            let back = light_of(v.table[v.rgba[i].to_u64()], v.table[v.rgba[i + 1].to_u64()], v.table[v.rgba[i + 2].to_u64()])
+            let ink = light_of(
+                blended(s.color.r, v.rgba[i], s.opacity, v.table), blended(s.color.g, v.rgba[i + 1], s.opacity, v.table),
+                blended(s.color.b, v.rgba[i + 2], s.opacity, v.table),
+            )
+            let (low, high) = if ink < back { (ink, back) } else { (back, ink) }
+            ratios.push((high + 0.05) / (low + 0.05))
+        }
+    }
+    if ratios.len() < 6 { return .None }
+    sort_numbers(mut ratios)
+    .Some(ratios[ratios.len() / 2])
+}
+
+/// The light of a text colour over a pixel.
+priv fn blended(ink: u8, back: u8, opacity: f64, table: [f32]) -> f32 {
+    let v = ink.to_f64() * opacity + back.to_f64() * (1.0 - opacity)
+    table[std.f64.clamp(std.f64.round(v), 0.0, 255.0).to_u64()]
+}
+
+// Findings
+
+priv fn text_finding(severity: Severity, rule: Rule, s: Seen, layer: u64, move message: str, fix: str) -> Finding {
+    Finding { severity, rule, start_us: to_us(s.start), end_us: to_us(s.end), place: .Some(s.place), layer: .Some(layer), message, fix: fix.clone() }
+}
+
+priv fn text_findings(mut l: TextLayer, p: Preset, mut out: Vec<Finding>) {
+    let what = match l.alone.layers[0].kind { .Caption { .. } => "The captions", _ => "The title" }
+    let be = if what == "The title" { "is" } else { "are" }
+    for s in stretches(mut l.off) {
+        out.push(text_finding(.P0, .TextOffFrame, s, l.index, "$what $be cut off at the edge of the picture.", "Move the text inside the picture, make it smaller or its lines shorter."))
+    }
+    let under: Option<Seen> = .None
+    let names: Vec<str> = []
+    let sure = true
+    for k in 0..p.interfaces.len() {
+        for s in stretches(mut l.under[k]) {
+            under = .Some(match under { .Some(u) => Seen { start: std.f64.min(u.start, s.start), end: std.f64.max(u.end, s.end), place: union(u.place, s.place), worst: 0.0 }, .None => s })
+            names.push(p.interfaces[k].platform.clone())
+            if !p.interfaces[k].confirmed { sure = false }
+        }
+    }
+    if under is .Some(s) {
+        let note = if sure { "" } else { " The size of that part is an estimate." }
+        out.push(text_finding(
+            .P1, .TextUnderInterface, s, l.index,
+            "$what $be where ${std.text.join(names, ", ")} shows its own buttons and texts.$note", "Move the text towards the middle of the picture.",
+        ))
+    }
+    for s in stretches(mut l.face) {
+        out.push(text_finding(.P2, .TextOverFace, s, l.index, "$what ${if be == "is" { "covers" } else { "cover" }} ${short(s.worst * 100.0)}% of a face.", "Move the text above or below the face."))
+    }
+    for s in stretches(mut l.over_text) {
+        out.push(text_finding(.P1, .TextOverText, s, l.index, "$what $be on top of text that the source already shows.", "Move the text, or turn it off where the source has its own."))
+    }
+    for s in stretches(mut l.joins) {
+        let n = l.joined_at.len()
+        out.push(text_finding(
+            .P2, .CaptionJoins, s, l.index, "A caption line goes on with the next sentence${if n > 1 { ", in $n places" } else { "" }}.",
+            "Break the caption where the sentence ends.",
+        ))
+    }
+    for s in stretches(mut l.faint) {
+        out.push(text_finding(
+            if s.worst > -1.5 { .P1 } else { .P2 }, .TextContrast, s, l.index,
+            "$what $be hard to read here: a contrast of ${short(-s.worst)} to 1 with the picture behind, at least ${short(p.contrast)} is needed.",
+            "Change the text colour, or put a darker or lighter layer behind the text.",
+        ))
+    }
+}

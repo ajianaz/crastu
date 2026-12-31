@@ -67,6 +67,8 @@ blood run views.demo.main                         # the window with sample data
 blood run views.demo.main -- --setup              # the first run
 blood run views.demo.main -- --ask                # with two requests of an agent
 blood run views.demo.main -- --pictures FOLDER [--fonts crates/ui/crastu-ui/assets/fonts]    # a PNG of every screen
+blood run views.demo.main -- --gallery            # every control in every state, live
+blood run views.demo.main -- --gallery-pictures FOLDER [--fonts FOLDER]    # the same as PNGs, per theme and density
 ```
 
 On Linux the pictures need clang 19, wgpu-native v29 in `/usr/local` and a Vulkan driver (Mesa's `lavapipe` will do), and `--headless-daemon` at the end when there is no display.
@@ -79,5 +81,6 @@ On Linux the pictures need clang 19, wgpu-native v29 in `/usr/local` and a Vulka
 - The list shows the first 160 characters of a dictation; the inspector shows all of it.
 - The one-time token lies above the scrolling part of the Agents page, so it is always in view.
 - `ui.kit` draws only in its own two palettes, so `controls.blood` builds the controls from the same parts of `ui` with our colours.
-- The toolkit draws the focus ring in its own colour, not in the accent.
+- The toolkit draws the focus ring in its own colour, not in the accent, and only around a style with `focus_for: <id of the control>`. Without it a control has no visible focus.
+- The edge of a field, select, checkbox or switch is `Theme.edge()`. The `border` token is for cards and dividers: it has less than 3 to 1 against the page.
 - Toasts are in the middle of the bottom edge, so that they never cover the buttons of the inspector.

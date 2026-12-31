@@ -38,18 +38,18 @@ A board takes `?theme=graphite|paper|signal` and `?font=inter|grotesk|plex`, for
 
 ## Using them in code
 
-- `crastu-ui` (#6) defines its token module from `tokens.json`, name for name (`text-2`, `accent-soft`, `track-caption`, …). Components reference token names only, as `DESIGN.md` requires; never copy a hex value from a board into a component.
+- `pkg/design` has the tokens of `tokens.json`, name for name (`text-2`, `accent-soft`, `track-caption`, …). Components reference token names only, as `DESIGN.md` requires; never copy a hex value from a board into a component.
 - The boards are mockups: sizes, spacing and states are the reference, the sample content (file names, transcripts, scores) is not.
-- Screens show `crastu-app` state. When a board shows data the view models do not have yet, add it to `crastu-app` first, then render it.
+- Screens show the state of `pkg/shell`. When a board shows data the view models do not have yet, add it to `pkg/shell` first, then render it.
 
 ## Comparing the gallery with the boards
 
-`cargo run -p crastu-gallery` opens every component in every documented state. The top row switches theme, font pairing and density; the tabs are the **Core** and **AI and feedback** pages and match `screenshots/Components-Core.png` and `screenshots/Components-AI.png`. To compare, open the board in a browser with the same `?theme=` and `?font=`, put the two side by side and check, in each theme:
+`blood run views.demo.main -- --gallery` opens every component of the **Core** board in every documented state, and `--gallery-pictures FOLDER` saves them as PNGs per theme and density. The top row switches theme, font pairing and density. Compare it with `screenshots/Components-Core.png`; the toasts and the dialog at the end are from `screenshots/Components-AI.png`. To compare live, open the board in a browser with the same `?theme=` and `?font=`, put the two side by side and check, in each theme:
 
 - the buttons in all six states, the four field states, the open select, the toggles, sliders and tabs, the badges, the toasts and the approval dialog look like the board;
 - Tab reaches every control and shows the focus ring; Escape closes the select and the dialog, and the dialog hands the focus back to the button that opened it.
 
-The bundled fonts are not shipped yet, so the gallery uses a system font where Inter, Space Grotesk or IBM Plex is not installed. The dictation pill, inline AI suggestion, approval policy rows, MCP log and empty state of the AI board come with their screens.
+`--gallery` uses the system font; `--fonts crates/ui/crastu-ui/assets/fonts` gives the pictures the bundled ones. The dictation pill, inline AI suggestion, approval policy rows, MCP log and empty state of the AI board are drawn by their screens, which `--pictures FOLDER` saves.
 
 ## How the boards work
 

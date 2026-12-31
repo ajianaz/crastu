@@ -1,0 +1,85 @@
+/// What `check` takes from the renderer: the frame rate, and the part of a picture that shows.
+namespace check
+
+/// Checks a clip at 30000 / 1001 frames a second.
+priv fn at_film_rate(mut clip: Clip) -> Report {
+    clip.comp.fps = 30000
+    clip.comp.fps_den = 1001
+    let c = Checker.new(Subject { composition: clip.comp.clone(), words: .Some(clip.words.clone()), faces: .Some(clip.faces.clone()), sources: [Source { asset: "talk", facts: clip.facts.clone() }] }, Preset.new(), 48000)
+    for n in 0..clip.comp.frames() { c.frame(to_us(clip.comp.frame_time(n)), W.to_u32(), H.to_u32(), moving(W, H, n), FONT) }
+    c.finish()
+}
+
+test "a rate that is a fraction" {
+    let clip = clean()
+    // Less than half a frame of another shot, and text that is cut off.
+    clip.facts.cuts_us = [100_000_300, 106_990_000]
+    assert finds(at_film_rate(mut clip), .StrayShot) is .None
+    clip.comp.layers.push(title("out", render.Rect.new(0.2, 0.98, 0.6, 0.1)))
+    clip.facts.cuts_us = [100_040_000]
+    let r = at_film_rate(mut clip)
+    assert finds(r, .TextOffFrame) == Option.Some(Severity.P0) && finds(r, .StrayShot).is_some()
+    assert finds(r, .Frozen) is .None
+}
+
+/// The clean clip from a file of `width` by `height`, with this crop in both shots.
+priv fn cropped(width: u32, height: u32, crop: [render.CropKey]) -> Clip {
+    let clip = clean()
+    clip.facts.info.video = .Some(ports.VideoInfo {
+        codec: "h264", width, height, rotation: 0, fps_num: 10, fps_den: 1, matrix: .Bt709, full_range: false, intra_only: false,
+    })
+    for k in 0u64..2 {
+        clip.comp.layers[k].kind = .Video { asset: "talk", area: render.Rect.new(0.0, 0.0, 1.0, 1.0), source_start: 100.0 + k.to_f64() * 3.0, crop: crop.to_vec() }
+    }
+    clip
+}
+
+priv fn key(at: f64, x: f64, y: f64, w: f64, h: f64) -> render.CropKey { render.CropKey { at, rect: render.Rect.new(x, y, w, h), ease: .Linear } }
+
+/// A text of the source, there all the time.
+priv fn source_text(x: f32, y: f32, width: f32, height: f32) -> Vec<ports.TextSpan> {
+    [ports.TextSpan { text: "12:30", start_us: 0, end_us: 200_000_000, area: ports.Area { x, y, width, height } }]
+}
+
+test "text of the source counts where the crop puts it" {
+    // A wide film in a tall clip shows its middle third, from 0.34 to 0.66.
+    let clip = cropped(1920, 1080, [])
+    clip.facts.texts = source_text(0.0, 0.5, 0.3, 0.1)
+    assert finds(check_moving(clip), .TextOverText) is .None
+    clip.facts.texts = source_text(0.42, 0.5, 0.16, 0.1)
+    assert finds(check_moving(clip), .TextOverText).is_some()
+    // The crop is on the left: now the clock at the left is in the middle.
+    let left = cropped(1920, 1080, [key(0.0, 0.0, 0.0, 0.4, 1.0)])
+    left.facts.texts = source_text(0.1, 0.5, 0.2, 0.1)
+    assert finds(check_moving(left), .TextOverText).is_some()
+    // The upper half, twice as large: what stood at the top quarter stands in the middle.
+    let top = cropped(1080, 1920, [key(0.0, 0.25, 0.0, 0.5, 0.5)])
+    top.facts.texts = source_text(0.4, 0.25, 0.2, 0.05)
+    assert finds(check_moving(top), .TextOverText).is_some()
+    top.facts.texts = source_text(0.4, 0.55, 0.2, 0.05)
+    assert finds(check_moving(top), .TextOverText) is .None
+}
+
+test "black bars that the crop leaves out are not in the picture" {
+    let bars = ports.Area { x: 0.0, y: 0.1, width: 1.0, height: 0.8 }
+    let whole = cropped(1080, 1920, [])
+    whole.facts.picture = .Some(bars)
+    assert rules(sourced(whole)) == "BlackBars"
+    let close = cropped(1080, 1920, [key(0.0, 0.1, 0.1, 0.8, 0.8)])
+    close.facts.picture = .Some(bars)
+    assert rules(sourced(close)) == ""
+    // The crop opens for a moment at the end of each shot.
+    let opens = cropped(1080, 1920, [key(0.0, 0.1, 0.1, 0.8, 0.8), key(2.0, 0.1, 0.1, 0.8, 0.8), key(2.5, 0.0, 0.0, 1.0, 1.0)])
+    opens.facts.picture = .Some(bars)
+    assert rules(sourced(opens)) == "BlackBars"
+    let blinks = cropped(1080, 1920, [key(0.2, 0.1, 0.1, 0.8, 0.8), key(0.5, 0.0, 0.0, 1.0, 1.0), key(0.8, 0.1, 0.1, 0.8, 0.8)])
+    blinks.facts.picture = .Some(bars)
+    assert rules(sourced(blinks)) == "BlackBars"
+}
+
+test "a sliver of a text that the crop cuts off is no text" {
+    let on = ports.Area { x: 0.25, y: 0.0, width: 0.5, height: 1.0 }
+    assert cut_to(ports.Area { x: 0.0, y: 0.5, width: 0.26, height: 0.1 }, on) is .None
+    let assert .Some(rest) = cut_to(ports.Area { x: 0.0, y: 0.5, width: 0.5, height: 0.125 }, on)
+    assert rest == ports.Area { x: 0.25, y: 0.5, width: 0.25, height: 0.125 }
+}

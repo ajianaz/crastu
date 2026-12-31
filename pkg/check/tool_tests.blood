@@ -1,0 +1,47 @@
+namespace check
+
+priv layer OneTool: agents.Toolbox {
+    fn specs() -> Vec<agents.ToolSpec> { [agents.ToolSpec { name: "other", description: "", risk: .Change, input_schema: std.json.Value.Null }] }
+    fn call(name: str, _args: std.json.Value) -> std.json.Value fails { agents.ToolError } {
+        if name == "other" { std.json.Value.Null } else { fail .Unknown { name: name.clone() } }
+    }
+}
+
+priv layer OneClip: ClipChecks {
+    fn check(clip: str) -> Option<Report> fails { ports.Failure } {
+        if clip == "broken" { fail ports.Failure { kind: .Device, message: "The clip cannot be read" } }
+        if clip != "c-1" { return .None }
+        .Some(Report {
+            findings: [Finding { severity: .P0, rule: .EndsInWord, start_us: 1, end_us: 2, place: .None, layer: .None, message: "m", fix: "f" }],
+            skipped: [Skipped { rule: .Frozen, missing: "the picture" }],
+        })
+    }
+}
+
+priv fn ask(name: str, args: str) -> str needs { agents.Toolbox } {
+    let value = std.json.decode<std.json.Value>(args) ?? std.json.Value.Null
+    match try agents.Toolbox.call(name, value) { .Ok(v) => std.json.encode(v), .Err(e) => e.text() }
+}
+
+test "export_check returns the report of a clip by id and leaves other tools alone" {
+    provide { OneTool, OneClip, CheckTool } {
+        let specs = agents.Toolbox.specs()
+        assert specs.len() == 2 && specs[1].name == "export_check" && specs[1].risk is .Read
+        assert specs[1].input_schema.get_view("required") is .Some(_)
+        let text = ask("export_check", "{\"clip\":\"c-1\"}")
+        assert text.starts_with("{\"blocks\":true,\"findings\":[{\"severity\":\"P0\",\"rule\":\"ends_in_word\"")
+        assert text.contains("\"skipped\":[{\"rule\":\"frozen\",\"missing\":\"the picture\"}]")
+        assert ask("export_check", "{\"clip\":\"c-2\"}") == "there is no such clip"
+        assert ask("export_check", "{\"clip\":\"broken\"}") == "The clip cannot be read"
+        assert ask("other", "{}") == "null"
+        assert ask("nope", "{}") == "unknown tool: nope"
+    }
+}
+
+test "export_check takes no path" {
+    provide { OneTool, OneClip, CheckTool } {
+        for args in ["{}", "{\"clip\":5}", "{\"clip\":\"\"}", "{\"clip\":\"/etc/passwd\"}", "{\"clip\":\"../x\"}", "{\"clip\":\"a.mp4\"}", "null"] {
+            assert ask("export_check", args) == "invalid arguments: `clip` must be the id of a clip"
+        }
+    }
+}
