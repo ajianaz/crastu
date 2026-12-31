@@ -1,0 +1,92 @@
+/// Word times with a real model, see model_tests.blood for how to run them.
+namespace sherpa
+
+/// When each word of the test clip 0 starts, in milliseconds, from another recogniser
+/// (wav2vec 2.0, aligned to the clip's own text). It is good to about 30 ms.
+const CLIP_0: [(str, u64); 18] = [
+    ("after", 480), ("early", 840), ("nightfall", 1160), ("the", 1800), ("yellow", 1920), ("lamps", 2240),
+    ("would", 2600), ("light", 2800), ("up", 3140), ("here", 3320), ("and", 3560), ("there", 3680),
+    ("the", 4160), ("squalid", 4300), ("quarter", 4860), ("of", 5340), ("the", 5440), ("brothels", 5560),
+]
+
+fn plain(word: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(word.lower()) { if std.text.is_ascii_alnum(b) { out.push_byte(b) } }
+    out
+}
+
+/// The clip twice, after 1.5 seconds and after 3 seconds more, and where each copy begins, in milliseconds.
+fn clip_twice() -> (Vec<f32>, [u64; 2]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let speech = clip("0")?
+    let samples = Vec.filled(24000, 0.0f32)
+    samples.append_copy(speech)
+    samples.append_copy(Vec.filled(48000, 0.0f32))
+    let second = samples.len() / 16
+    samples.append_copy(speech)
+    (move samples, [1500, second])
+}
+
+@tag("model") @timeout(ms: 300000)
+test "words come when they were said" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, Stt, SharedEngines, Words(tiny()) } {
+        if !model_is_here() { return }
+        let (samples, begins) = clip_twice()?
+        let words = ports.WordFinder.words(samples, ports.SpeechOptions { language: .Some("en") })?
+        for i in 1..words.len() { assert words[i].start_us >= words[i - 1].end_us }
+        let off: Vec<u64> = []
+        for begin in begins {
+            for (word, start) in CLIP_0 {
+                let want = (begin + start) * 1000
+                let best: u64 = std.u64.MAX
+                for w in words { if plain(w.text) == word { best = std.num.min(best, apart(w.start_us, want)) } }
+                off.push(best / 1000)
+            }
+        }
+        off.sort()
+        std.sys.Stdio.eprintln("${off.len()} words: half within ${off[off.len() / 2]} ms, 9 of 10 within ${off[off.len() * 9 / 10]} ms, all within ${off[off.len() - 1]} ms")
+        assert off[off.len() / 2] <= 100
+        assert off[off.len() * 9 / 10] <= 250
+        // Nothing is heard in the pause.
+        for w in words { assert w.end_us <= (begins[0] + 6700) * 1000 || w.start_us >= begins[1] * 1000 }
+    }
+}
+
+/// Three dictations. Whether each was right and was answered before `ended` was set.
+fn dictate(samples: [f32], options: ports.SpeechOptions, ended: std.sync.Atomic<u64>) -> bool
+    needs { Stt, Engines, std.sys.Stdio } fails { ports.Failure } {
+    provide { SharedWhisper(tiny()) } {
+        ports.Transcriber.warm_up()?
+        let good = true
+        for _ in 0..3 {
+            let t = ports.Transcriber.transcribe(samples, options)?
+            std.sys.Stdio.eprintln("a dictation during the job took ${t.took_ms} ms")
+            good = good && t.text.contains("yellow lamps") && ended.load(.Acquire) == 0
+        }
+        good
+    }
+}
+
+@tag("model") @timeout(ms: 300000)
+test "a dictation goes before a long job on the same model" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, Stt, SharedEngines, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if !model_is_here() { return }
+        let long: Vec<f32> = []
+        for _ in 0..4 { long.append_copy(clip("1")?) }
+        let short = clip("0")?
+        let options = ports.SpeechOptions { language: .Some("en") }
+        let ended: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        scope {
+            let job = fork {
+                provide { Words(tiny()) } {
+                    let words = ports.WordFinder.words(long, options)?
+                    ended.store(std.perf.now_ns(), .Release)
+                    words.len()
+                }
+            }
+            let during = try dictate(short, options, ended)
+            let words = std.tasks.Task.join(move job)?
+            assert during?
+            assert words > 180
+        }
+    }
+}

@@ -1,0 +1,134 @@
+namespace sherpa
+
+/// `parts` as tokens of a tenth of a second each, from 0.
+fn tokens_of(parts: [str]) -> Vec<Token> {
+    [Token { bytes: std.bytes.of_str(parts[i]), start: i.to_f32() / 10.0f32, end: (i + 1).to_f32() / 10.0f32 } for i in 0..parts.len()]
+}
+
+fn texts(parts: [str]) -> Vec<str> { [w.text.clone() for w in join_tokens(tokens_of(parts))] }
+
+test "parts of a word are joined and marks stay on it" {
+    assert texts([" After", " night", "fall", ",", " don", "'", "t", " pay", " 3", ".", "50", "."]) == ["After", "nightfall,", "don't", "pay", "3.50."]
+    assert texts([" He", " said", ",", " \"", "Come", " in", ".\"", " (", "Now", ")"]) == ["He", "said,", "\"Come", "in.\"", "(Now)"]
+    assert texts([" Wait", " -", " no", "..."]) == ["Wait -", "no..."]
+    assert texts([" ♪", " -"]).is_empty()
+    assert texts([]).is_empty()
+}
+
+test "a word lasts from its first letter to its last" {
+    let words = join_tokens(tokens_of([" \"", "night", "fall", ".", " now"]))
+    assert words[0] == TimedWord { text: "\"nightfall.", start: 0.1, end: 0.3 }
+    assert words[1] == TimedWord { text: "now", start: 0.4, end: 0.5 }
+}
+
+test "scripts without spaces have a word per token" {
+    assert texts(["今天", "天", "气", "很好", "。", "「", "你", "好", "」", "吗", "？"]) == ["今天", "天", "气", "很好。", "「你", "好」", "吗？"]
+    // Vowel and tone signs stay with their letter, and a vowel written first with the next one.
+    assert texts(["ส", "วั", "ส", "ดี", "เ", "ธ", "อ", "ร", "ั", "ก"]) == ["ส", "วั", "ส", "ดี", "เธ", "อ", "รั", "ก"]
+    assert texts(["コ", "ー", "ヒ", "ー"]) == ["コー", "ヒー"]
+    // Letters and digits among them are joined as in English, and Korean has spaces.
+    assert texts(["用", "Whis", "per", "写", "20", "25", "年"]) == ["用", "Whisper", "写", "2025", "年"]
+    assert texts([" 안녕", "하", "세요", " 여러분"]) == ["안녕하세요", "여러분"]
+}
+
+test "a character split over tokens becomes whole" {
+    let bytes = std.bytes.of_str("猫好")
+    let tokens = [
+        Token { bytes: bytes[0..2].to_vec(), start: 1.0, end: 1.2 },
+        Token { bytes: bytes[2..3].to_vec(), start: 1.2, end: 1.5 },
+        Token { bytes: bytes[3..6].to_vec(), start: 1.5, end: 1.8 },
+    ]
+    assert join_tokens(tokens) == [TimedWord { text: "猫", start: 1.0, end: 1.5 }, TimedWord { text: "好", start: 1.5, end: 1.8 }]
+    // What never becomes whole is kept as a sign that something is missing, not as a crash.
+    assert join_tokens([Token { bytes: [0x20, 0x61, 0xE7], start: 0.0, end: 1.0 }])[0].text.starts_with("a")
+}
+
+/// Loud where a span (in milliseconds) says so, almost silent elsewhere.
+fn sound(total_ms: u64, loud: [(u64, u64)]) -> Vec<f32> {
+    let out: Vec<f32> = [(if i % 2 == 0 { 0.0005f32 } else { -0.0005f32 }) for i in 0..total_ms * 16]
+    for (from, to) in loud {
+        for i in from * 16..to * 16 { out[i] = if i % 40 < 20 { 0.4 } else { -0.4 } }
+    }
+    out
+}
+
+fn apart(a: u64, b: u64) -> u64 { std.num.max(a, b) - std.num.min(a, b) }
+
+test "a word is cut down to where it is loud" {
+    let loudness = Loudness.of(sound(2000, [(500, 800), (1200, 1500)]))
+    // The model gave the pause before, and a bit of the word before, to the second word.
+    let w = place(TimedWord { text: "b", start: 0.7, end: 1.6 }, loudness, 16000)
+    assert apart(w.start_us, 2_200_000) <= 20_000
+    assert apart(w.end_us, 2_500_000) <= 20_000
+    // Nothing loud there: the model's own time stays.
+    let quiet = place(TimedWord { text: "c", start: 0.1, end: 0.3 }, loudness, 0)
+    assert (quiet.start_us, quiet.end_us) == (100_000, 300_000)
+    // Times that make no sense stay inside the clip.
+    for (start, end) in [(-1.0f32, 99.0f32), (99.0f32, 1.0f32), (std.f32.NAN, std.f32.NAN)] {
+        let odd = place(TimedWord { text: "d", start, end }, loudness, 0)
+        assert odd.start_us < odd.end_us
+        assert odd.end_us <= 2_000_000
+    }
+}
+
+test "words at the same moment follow each other" {
+    let found: Vec<ports.Word> = []
+    for (start_us, end_us) in [(100_000u64, 200_000u64), (150_000u64, 160_000u64), (150_000u64, 400_000u64)] {
+        push_after(mut found, ports.Word { text: "x", start_us, end_us })
+    }
+    assert [w.start_us for w in found] == [100_000u64, 200_000, 210_000]
+    assert [w.end_us for w in found] == [200_000u64, 210_000, 400_000]
+}
+
+/// Hears "one" at 1.0 to 1.4 seconds of every piece, in the language it is told, or Indonesian.
+layer FakeTimed: TimedModel {
+    fn load() {}
+    fn hear(samples: [f32], language: str) -> (Vec<Token>, str) {
+        if samples.len() > WORD_PIECE { return ([], "") }
+        let word = if language == "" { "satu" } else { language.clone() }
+        ([Token { bytes: std.bytes.of_str(" $word"), start: 1.0, end: 1.4 }], if language == "" { "id" } else { language.clone() })
+    }
+}
+
+test "long audio is heard in short pieces, each with its own offset and all in one language" {
+    provide { FakeTimed } {
+        let samples = Vec.filled(30 * 16000, 0.5f32)
+        for i in 160000..161600 { samples[i] = 0.001 }
+        let words = words_in_pieces(samples, ports.SpeechOptions { language: .None })?
+        assert [w.text.clone() for w in words] == ["satu", "id", "id"]
+        assert words[0].start_us == 1_000_000
+        assert words[1].start_us > 11_000_000 && words[1].start_us < 11_200_000
+        for i in 1..words.len() { assert words[i].start_us >= words[i - 1].end_us }
+        let one = words_in_pieces(samples, ports.SpeechOptions { language: .Some("nb-NO") })?
+        assert one[0].text == "no"
+        assert words_in_pieces(Vec.filled(32000, 0.0f32), ports.SpeechOptions { language: .None })?.is_empty()
+    }
+}
+
+test "the same configuration shares one model until the last user is gone" {
+    provide { Stt, SharedEngines } {
+        let a = Engines.take(config())
+        let b = Engines.take(config())
+        let other = Engines.take(WhisperConfig { threads: 1, ..config() })
+        assert a != 0 && a == b
+        assert other != a
+        Engines.give_back(a)
+        // Still open: it answers with the missing file.
+        assert Stt.load(b) == 1
+        assert Stt.load_words(b) == 1
+        Engines.give_back(b)
+        Engines.give_back(other)
+        Engines.give_back(other)
+    }
+}
+
+test "words need a model" {
+    provide { Stt, SharedEngines, Words(config()) } {
+        let speech = sound(1000, [(200, 800)])
+        let refused = try { ports.WordFinder.words(speech, ports.SpeechOptions { language: .None })?; false } catch {
+            ports.Failure { kind, .. } => kind == .Model
+        }
+        assert refused
+        assert ports.WordFinder.words([], ports.SpeechOptions { language: .None })?.is_empty()
+    }
+}

@@ -1,0 +1,60 @@
+namespace sherpa
+
+/// Syllables: 120 ms loud, 80 ms at a tenth of it.
+fn chatter(mut out: Vec<f32>, ms: u64) {
+    for i in 0..ms * 16 {
+        let loud = if i % 3200 < 1920 { 0.3f32 } else { 0.01f32 }
+        out.push(if i % 100 < 50 { loud } else { -loud })
+    }
+}
+
+fn hum(mut out: Vec<f32>, ms: u64, volume: f32) {
+    for i in 0..ms * 16 { out.push(if i % 100 < 50 { volume } else { -volume }) }
+}
+
+fn heard(samples: [f32]) -> Vec<ports.SoundSpan> fails { ports.Failure } {
+    provide { Levels } { ports.SoundSense.sounds(samples)? }
+}
+
+fn near(a: u64, b: u64) -> bool { apart(a, b) <= 100_000 }
+
+test "speech and the pauses between it" {
+    let out: Vec<f32> = []
+    hum(mut out, 1000, 0.0005)
+    chatter(mut out, 2000)
+    hum(mut out, 200, 0.0005)
+    chatter(mut out, 1000)
+    hum(mut out, 1505, 0.0005)
+    let spans = heard(out)?
+    assert [s.kind for s in spans] == [ports.SoundKind.Silence, .Speech, .Silence]
+    assert spans[0].start_us == 0
+    assert near(spans[1].start_us, 1_000_000) && near(spans[1].end_us, 4_200_000)
+    assert spans[2].end_us == 5_705_000
+    for i in 1..spans.len() { assert spans[i].start_us == spans[i - 1].end_us }
+}
+
+test "silence is silence, however it is made" {
+    for volume in [0.0f32, 0.0003f32] {
+        let out: Vec<f32> = []
+        hum(mut out, 3000, volume)
+        assert heard(out)? == [ports.SoundSpan { kind: .Silence, start_us: 0, end_us: 3_000_000 }]
+    }
+    assert heard([])?.is_empty()
+    assert heard([0.5, 0.5])?.is_empty()
+}
+
+test "an even sound is noise and a short pause does not end it" {
+    let out: Vec<f32> = []
+    hum(mut out, 3000, 0.2)
+    assert heard(out)? == [ports.SoundSpan { kind: .Noise, start_us: 0, end_us: 3_000_000 }]
+    hum(mut out, 1000, 0.0003)
+    let spans = heard(out)?
+    assert [s.kind for s in spans] == [ports.SoundKind.Noise, .Silence]
+}
+
+test "broken samples do not break the answer" {
+    let out: Vec<f32> = []
+    chatter(mut out, 1000)
+    for i in 0..500 { out[i] = std.f32.NAN; out[i + 8000] = std.f32.INFINITY }
+    assert heard(out)?.len() > 0
+}

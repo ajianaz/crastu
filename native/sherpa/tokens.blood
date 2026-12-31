@@ -1,0 +1,123 @@
+/// From Whisper's tokens to words.
+namespace sherpa
+
+/// Whisper writes the space before a word as part of its first token, so a token without one goes on
+/// with the word. Scripts without spaces have a word per token instead: whole characters, with
+/// their vowel and tone signs. Punctuation stays on the word it follows, or that it opens.
+fn join_tokens(tokens: [Token]) -> Vec<TimedWord> {
+    let words: Vec<TimedWord> = []
+    let part = Token { bytes: [], start: 0.0, end: 0.0 }
+    for t in tokens {
+        if part.bytes.is_empty() { part.start = t.start }
+        part.bytes.append_copy(t.bytes)
+        part.end = t.end
+        if ends_inside_character(part.bytes) { continue }
+        add_part(mut words, part)
+        part.bytes.clear()
+    }
+    add_part(mut words, part)
+    // Music notes and lone dashes before the first word.
+    words.retain { w => has_letters(w.text) }
+    words
+}
+
+priv fn add_part(mut words: Vec<TimedWord>, part: Token) {
+    let raw = std.text.from_utf8_lossy(part.bytes)
+    let text = raw.trim()
+    if text == "" { return }
+    let spoken = has_letters(text)
+    let last = words.len()
+    if last > 0 && belongs_to(words[last - 1].text, raw) {
+        let w = words[last - 1]
+        // Marks take no time: the word starts and ends with its letters.
+        if spoken {
+            if !has_letters(w.text) { words[last - 1].start = part.start }
+            words[last - 1].end = part.end
+        } else if raw.starts_with(" ") {
+            words[last - 1].text.push(" ")
+        }
+        words[last - 1].text.push(text)
+        return
+    }
+    words.push(TimedWord { text: text.clone(), start: part.start, end: part.end })
+}
+
+/// Whether `raw`, a token with the space before it if it has one, goes on with the word `before`.
+priv fn belongs_to(before: str, raw: str) -> bool {
+    let spaced = raw.starts_with(" ")
+    // A sign on its own, such as a dash between two words, stays with the word before it.
+    if !has_letters(raw) { return if spaced { !opens(raw.trim()) } else { !(opens(raw) && is_unspaced(last_char(before))) } }
+    if spaced { return false }
+    let first = first_char(raw)
+    let last = last_char(before)
+    if !is_unspaced(first) && !is_unspaced(last) { return true }
+    !has_letters(before) || is_attached(first) || is_leading_vowel(last)
+}
+
+priv fn first_char(s: str) -> u32 {
+    for c in s.chars() { return c }
+    0
+}
+
+priv fn last_char(s: str) -> u32 {
+    let last: u32 = 0
+    for c in s.chars() {
+        let code: u32 = c
+        last = code
+    }
+    last
+}
+
+priv fn has_letters(s: str) -> bool {
+    for c in s.chars() {
+        if std.text.is_alphanumeric(c) { return true }
+    }
+    false
+}
+
+priv fn opens(s: str) -> bool {
+    match last_char(s) {
+        // ( [ { ¿ ¡ “ ‘ « 「 『 （ 《 〈 【
+        0x28 | 0x5B | 0x7B | 0xBF | 0xA1 | 0x201C | 0x2018 | 0xAB | 0x300C | 0x300E | 0xFF08 | 0x300A | 0x3008 | 0x3010 => true,
+        // A straight quote opens when it stands before a word.
+        0x22 | 0x27 => true,
+        _ => false,
+    }
+}
+
+priv fn within(c: u32, from: u32, to: u32) -> bool { c >= from && c <= to }
+
+/// Chinese, Japanese, Thai, Lao, Khmer and Burmese put no spaces between words, and neither do the
+/// wide marks that Chinese and Japanese use.
+priv fn is_unspaced(c: u32) -> bool {
+    within(c, 0x0E00, 0x0EFF) || within(c, 0x1000, 0x109F) || within(c, 0x1780, 0x17FF) || is_wide_mark(c)
+        || within(c, 0x3040, 0x30FF) || within(c, 0x31F0, 0x31FF) || within(c, 0x3400, 0x4DBF) || within(c, 0x4E00, 0x9FFF)
+        || within(c, 0xF900, 0xFAFF) || within(c, 0xFF66, 0xFF9F) || within(c, 0x20000, 0x3FFFF)
+}
+
+priv fn is_wide_mark(c: u32) -> bool { within(c, 0x3001, 0x303F) || within(c, 0xFF01, 0xFF0F) || within(c, 0xFF1A, 0xFF20) }
+
+/// A sign that is written on or after the character before it: vowels and tones, and in Japanese
+/// also the long sound and the small letters.
+priv fn is_attached(c: u32) -> bool {
+    c == 0x0E31 || within(c, 0x0E33, 0x0E3A) || within(c, 0x0E45, 0x0E4E) || c == 0x0E30 || c == 0x0E32
+        || within(c, 0x0EB0, 0x0EBC) || within(c, 0x0EC8, 0x0ECE)
+        || within(c, 0x102B, 0x103E) || within(c, 0x17B4, 0x17D3)
+        || within(c, 0x3099, 0x309C) || c == 0x30FC
+        || c == 0x3063 || c == 0x3083 || c == 0x3085 || c == 0x3087 || c == 0x30C3 || c == 0x30E3 || c == 0x30E5 || c == 0x30E7
+}
+
+/// Thai and Lao write these vowels before the consonant they are said after.
+priv fn is_leading_vowel(c: u32) -> bool { within(c, 0x0E40, 0x0E44) || within(c, 0x0EC0, 0x0EC4) }
+
+/// Whether the last character of `bytes` is not complete.
+priv fn ends_inside_character(bytes: [u8]) -> bool {
+    let back: u64 = 1
+    while back <= 3 && back <= bytes.len() {
+        let b = bytes[bytes.len() - back]
+        if b >= 0xC0 { return back < (if b >= 0xF0 { 4u64 } else if b >= 0xE0 { 3u64 } else { 2u64 }) }
+        if b < 0x80 { return false }
+        back += 1
+    }
+    false
+}

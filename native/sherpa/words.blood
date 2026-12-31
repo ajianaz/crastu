@@ -1,0 +1,123 @@
+/// Words with their times, from the same Whisper model that takes dictation.
+///
+/// The times come from the model itself: sherpa-onnx follows which part of the audio the decoder
+/// looks at for each token. The released decoders do not give that out, so `csrc/word_model.c` makes
+/// a copy of the decoder that does, next to the original. That takes the size of the decoder on
+/// disk, and no room on a Mac.
+///
+/// How exact it is, against read speech and made speech with known times: the start and the end are
+/// off by about 50 ms for half of the words and by up to 160 ms for 9 in 10. 2 to 5 words in 100 are
+/// off by more than a quarter of a second, mostly next to a wrongly heard word. Measured with tiny
+/// (1101 words), small (506) and turbo (929); the last two run 100 ms early, which is corrected.
+namespace sherpa
+
+/// A piece for word times is at most 12 seconds. The times are better than in long pieces, and a
+/// dictation that comes in between waits for one piece only.
+const WORD_PIECE: u64 = 192000
+
+/// A word has no pause this long, in frames. What is beyond it belongs to a neighbour.
+const WORD_GAP: u64 = 15
+
+/// `ports.WordFinder` over a shared model. The first call for a model prepares it, which takes a
+/// few seconds. Between the pieces it lets a dictation go first.
+pub layer Words(config: WhisperConfig): ports.WordFinder needs { Stt, Engines } {
+    let h: u64 = take_shared(config)
+    defer give_back_shared(h)
+
+    fn words(samples: [f32], options: ports.SpeechOptions) -> Vec<ports.Word> fails { ports.Failure } {
+        provide { TimedHandle(h) } { words_in_pieces(samples, options)? }
+    }
+}
+
+/// A piece of a word, as Whisper wrote it, with its time in the clip. The bytes may stop in the
+/// middle of a character.
+@derive(Eq, Show)
+struct Token { bytes: Vec<u8>, start: f32, end: f32 }
+
+/// `Model` with times. Tests put a fake here.
+shareable service TimedModel {
+    fn load() fails { ports.Failure };
+    /// The tokens of one piece and Whisper's code for its language. An empty `language` detects it.
+    fn hear(samples: [f32], language: str) -> (Vec<Token>, str) fails { ports.Failure };
+}
+
+layer TimedHandle(h: u64): TimedModel needs { Stt } {
+    fn load() fails { ports.Failure } {
+        if load_failure(Stt.load_words(h)) is .Some(failure) { fail failure }
+    }
+    fn hear(samples: [f32], language: str) -> (Vec<Token>, str) fails { ports.Failure } { run_words(h, samples, language)? }
+}
+
+priv fn run_words(h: u64, samples: [f32], language: str) -> (Vec<Token>, str) needs { Stt } fails { ports.Failure } {
+    let text = Vec.filled(TEXT_CAP, 0u8)
+    let heard = Vec.filled(LANGUAGE_CAP, 0u8)
+    let starts = Vec.filled(TOKEN_CAP, 0.0f32)
+    let ends = Vec.filled(TOKEN_CAP, 0.0f32)
+    let n = Stt.run_words(h, samples, std.bytes.of_str(language), mut text, mut heard, mut starts, mut ends)
+    if run_failure(n) is .Some(failure) { fail failure }
+    let tokens: Vec<Token> = []
+    let at: u64 = 0
+    for i in 0..n.to_u64() {
+        let bytes: Vec<u8> = []
+        while text[at] != 0 { bytes.push(text[at]); at += 1 }
+        at += 1
+        tokens.push(Token { bytes, start: starts[i], end: ends[i] })
+    }
+    (move tokens, language_of(move heard))
+}
+
+/// Whisper stops at 448 tokens.
+const TOKEN_CAP: u64 = 512
+
+priv fn words_in_pieces(samples: [f32], options: ports.SpeechOptions) -> Vec<ports.Word> needs { TimedModel } fails { ports.Failure } {
+    let found: Vec<ports.Word> = []
+    let pieces = split_at_pauses(samples, WORD_PIECE, SEARCH)
+    // As in `transcribe_pieces`: one call, one language.
+    let language = match options.language { .Some(tag) => whisper_language(tag), .None => "" }
+    if pieces.len() > 0 { TimedModel.load()? }
+    for piece in pieces {
+        let clip = samples[piece.start..piece.end]
+        let (tokens, heard) = TimedModel.hear(clip, language)?
+        let words = join_tokens(tokens)
+        if words.is_empty() { continue }
+        if language == "" { language = heard }
+        let loudness = Loudness.of(clip)
+        for w in words { push_after(mut found, place(w, loudness, piece.start)) }
+    }
+    found
+}
+
+/// The model can give several short words the same moment. Each starts where the one before ends.
+priv fn push_after(mut found: Vec<ports.Word>, move w: ports.Word) {
+    if found.len() > 0 {
+        let free = found[found.len() - 1].end_us
+        w.start_us = std.num.max(w.start_us, free)
+        w.end_us = std.num.max(w.end_us, w.start_us + FRAME_US)
+    }
+    found.push(move w)
+}
+
+/// A word and its times in the clip, in seconds.
+@derive(Eq, Show)
+struct TimedWord { text: str, start: f32, end: f32 }
+
+/// `w` in the whole recording. The model gives a pause to the word before or after it, so the word
+/// is cut down to its loudest-lasting part.
+priv fn place(w: TimedWord, loudness: Loudness, offset: u64) -> ports.Word {
+    let last = std.num.max(loudness.on.len(), 1)
+    let start = std.num.min(frame_at(w.start), last - 1)
+    let end = std.num.clamp(frame_at(w.end), start + 1, last)
+    let best = Run { start, end }
+    let longest: u64 = 0
+    for run in loudness.runs(start, std.num.min(end, loudness.on.len()), WORD_GAP) {
+        if run.end - run.start > longest {
+            longest = run.end - run.start
+            best = run
+        }
+    }
+    let offset_us = offset * 1_000_000 / ports.SPEECH_RATE.to_u64()
+    ports.Word { text: w.text.clone(), start_us: offset_us + best.start * FRAME_US, end_us: offset_us + best.end * FRAME_US }
+}
+
+/// Saturates: a time below zero or none at all is 0.
+priv fn frame_at(seconds: f32) -> u64 { (seconds * 100.0f32 + 0.5f32).to_u64() }

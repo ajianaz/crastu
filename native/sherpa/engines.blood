@@ -1,0 +1,62 @@
+/// One loaded model for several users.
+namespace sherpa
+
+/// Hands out the model of a configuration. Whoever asks for the same one again gets the same model,
+/// also on another thread, and it is freed when the last of them gives it back. The app provides
+/// `SharedEngines` once, outside the threads that use `SharedWhisper` and `Words`.
+pub shareable service Engines {
+    fn take(config: WhisperConfig) -> u64;
+    fn give_back(h: u64);
+}
+
+priv struct Engine { config: WhisperConfig, handle: u64, users: u64 }
+
+pub layer SharedEngines: Engines needs { Stt } {
+    let engines: std.sync.Mutex<Vec<Engine>> = no_engines()
+    defer discard(move engines)
+
+    fn take(config: WhisperConfig) -> u64 { engines.with { mut list => take_from(mut list, config) } }
+    fn give_back(h: u64) { engines.with { mut list => give_back_to(mut list, h) } }
+}
+
+priv fn no_engines() -> std.sync.Mutex<Vec<Engine>> { std.sync.Mutex.new<Vec<Engine>>([]) }
+
+priv fn discard(move engines: std.sync.Mutex<Vec<Engine>>) { let _ = std.sync.Mutex.into_inner(move engines) }
+
+priv fn take_from(mut list: Vec<Engine>, config: WhisperConfig) -> u64 needs { Stt } {
+    for e in mut list {
+        if e.config == config {
+            e.users += 1
+            return e.handle
+        }
+    }
+    let handle = open(config)
+    // Nothing is loaded yet. Without memory there is no handle, and every use of it fails.
+    if handle != 0 { list.push(Engine { config: config.clone(), handle, users: 1 }) }
+    handle
+}
+
+priv fn give_back_to(mut list: Vec<Engine>, h: u64) needs { Stt } {
+    let .Some(i) = list.find_index { e => e.handle == h } else { return }
+    list[i].users -= 1
+    if list[i].users == 0 {
+        release(h)
+        list.retain { e => e.users > 0 }
+    }
+}
+
+// A layer's steps may only call plain functions.
+priv fn take_shared(config: WhisperConfig) -> u64 needs { Engines } { Engines.take(config) }
+priv fn give_back_shared(h: u64) needs { Engines } { Engines.give_back(h) }
+
+/// `Whisper` over a shared model. It goes before a long job: at most the piece of audio that the
+/// job is on has to end first.
+pub layer SharedWhisper(config: WhisperConfig): ports.Transcriber needs { Stt, Engines } {
+    let h: u64 = take_shared(config)
+    defer give_back_shared(h)
+
+    fn warm_up() fails { ports.Failure } { load(h)? }
+    fn transcribe(samples: [f32], options: ports.SpeechOptions) -> ports.Transcript fails { ports.Failure } {
+        provide { Handle(h) } { transcribe_pieces(samples, options)? }
+    }
+}
