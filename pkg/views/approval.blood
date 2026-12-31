@@ -1,0 +1,86 @@
+/// The request of an agent that needs a yes: a small window of its own, which is there when the main
+/// window is closed, and the same card on the Agents page.
+///
+/// The window never takes the keyboard. It comes up while the user types somewhere else, and a key that
+/// was meant for another app must not answer it. The card on the Agents page is for the keyboard and
+/// for screen readers.
+namespace views
+
+pub const APPROVAL_WIDTH: f32 = 460.0
+pub const APPROVAL_HEIGHT: f32 = 440.0
+
+priv const NAME_COLUMN: f32 = 110.0
+
+/// The window while a request waits, `.None` when there is none. Closing it denies: declare it with
+/// `sh.on_close(.Approvals(.DenyShown))`.
+pub fn approval_spec(s: shell.State) -> Option<ui.app.WindowSpec> {
+    if s.approval() is .None { return .None }
+    .Some(ui.app.WindowSpec {
+        kind: .FloatingPanel { size: ui.Size.new(APPROVAL_WIDTH, APPROVAL_HEIGHT), focus: .NoKey, close: .Ask }
+        theme: if look(s).t.light { .Light } else { .Dark }
+        motion: match s.appearance.motion { .Full => .Full, .Reduced => .Reduced }
+        capacity: 256
+    })
+}
+
+/// Draws the window. Nothing when no request waits.
+pub fn draw_approval(s: shell.State, mut v: ui.View<shell.Msg>) {
+    let l = look(s)
+    let back = v.style(ui.Style { bg: .Some(l.t.surface), border_w: LINE, border: .Some(l.t.border), pad: ui.Insets.all(design.SPACE_20) })
+    v.col("approval", ui.Box { h: .Fill, style: back }) { mut v =>
+        if s.approval() is .Some(a) { approval(mut v, a, .Fill, l) }
+    }
+}
+
+/// `height` is `.Fill` where the details scroll and the buttons stay in view.
+priv fn approval(mut v: ui.View<shell.Msg>, a: shell.ApprovalView, height: ui.Sizing, l: Look) {
+    // One key per request, so that the focus and the scroll position never pass on to the next one.
+    v.col("request-${a.id}", ui.Box { h: height, gap: design.SPACE_12 }) { mut v =>
+        v.describe_dialog()
+        prose(mut v, "title", a.title, l.f.title(), l.t.text)
+        v.describe_heading()
+        v.row("who", ui.Box { gap: design.SPACE_8, align: .Center }) { mut v =>
+            badge(mut v, "badge", a.badge, l)
+            prose(mut v, "tool", a.tool, l.f.figures(), l.t.text_2)
+        }
+        if height is .Fill {
+            v.scroll("details", ui.Box { h: .Fill }) { mut v => details(mut v, a, l) }
+        } else { details(mut v, a, l) }
+        if a.queue is .Some(text) { hint(mut v, "queue", text, l) }
+        v.row("buttons", ui.Box { gap: design.SPACE_8, justify: .End }) { mut v =>
+            button(mut v, "deny", a.deny, l)
+            button(mut v, "allow", a.allow, l)
+            if a.allow.enabled { v.on_key(.Enter, ui.Mods {}, a.enter.clone()) }
+        }
+    }
+}
+
+priv fn details(mut v: ui.View<shell.Msg>, a: shell.ApprovalView, l: Look) {
+    v.col("inside", ui.Box { gap: design.SPACE_12 }) { mut v =>
+        v.col("what", ui.Box { gap: design.SPACE_4 }) { mut v =>
+            prose(mut v, "text", a.what, l.f.strong(), l.t.text)
+            hint(mut v, "effect", a.effect, l)
+        }
+        if a.warning is .Some(text) { prose(mut v, "warning", text, l.f.label(), l.t.warn) }
+        hint(mut v, "args-title", a.args_title, l)
+        if !a.args.is_empty() {
+            let frame = list_style(mut v, l)
+            v.col("args", ui.Box { style: frame }) { mut v =>
+                for i in 0..a.args.len() { v.col_ix(i, ui.Box {}) { mut v => argument(mut v, a.args[i], i > 0, l) } }
+            }
+        }
+        if a.args_note is .Some(text) { prose(mut v, "args-note", text, l.f.label(), l.t.warn) }
+    }
+}
+
+priv fn argument(mut v: ui.View<shell.Msg>, x: shell.Argument, below: bool, l: Look) {
+    if below { divider(mut v, l) }
+    v.row("row", ui.Box { gap: design.SPACE_12, align: .Baseline, pad: ui.Insets.xy(design.SPACE_12, design.SPACE_8) }) { mut v =>
+        let name = v.style(ui.Style { font: l.f.label(), color: .Some(l.t.text_2) })
+        v.text_box("name", x.name, .Fixed(NAME_COLUMN), .Hug, name)
+        v.col("value", ui.Box { gap: design.SPACE_4 }) { mut v =>
+            prose(mut v, "text", x.value, l.f.figures(), l.t.text)
+            if x.cut is .Some(text) { prose(mut v, "cut", text, l.f.label(), l.t.warn) }
+        }
+    }
+}

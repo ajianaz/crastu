@@ -13,6 +13,10 @@ priv fn screens() -> Vec<Screen> {
         Screen { name: "no match", msgs: [.History(.SearchTyped("nothing has this"))] }
         Screen { name: "palette", msgs: [.Palette(.Open)] }
         Screen { name: "appearance", msgs: [.Do(.OpenSettings(.Appearance))] }
+        Screen { name: "dictation settings", msgs: [.Do(.OpenSettings(.Dictation)), .Cleanup(.UrlTyped("http://example.org"))] }
+        Screen { name: "a server", msgs: with_server([.Cleanup(.SetModel(true)), .Cleanup(.Test)]) }
+        Screen { name: "a new key", msgs: with_server([.Cleanup(.ReplaceKey), .Do(.SetOffline(true))]) }
+        Screen { name: "remove the key", msgs: with_server([.Cleanup(.AskRemoveKey)]) }
         Screen { name: "models", msgs: [.Do(.OpenSettings(.Models)), .Models(.Download("yunet"))] }
         Screen { name: "models, offline", msgs: [.Do(.OpenSettings(.Models)), .Do(.SetOffline(true))] }
         Screen { name: "agents", msgs: [.Do(.OpenSettings(.Agents)), .Agents(.NameTyped("Not Allowed"))] }
@@ -22,6 +26,16 @@ priv fn screens() -> Vec<Screen> {
         Screen { name: "privacy", msgs: [.Do(.OpenSettings(.Privacy))] }
         Screen { name: "about, toast", msgs: [.Do(.OpenSettings(.About)), .About(.CopyDiagnostics)] }
     ]
+}
+
+/// Settings, Dictation with a saved server and key, and then `more`.
+priv fn with_server(move more: Vec<shell.Msg>) -> Vec<shell.Msg> {
+    let msgs: Vec<shell.Msg> = [
+        .Do(.OpenSettings(.Dictation)), .Cleanup(.UrlTyped("https://api.example.org/v1")), .Cleanup(.ModelTyped("small"))
+        .Cleanup(.SaveServer), .Cleanup(.KeyTyped(shell.Secret.new("sk"))), .Cleanup(.SaveKey)
+    ]
+    msgs.append_move(more)
+    msgs
 }
 
 priv fn setup_screens() -> Vec<Screen> {
@@ -37,7 +51,7 @@ priv fn setup_screens() -> Vec<Screen> {
 
 /// What the checks find, one line each.
 priv fn findings(name: str, d: Desk) -> Vec<str> {
-    let theme: ui.tokens.Theme = if look(d.state.appearance).t.light { .Light } else { .Dark }
+    let theme: ui.tokens.Theme = if look(d.state).t.light { .Light } else { .Dark }
     let found = ui.lint_layout(d.scene, ui.LayoutLintConfig { theme, check_viewport_read: true })
     ui.lint_contrast(d.scene, ui.ContrastConfig { theme }, mut found)
     ["$name: ${f.rule} ${f.detail} (${f.measured} against ${f.limit}) at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}" for f in found]
@@ -84,6 +98,11 @@ test "every page is sound with long texts" {
             w.agents.recent[0].tool = LONG
             w.catalogue[0].name = "A model with a name that is longer than most of the others"
             w.catalogue[0].terms = .Conditional(LONG)
+            w.catalogue[0].id = "whisper-small"
+            w.installed = ["whisper-small"]
+            w.host = .Failed(LONG)
+            w.key.problem = .Some(LONG)
+            w.requests = [long_request()]
             w.about.log_folder = .Some("/Users/somebody/Library/Logs/$LONG")
         }
         report(check(screens(), MIN_WIDTH, MIN_HEIGHT, []))
@@ -95,6 +114,34 @@ test "every step of the setup is sound, large and small" {
         provide { shell.Fake } {
             change() { mut w => w.permissions = [shell.PermissionState { permission: .Microphone, status: .Granted }, shell.PermissionState { permission: .Accessibility, status: .Denied }] }
             report(check(setup_screens(), width, height, []))
+        }
+    }
+}
+
+priv fn long_request() -> shell.FakeRequest {
+    let args = "{\"$LONG\":\"$LONG $LONG $LONG $LONG\",\"b\":\"c\"}"
+    let r = request(1, false, args)
+    r.request.agent = LONG
+    r.request.tool = LONG
+    r.request.about = LONG
+    r
+}
+
+test "the approval window is sound in every theme and with long texts" {
+    for theme in [shell.Theme.Graphite, .Paper, .Signal] {
+        for long in [false, true] {
+            provide { shell.Fake } {
+                furnish()
+                change() { mut w => w.requests = [if long { long_request() } else { request(1, true, "{\"job\":\"4f\"}") }, request(2, true, "{}")] }
+                let d = desk(APPROVAL_WIDTH, APPROVAL_HEIGHT)
+                send(mut d, .Do(.SetTheme(theme)))
+                for ms in [0u32, 1000] {
+                    pass(mut d, ms)
+                    d.scene.invalidate()
+                    let _ = d.scene.step_with(d.state, mut d.screen, ui.OutlineText {}, { s, mut v => draw_approval(s, mut v) })
+                    report(findings("approval", d))
+                }
+            }
         }
     }
 }
