@@ -23,6 +23,8 @@ pub enum Change {
     BreakMic { reason: Option<ports.Failure> }
     BreakInsert { reason: Option<ports.Failure> }
     DropSamples { count: u64 }
+    /// The next insertion takes a while: `event` happens meanwhile and `app` is in front after it.
+    DuringInsert { event: ports.HotkeyEvent, app: Option<ports.FocusTarget> }
     // What the services do.
     StartKey
     StopKey
@@ -52,6 +54,7 @@ priv struct World {
     mic_failure: Option<ports.Failure>
     insert_failure: Option<ports.Failure>
     inserted: Vec<Inserted>
+    meanwhile: Option<(ports.HotkeyEvent, Option<ports.FocusTarget>)>
 }
 
 pub fn notes_app() -> ports.FocusTarget {
@@ -68,6 +71,7 @@ priv fn new_world() -> std.sync.Mutex<World> {
         mic_failure: .None
         insert_failure: .None
         inserted: []
+        meanwhile: .None
     })
 }
 
@@ -84,6 +88,7 @@ priv fn World.apply(mut w: World, change: Change) -> Result<u64, ports.Failure> 
         .BreakMic { reason } => w.mic_failure = reason.clone()
         .BreakInsert { reason } => w.insert_failure = reason.clone()
         .DropSamples { count } => w.seen.dropped += count
+        .DuringInsert { event, app } => w.meanwhile = .Some((event, app.clone()))
         .StartKey => {
             w.seen.key_starts += 1
             if w.key_failure is .Some(f) { return .Err(f.clone()) }
@@ -92,6 +97,7 @@ priv fn World.apply(mut w: World, change: Change) -> Result<u64, ports.Failure> 
         .StopKey => w.seen.key_running = false
         .StartMic => {
             w.seen.mic_starts += 1
+            w.seen.dropped = 0
             if w.mic_failure is .Some(f) { return .Err(f.clone()) }
             w.seen.mic_running = true
         }
@@ -102,6 +108,11 @@ priv fn World.apply(mut w: World, change: Change) -> Result<u64, ports.Failure> 
             return .Ok(n)
         }
         .Insert { text, into } => {
+            let meanwhile = std.mem.replace(mut w.meanwhile, .None)
+            if move meanwhile is .Some((event, app)) {
+                w.events.push(event)
+                w.app = move app
+            }
             if w.insert_failure is .Some(f) { return .Err(f.clone()) }
             w.inserted.push(Inserted { text: text.clone(), into: into.clone() })
         }

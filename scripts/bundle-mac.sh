@@ -36,8 +36,10 @@ mkdir -p "$macos"
 # A store of its own: the gate runs lint and tests at the same time.
 "${BLOOD:-blood}" --db build/store build crastu.main --release -o "$macos/crastu"
 
+# The DTD address is a fixed name that every plist carries; nothing is fetched from it.
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
+<!-- cora-ignore: sec-hardcoded-url -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -62,7 +64,9 @@ vendor=native/sherpa/vendor/lib
 if [ -d "$vendor" ]; then
     mkdir -p "$macos/lib"
     # -R without -L keeps the version links between libraries.
-    find "$vendor" -maxdepth 1 -name '*.dylib' -exec cp -R {} "$macos/lib/" \;
+    for lib in "$vendor"/*.dylib; do
+        cp -R "$lib" "$macos/lib/" || die "could not copy $lib"
+    done
 fi
 
 # Inner code first: the app's signature covers it. No hardened runtime: only notarising needs it,

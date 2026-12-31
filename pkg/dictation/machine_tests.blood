@@ -208,11 +208,89 @@ test "a recogniser that never answers times out, and its late answer is dropped"
     let _ = r.speak(1, "Notes")
     let _ = r.speak(2, "Notes")
     assert r.tick(118_999).is_empty()
-    assert r.tick(1) == [.Forget { id: 1 }, .Transcribe { id: 2 }]
+    // The worker is still on the first: sending the second now would only let it time out too.
+    assert r.tick(1) == [.Forget { id: 1 }]
     assert r.phase() is .Failed { .. }
-    assert r.send(said(1, "too late")).is_empty() && r.tick(16).is_empty()
+    assert r.tick(500_000).is_empty()
+    assert r.down("Notes").is_empty() && !r.m.is_recording()
+    assert "${r.phase()}".contains("Still stuck")
+    assert r.send(.Up { at_ms: r.now }).is_empty()
+    assert r.send(said(1, "too late")) == [.Transcribe { id: 2 }]
+    assert r.tick(16).is_empty()
     let _ = r.send(said(2, "in time"))
     assert r.tick(16) == [.Insert { id: 2, text: "in time", target: app("Notes") }]
+}
+
+test "a text waits until the key is up, also when no recording runs" {
+    let r = rig()
+    let _ = r.speak(1, "Notes")
+    let _ = r.down("Notes")
+    let _ = r.send(said(1, "one"))
+    assert r.tick(300_000) == [.StopMic { id: 2 }]
+    let _ = r.send(.Captured { id: 2, samples: 1 })
+    assert r.tick(16).is_empty() && r.tick(16).is_empty()
+    let _ = r.send(.Up { at_ms: r.now })
+    assert r.tick(16) == [.Insert { id: 1, text: "one", target: app("Notes") }]
+
+    let refused = rig()
+    let _ = refused.speak(1, "Notes")
+    let _ = refused.send(.Down { at_ms: refused.now, target: .None })
+    let _ = refused.send(said(1, "one"))
+    assert refused.tick(16).is_empty()
+    // A key up that never comes does not hold the text back for ever.
+    assert refused.tick(330_000) == [.Insert { id: 1, text: "one", target: app("Notes") }]
+}
+
+/// A text that the app refuses: it ends in the kept list.
+priv fn Rig.refuse(mut r: Rig, id: u64, text: str, kind: ports.FailureKind) {
+    let _ = r.speak(id, "Notes")
+    let _ = r.send(said(id, text))
+    assert r.tick(16).len() == 1
+    let _ = r.send(.Inserted { id, result: .Err(failure(kind, "No")) })
+}
+
+test "whatever stops an insertion, the text is kept and pasted only when asked" {
+    for kind in [ports.FailureKind.Permission, .Device, .Model, .Timeout, .Offline, .Unsupported, .Internal] {
+        let r = rig()
+        r.refuse(1, "secret words", kind)
+        assert r.m.kept_count() == 1 && r.m.last_kept() == .Some("secret words")
+        assert !"${r.phase()}".contains("secret")
+        assert r.tick(60_000).is_empty()
+        assert r.send(.PasteLast { target: .Some(app("Mail")) }).is_empty()
+        assert r.phase() == .Inserting && r.m.kept_count() == 0
+        assert r.tick(16) == [.Insert { id: 2, text: "secret words", target: app("Mail") }]
+        let _ = r.send(landed(2))
+        assert r.phase() == .Done { characters: 12 } && r.m.kept_count() == 0
+    }
+}
+
+test "paste last goes ahead of a waiting recording, and a second failure keeps the text" {
+    let r = rig()
+    r.refuse(1, "one", .Timeout)
+    assert r.speak(2, "Notes") == [.Transcribe { id: 2 }]
+    let _ = r.send(.PasteLast { target: .Some(app("Mail")) })
+    assert r.tick(16) == [.Insert { id: 3, text: "one", target: app("Mail") }]
+    let _ = r.send(.Inserted { id: 3, result: .Err(failure(.Timeout, "Busy")) })
+    assert r.m.last_kept() == .Some("one")
+    let _ = r.send(said(2, "two"))
+    assert r.tick(16) == [.Insert { id: 2, text: "two", target: app("Notes") }]
+}
+
+test "paste last without a text or without an app loses nothing" {
+    let r = rig()
+    let _ = r.send(.PasteLast { target: .Some(app("Mail")) })
+    assert r.m.is_idle()
+    r.refuse(1, "one", .Internal)
+    let _ = r.send(.PasteLast { target: .None })
+    assert r.phase() is .Failed { .. } && r.m.kept_count() == 1
+}
+
+test "at most five texts are kept, and the oldest goes first" {
+    let r = rig()
+    for id in 1..8 { r.refuse(id, "text $id", .Unsupported) }
+    assert r.m.kept_count() == 5 && r.m.last_kept() == .Some("text 7")
+    for _ in 0..4 { r.m.release_last() }
+    assert r.m.last_kept() == .Some("text 3")
 }
 
 test "a failure during a recording is shown after it" {
