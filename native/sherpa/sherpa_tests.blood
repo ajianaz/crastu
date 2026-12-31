@@ -1,0 +1,111 @@
+namespace sherpa
+
+/// Hears one word per piece, named after the piece's length in seconds, in the language it is told,
+/// or Indonesian.
+layer FakeModel: Model {
+    fn load() {}
+    fn hear(samples: [f32], language: str) -> (str, str) {
+        (" word${samples.len() / 16000} ", if language == "" { "id" } else { language.clone() })
+    }
+}
+
+/// A model that cannot be loaded.
+layer BrokenModel: Model {
+    fn load() fails { ports.Failure } { fail ports.Failure { kind: .Model, message: "broken" } }
+    fn hear(samples: [f32], language: str) -> (str, str) { ("never", "en") }
+}
+
+fn config() -> WhisperConfig { WhisperConfig.for_release("/nowhere/private", "tiny") }
+
+fn hear(samples: [f32], language: Option<str>) -> ports.Transcript needs { Model } fails { ports.Failure } {
+    transcribe_pieces(samples, ports.SpeechOptions { language: language.clone() })?
+}
+
+test "a release folder names its int8 files" {
+    let c = WhisperConfig.for_release("m", "turbo")
+    assert c.encoder == "turbo-encoder.int8.onnx"
+    assert c.decoder == "turbo-decoder.int8.onnx"
+    assert c.tokens == "turbo-tokens.txt"
+}
+
+test "pieces are joined and the first language is kept" {
+    provide { FakeModel } {
+        let samples = Vec.filled(40 * 16000, 0.5f32)
+        for i in 400000..401600 { samples[i] = 0.001 }
+        let t = hear(samples, .None)?
+        assert t.text == "word25 word14"
+        assert t.language == .Some("id")
+        let ja = hear(samples, .Some("ja-JP"))?
+        assert ja.text == "word25word14"
+        assert ja.language == .Some("ja")
+    }
+}
+
+test "audio without speech does not need the model" {
+    provide { BrokenModel } {
+        let t = hear([], .None)?
+        assert t.text == ""
+        assert t.language == .None
+        assert hear(Vec.filled(800, 0.5f32), .None)?.text == ""
+        let refused = try { hear(Vec.filled(16000, 0.5f32), .None)?; false } catch { ports.Failure { kind, .. } => kind == .Model }
+        assert refused
+    }
+}
+
+test "every load code but 0 is a failure" {
+    assert load_failure(0) is .None
+    for code in 1i32..9i32 { assert load_failure(code) is .Some(_) }
+}
+
+// From here on the real shim runs.
+
+/// `blood test` runs in the workspace root, where scripts/fetch-native.sh puts the libraries.
+const VENDOR: str = "native/sherpa/vendor/lib"
+
+fn warm_up_failure() -> Option<ports.Failure> needs { ports.Transcriber } {
+    match try ports.Transcriber.warm_up() { .Ok(_) => .None, .Err(f) => .Some(f.clone()) }
+}
+
+test "a missing model is a model failure without its path" {
+    provide { Stt, Whisper(config()) } {
+        let .Some(f) = warm_up_failure() else { assert false; return }
+        assert f == ports.Failure { kind: .Model, message: "The speech model's encoder file is missing" }
+    }
+}
+
+/// One entry of ONNX metadata, as `read_model_info` in the shim looks for it.
+fn metadata(key: str, value: str) -> str {
+    let out = key.clone()
+    out.push_byte(18)
+    out.push_byte(value.len().to_u8() & 127)
+    out.push(value)
+    out
+}
+
+test "damaged files are model failures and a missing library is not" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        std.sys.Fs.write(dir.join("tiny-encoder.int8.onnx"), std.bytes.of_str("not a model"))?
+        std.sys.Fs.write(dir.join("tiny-decoder.int8.onnx"), std.bytes.of_str("not a model"))?
+        std.sys.Fs.write(dir.join("tiny-tokens.txt"), std.bytes.of_str("a 0\n"))?
+        provide { Stt, Whisper(WhisperConfig.for_release(dir.path(), "tiny")) } {
+            assert warm_up_failure() == load_failure(4)
+        }
+        // Looks like Whisper to the shim, so the real library gets to refuse it.
+        let encoder = metadata("n_mels", "80")
+        for key in ["n_text_layer", "n_text_ctx", "n_text_state", "sot", "eot", "sot_sequence"] {
+            encoder.push(metadata(key, "1"))
+        }
+        encoder.push(metadata("all_language_codes", "en,id"))
+        encoder.push(metadata("is_multilingual", "1"))
+        std.sys.Fs.write(dir.join("tiny-encoder.int8.onnx"), std.bytes.of_str(encoder))?
+        std.sys.Fs.write(dir.join("tiny-tokens.txt"), Vec.filled(50257, 10u8))?
+        provide { Stt, Whisper(WhisperConfig { library_dir: .Some(VENDOR), ..WhisperConfig.for_release(dir.path(), "tiny") }) } {
+            assert warm_up_failure() == load_failure(7)
+        }
+        provide { Stt, Whisper(WhisperConfig.for_release(dir.path(), "tiny")) } {
+            assert warm_up_failure() == load_failure(5)
+        }
+    }
+}
