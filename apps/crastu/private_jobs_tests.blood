@@ -1,0 +1,55 @@
+/// The text of a file, and its path, stay in memory.
+namespace crastu.private_jobs_tests
+
+const WORDS: str = "zanzibar"
+const PATH: str = "/home/somebody/kilimanjaro.m4a"
+
+/// Says the words, whatever the job.
+layer Hears: jobs.Worker {
+    fn run(job: jobs.Job) -> str fails { ports.Failure } { "${job.kind} heard $WORDS" }
+}
+
+/// Runs one job of that kind next to the desk, until both have ended. Returns its id.
+fn after_a_job(dir: str, kind: str) -> std.Uuid needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, std.Log
+} fails { ports.Failure } {
+    provide { jobs.Queue.Live, crastu.desk.Live, Hears } {
+        let id = jobs.Queue.submit(kind, .Gpu, "{\"path\":\"$PATH\"}")?
+        scope {
+            let desk = fork { crastu.desk_work.run(.Some(dir.clone())) }
+            let work = fork { jobs.run_jobs(jobs.Slots {}) }
+            assert is_done(id)
+            jobs.Queue.close()
+            crastu.desk.Desk.close()
+            std.tasks.Task.join_ok(move work)
+            std.tasks.Task.join_ok(move desk)
+        }
+        id.uuid
+    }
+}
+
+fn is_done(id: core.Id<core.Job>) -> bool needs { jobs.Queue, std.sys.Clock } {
+    for _ in 0..1_000 {
+        if jobs.Queue.job(id) is .Some(j) && j.status is .Done { .. } { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+test "neither the text of a file nor its path is in the database, and after a restart there is no such job" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-jobs")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let id = after_a_job(dir, tools.TRANSCRIBE_JOB)?
+        assert std.sys.Fs.exists(store.database_file(dir)?)?
+        for word in [WORDS, "kilimanjaro", id.text()] { assert !crastu.desk_tests.files_hold(dir, word)? }
+        // The next run.
+        provide { sql.sqlite.Open(store.database_file(dir)?, .{}), jobs.Queue.Live, agents.SqlStore, crastu.agent_host.QueueJobs } {
+            assert agents.Jobs.status(id) is .None && jobs.recent(10)?.is_empty()
+        }
+        // Another kind is saved, so the search above would have found them.
+        let _ = after_a_job(dir, "other")?
+        assert crastu.desk_tests.files_hold(dir, WORDS)? && crastu.desk_tests.files_hold(dir, "kilimanjaro")?
+    }
+}

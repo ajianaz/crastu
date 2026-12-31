@@ -1,0 +1,78 @@
+/// The default output device behind `mix.Speaker`. An app provides `mac_audio.LiveSpeaker`.
+namespace mac_audio
+
+/// The shim's handle to one output.
+@repr(transparent) @derive(Copy)
+pub struct OutHandle { priv raw: u64 }
+
+/// The C functions of `out.h`.
+pub shareable extern service OutSys {
+    fn create() -> Option<OutHandle> = "crastu_out_create"
+    fn destroy(out: OutHandle) = "crastu_out_destroy"
+    fn start(out: OutHandle, rate: u32, mut os_status: i32) -> i32 = "crastu_out_start"
+    fn write(out: OutHandle, samples: [f32]) -> u64 = "crastu_out_write"
+    fn stop(out: OutHandle) = "crastu_out_stop"
+    fn position(out: OutHandle) -> u64 = "crastu_out_position"
+    fn underruns(out: OutHandle) -> u64 = "crastu_out_underruns"
+}
+
+/// What an app provides for `mix.Speaker`.
+pub layer LiveSpeaker = { OutSys, MacSpeaker }
+
+/// `start` waits for the device and fails with `Timeout` after about five seconds. While there is
+/// no device at all, playback stands still and goes on when one appears.
+pub layer MacSpeaker: mix.Speaker needs { OutSys } {
+    let out: Option<OutHandle> = open_out()
+    defer release_out(out)
+    // The shim takes one caller at a time for what changes it.
+    let turn: std.sync.Mutex<u64> = new_turn()
+
+    fn start(rate: u32) fails { ports.Failure } {
+        let .Some(o) = out else { fail out_internal() }
+        turn.with { mut _ =>
+            let os_status: i32 = 0
+            let code = OutSys.start(o, rate, mut os_status)
+            if out_failure(code, os_status) is .Some(failure) { fail failure.clone() }
+        }
+    }
+
+    fn write(samples: [f32]) -> u64 {
+        let .Some(o) = out else { return 0 }
+        turn.with { mut _ => OutSys.write(o, samples) }
+    }
+
+    fn position() -> u64 { if out is .Some(o) { OutSys.position(o) } else { 0 } }
+
+    fn underruns() -> u64 { if out is .Some(o) { OutSys.underruns(o) } else { 0 } }
+
+    fn stop() {
+        let .Some(o) = out else { return }
+        turn.with { mut _ => OutSys.stop(o) }
+    }
+}
+
+priv fn open_out() -> Option<OutHandle> needs { OutSys } { OutSys.create() }
+
+priv fn release_out(out: Option<OutHandle>) needs { OutSys } {
+    if out is .Some(o) { OutSys.destroy(o) }
+}
+
+priv fn new_turn() -> std.sync.Mutex<u64> { std.sync.Mutex.new(0) }
+
+/// The results of `crastu_out_start`, in the order of the enum in `out.h`.
+fn out_failure(code: i32, os_status: i32) -> Option<ports.Failure> {
+    let failure = match code {
+        0 => { return .None },
+        1 => ports.Failure { kind: .Device, message: "No sound output found" },
+        2 => ports.Failure { kind: .Device, message: "The sound output could not start (error $os_status)" },
+        3 => ports.Failure { kind: .Timeout, message: "The sound output did not start in time" },
+        4 => ports.Failure { kind: .Unsupported, message: "The sound output cannot play this sample rate" },
+        5 => ports.Failure { kind: .Unsupported, message: "Playing sound is not available on this system yet" },
+        _ => out_internal(),
+    }
+    .Some(move failure)
+}
+
+priv fn out_internal() -> ports.Failure {
+    ports.Failure { kind: .Internal, message: "The sound output is not available" }
+}

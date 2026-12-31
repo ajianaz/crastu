@@ -1,0 +1,121 @@
+/// `dictation_history_search`: what the user dictated, for an agent. The text is private, so the
+/// tool asks on every call, and it answers only with entries that are still in the history.
+namespace tools
+
+pub const HISTORY_SEARCH: str = "dictation_history_search"
+
+priv const ABOUT: str = "Search the dictation history. The agent gets the full text of the dictations that fit, with the app they went into, the language and the time. Without words, times or an app these are the newest ones."
+
+priv const SCHEMA: str = r#"{"type":"object","additionalProperties":false,"properties":{
+"words":{"type":"string","description":"Words that all have to occur, each as the start of a word."},
+"since":{"type":"string","description":"Only dictations from this time on. RFC 3339, such as 2026-12-31T09:00:00+01:00."},
+"until":{"type":"string","description":"Only dictations before this time."},
+"app":{"type":"string","description":"Only dictations into this app: its name, such as Notes, or its bundle id."},
+"limit":{"type":"integer","minimum":1,"maximum":50,"description":"The most dictations to return. 10 when it is left out."}}}"#
+
+priv const NAMES: [str; 5] = ["words", "since", "until", "app", "limit"]
+priv const DEFAULT_LIMIT: u64 = 10
+priv const MAX_LIMIT: u64 = 50
+
+/// The most text in one answer, and of one dictation, in bytes.
+priv const MAX_ANSWER: u64 = 48_000
+priv const MAX_TEXT: u64 = 8_000
+
+/// How much of the history one call looks through: `PAGES` times `PAGE` entries.
+priv const PAGE: u32 = 200
+priv const PAGES: u64 = 100
+
+priv struct Wanted { words: str, since: Option<i64>, until: Option<i64>, app: Option<str>, limit: u64 }
+
+priv fn wanted(args: std.json.Value) -> Wanted fails { agents.ToolError } {
+    only(args, NAMES)?
+    let limit = count_arg(args, "limit")? ?? DEFAULT_LIMIT
+    if limit == 0 || limit > MAX_LIMIT { fail bad("`limit` has to be from 1 to $MAX_LIMIT") }
+    Wanted {
+        words: text_arg(args, "words")? ?? ""
+        since: time_arg(args, "since")?
+        until: time_arg(args, "until")?
+        app: text_arg(args, "app")?
+        limit
+    }
+}
+
+/// One dictation as the agent gets it. `cut` is true when the text goes on.
+@derive(std.Json)
+priv struct Found { text: str, cut: bool, app: Option<str>, language: Option<str>, at: str, seconds: u32 }
+
+/// `more` is true when other dictations fit, or when the history was too long to look at all of it.
+@derive(std.Json)
+priv struct Answer { dictations: Vec<Found>, more: bool }
+
+priv fn fits(d: store.Dictation, w: Wanted) -> bool {
+    if w.since is .Some(t) && d.created_ms < t { return false }
+    if w.until is .Some(t) && d.created_ms >= t { return false }
+    let .Some(app) = w.app else { return true }
+    same(d.app_id, app) || same(d.app_name, app)
+}
+
+priv fn same(have: Option<str>, want: str) -> bool {
+    match have { .Some(h) => h.lower() == want.lower(), .None => false }
+}
+
+priv fn found(d: store.Dictation) -> Found {
+    let end = d.text.floor_char_boundary(std.num.min(MAX_TEXT, d.text.len()))
+    Found {
+        text: d.text[0..end].clone()
+        cut: end < d.text.len()
+        app: match d.app_name { .Some(n) => .Some(n.clone()), .None => d.app_id.clone() }
+        language: d.language.clone()
+        at: std.time.format_rfc3339(std.time.Timestamp { ns: d.created_ms * 1_000_000 })
+        seconds: d.duration_ms / 1000
+    }
+}
+
+/// Goes back page by page. The clock may have been set back, so an old time does not end it.
+priv fn search(w: Wanted) -> Answer needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Found> = []
+    let size: u64 = 0
+    let before: Option<i64> = .None
+    for _ in 0..PAGES {
+        let page = store.history_list(store.HistoryFilter { search: w.words.clone(), before, limit: PAGE })?
+        for d in page {
+            if !fits(d, w) { continue }
+            let f = found(d)
+            size += f.text.len()
+            if out.len() == w.limit || size > MAX_ANSWER { return Answer { dictations: out, more: true } }
+            out.push(move f)
+        }
+        if page.len() < PAGE.to_u64() { return Answer { dictations: out, more: false } }
+        before = .Some(page[page.len() - 1].id)
+    }
+    Answer { dictations: out, more: true }
+}
+
+/// Adds the search to the tools below it.
+pub layer HistorySearch: agents.Toolbox needs { agents.Toolbox, sql.Db } {
+    fn specs() -> Vec<agents.ToolSpec> {
+        let all = agents.Toolbox.specs()
+        all.push(agents.ToolSpec {
+            name: HISTORY_SEARCH, description: ABOUT, risk: .Read, input_schema: value_of(SCHEMA), asks: true,
+        })
+        all
+    }
+    fn prepare(name: str, args: std.json.Value) -> std.json.Value fails { agents.ToolError } {
+        if name != HISTORY_SEARCH { return agents.Toolbox.prepare(name, args)? }
+        let w = wanted(args)?
+        // As asked, with the limit that holds.
+        let shown = std.json.object()
+        for key in NAMES {
+            if key == "limit" { continue }
+            if text_arg(args, key)? is .Some(text) { shown.push(key, json_text(text)) }
+        }
+        shown.push("limit", value_of("${w.limit}"))
+        shown.finish()
+    }
+    fn call(name: str, args: std.json.Value) -> std.json.Value fails { agents.ToolError } {
+        if name != HISTORY_SEARCH { return agents.Toolbox.call(name, args)? }
+        let w = wanted(args)?
+        let answer = search(w) catch { _ => fail .Failed { message: "the dictation history cannot be read" } }
+        value_of(std.json.encode(answer))
+    }
+}

@@ -6,30 +6,65 @@ pub const SOCIAL_TARGET_LUFS: f64 = -14.0
 /// EBU R 128.
 pub const BROADCAST_TARGET_LUFS: f64 = -23.0
 
-/// Integrated loudness after ITU-R BS.1770-4 of interleaved samples (mono or stereo), or `.None`
-/// when no full 400 ms block is above the -70 LUFS gate. `audio` measures; this adds what it does
-/// differently: a clip under 400 ms has no loudness, a mono signal counts once instead of twice,
-/// and a sample that is not a finite number counts as silence instead of spoiling the result.
-pub fn measure_lufs(samples: [f32], rate: u32, channels: u64) -> Option<f64> {
-    let frames = if channels == 1 { samples.len() } else { samples.len() / 2 }
-    if frames < std.num.max(rate / 10, 1).to_u64() * 4 { return .None }
-    let lufs = if channels == 1 || !all_finite(samples) {
-        let clean: Vec<f32> = Vec.with_capacity(frames * 2)
-        for s in samples {
-            clean.push(finite_or_zero(s))
-            if channels == 1 { clean.push(0.0) }
-        }
-        audio.measure_lufs(clean, rate).integrated_lufs
-    } else {
-        audio.measure_lufs(samples, rate).integrated_lufs
-    }
-    // `audio` reports -120 for "nothing above the gate".
-    if lufs > -70.0 { .Some(lufs.to_f64()) } else { .None }
+/// Integrated loudness after ITU-R BS.1770-4, measured piece by piece. `audio` filters and sums
+/// each 100 ms; the two gates over those are here, because `audio` applies them to a whole buffer
+/// only and gives a clip under 400 ms a loudness.
+pub struct LoudnessMeter {
+    priv filter: audio.KWeightHopMeter
+    /// Mean energy of each 100 ms so far.
+    priv hops: Vec<f64> = []
 }
 
-priv fn all_finite(samples: [f32]) -> bool {
-    for s in samples { if !std.f32.is_finite(s) { return false } }
-    true
+pub fn LoudnessMeter.new(rate: u32) -> LoudnessMeter {
+    LoudnessMeter { filter: audio.KWeightHopMeter.new(rate, 0) }
+}
+
+/// Adds interleaved stereo. A sample that is not a finite number counts as silence instead of
+/// spoiling all that follows.
+pub fn LoudnessMeter.push(mut m: LoudnessMeter, samples: [f32]) {
+    for i in 0..(samples.len() / 2) { m.frame(samples[2 * i], samples[2 * i + 1]) }
+}
+
+@inline
+priv fn LoudnessMeter.frame(mut m: LoudnessMeter, left: f32, right: f32) {
+    let energy = m.filter.frame(finite_or_zero(left).to_f64(), finite_or_zero(right).to_f64())
+    m.filter.push(energy, 1)
+    // `audio` has room for two of them and may not allocate more.
+    if m.filter.hop_e.len() > 0 {
+        m.hops.push(m.filter.hop_e[0])
+        m.filter.hop_e.clear()
+    }
+}
+
+/// LUFS of everything so far, or `.None` when no full 400 ms block is above the -70 LUFS gate.
+pub fn LoudnessMeter.lufs(m: LoudnessMeter) -> Option<f64> {
+    let first = m.mean_above(-70.0) ?? { return .None }
+    let gate = std.f64.max(-70.0, to_lufs(first) - 10.0)
+    if m.mean_above(gate) is .Some(mean) { .Some(to_lufs(mean)) } else { .None }
+}
+
+priv fn to_lufs(energy: f64) -> f64 { 10.0 * std.f64.log10(energy) - 0.691 }
+
+/// Mean energy of the 400 ms blocks, one every 100 ms, that are louder than `gate`.
+priv fn LoudnessMeter.mean_above(m: LoudnessMeter, gate: f64) -> Option<f64> {
+    let hops: [f64] = m.hops.view_of()
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    for i in 3..std.num.max(hops.len(), 3) {
+        let block = (hops[i - 3] + hops[i - 2] + hops[i - 1] + hops[i]) / 4.0
+        if block > 0.0 && to_lufs(block) > gate {
+            sum = sum + block
+            count += 1
+        }
+    }
+    if count == 0 { .None } else { .Some(sum / count.to_f64()) }
+}
+
+/// Integrated loudness of interleaved samples, mono or stereo. A mono signal counts once.
+pub fn measure_lufs(samples: [f32], rate: u32, channels: u64) -> Option<f64> {
+    let m = LoudnessMeter.new(rate)
+    if channels == 1 { for s in samples { m.frame(s, 0.0) } } else { m.push(samples) }
+    m.lufs()
 }
 
 /// Linear gain that moves `measured` LUFS to `target` LUFS, as long as the limiter stays idle.

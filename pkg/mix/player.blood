@@ -1,0 +1,110 @@
+/// Playing a mix through a `Speaker`: play, pause and seek on top of the one `Mixer`.
+namespace mix
+
+/// Frames mixed at a time.
+priv const PIECE: u64 = 1024
+
+/// Live playback of the mixer that also exports, so both give the same samples.
+///
+/// Preview plays at the mixer's own gain (`Config.master_gain`, 1.0 unless it is set), not at the
+/// loudness of an export. To hear the export, pass the gain of `Mixer.match_loudness`, measured on a
+/// second mixer for the same timeline, to `set_gain`.
+///
+/// One worker task builds the player, owns it and calls `pump` at least four times a second. Mixing
+/// and decoding happen there, about a second ahead of the device.
+pub struct Player {
+    priv mixer: Mixer
+    priv end: u64
+    priv playing: bool = false
+    /// Timeline sample at which the device started, or stands while paused.
+    priv from: u64 = 0
+    /// Mixed, and not yet taken by the device: the frames of `piece` from `taken` on.
+    priv piece: Vec<f32>
+    priv taken: u64 = PIECE
+}
+
+/// The mixer to play, paused at its position.
+pub fn Player.new(move mixer: Mixer) -> Player {
+    Player {
+        end: mixer.timeline.end()
+        from: mixer.position()
+        piece: Vec.filled(PIECE * 2, 0.0)
+        mixer
+    }
+}
+
+pub fn Player.is_playing(p: Player) -> bool { p.playing }
+
+/// The timeline sample that is heard now.
+pub fn Player.position(p: Player) -> u64 needs { Speaker } {
+    if !p.playing { return p.from }
+    std.num.min(p.from.saturating_add(Speaker.position()), std.num.max(p.from, p.end))
+}
+
+/// Starts the device at the current position and fills its ring. At the end, starts over from 0.
+pub fn Player.play(mut p: Player) needs { Speaker, ports.Media } fails { ports.Failure } {
+    if p.playing { return }
+    if p.from >= p.end { p.from = 0 }
+    p.mixer.seek(p.from)
+    p.taken = PIECE
+    Speaker.start(p.mixer.sample_rate)?
+    p.playing = true
+    p.pump()?
+}
+
+/// Stops the device at what is heard now.
+pub fn Player.pause(mut p: Player) needs { Speaker, ports.Media } {
+    p.from = p.position()
+    p.halt()
+}
+
+pub fn Player.seek(mut p: Player, pos: u64) needs { Speaker, ports.Media } fails { ports.Failure } {
+    let playing = p.playing
+    p.halt()
+    p.from = std.num.min(pos, p.end)
+    if playing && p.from < p.end { p.play()? }
+}
+
+/// Changes the gain at once, also of what was already mixed.
+pub fn Player.set_gain(mut p: Player, gain: f32) needs { Speaker, ports.Media } fails { ports.Failure, Error } {
+    p.mixer.set_gain(gain)?
+    if p.playing {
+        p.pause()
+        p.play()?
+    }
+}
+
+/// Mixes until the device's ring is full. After the last clip has been heard the player pauses at
+/// the end. A failure, such as a file that has gone, pauses it where it was.
+pub fn Player.pump(mut p: Player) needs { Speaker, ports.Media } fails { ports.Failure } {
+    if !p.playing { return }
+    if p.position() >= p.end {
+        p.pause()
+        return
+    }
+    while true {
+        if p.taken == PIECE {
+            try { p.mixer.pull(mut p.piece)? } catch { failure => {
+                p.pause()
+                fail failure
+            } }
+            p.taken = 0
+        }
+        p.taken += Speaker.write(p.piece[(2 * p.taken)..(2 * PIECE)])
+        if p.taken < PIECE { return }
+    }
+}
+
+/// Stops the device and closes the files.
+priv fn Player.halt(mut p: Player) needs { Speaker, ports.Media } {
+    if p.playing { Speaker.stop() }
+    p.playing = false
+    p.mixer.close()
+}
+
+/// Ends playing and gives the mixer back.
+pub fn Player.into_mixer(move p: Player) -> Mixer needs { Speaker, ports.Media } {
+    p.pause()
+    let Player { mixer, .. } = move p
+    mixer
+}

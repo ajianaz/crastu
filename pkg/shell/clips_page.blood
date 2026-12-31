@@ -1,0 +1,404 @@
+/// What the Clip page shows. `clip_inspector.blood` has the right sidebar.
+namespace shell
+
+@derive(Eq)
+pub struct SourceRow {
+    /// Shortened. `label` has all of it, for a screen reader, and says what `detail` is about.
+    pub name: str
+    pub label: str
+    pub detail: str
+    pub tone: Tone
+    pub selected: bool
+    pub msg: Msg
+}
+
+/// An accepted clip in the left sidebar, with how its export goes.
+@derive(Eq)
+pub struct AcceptedRow {
+    pub id: str
+    pub title: str
+    pub detail: str
+    pub tone: Tone
+    /// 0.0 to 1.0 for the bar, `.None` without one.
+    pub part: Option<f32>
+    pub selected: bool
+    pub msg: Msg
+}
+
+/// One thing that is being found out about a source.
+@derive(Eq)
+pub struct StageLine { pub name: str, pub status: str, pub tone: Tone, pub part: Option<f32> }
+
+@derive(Eq)
+pub struct ReadingPart { pub title: str, pub about: str, pub stages: Vec<StageLine>, pub button: Option<Button> }
+
+@derive(Eq)
+pub struct Working { pub text: str, pub part: f32, pub cancel: Button }
+
+@derive(Eq)
+pub struct ClipCard {
+    pub id: str
+    pub score: str
+    /// A high one, for the colour. The number says the same.
+    pub is_high: bool
+    pub title: str
+    pub range: str
+    pub reason: str
+    pub picture: u32
+    pub badge: Option<Badge>
+    pub selected: bool
+    pub accepted: bool
+    /// Drawn weaker.
+    pub rejected: bool
+    /// For a screen reader.
+    pub label: str
+    pub msg: Msg
+}
+
+/// Where a candidate is in the source, from 0 to 1.
+@derive(Copy, Eq)
+pub struct Mark { pub from: f32, pub to: f32, pub selected: bool }
+
+@derive(Eq)
+pub struct SourceLine { pub label: str, pub ticks: Vec<str>, pub levels: Vec<f32>, pub marks: Vec<Mark>, pub playhead: Option<f32> }
+
+/// Nothing to list, with what to do about it.
+@derive(Eq)
+pub struct Start { pub title: str, pub text: str, pub action: Option<Button> }
+
+@derive(Eq)
+pub struct ClipsPage {
+    pub title: str
+    pub about: str
+    pub sources_title: str
+    pub add: Button
+    pub sources: Vec<SourceRow>
+    pub no_sources: Option<str>
+    pub accepted_title: str
+    pub accepted: Vec<AcceptedRow>
+    pub no_accepted: Option<str>
+    /// Starts or cancels the export.
+    pub export: Button
+    pub export_about: Option<str>
+    pub find: Button
+    /// What `find` sends away. Show it beside the button.
+    pub sends: Option<str>
+    pub undo: Option<Button>
+    pub format: Choices
+    pub captions: Choices
+    pub notices: Vec<Notice>
+    pub reading: Option<ReadingPart>
+    pub working: Option<Working>
+    /// Open before there are candidates, and when the user asks for it.
+    pub brief: Option<BriefPart>
+    /// Opens and closes it, once there are candidates.
+    pub brief_button: Option<Button>
+    pub hand: Option<HandPart>
+    pub by_hand: Option<Button>
+    /// Order and filter, once there are candidates.
+    pub list: Option<ListPart>
+    /// How many low scores are hidden or shown, with the button that changes it.
+    pub hidden: Option<(str, Button)>
+    pub cards: Vec<ClipCard>
+    /// Width by height of the pictures.
+    pub shape: (f32, f32)
+    pub start: Option<Start>
+    pub line: Option<SourceLine>
+    pub inspector: Option<ClipInspector>
+    pub inspector_empty: str
+}
+
+/// From here on a score is drawn as a high one.
+priv const HIGH: u32 = 80
+
+/// The button for an action, enabled when it does something.
+priv fn clip_button(s: State, kind: ButtonKind, action: ClipAction) -> Button {
+    Button { label: action_label(s.clips, action), kind, enabled: can_do(s, action), msg: .Do(.Clips(action)) }
+}
+
+priv fn action_label(c: ClipsState, action: ClipAction) -> str {
+    match action {
+        .AddVideo => "Add a video"
+        .Find => match source_index(c) {
+            .Some(i) if c.known.sources[i].finding is .Done => "Find clips again"
+            _ => "Find clips"
+        }
+        .CancelFinding | .CancelReading => "Cancel"
+        .ReadAgain => "Read again"
+        .Accept => match selected_clip(c) { .Some(x) if x.decision == Decision.Accepted => "Accepted", _ => "Accept clip" }
+        .Reject => match selected_clip(c) { .Some(x) if x.decision == Decision.Rejected => "Rejected", _ => "Reject" }
+        .TakeBack => match selected_clip(c) { .Some(x) if x.decision == Decision.Rejected => "Restore", _ => "Take back" }
+        .Undo => match next_undo(c) {
+            .Some(i) => match c.undo[i].change {
+                .Decided { after: .Accepted, .. } => "Undo accept"
+                .Decided { after: .Rejected, .. } => "Undo reject"
+                .Decided { before: .Accepted, .. } => "Undo take back"
+                .Decided { .. } => "Undo restore"
+                .Cut { .. } => "Undo start or end"
+                .Word { .. } => "Undo correction"
+            }
+            .None => "Undo"
+        }
+        .PlayPause => if c.playback.playing { "Pause" } else { "Play" }
+        .MarkByHand => "Mark a clip by hand"
+        .Export => {
+            let n = due(c).len()
+            if n == 0 { "Export all accepted" } else if n == 1 { "Export 1 clip" } else { "Export $n clips" }
+        }
+        .CancelExport => "Cancel export"
+    }
+}
+
+/// The page's own words for the palette, where the page is not in view.
+priv fn palette_label(s: State, action: ClipAction) -> str {
+    let c = s.clips
+    match action {
+        // The page with its sentence may not be in view.
+        .Find => match sends_to(s) { .Some(to) => "${action_label(c, .Find)}, with $to", .None => action_label(c, .Find) }
+        .CancelFinding => "Cancel finding clips"
+        .CancelReading => "Cancel reading the video"
+        .ReadAgain => "Read the video again"
+        .Reject => "Reject clip"
+        .TakeBack => if selected_clip(c) is .Some(x) && x.decision == Decision.Rejected { "Restore clip" } else { "Take the clip back" }
+        .PlayPause => if c.playback.playing { "Pause clip" } else { "Play clip" }
+        other => action_label(c, other)
+    }
+}
+
+pub fn State.clips_page(s: State) -> ClipsPage {
+    let c = s.clips
+    let at = source_index(c)
+    let list = accepted(c)
+    let exporting = any_exporting(c)
+    let page = ClipsPage {
+        title: "Auto-clipper"
+        about: "Finds the parts of a long video that stand on their own."
+        sources_title: "Video sources"
+        add: clip_button(s, .Secondary, .AddVideo)
+        sources: [source_row(x, c.source == Option.Some(x.id.clone())) for x in c.known.sources]
+        no_sources: if c.known.sources.is_empty() { .Some("None yet.") } else { .None }
+        accepted_title: "Accepted clips"
+        accepted: [accepted_row(c, x) for x in list]
+        no_accepted: if list.is_empty() { .Some("None yet. Accept a candidate to export it.") } else { .None }
+        export: if exporting { clip_button(s, .Secondary, .CancelExport) } else { clip_button(s, .Secondary, .Export) }
+        export_about: export_about(c, list, exporting)
+        find: clip_button(s, .Primary, .Find)
+        sends: if at is .Some(_) { find_sends(s) } else { .None }
+        undo: if can_do(s, .Undo) { .Some(clip_button(s, .Ghost, .Undo)) } else { .None }
+        format: Choices {
+            title: "Format"
+            about: ""
+            labels: [f.label() for f in FORMATS]
+            selected: position(FORMATS, c.format)
+            enabled: !exporting
+            msgs: [Msg.Clips(.SetFormat(f)) for f in FORMATS]
+        }
+        captions: Choices {
+            title: "Captions"
+            about: ""
+            labels: [l.label() for l in CAPTIONS]
+            selected: position(CAPTIONS, c.captions)
+            enabled: !exporting
+            msgs: [Msg.Clips(.SetCaptions(l)) for l in CAPTIONS]
+        }
+        notices: []
+        reading: .None
+        working: .None
+        brief: .None
+        brief_button: .None
+        hand: .None
+        by_hand: .None
+        list: .None
+        hidden: .None
+        cards: []
+        shape: c.format.shape()
+        start: .None
+        line: .None
+        inspector: clip_inspector(s)
+        inspector_empty: "No clip is selected."
+    }
+    let .Some(i) = at else {
+        page.start = .Some(Start {
+            title: "No video yet"
+            text: "Add a long video with speech, such as a podcast or a talk. It stays where it is and is read on this computer."
+            action: .Some(clip_button(s, .Primary, .AddVideo))
+        })
+        return page
+    }
+    fill_source(s, c.known.sources[i], mut page)
+    page
+}
+
+priv fn fill_source(s: State, x: Source, mut page: ClipsPage) {
+    let c = s.clips
+    let low = count_clips(x.clips, { k => is_low(c, k) })
+    let hides = hides_low(c) && low > 0
+    let left: Vec<Clip> = [k.clone() for k in x.clips if !(hides && is_low(c, k))]
+    let shown = sorted(c, [k.clone() for k in left if is_wanted(c, k)])
+    page.about = count_text(x, x.clips.len(), c.sort)
+    page.hand = hand_part(c, x)
+    if x.clips.is_empty() || c.brief_open { if !(x.finding is .TooLittle { .. }) { page.brief = .Some(brief_part(c)) } }
+    if !x.clips.is_empty() {
+        page.brief_button = .Some(button(.Ghost, if c.brief_open { "Hide what to look for" } else if c.brief.trim().is_empty() { "What to look for" } else { "What to look for: in use" }, .Clips(.ToggleBrief)))
+        page.by_hand = .Some(clip_button(s, .Ghost, .MarkByHand))
+        page.list = .Some(list_part(c, left.len() - shown.len()))
+    }
+    if is_reading(x) || has_gaps(x) { page.reading = .Some(reading_part(s, x)) }
+    if x.finding is .Running { part } {
+        page.working = .Some(Working { text: "Finding clips in ${x.name}, ${share(part)}", part, cancel: clip_button(s, .Secondary, .CancelFinding) })
+    }
+    if x.finding is .Failed { reason } {
+        page.notices.push(Notice {
+            tone: .Danger
+            title: "Could not look for clips."
+            text: clean(reason, DETAIL_MAX)
+            action: .Some(Button { label: "Try again", ..clip_button(s, .Secondary, .Find) })
+        })
+    }
+    if !is_reading(x) && !is_done(x, .Words) {
+        page.notices.push(Notice { tone: .Warn, title: "The words of this video are not known.", text: "Clips are found by what is said, so there is nothing to look in yet. Read the video again, or mark a clip yourself.", action: .Some(clip_button(s, .Secondary, .MarkByHand)) })
+    }
+    if low > 0 && c.hide_low && c.known.calibration.may_hide {
+        let n = if low == 1 { "1 candidate with a low score is" } else { "$low candidates with a low score are" }
+        page.hidden = .Some(if hides { ("$n hidden.", button(.Ghost, "Show", .Clips(.ShowLow(true)))) } else {
+            ("$n shown for now.", button(.Ghost, "Hide", .Clips(.ShowLow(false))))
+        })
+    }
+    page.cards = [clip_card(c, k) for k in shown]
+    if x.finding is .TooLittle { speech_ms, has_sound } {
+        if x.clips.is_empty() { page.start = .Some(too_little(s, x, speech_ms, has_sound)) }
+    } else if x.clips.is_empty() && x.finding is .Done {
+        page.start = .Some(Start { title: "No clip found", text: "Nothing in this video stands on its own for long enough. Say what to look for, or mark a clip yourself.", action: .Some(clip_button(s, .Secondary, .MarkByHand)) })
+    } else if x.clips.is_empty() && x.finding is .Idle && !is_reading(x) && is_done(x, .Words) {
+        page.start = .Some(Start { title: "No candidates yet", text: "The video is read. Find clips looks for the parts that stand on their own.", action: .Some(clip_button(s, .Primary, .Find)) })
+    } else if shown.is_empty() && !left.is_empty() {
+        page.start = .Some(Start { title: "No candidate matches", text: "The filter above leaves nothing of this video.", action: .Some(button(.Secondary, "Show all", .Clips(.SetShow(.All)))) })
+    } else if shown.is_empty() && hides {
+        page.start = .Some(Start { title: "Only low scores here", text: "Every candidate of this video has a low score and is hidden.", action: .None })
+    }
+    if x.duration_ms > 0 && !x.clips.is_empty() { page.line = .Some(source_line(c, x, shown)) }
+}
+
+/// `6 candidates from podcast.mp4, sorted by score`.
+priv fn count_text(x: Source, n: u64, by: SortBy) -> str {
+    if n == 0 { return "${x.name}, ${clock(x.duration_ms)}" }
+    "${if n == 1 { "1 candidate" } else { "$n candidates" }} from ${x.name}, sorted by ${match by { .Score => "score", .Time => "time" }}"
+}
+
+priv fn source_row(x: Source, selected: bool) -> SourceRow {
+    let length = clock(x.duration_ms)
+    let (detail, says, tone) = if is_reading(x) { let part = share(read_part(x)); (part.clone(), "being read, $part", Tone.Accent) }
+        else if x.finding is .Running { part } { (share(part), "finding clips, ${share(part)}", Tone.Accent) }
+        else if x.finding is .TooLittle { .. } { (length.clone(), "$length, not enough speech", Tone.Warn) }
+        else if x.finding is .Failed { .. } { (length.clone(), "$length, clips could not be found", Tone.Warn) }
+        else if has_gaps(x) { (length.clone(), "$length, some things could not be found out", Tone.Warn) }
+        else { (length.clone(), length.clone(), Tone.Neutral) }
+    SourceRow { name: short_name(x.name), label: "${x.name}, $says", detail, tone, selected, msg: .Clips(.SelectSource(x.id.clone())) }
+}
+
+/// How much of all stages is done.
+priv fn read_part(x: Source) -> f32 {
+    if x.stages.is_empty() { return 0.0 }
+    let sum: f32 = 0.0
+    for t in x.stages { sum += match t.state { .Waiting => 0.0, .Running { part } => part, _ => 1.0 } }
+    sum / x.stages.len().to_f32()
+}
+
+priv fn reading_part(s: State, x: Source) -> ReadingPart {
+    let reading = is_reading(x)
+    ReadingPart {
+        title: if reading { "Reading ${x.name}" } else { "Some things could not be found out" }
+        about: if reading { "This happens once for each video, on this computer. You can go on with another one." } else { "Clips are still found, with less to go by." }
+        stages: [stage_line(t) for t in x.stages if reading || t.state is .Failed { .. } | .Cancelled]
+        button: .Some(clip_button(s, .Secondary, if reading { .CancelReading } else { .ReadAgain }))
+    }
+}
+
+priv fn stage_line(t: Stage) -> StageLine {
+    let (status, tone, part) = match t.state {
+        .Waiting => ("Waiting", Tone.Neutral, Option<f32>.None)
+        .Running { part } => (share(part), Tone.Accent, Option.Some(part))
+        .Done => ("Done", Tone.Neutral, Option<f32>.None)
+        .Failed { reason } => ("Failed: ${clean(reason, DETAIL_MAX)}", Tone.Danger, Option<f32>.None)
+        .Cancelled => ("Cancelled", Tone.Warn, Option<f32>.None)
+    }
+    StageLine { name: stage_label(t.kind), status, tone, part }
+}
+
+priv fn clip_card(c: ClipsState, x: Clip) -> ClipCard {
+    let range = "${clock(x.start_ms)} – ${clock(x.end_ms)}"
+    let score = match x.score { .Some(n) => "$n", .None => "–" }
+    ClipCard {
+        id: x.id.clone()
+        is_high: (x.score ?? 0) >= HIGH
+        title: x.title.clone()
+        reason: if x.by_hand { "Marked by hand" } else if x.score is .None { "Being scored" } else { x.reason.clone() }
+        picture: x.picture
+        badge: match x.decision {
+            .Accepted => .Some(export_badge(x))
+            .Rejected => .Some(Badge { label: "Rejected", tone: .Neutral })
+            .Open => if x.near { .Some(Badge { label: "Just below the line", tone: .Neutral }) } else { .None }
+        }
+        selected: c.clip == Option.Some(x.id.clone())
+        accepted: x.decision == Decision.Accepted
+        rejected: x.decision == Decision.Rejected
+        label: "${x.title}, score $score, $range${match x.decision { .Accepted => ", accepted", .Rejected => ", rejected", .Open => "" }}"
+        msg: .Clips(.SelectClip(x.id.clone()))
+        score
+        range
+    }
+}
+
+priv fn export_badge(x: Clip) -> Badge {
+    let .Some(e) = x.export else { return Badge { label: "Accepted", tone: .Accent } }
+    match e.state {
+        .Stopped => Badge { label: "Stopped by the check", tone: .Danger }
+        .Failed { .. } => Badge { label: "Export failed", tone: .Danger }
+        .Done { .. } => if e.anyway { Badge { label: "Exported anyway", tone: .Warn } } else { Badge { label: "Exported", tone: .Accent } }
+        .Waiting | .Running { .. } | .Checking => Badge { label: "Exporting", tone: .Accent }
+        .Cancelled => Badge { label: "Accepted", tone: .Accent }
+    }
+}
+
+priv fn accepted_row(c: ClipsState, x: Clip) -> AcceptedRow {
+    let length = clock(x.end_ms - std.num.min(x.start_ms, x.end_ms))
+    let (detail, tone, part) = match x.export {
+        .None => ("$length, not exported", Tone.Neutral, Option<f32>.None)
+        .Some(e) => match e.state {
+            .Waiting => ("Waiting", Tone.Neutral, Option.Some(0.0f32))
+            .Running { part } => ("Exporting ${share(part)}", Tone.Accent, Option.Some(part))
+            .Checking => ("Checking", Tone.Accent, Option.Some(1.0f32))
+            .Stopped => ("Stopped by the check, ${e.format.label()}", Tone.Danger, Option<f32>.None)
+            .Done { .. } => ("$length, ${e.format.label()}, ${if e.anyway { "exported anyway" } else { "exported" }}", if e.anyway { Tone.Warn } else { Tone.Accent }, Option<f32>.None)
+            .Failed { .. } => ("Export failed", Tone.Danger, Option<f32>.None)
+            .Cancelled => ("$length, export cancelled", Tone.Warn, Option<f32>.None)
+        }
+    }
+    AcceptedRow { id: x.id.clone(), title: x.title.clone(), detail, tone, part, selected: c.clip == Option.Some(x.id.clone()), msg: .Clips(.SelectClip(x.id.clone())) }
+}
+
+priv fn export_about(c: ClipsState, list: Vec<Clip>, exporting: bool) -> Option<str> {
+    if exporting || list.is_empty() { return .None }
+    let stopped = count_clips(list, { x => is_stopped(c, x) })
+    if stopped > 0 { return .Some(if stopped == 1 { "1 clip needs your decision." } else { "$stopped clips need your decision." }) }
+    if due(c).is_empty() { .Some("All are exported as ${c.format.label()}.") } else { .None }
+}
+
+priv fn place(ms: u64, all: u64) -> f32 { std.num.min(ms.to_f64() / all.to_f64(), 1.0).to_f32() }
+
+priv fn source_line(c: ClipsState, x: Source, shown: Vec<Clip>) -> SourceLine {
+    let all = x.duration_ms
+    let playhead: Option<f32> = match (selected_clip(c), c.playback.clip) {
+        (.Some(k), .Some(id)) if k.id == id => .Some(place(k.start_ms + c.playback.at_ms, all))
+        _ => .None
+    }
+    SourceLine {
+        label: "Where the candidates are in ${x.name}"
+        ticks: [clock(x.duration_ms / 4 * n) for n in [0u64, 1, 2, 3, 4]]
+        levels: x.levels.clone()
+        marks: [
+            Mark { from: place(k.start_ms, all), to: place(k.end_ms, all), selected: c.clip == Option.Some(k.id.clone()) } for k in shown
+        ]
+        playhead
+    }
+}

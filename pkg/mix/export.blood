@@ -1,47 +1,115 @@
-/// Export of a mix as a WAV file, at a loudness.
+/// Export of a mix at a loudness, as a 24-bit WAV or as the gain for another writer.
 namespace mix
 
 /// How close to the target is close enough, in LU.
 priv const TOLERANCE: f64 = 0.1
-/// Renders after the first one. The limiter takes level away, so one correction is often not
+/// Gain steps after the first measurement. The limiter takes level away, so one step is often not
 /// enough; a mix that is still off after these has no room left under the ceiling.
 priv const MAX_CORRECTIONS: u64 = 4
 /// Never raise a mix by more than this (24 dB): a recording of room noise stays quiet.
 priv const MAX_BOOST: f32 = 15.848932
 
-pub struct WavExport {
-    /// A complete WAV file: 24-bit stereo with dither.
-    pub wav: Vec<u8>
-    /// Measured on what was written. Off target when the ceiling or the boost limit is in the way.
+@derive(Copy, Eq, Show)
+pub struct Level {
+    /// The master gain. A mixer set to it plays at `lufs`.
+    pub gain: f32
+    /// Off target when the ceiling or the boost limit is in the way; `.None` for silence.
     pub lufs: Option<f64>
-    /// The master gain that was used. A mixer built with it plays exactly what was written.
-    pub master_gain: f32
 }
 
-/// Renders the samples `from` up to `to` as a WAV file, at `target_lufs` or, with `.None`, at the
-/// level of the mix. The mixer keeps its own master gain.
-pub fn Mixer.export_wav(mut m: Mixer, from: u64, to: u64, target_lufs: Option<f64>) -> WavExport fails { Error } {
-    if target_lufs is .Some(t) { if !std.f64.is_finite(t) { fail .Gain } }
+/// Finds the master gain at which the samples `from` up to `to` have a loudness. The mixer keeps its
+/// own gain. One pass over the mix is enough while the limiter stays idle, because then loudness
+/// follows the gain exactly; otherwise every correction is another pass, at most four.
+pub fn Mixer.match_loudness(
+    mut m: Mixer, from: u64, to: u64, target_lufs: f64,
+) -> Level needs { ports.Media } fails { ports.Failure, Error } {
+    if !std.f64.is_finite(target_lufs) { fail .Gain }
     let own_gain = m.master_gain
-    let buffer = audio.Buffer { sample_rate: m.sample_rate, samples: m.bounce(from, to)? }
-    let lufs = measure_lufs(buffer.samples, m.sample_rate, 2)
+    defer m.restore_gain(own_gain)
+    let lufs = m.measure(from, to)?
     for _ in 0..MAX_CORRECTIONS {
-        let (.Some(target), .Some(now)) = (target_lufs, lufs) else { break }
-        if (target - now).abs() <= TOLERANCE { break }
+        let .Some(now) = lufs else { break }
+        if (target_lufs - now).abs() <= TOLERANCE { break }
         let limit = own_gain.abs() * MAX_BOOST
-        let gain = std.f32.clamp(m.master_gain * gain_to_target(now, target), -limit, limit)
+        let gain = std.f32.clamp(m.master_gain * gain_to_target(now, target_lufs), -limit, limit)
         if gain == m.master_gain { break }
-        let added = 20.0 * std.f64.log10((gain / m.master_gain).to_f64())
+        let step = gain / m.master_gain
+        let added = 20.0 * std.f64.log10(step.to_f64())
+        let idle = m.limiter.stays_idle_at(std.f32.max(step, 1.0))
         m.master_gain = gain
-        m.seek(from)
-        m.process(mut buffer.samples)
-        lufs = measure_lufs(buffer.samples, m.sample_rate, 2)
+        if idle {
+            lufs = .Some(now + added)
+            break
+        }
+        lufs = m.measure(from, to)?
         // When the limiter eats most of a step, more gain squashes the sound for little loudness.
         if added > 0.0 && (lufs ?? now) - now < added / 2.0 { break }
     }
-    let used = m.master_gain
-    m.master_gain = own_gain
-    m.seek(to)
-    let wav = audio.encode_wav_i24(buffer) catch { _ => fail .Wav }
-    WavExport { wav, lufs, master_gain: used }
+    Level { gain: m.master_gain, lufs }
+}
+
+priv fn Mixer.restore_gain(mut m: Mixer, gain: f32) {
+    m.master_gain = gain
+    m.primed = false
+}
+
+priv fn Mixer.measure(mut m: Mixer, from: u64, to: u64) -> Option<f64> needs { ports.Media } fails { ports.Failure } {
+    let meter = LoudnessMeter.new(m.sample_rate)
+    m.bounce(from, to) { piece => meter.push(piece) }?
+    meter.lufs()
+}
+
+/// Writes the samples `from` up to `to` as a 24-bit stereo WAV with dither, at `target_lufs` or,
+/// with `.None`, at the mixer's own gain. `write` gets the file piece by piece, in order. The
+/// answer is measured on what was written.
+pub fn Mixer.export_wav(
+    mut m: Mixer, from: u64, to: u64, target_lufs: Option<f64>, write: [u8] -> () from { write } fails E,
+) -> Level needs { ports.Media } fails { ports.Failure, Error, E } {
+    let header = wav_header(m.sample_rate, to.saturating_sub(from))?
+    let own_gain = m.master_gain
+    let gain = if target_lufs is .Some(target) { m.match_loudness(from, to, target)?.gain } else { own_gain }
+    m.set_gain(gain)?
+    defer m.restore_gain(own_gain)
+    write(header)?
+    let meter = LoudnessMeter.new(m.sample_rate)
+    let bytes: Vec<u8> = Vec.with_capacity(BOUNCE_FRAMES * WAV_FRAME_BYTES)
+    let dither: u64 = 0x24B1_77DF_5004_D5A1
+    m.bounce(from, to) { piece =>
+        meter.push(piece)
+        bytes.clear()
+        for s in piece { bytes.push_u24_le(to_pcm24(s, mut dither)) }
+        write(bytes)?
+    }?
+    Level { gain, lufs: meter.lufs() }
+}
+
+priv const WAV_FRAME_BYTES: u64 = 6
+
+/// The low 24 bits hold the sample, rounded with triangular dither of one step.
+priv fn to_pcm24(sample: f32, mut dither: u64) -> u32 {
+    let noise = audio.rng_u01(mut dither).to_f64() - audio.rng_u01(mut dither).to_f64()
+    let value = std.f64.round(sample.to_f64() * 8388607.0 + noise)
+    (std.f64.clamp(value, -8388607.0, 8388607.0).to_i32() & 0xFFFFFF).to_u32()
+}
+
+/// The 44 bytes in front of `frames` frames of 24-bit stereo. A WAV counts its bytes in 32 bits,
+/// which is 4 hours at 48 kHz.
+priv fn wav_header(rate: u32, frames: u64) -> Vec<u8> fails { Error } {
+    if frames > (std.u32.MAX.to_u64() - 36) / WAV_FRAME_BYTES { fail .TooLong { frames } }
+    if rate > std.u32.MAX / 6 { fail .SampleRate }
+    let data = (frames * WAV_FRAME_BYTES).to_u32()
+    let out: Vec<u8> = Vec.with_capacity(44)
+    out.push_str("RIFF")
+    out.push_u32_le(36 + data)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(2)
+    out.push_u32_le(rate)
+    out.push_u32_le(rate * 6)
+    out.push_u16_le(6)
+    out.push_u16_le(24)
+    out.push_str("data")
+    out.push_u32_le(data)
+    out
 }

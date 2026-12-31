@@ -1,0 +1,82 @@
+namespace mac_audio
+
+test "every result of starting the output has its failure" {
+    assert out_failure(0, 0).is_none()
+    let kinds: Vec<ports.FailureKind> = [.Device, .Device, .Timeout, .Unsupported, .Unsupported, .Internal]
+    for i in 0..kinds.len() {
+        let assert .Some(failure) = out_failure((i + 1).to_i32(), -10851)
+        assert failure.kind == kinds[i]
+    }
+    let assert .Some(device) = out_failure(2, -10851)
+    assert device.message.contains("-10851")
+}
+
+fn speaker_kind(rate: u32) -> Option<ports.FailureKind> needs { mix.Speaker } {
+    try { mix.Speaker.start(rate)?; .None } catch { ports.Failure { kind, .. } => .Some(kind) }
+}
+
+@target(os: "linux")
+test "a system without an output says so and stays safe to call" {
+    provide { LiveSpeaker } {
+        mix.Speaker.stop()
+        assert speaker_kind(48000) == .Some(.Unsupported)
+        assert mix.Speaker.write([0.5f32, 0.5f32]) == 0
+        assert mix.Speaker.position() == 0
+        assert mix.Speaker.underruns() == 0
+        mix.Speaker.stop()
+    }
+}
+
+/// Plays very quietly for about `ms` and keeps the ring full.
+fn hum(ms: u64) needs { mix.Speaker, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    let at: u64 = 0
+    let block: Vec<f32> = Vec.filled(1024, 0.0f32)
+    while std.sys.Clock.now() - began < ms * 1_000_000 {
+        for i in 0..512 {
+            let x = (0.001 * std.f64.sin((at + i).to_f64() * 0.05)).to_f32()
+            block[2 * i] = x
+            block[2 * i + 1] = x
+        }
+        at += mix.Speaker.write(block)
+    }
+}
+
+@target(os: "macos") @timeout(ms: 60000)
+test "the output starts in time, moves on while it is fed, and stops" {
+    provide { LiveSpeaker, std.sys.Clock.Live } {
+        assert speaker_kind(1000) == .Some(.Unsupported)
+        for rate in [48000u32, 44100u32] {
+            let began = std.sys.Clock.now()
+            let kind = speaker_kind(rate)
+            assert std.sys.Clock.now() - began < 8_000_000_000
+            // A build machine may have no output, and a loaded one can run into the time limit.
+            assert kind is .None | .Some(.Device) | .Some(.Timeout)
+            if kind.is_none() {
+                hum(700)
+                let heard = mix.Speaker.position()
+                assert heard > rate.to_u64() / 5 && heard < rate.to_u64()
+                assert mix.Speaker.underruns() == 0
+            }
+            mix.Speaker.stop()
+            mix.Speaker.stop()
+            assert mix.Speaker.write([0.0f32, 0.0f32]) == 0
+        }
+    }
+}
+
+@target(os: "macos") @timeout(ms: 120000)
+test "creating and destroying many outputs is safe" {
+    provide { OutSys } {
+        for i in 0..20 {
+            let assert .Some(out) = OutSys.create()
+            if i % 3 == 0 {
+                let os_status: i32 = 0
+                let _ = OutSys.start(out, 48000, mut os_status)
+                let _ = OutSys.write(out, [0.0f32, 0.0f32])
+            }
+            if i % 2 == 0 { OutSys.stop(out) }
+            OutSys.destroy(out)
+        }
+    }
+}

@@ -103,6 +103,24 @@ test "a full gate does not hold up the other one" {
     }
 }
 
+test "copies run one at a time and hold up nothing else" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, Queue.Live, Gauge.Live, TestWorker } {
+        scope {
+            let running = fork { run_jobs(.{ cpu: 1, gpu: 1 }) }
+            defer std.tasks.Task.join_ok(move running)
+            defer Queue.close()
+            let first = send("hold", .Copy)?
+            let _ = wait_for(first) { s => s is .Running { .. } }
+            let second = send("echo", .Copy)?
+            assert finished(send("echo", .Cpu)?) is .Done { .. }
+            assert finished(send("echo", .Gpu)?) is .Done { .. }
+            assert wait_for(second) { _ => true } == .Queued
+            assert Queue.cancel(first)
+            assert finished(second) is .Done { .. }
+        }
+    }
+}
+
 test "a queued job is cancelled at once and never runs, a running one stops" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live, Queue.Live, Gauge.Live, TestWorker } {
         scope {
@@ -196,5 +214,30 @@ test "the queue forgets the oldest finished jobs and keeps the unfinished ones" 
         assert Queue.job(ids[2]) == .None && Queue.job(ids[3]) is .Some(_)
         assert [j.id for j in Queue.active()] == [waiting]
         assert !Queue.cancel(ids[0])
+    }
+}
+
+test "forgetting drops the old finished jobs of one kind, and nothing else" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Queue.Live } {
+        let old = send("text", .Cpu)?
+        let other = send("load", .Cpu)?
+        for id in [old, other] {
+            let _ = Queue.take(.Cpu)
+            Queue.finish(id, .Done { result: "words" })
+        }
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let fresh = send("text", .Cpu)?
+        let _ = Queue.take(.Cpu)
+        Queue.finish(fresh, .Done { result: "words" })
+        let waiting = send("text", .Cpu)?
+        assert Queue.forget("text", 5_000) == 1 && Queue.forget("text", 5_000) == 0
+        assert Queue.job(old) is .None && Queue.job(other) is .Some(_) && Queue.job(fresh) is .Some(_)
+        assert [j.id for j in Queue.changes(0).jobs] == [other, fresh, waiting]
+        // The count of the finished ones still holds.
+        for _ in 0..KEPT_FINISHED {
+            let id = send("load", .Cpu)?
+            assert Queue.cancel(id)
+        }
+        assert Queue.job(fresh) is .None && Queue.job(waiting) is .Some(_)
     }
 }

@@ -1,0 +1,208 @@
+/// The same package over real files, with a small `Media` that starts `ffmpeg` for every call. The
+/// real layers keep a decoder open; this one is only for checking and measuring here. Without
+/// `ffmpeg` on the machine these tests do nothing.
+namespace proxy
+
+priv layer FfmpegMedia: ports.Media needs { std.sys.Process } {
+    let jobs: std.sync.Mutex<Vec<Vec<str>>> = no_commands()
+
+    fn probe(path: str) -> ports.MediaInfo fails { ports.Failure } { ffprobe(path)? }
+    fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } {
+        if want.format is .Luma {
+            return add(jobs, ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0", path.clone(), "${want.start_us}"])
+        }
+        let at = "${want.start_us / 1000}ms"
+        add(jobs, ["ffmpeg", "-v", "error", "-ss", at, "-i", path.clone(), "-frames:v", "1", "-an",
+            "-vf", "scale=${want.width}:-2", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+    }
+    fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
+        let argv = command(jobs, reader)
+        // `measure_seeks` times only the picture; the times of the frames cost another program.
+        if argv[0] == "ffprobe" {
+            let at = frame_at(argv, std.num.parse_u64(argv[argv.len() - 1]) ?? 0)?
+            return at.map({ move at_us => ports.FrameInfo { at_us, width: 0, height: 0 } })
+        }
+        pixels = run(argv)?
+        if pixels.is_empty() { .None } else { .Some(ports.FrameInfo { at_us: 0, width: 0, height: 0 }) }
+    }
+    fn open_copy(source: str, target: str, max_height: u32) -> u64 fails { ports.Failure } {
+        add(jobs, ["ffmpeg", "-v", "error", "-i", source.clone(), "-vf", "scale=-2:$max_height",
+            "-c:v", "prores_ks", "-profile:v", "proxy", "-c:a", "pcm_s16le", target.clone()])
+    }
+    fn copy_step(copy: u64) -> Option<f32> fails { ports.Failure } {
+        let _ = run(command(jobs, copy))?
+        .None
+    }
+    fn close(_id: u64) {}
+    fn open_audio(_path: str, _rate: u32, _channels: u32, _start_us: u64) -> u64 fails { ports.Failure } { fail unsupported() }
+    fn read_audio(_reader: u64, mut _out: Vec<f32>, _most: u64) -> u64 fails { ports.Failure } { fail unsupported() }
+    fn create(_path: str, _spec: ports.WriteSpec) -> u64 fails { ports.Failure } { fail unsupported() }
+    fn write_frame(_writer: u64, _rgba: [u8]) fails { ports.Failure } { fail unsupported() }
+    fn write_audio(_writer: u64, _samples: [f32]) fails { ports.Failure } { fail unsupported() }
+    fn finish(_writer: u64) fails { ports.Failure } { fail unsupported() }
+}
+
+priv fn no_commands() -> std.sync.Mutex<Vec<Vec<str>>> { std.sync.Mutex.new<Vec<Vec<str>>>([]) }
+
+priv fn add(all: std.sync.Mutex<Vec<Vec<str>>>, argv: Vec<str>) -> u64 {
+    all.with { mut c =>
+        c.push(argv.clone())
+        c.len()
+    }
+}
+
+priv fn command(all: std.sync.Mutex<Vec<Vec<str>>>, id: u64) -> Vec<str> { all.with { mut c => c[id - 1].clone() } }
+
+/// What the program prints.
+priv fn run(argv: Vec<str>) -> Vec<u8> needs { std.sys.Process } fails { ports.Failure } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    let out = std.sys.run_capture_batch([cmd], 1) catch { _ => fail unsupported() }
+    if out.len() != 1 || !(out[0].status is .Code { code: 0 }) { fail unsupported() }
+    out[0].stdout.view_of().to_vec()
+}
+
+/// The time of the frame shown at `start_us`: the last one that is not later, else the first. The
+/// last word of `argv` is that time and not for the program.
+priv fn frame_at(argv: Vec<str>, start_us: u64) -> Option<u64> needs { std.sys.Process } fails { ports.Failure } {
+    let text = std.text.from_utf8(run(argv.slice(0, argv.len() - 1))?) catch { _ => fail unsupported() }
+    let times: Vec<u64> = []
+    for line in text.lines() {
+        let secs = std.num.parse_f64(line.replace(",", "").trim()) ?? continue
+        times.push(std.f64.round(secs * 1_000_000.0).to_u64())
+    }
+    times.sort()
+    let shown = times.filter({ t => t <= start_us })
+    if !shown.is_empty() { return .Some(shown[shown.len() - 1]) }
+    if times.is_empty() { .None } else { .Some(times[0]) }
+}
+
+priv fn ffprobe(path: str) -> ports.MediaInfo needs { std.sys.Process } fails { ports.Failure } {
+    let text = std.text.from_utf8(run(["ffprobe", "-v", "error", "-show_entries",
+        "format=duration:stream=codec_name,codec_type,width,height,r_frame_rate", "-of", "default=nw=1", path.clone()])?) catch { _ => fail unsupported() }
+    let info = ports.MediaInfo { duration_us: 0, video: .None, audio: .None }
+    let codec = ""
+    let (width, height, num, den): (u32, u32, u32, u32) = (0, 0, 0, 1)
+    for line in text.lines() {
+        let parts = line.split("=")
+        if parts.len() != 2 { continue }
+        let value = parts[1].clone()
+        match parts[0] {
+            "codec_name" => codec = value
+            "codec_type" => if value == "audio" { info.audio = .Some(ports.AudioInfo { codec: codec.clone(), rate: 48000, channels: 2 }) }
+            "width" => width = (std.num.parse_u64(value) ?? 0).to_u32()
+            "height" => {
+                height = (std.num.parse_u64(value) ?? 0).to_u32()
+            }
+            "r_frame_rate" => {
+                let rate = value.split("/")
+                if rate[0] != "0" && info.video is .None {
+                    num = (std.num.parse_u64(rate[0]) ?? 0).to_u32()
+                    den = (std.num.parse_u64(rate[1]) ?? 1).to_u32()
+                    info.video = .Some(ports.VideoInfo {
+                        codec: codec.clone(), width, height, rotation: 0, fps_num: num, fps_den: den,
+                        matrix: .Bt709, full_range: false, intra_only: codec == "prores",
+                    })
+                }
+            }
+            "duration" => info.duration_us = ((std.num.parse_f64(value) ?? 0.0) * 1_000_000.0).to_u64()
+            _ => {}
+        }
+    }
+    info
+}
+
+/// Two seconds with sound and a keyframe only at the start.
+priv fn long_film(dir: str) -> str needs { std.sys.Process } fails { ports.Failure } {
+    let path = std.path.join(dir, "long.mov")
+    let _ = run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=2", "-f", "lavfi", "-i", "sine=440:d=2",
+        "-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-pix_fmt", "yuv420p", "-c:a", "aac", path.clone()])?
+    path
+}
+
+priv fn has_ffmpeg() -> bool needs { std.sys.Process } { (try run(["ffmpeg", "-version"])) is .Ok }
+
+test "a real long-GOP file gets a proxy that is complete and shows every place" {
+    provide { std.sys.Host, std.tasks.PoolTasks, FfmpegMedia, Disk.Df } {
+        if !has_ffmpeg() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
+        let path = long_film(tmp.path())?
+        let source = Source { path: path.clone(), fingerprint: "long", info: ports.Media.probe(path)?, stamp: stamp_of(path) ?? fail unsupported() }
+        let before = sha_of(path)?
+        let settings = Settings { above: 240, keep_free_bytes: 0 }
+        provide { jobs.Queue.Live, Proxies.Folder(owned_folder(owner, tmp.join("proxies")?), settings), ProxyWorker } {
+            scope {
+                let running = fork { jobs.run_jobs(.{ cpu: 1 }) }
+                defer std.tasks.Task.join_ok(move running)
+                defer jobs.Queue.close()
+                let .Some(id) = request(source)? else { assert false; return }
+                assert wait_for(id) is .Done
+                let place = Proxies.place_for(source, .Scrub)
+                assert place.is_proxy()
+                let _ = measure_seeks(place.path, source.info.duration_us, 320, 5)?
+                assert sha_of(Proxies.place_for(source, .Export).path)? == before
+            }
+        }
+    }
+}
+
+priv fn sha_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(path)?)) }
+
+/// Set `CRASTU_SEEK_FILE` to a video to measure that one: `blood test -k 'seek latency' --show-output`
+/// prints the results. The proxy goes to the system's temporary files.
+@timeout(ms: 600000)
+test "seek latency, with and without the proxy" {
+    provide { std.sys.Host, FfmpegMedia } {
+        if !has_ffmpeg() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let named = std.sys.Env.var("CRASTU_SEEK_FILE")
+        let count: u64 = if named is .Some(_) { 60 } else { 3 }
+        let path = named ?? long_film(tmp.path())?
+        let info = ports.Media.probe(path)?
+        let .Some(video) = info.video else { assert false; return }
+        let proxy = tmp.join("proxy.mov")?
+        let id = ports.Media.open_copy(path, proxy, copy_height(video))?
+        while ports.Media.copy_step(id)? is .Some(_) {}
+        assert is_good_copy(info, ports.Media.probe(proxy)?)
+        let source = measure_seeks(path, info.duration_us, 960, count)?
+        let copy = measure_seeks(proxy, info.duration_us, 960, count)?
+        assert source.p50_us > 0 && copy.p50_us > 0
+        std.sys.Stdio.eprintln("source: $source")
+        std.sys.Stdio.eprintln("proxy:  $copy")
+        std.sys.Stdio.eprintln("bytes:  ${std.sys.Fs.stat(path)?.len} source, ${std.sys.Fs.stat(proxy)?.len} proxy, ${copy_bytes(info)} estimated")
+    }
+}
+
+/// Every row is the end of an `ffmpeg` command for two seconds of picture with a file name.
+test "copies of files that round times differently, start late or stand still are accepted" {
+    provide { std.sys.Host, FfmpegMedia } {
+        if !has_ffmpeg() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let kinds: Vec<(str, str, str)> = [
+            ("30000/1001", "null", "ntsc.mkv"), ("30", "null", "even.mkv"), ("60", "null", "fast.flv"), ("24", "null", "film.mp4"),
+            ("30", "setpts=PTS+0.4/TB", "late.mkv"), ("30", "select='eq(n,0)+eq(n,59)'", "still.mkv"),
+        ]
+        for (rate, filter, name) in kinds {
+            let path = tmp.join(name)?
+            let _ = run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=$rate:d=2", "-vf", filter.clone(), "-fps_mode", "vfr",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", path.clone()])?
+            let source = Source { path: path.clone(), fingerprint: name.clone(), info: ports.Media.probe(path)?, stamp: stamp_of(path) ?? fail unsupported() }
+            let .Some(video) = source.info.video else { assert false; return }
+            let copy = tmp.join("$name.copy.mov")?
+            let id = ports.Media.open_copy(path, copy, 180)?
+            assert ports.Media.copy_step(id)? is .None
+            std.test.assert_eq(name, has_same_times(source, video, copy)?, true)
+            // The same pictures a tenth of a second late are found out, except where the encoder filled
+            // the gap at the start with frames: three frames later there is a frame again.
+            if name == "late.mkv" { continue }
+            let late = tmp.join("$name.late.mov")?
+            let _ = run(["ffmpeg", "-v", "error", "-itsoffset", "0.1", "-i", copy.clone(), "-c", "copy", "-avoid_negative_ts", "disabled", "-use_editlist", "1", late.clone()])?
+            std.test.assert_eq("late $name", has_same_times(source, video, late)?, false)
+        }
+    }
+}

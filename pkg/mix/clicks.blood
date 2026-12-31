@@ -1,0 +1,56 @@
+/// Finds clicks: single jumps in a signal that is smooth around them, as a cut without a fade or a
+/// lost block leaves.
+namespace mix
+
+/// A jump counts when it stands out from its surroundings by this factor.
+priv const STANDS_OUT: f64 = 12.0
+/// Jumps under about -50 dBFS are not heard.
+priv const FLOOR: f64 = 0.02
+/// The surroundings are `NEAR` to `FAR` frames away on either side.
+priv const NEAR: u64 = 8
+priv const FAR: u64 = 72
+priv const DIFFERENCE: [f64; 5] = [1.0, -4.0, 6.0, -4.0, 1.0]
+
+/// The frames at which an interleaved signal clicks, to within four frames, once per click. The fourth difference is
+/// close to zero for anything smooth and large for a jump, whatever the wave does around it. A
+/// click inside equally rough sound, such as loud noise, is not found; it is not heard either.
+pub fn find_clicks(samples: [f32], channels: u64) -> Vec<u64> requires channels > 0 {
+    let frames = samples.len() / channels
+    let found: Vec<u64> = []
+    for c in 0..channels {
+        let rough: Vec<f64> = Vec.with_capacity(frames)
+        for i in 0..frames {
+            let sum: f64 = 0.0
+            if i >= 4 {
+                for k in 0..5 { sum = sum + DIFFERENCE[k] * samples[(i - k) * channels + c].to_f64() }
+            }
+            rough.push(sum)
+        }
+        let i: u64 = 0
+        while i < frames {
+            let height = rough[i].abs()
+            if height > FLOOR && height > STANDS_OUT * roughness_around(rough, i) {
+                found.push(i)
+                i += NEAR
+            }
+            i += 1
+        }
+    }
+    found.sort()
+    let once: Vec<u64> = []
+    for f in found { if once.len() == 0 || f > once[once.len() - 1] + NEAR { once.push(f) } }
+    once
+}
+
+/// The rougher side's root mean square.
+priv fn roughness_around(rough: [f64], at: u64) -> f64 {
+    let before = mean_square(rough, at.saturating_sub(FAR), at.saturating_sub(NEAR))
+    let after = mean_square(rough, at + NEAR, at + FAR)
+    std.f64.sqrt(std.f64.max(before, after))
+}
+
+priv fn mean_square(x: [f64], from: u64, to: u64) -> f64 {
+    let sum: f64 = 0.0
+    for i in from..std.num.max(from, std.num.min(to, x.len())) { sum = sum + x[i] * x[i] }
+    sum / (FAR - NEAR).to_f64()
+}

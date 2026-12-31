@@ -1,0 +1,126 @@
+/// The words of a clip as one control: a click points at a word, the arrow keys move from word to word,
+/// S and E cut. It is one stop for Tab, however many words there are.
+namespace views
+
+priv const WORD_LINE: f32 = 22.0
+/// Left and right of a word, so that the marks of two neighbours touch.
+priv const WORD_PAD: f32 = 2.5
+
+/// One word where it is drawn.
+priv struct Placed { index: u64, text: str, w: f32 }
+
+priv fn words_part(mut v: ui.View<shell.Msg>, p: shell.WordsPart, width: f32, l: Look) {
+    v.col("words", ui.Box { gap: design.SPACE_8 }) { mut v =>
+        words(mut v, "title", p.title, l.f.label(), l.t.text_2)
+        let lines = pack(mut v, p.words, width - (design.SPACE_8 + LINE) * 2.0, l)
+        panel(mut v, p, lines, l)
+        hint(mut v, "hint", p.hint, l)
+        for (key, a, b) in [("here", p.start_here.clone(), p.end_here.clone()), ("sentence", p.sentence_before.clone(), p.sentence_after.clone())] {
+            v.col(key, ui.Box { gap: design.SPACE_8 }) { mut v =>
+                if key == "here" {
+                    v.row("pair", ui.Box { gap: design.SPACE_8 }) { mut v =>
+                        button_wide(mut v, "start", a, .Fill, l)
+                        button_wide(mut v, "end", b, .Fill, l)
+                    }
+                } else {
+                    button_wide(mut v, "start", a, .Fill, l)
+                    button_wide(mut v, "end", b, .Fill, l)
+                }
+            }
+        }
+        text_field(mut v, "word", p.word, p.save, l) { move text => shell.Msg.Clips(.Words(.Typed(shell.Private { text }))) }
+        v.row("save", ui.Box { gap: design.SPACE_12, align: .Center }) { mut v =>
+            button(mut v, "button", p.save, l)
+            hint(mut v, "about", p.word_about, l)
+        }
+    }
+}
+
+/// Fills lines of `width` with words. A word that is wider than a line is shortened to one.
+priv fn pack(mut v: ui.View<shell.Msg>, list: [shell.WordBit], width: f32, l: Look) -> Vec<Vec<Placed>> {
+    let lines: Vec<Vec<Placed>> = []
+    let used: f32 = 0.0
+    for i in 0..list.len() {
+        // Rounded up: a text that is a hair too wide would be cut.
+        let text = list[i].text.clone()
+        let w = std.f32.ceil(v.measure_text(text, word_font(list[i], l))) + 1.0 + WORD_PAD * 2.0
+        if w > width {
+            text = start_of(text, (std.text.char_count(text).to_f32() * width / w * 0.8).to_u64())
+            w = width
+        }
+        if lines.is_empty() || used + w > width { lines.push([]); used = 0.0 }
+        used += w
+        let at = lines.len() - 1
+        lines[at].push(Placed { index: i, text: move text, w })
+    }
+    lines
+}
+
+priv fn start_of(text: str, count: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() { if n < count { out.push_char(c) }; n += 1 }
+    out.push("…")
+    out
+}
+
+priv fn word_font(b: shell.WordBit, l: Look) -> ui.Font { if b.is_corrected { l.f.strong() } else { l.f.body() } }
+
+priv fn panel(mut v: ui.View<shell.Msg>, p: shell.WordsPart, lines: Vec<Vec<Placed>>, l: Look) {
+    let id = v.scope_id().child("panel")
+    let st = v.style(ui.Style {
+        bg: .Some(l.t.bg), border_w: LINE, border: .Some(l.t.border), radius: design.SPACE_8, pad: ui.Insets.all(design.SPACE_8), focus_for: id
+    })
+    v.col("panel", ui.Box { style: st }) { mut v =>
+        for i in 0..lines.len() {
+            v.row_ix(i, ui.Box { h: .Fixed(WORD_LINE), align: .Center }) { mut v =>
+                for x in lines[i] { word(mut v, p.words[x.index], x, l) }
+            }
+        }
+    }
+    v.describe_label(p.label)
+    v.on_input() { move e => word_input(e, p, lines) }
+}
+
+priv fn word(mut v: ui.View<shell.Msg>, b: shell.WordBit, x: Placed, l: Look) {
+    let bg = if b.is_cursor { l.t.accent } else if b.is_now { l.t.warn_soft } else if b.inside { l.t.accent_soft } else { ui.Color.clear() }
+    let ink = if b.is_cursor { l.t.on_accent } else if b.inside { l.t.text } else { l.t.text_2 }
+    let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(WORD_PAD, 0.0) })
+    v.row_ix(b.number, ui.Box { w: .Fixed(x.w), h: .Fixed(WORD_LINE - LINE * 2.0), align: .Center, style: st }) { mut v =>
+        words(mut v, "text", x.text, word_font(b, l), ink)
+        v.decorative()
+    }
+}
+
+priv fn word_input(e: ui.InputEvent, p: shell.WordsPart, lines: Vec<Vec<Placed>>) -> ui.Reply<shell.Msg> {
+    match e.kind {
+        .Down { button: .Left, .. } => match word_at(e.x, e.y, p, lines) { .Some(n) => .Send(.Clips(.Words(.PointAt(n)))), .None => .Take }
+        .Key { key, .. } if e.mods == ui.Mods {} => match key {
+            .Left => .Send(.Clips(.Words(.Step(.Left))))
+            .Right => .Send(.Clips(.Words(.Step(.Right))))
+            .Home => .Send(.Clips(.Words(.Step(.First))))
+            .End => .Send(.Clips(.Words(.Step(.Last))))
+            _ => .Pass
+        }
+        .Text { text } => match text {
+            "s" | "S" => if p.start_here.enabled { .Send(p.start_here.msg.clone()) } else { .Take }
+            "e" | "E" => if p.end_here.enabled { .Send(p.end_here.msg.clone()) } else { .Take }
+            _ => .Pass
+        }
+        _ => .Pass
+    }
+}
+
+/// The number of the word at a point of the panel.
+priv fn word_at(x: f32, y: f32, p: shell.WordsPart, lines: Vec<Vec<Placed>>) -> Option<u64> {
+    let edge = design.SPACE_8 + LINE
+    if x < edge || y < edge { return .None }
+    let line = ((y - edge) / WORD_LINE).to_u64()
+    if line >= lines.len() { return .None }
+    let right = edge
+    for w in lines[line] {
+        right += w.w
+        if x < right { return .Some(p.words[w.index].number) }
+    }
+    .None
+}

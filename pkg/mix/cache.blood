@@ -1,0 +1,68 @@
+/// Generated sound (a spoken take, an effect), rendered once and kept as PCM.
+namespace mix
+
+/// Names a piece of generated sound by everything it depends on. The key holds the inputs
+/// themselves, so two different ones never meet.
+@derive(Eq, Hash)
+pub struct PcmKey { priv text: str }
+
+/// For a spoken take: the text, the voice, the model's revision, the speed and the sample rate it
+/// is rendered at. The order matters.
+pub fn PcmKey.of(inputs: [str]) -> PcmKey {
+    // Each input after its length, so that `ab`, `c` and `a`, `bc` differ.
+    let text = ""
+    for input in inputs { text.push("${input.len()}:$input") }
+    PcmKey { text }
+}
+
+/// PCM as it was rendered, at the mixer's rate.
+pub struct Pcm { pub channels: u64, pub samples: Vec<f32> }
+
+priv struct Take { key: PcmKey, pcm: Pcm }
+
+/// Keeps at most `max_bytes` of PCM and gives up what was used longest ago.
+pub struct PcmCache {
+    priv max_bytes: u64
+    /// The one used last is at the end. There are tens of them, not thousands.
+    priv takes: Vec<Take> = []
+}
+
+pub fn PcmCache.new(max_bytes: u64) -> PcmCache { PcmCache { max_bytes } }
+
+/// Bytes of PCM held now.
+pub fn PcmCache.bytes(c: PcmCache) -> u64 {
+    let sum: u64 = 0
+    for take in c.takes { sum += take.pcm.samples.len() * 4 }
+    sum
+}
+
+/// The take for `key` as a source for a mixer, rendered only when it is not here. A failed render
+/// leaves nothing behind. A take over the limit is given but not kept.
+pub fn PcmCache.source(
+    mut c: PcmCache, move key: PcmKey, render: () -> Pcm from { render } fails E,
+) -> Source fails E {
+    let count = c.takes.len()
+    let i: u64 = 0
+    while i < count && c.takes[i].key != key { i += 1 }
+    if i == count {
+        let pcm = render()?
+        let size = pcm.samples.len() * 4
+        if size > c.max_bytes { return as_source(pcm) }
+        let used = c.bytes()
+        let gone: u64 = 0
+        while used + size > c.max_bytes {
+            used -= c.takes[gone].pcm.samples.len() * 4
+            gone += 1
+        }
+        std.slice.rotate(mut c.takes, 0, gone, count)
+        c.takes.truncate(count - gone)
+        c.takes.push(Take { key: move key, pcm: move pcm })
+    } else {
+        std.slice.rotate(mut c.takes, i, i + 1, count)
+    }
+    as_source(c.takes[c.takes.len() - 1].pcm)
+}
+
+priv fn as_source(pcm: Pcm) -> Source {
+    Source.Memory { channels: pcm.channels, samples: pcm.samples.clone() }
+}
