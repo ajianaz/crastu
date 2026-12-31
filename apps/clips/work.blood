@@ -63,68 +63,103 @@ priv fn no_luck(mut said: bool, why: str) -> bool needs { std.Log } {
 priv fn serve(mut b: Book, place: Place) needs {
     Board, Choices, FileShow, Films, proxy.Proxies, core.NetSwitch, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock, std.Log
 } fails { sql.Error } {
-    if !b.ready { end_old_exports()?; b.ready = true }
+    // When the database comes back, nobody knows how the last thing went.
+    if b.ready { b.unsure = true } else { end_old_exports()?; b.ready = true }
     b.model = model_now()
-    b.calibration = calibration_for(b.model)?
+    b.recount = true
     reload_films(mut b)?
-    do_later(mut b)?
     while true {
         let next = Board.next(LOOK_MS)
         // Everything that waits is done before the page hears of it: it shows its own orders meanwhile.
         while move next is .Some(t) {
-            // Only the page's own orders are answered when the database fails. A result has to wait for it.
-            b.later.push(t)
-            do_later(mut b)?
+            do_task(mut b, t)
             next = Board.next(0)
         }
-        if Board.is_closed() { return stop_work(mut b)? }
-        follow_model(mut b)?
+        if Board.is_closed() {
+            // The last ones may have come in between.
+            while Board.next(0) is .Some(t) { do_task(mut b, t) }
+            return stop_work(mut b)
+        }
+        follow_model(mut b)
         follow_player(mut b)
         follow_queue(mut b)?
         follow_proxies(mut b)
-        next_export(mut b, place.exports)?
-        let now = std.sys.Clock.now()
-        if b.looked_at is .None || now - (b.looked_at ?? 0) >= AROUND_NS {
-            b.looked_at = .Some(now)
-            look_around(mut b)?
-            keep_limit()
-        }
-        if b.measured_at is .None || now - (b.measured_at ?? 0) >= MEASURE_NS {
-            b.measured_at = .Some(now)
-            measure(false)?
-        }
-        Board.publish(snapshot_of(b))
+        if std.sys.Clock.now() >= b.write_again_at { write_rest(mut b, place.exports) }
+        look_after(mut b)?
+        read_touched(mut b)?
+        publish(mut b)
     }
 }
 
-/// Does what waits, in its order. What fails stays in the line.
-priv fn do_later(mut b: Book) needs {
-    Board, FileShow, Films, proxy.Proxies, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock, std.Log
-} fails { sql.Error } {
+/// What the page does not wait for: results of searches, how exports ended, and the next export. A
+/// database that takes nothing, because the disk is full, keeps only these waiting.
+priv fn write_rest(mut b: Book, exports: str) needs { Board, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock, std.Log } {
+    try {
+        store_results(mut b)?
+        store_ended(mut b)?
+        next_export(mut b, exports)?
+        b.write_failed = false
+    } catch { e => could_not_write(mut b, e) }
+}
+
+priv fn could_not_write(mut b: Book, e: sql.Error) needs { std.sys.Clock, std.Log } {
+    if !b.write_failed { std.Log.log(.Warn, "clips", "the database takes nothing", [.Str("why", if e is .Busy { "it is busy" } else { "a statement failed" })]) }
+    b.write_failed = true
+    b.write_again_at = std.sys.Clock.now() + RETRY_MS * 1_000_000
+}
+
+/// In their order. What fails stays in the line.
+priv fn store_results(mut b: Book) needs { Board, sql.Db, std.sys.Clock } fails { sql.Error } {
     while !b.later.is_empty() {
-        let t = b.later[0].clone()
-        do_task(mut b, t)?
+        if b.later[0].clone() is .Searched { ticket, source, by, suggestions } {
+            take_search(mut b, ticket, source, by, suggestions)?
+            // An agent reads them at once, so they have to have their names.
+            read_touched(mut b)?
+            Board.put_saved(ticket)
+        }
         let _ = b.later.try_remove(0)
     }
 }
 
-/// Quitting. What was asked for is stored; what runs is stopped.
-priv fn stop_work(mut b: Book) needs { Board, proxy.Proxies, jobs.Queue, sql.Db } fails { sql.Error } {
+/// Now and then: files, proxies and sizes.
+priv fn look_after(mut b: Book) needs { Board, Choices, proxy.Proxies, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock, std.Log } fails { sql.Error } {
+    let now = std.sys.Clock.now()
+    if b.looked_at is .None || now - (b.looked_at ?? 0) >= AROUND_NS {
+        b.looked_at = .Some(now)
+        look_around(mut b)?
+        keep_limit()
+    }
+    if b.measured_at is .None || now - (b.measured_at ?? 0) >= MEASURE_NS {
+        b.measured_at = .Some(now)
+        measure(false)
+    }
+}
+
+/// Quitting. What runs is stopped. Storing how it stands is tried once: after a restart it counts as
+/// cancelled anyway.
+priv fn stop_work(mut b: Book) needs { Board, proxy.Proxies, jobs.Queue, sql.Db, std.sys.Clock } {
+    if !b.write_failed { let _ = try store_results(mut b) }
     for f in mut b.films { end_search(mut f) }
-    cancel_exports(mut b)?
+    cancel_exports(mut b)
+    if !b.write_failed { let _ = try store_ended(mut b) }
     proxy.Proxies.let_go(b.hold)
     b.hold = 0
 }
 
 priv fn do_task(mut b: Book, t: Task) needs {
     Board, FileShow, Films, proxy.Proxies, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock, std.Log
-} fails { sql.Error } {
+} {
     match t {
         .Order { number, order } => {
-            try { carry_out(mut b, number, order)? } catch {
+            // Each try can wait for seconds. When the user quits, one is enough.
+            if Board.is_closed() && b.write_failed { return }
+            try {
+                carry_out(mut b, number, order)?
+                if !(order is .Pause | .ChooseFiles | .CancelReading { .. } | .CancelFinding { .. } | .CancelExport | .Play { .. }) { b.write_failed = false }
+            } catch {
                 ports.Failure { message, .. } => Board.say(sentence(message))
                 e => {
-                    std.Log.log(.Warn, "clips", "an order could not be stored", [])
+                    could_not_write(mut b, e)
                     Board.say(if e is .Busy { "The database is busy, so nothing was changed." } else { NO_DATABASE })
                 }
             }
@@ -137,27 +172,24 @@ priv fn do_task(mut b: Book, t: Task) needs {
                 try { read_file(mut b, p)? } catch { ports.Failure { message, .. } => Board.say(sentence(message)) }
             }
         }
-        .Searched { ticket, source, by, suggestions } => {
-            take_search(mut b, ticket, source, by, suggestions)?
-            Board.put_saved(ticket)
-        }
-        .Exported { ticket, result } => take_export(mut b, ticket, result)?
-        .Changed { source } => if film_with(b, source) is .Some(at) { reload_clips(mut b, at)? } else { reload_films(mut b)? }
+        .Searched { .. } => b.later.push(t.clone())
+        .Exported { ticket, result } => take_export(mut b, ticket, result)
+        .Changed { source } => { touch_source(mut b, source) }
         .ClearProxies => {
             let _ = proxy.Proxies.clear()
             // One that is wanted again is made again.
             for f in mut b.films { f.proxied = false }
-            measure(true)?
+            measure(true)
         }
     }
 }
 
 /// The user can choose another model or go offline at any time.
-priv fn follow_model(mut b: Book) needs { Choices, core.NetSwitch, sql.Db } fails { sql.Error } {
+priv fn follow_model(mut b: Book) needs { Choices, core.NetSwitch } {
     let now = model_now()
     if now == b.model { return }
     b.model = move now
-    b.calibration = calibration_for(b.model)?
+    b.recount = true
 }
 
 /// Says once why a clip does not play. When it was the proxy that could not be read, the original
@@ -195,15 +227,15 @@ priv fn keep_limit() needs { Choices, proxy.Proxies } {
     proxy.Proxies.change(s)
 }
 
-priv fn measure(cleared: bool) needs { Board, proxy.Proxies, sql.Db } fails { sql.Error } {
-    let bytes = ingest.facts_size()?
+priv fn measure(cleared: bool) needs { Board, proxy.Proxies, sql.Db } {
+    let bytes: Option<u64> = try ingest.facts_size()
     Board.put_usage(shell.StorageUse {
-        proxies: .Some(proxy.Proxies.usage().bytes), facts: .Some(bytes), limit_gb: proxy.Proxies.settings().folder_bytes / 1_000_000_000
+        proxies: .Some(proxy.Proxies.usage().bytes), facts: bytes, limit_gb: proxy.Proxies.settings().folder_bytes / 1_000_000_000
     }, cleared)
 }
 
 /// Answers for a while without a database. True when the board was closed.
-priv fn without_database(mut b: Book) -> bool needs { Board, Films, std.sys.Clock } {
+priv fn without_database(mut b: Book) -> bool needs { Board, Films, jobs.Queue, std.sys.Clock } {
     let until = std.sys.Clock.now() + RETRY_MS * 1_000_000
     while std.sys.Clock.now() < until {
         let .Some(t) = Board.next(50) else {
@@ -212,19 +244,20 @@ priv fn without_database(mut b: Book) -> bool needs { Board, Films, std.sys.Cloc
         }
         match t {
             .Order { number, order } => {
-                if order is .Pause { Films.pause() }
+                // What can be done without it is done.
+                let done = try { carry_out_without(mut b, number, order)? } catch { ports.Failure { message, .. } => { Board.say(sentence(message)); true } }
+                if !done { Board.say(NO_DATABASE) }
                 Board.told_player(number)
-                Board.say(NO_DATABASE)
                 b.orders_seen = std.num.max(b.orders_seen, number)
+                if film_about(b, order) is .Some(at) { b.films[at].turn += 1 }
             }
             .Chosen { .. } => { b.choosing = false; Board.say(NO_DATABASE) }
-            // Results are not lost: they wait for the database.
-            .Searched { ticket, source, by, suggestions } => b.later.push(.Searched { ticket, source, by, suggestions })
-            .Exported { ticket, result } => b.later.push(.Exported { ticket, result })
-            .Changed { .. } => ()
+            .Searched { .. } => b.later.push(t.clone())
+            .Exported { ticket, result } => take_export(mut b, ticket, result)
+            .Changed { source } => { touch_source(mut b, source) }
             .ClearProxies => Board.put_usage(shell.StorageUse { problem: .Some(NO_DATABASE) }, true)
         }
-        Board.publish(snapshot_of(b))
+        publish(mut b)
     }
     false
 }

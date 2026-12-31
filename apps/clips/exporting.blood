@@ -1,47 +1,112 @@
 /// Exports, one after the other.
 namespace clips
 
-priv fn queue_export(mut b: Book, move e: Errand) needs { sql.Db, jobs.Queue, std.sys.Clock } fails { sql.Error, ports.Failure } {
+/// Part of an order, so the line is put back when that fails.
+priv fn queue_export(mut b: Book, move e: Errand) needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
     let (at, link) = clip_at(b, e.clip)?
     is_out_of_date(mut b, e.clip)?
     keep_clip(b, at, link)?
     e.film = b.films[at].id.clone()
-    end_export(mut b, e, "waiting", "", [])?
+    keep_errand(b, at, e, "waiting", "", [])?
+    touch(mut b, at)
     b.line.push(move e)
 }
 
-/// Keeps how an export stands.
-priv fn end_export(mut b: Book, e: Errand, state: str, detail: str, findings: [shell.Problem]) needs { sql.Db } fails { sql.Error } {
-    let .Some(at) = film_of(b, e.clip) else { return }
+priv fn keep_errand(b: Book, at: u64, e: Errand, state: str, detail: str, findings: [shell.Problem]) needs { sql.Db } fails { sql.Error } {
     let .Some(source) = b.films[at].fingerprint.clone() else { return }
     keep_export(source, ExportRow {
         name: e.clip.clone(), format: format_word(e.format), captions: look_word(e.captions), anyway: e.anyway,
         state: state.clone(), detail: detail.clone(), findings: findings_json(findings)
     })?
-    reload_clips(mut b, at)?
 }
 
-/// Begins the next one when none is running.
-priv fn next_export(mut b: Book, folder: str) needs { Board, jobs.Queue, sql.Db, std.sys.Fs } fails { sql.Error } {
+/// Stores how exports ended. What fails stays, and the page shows it all the same.
+priv fn store_ended(mut b: Book) needs { sql.Db } fails { sql.Error } {
+    while !b.ended.is_empty() {
+        let x = b.ended[0].clone()
+        if film_of(b, x.errand.clip) is .Some(at) {
+            keep_errand(b, at, x.errand, x.state, x.detail, x.findings)?
+            touch(mut b, at)
+        }
+        let _ = b.ended.try_remove(0)
+    }
+}
+
+/// The folders of exports that Crastu makes begin like this, inside the folder for clips.
+priv const WORK_PREFIX: str = ".crastu-export-"
+
+/// Begins the next one when none is running. It leaves the line only when it has begun or failed.
+priv fn next_export(mut b: Book, folder: str) needs { Board, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     while b.running is .None && !b.line.is_empty() {
-        let .Some(e) = b.line.try_remove(0) else { return }
+        let e = b.line[0].clone()
         let begun: Result<Running, ports.Failure> = try { .Ok(begin_export(b, e, folder)?) } catch {
             ports.Failure { kind, message } => .Err(ports.Failure { kind, message }), e => fail e
         }
         match begun {
             .Ok(r) => b.running = .Some(r)
-            .Err(f) => end_export(mut b, e, "failed", sentence(f.message), [])?
+            .Err(f) => b.ended.push(Ended { errand: e, state: "failed", detail: sentence(f.message) })
         }
+        let _ = b.line.try_remove(0)
     }
 }
 
-priv fn begin_export(b: Book, e: Errand, folder: str) -> Running needs { Board, jobs.Queue, sql.Db, std.sys.Fs } fails { sql.Error, ports.Failure } {
+priv fn begin_export(b: Book, e: Errand, folder: str) -> Running
+    needs { Board, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, ports.Failure } {
     let (at, link) = clip_at(b, e.clip)?
     let piece = piece_of(b, at, link, e.format, e.captions)?
-    std.sys.Fs.make_dir_all(folder) catch { x => fail trouble("The folder for the clips cannot be used: ${x.kind.message()}") }
-    let ticket = Board.deposit(.Export { piece, folder: folder.clone(), name: file_name(b.films[at].path, link.title, e.format), anyway: e.anyway })
-    let job = jobs.Queue.submit(EXPORT, .Gpu, std.json.encode(Ticket { ticket })) catch { f => { let _ = Board.take_load(ticket); fail f } }
+    let name = file_name(b.films[at].path, link.title, e.format)
+    // What is made is in a folder of its own until it is finished. The database has its name first, so
+    // that a crash leaves nothing behind that nobody knows.
+    let work = std.path.join(folder, "$WORK_PREFIX${std.sys.Clock.wall().ns}")
+    keep_errand(b, at, e, "waiting", work, [])?
+    std.sys.Fs.make_dir_all(work) catch { x => fail trouble("The folder for the clips cannot be used: ${x.kind.message()}") }
+    let ticket = Board.deposit(.Export { piece, folder: folder.clone(), work: work.clone(), name, anyway: e.anyway })
+    let job = jobs.Queue.submit(EXPORT, .Gpu, std.json.encode(Ticket { ticket })) catch { f => {
+        let _ = Board.take_load(ticket)
+        remove_work(work)
+        fail f
+    } }
     Running { job, ticket, errand: e.clone(), state: .Waiting }
+}
+
+/// Only a folder that an export was given.
+priv fn remove_work(work: str) needs { std.sys.Fs } {
+    if name_of(work).starts_with(WORK_PREFIX) { let _ = try std.sys.Fs.remove_tree(work) }
+}
+
+/// Gives a finished file the first free name in the folder of the clips.
+priv fn move_out(made: str, folder: str) -> str needs { std.sys.Fs } fails { ports.Failure } {
+    let name = name_of(made)
+    let ending = if std.path.extension_view(name) is .Some(x) { ".$x" } else { "" }
+    let stem = name[0..name.len() - ending.len()].clone()
+    for n in 1..10_000u64 {
+        let to = std.path.join(folder, if n == 1 { "$stem$ending" } else { "$stem $n$ending" })
+        // A second name for the file, which fails when somebody has it. Then the first name goes.
+        match try std.sys.Fs.link_os(std.path.OsPath.from_str(made), std.path.OsPath.from_str(to)) {
+            .Ok(_) => return to
+            .Err(e) => if e.kind is .Exists { continue }
+        }
+        // Some disks have no second names: an empty file holds this one.
+        let fd = std.sys.Fs.open(to, .CreateNew) catch { e => {
+            if e.kind is .Exists { continue }
+            fail trouble("The finished clip could not be put into its folder: ${e.kind.message()}")
+        } }
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.rename(made, to) catch { e => {
+            let _ = try std.sys.Fs.remove(to)
+            fail trouble("The finished clip could not be put into its folder: ${e.kind.message()}")
+        } }
+        return to
+    }
+    fail trouble("There are too many clips of that name")
+}
+
+/// For the start: nothing that waited or ran goes on by itself, and what was half made goes.
+priv fn end_old_exports() needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    for r in waiting_exports()? {
+        if r.detail != "" { remove_work(r.detail) }
+        let _ = sql"UPDATE clip_exports SET state = 'cancelled', detail = '' WHERE name = ${r.name}".exec()?
+    }
 }
 
 /// The film, what is said and the shape, without what a file name cannot have on some system.
@@ -75,7 +140,7 @@ priv fn text_of_char(c: std.text.Char) -> str {
     out
 }
 
-priv fn hear_export(mut b: Book, j: jobs.Job) needs { sql.Db } fails { sql.Error } {
+priv fn hear_export(mut b: Book, j: jobs.Job) {
     let .Some(r) = b.running.clone() else { return }
     if r.job != j.id { return }
     match j.status {
@@ -86,37 +151,38 @@ priv fn hear_export(mut b: Book, j: jobs.Job) needs { sql.Db } fails { sql.Error
         }
         // How it went comes as a task of its own, before the job ends. Without one it never began.
         .Done { .. } => ()
-        .Failed { reason } => { if !r.dropped { end_export(mut b, r.errand, "failed", sentence(reason), [])? }; b.running = .None }
-        .Cancelled | .Interrupted => { if !r.dropped { end_export(mut b, r.errand, "cancelled", "", [])? }; b.running = .None }
+        .Failed { reason } => export_ended(mut b, r, "failed", sentence(reason), [])
+        .Cancelled | .Interrupted => export_ended(mut b, r, "cancelled", "", [])
     }
 }
 
-/// As with `take_search`, a failure leaves everything as it was.
-priv fn take_export(mut b: Book, ticket: u64, result: Result<Made, ports.Failure>) needs { sql.Db } fails { sql.Error } {
+priv fn export_ended(mut b: Book, r: Running, state: str, detail: str, findings: Vec<shell.Problem>) {
+    b.running = .None
+    // Otherwise the clip was changed or is exported again.
+    if r.dropped { return }
+    b.ended.retain { e => e.errand.clip != r.errand.clip }
+    b.ended.push(Ended { errand: r.errand.clone(), state: state.clone(), detail: detail.clone(), findings: findings.clone() })
+}
+
+priv fn take_export(mut b: Book, ticket: u64, result: Result<Made, ports.Failure>) {
     let .Some(r) = b.running.clone() else { return }
     if r.ticket != ticket { return }
-    // Otherwise the clip was changed or is exported again.
-    if !r.dropped {
-        match result {
-            // Also when the user cancelled a moment too late: the file is there.
-            .Ok(.Written { path, findings }) => end_export(mut b, r.errand, "done", path, findings)?
-            .Ok(.Stopped { findings }) => end_export(mut b, r.errand, "stopped", "", findings)?
-            .Ok(.Cancelled) => end_export(mut b, r.errand, "cancelled", "", [])?
-            .Err(f) => if r.cancelled { end_export(mut b, r.errand, "cancelled", "", [])? } else { end_export(mut b, r.errand, "failed", sentence(f.message), [])? }
-        }
+    match result {
+        // Also when the user cancelled a moment too late: the file is there.
+        .Ok(.Written { path, findings }) => export_ended(mut b, r, "done", path, findings)
+        .Ok(.Stopped { findings }) => export_ended(mut b, r, "stopped", "", findings)
+        .Ok(.Cancelled) => export_ended(mut b, r, "cancelled", "", [])
+        .Err(f) => if r.cancelled { export_ended(mut b, r, "cancelled", "", []) } else { export_ended(mut b, r, "failed", sentence(f.message), []) }
     }
-    b.running = .None
 }
 
-/// The one that runs and all that wait.
-priv fn cancel_exports(mut b: Book) needs { jobs.Queue, sql.Db } fails { sql.Error } {
-    let line = std.mem.take(mut b.line)
-    for e in line { end_export(mut b, e, "cancelled", "", [])? }
+/// The one that runs and all that wait. It needs no database, so it always works.
+priv fn cancel_exports(mut b: Book) needs { jobs.Queue } {
+    for e in std.mem.take(mut b.line) { b.ended.push(Ended { errand: e.clone(), state: "cancelled" }) }
     if b.running.clone() is .Some(r) && !r.cancelled {
         let _ = jobs.Queue.cancel(r.job)
         r.cancelled = true
-        let e = r.errand.clone()
-        b.running = .Some(r.clone())
-        end_export(mut b, e, "cancelled", "", [])?
+        b.ended.push(Ended { errand: r.errand.clone(), state: "cancelled" })
+        b.running = .Some(move r)
     }
 }

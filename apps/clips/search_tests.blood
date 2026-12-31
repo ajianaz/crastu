@@ -22,12 +22,15 @@ test "what a cancelled search found is dropped, and so is that of the search bef
         let assert .Some(first) = b.films[0].search
         end_search(mut b.films[0])
         take_search(mut b, first.ticket, "f", .User, found)?
+        read_touched(mut b)?
         assert b.films[0].clips.is_empty() && b.films[0].finding is .Idle
         find_clips(mut b, 0, "", .Auto)?
         take_search(mut b, first.ticket, "f", .User, found)?
+        read_touched(mut b)?
         assert b.films[0].clips.is_empty() && b.films[0].finding is .Running { .. }
         let assert .Some(second) = b.films[0].search
         take_search(mut b, second.ticket, "f", .User, found)?
+        read_touched(mut b)?
         assert b.films[0].clips.len() == found.candidates.len() && b.films[0].finding is .Done
     }
 }
@@ -46,6 +49,12 @@ test "a search ends only when its clips are stored" {
             wait_idle()
             let assert .Some(ended) = jobs.Queue.job(s.job)
             assert ended.status is .Done { .. }
+            // One that the user cancels waits for nothing, or its place in the queue would be lost.
+            let assert .Ok(other) = try begin_search(.User, read_facts(), .{}, .{})
+            assert Board.next(10_000) is .Some(.Searched { .. })
+            assert jobs.Queue.cancel(other.job)
+            wait_idle()
+            assert jobs.Queue.active().is_empty()
             Board.close()
             jobs.Queue.close()
             std.tasks.Task.join_ok(move queue)
@@ -71,36 +80,5 @@ test "two clips with the same words have two names, and each keeps its own" {
         for n in names.values_view() { assert seen.insert(n.name.clone()) }
         let again = names_for("f", more)?
         for c in more { assert again.lookup(c.id).map({ move n => n.name }) == names.lookup(c.id).map({ move n => n.name }) }
-    }
-}
-
-test "a result that could not be stored is stored later" {
-    provide { Machine, StageLive, sql.sqlite.Memory, jobs.Queue.Live, FakeApp, FakeFilms, Board.Live, proxy.Proxies.Off } {
-        let _ = store.migrate(clipper.clips_schema())?
-        let facts = read_facts()
-        let found = clipper.Suggestions { candidates: clipper.suggest(facts, .{})?, model_failure: .None }
-        let b = Book { films: [Film { id: "f", fingerprint: .Some("f"), path: "/a.mp4", rank: "1", facts: .Some(facts) }] }
-        find_clips(mut b, 0, "", .Auto)?
-        let assert .Some(s) = b.films[0].search
-        b.later.push(.Searched { ticket: s.ticket, source: "f", by: .User, suggestions: found.clone() })
-        // The tables of this package are not there.
-        assert (try do_later(mut b)) is .Err(_)
-        assert b.later.len() == 1 && b.films[0].finding is .Running { .. } && !Board.is_saved(s.ticket)
-        let _ = store.migrate(kept_schema())?
-        do_later(mut b)?
-        assert b.later.is_empty() && b.films[0].finding is .Done && b.films[0].clips.len() == found.candidates.len() && Board.is_saved(s.ticket)
-        // The same for an export.
-        let clip = b.films[0].clips[0].id.clone()
-        queue_export(mut b, Errand { film: "", clip, format: .Tall, captions: .Bold, anyway: false })?
-        let e = b.line[0].clone()
-        b.line = []
-        b.running = .Some(Running { job: s.job, ticket: 99, errand: e, state: .Waiting })
-        let _ = sql"ALTER TABLE clip_exports RENAME TO away".exec()?
-        b.later.push(.Exported { ticket: 99, result: .Ok(.Written { path: "/out/a.mp4", findings: [] }) })
-        assert (try do_later(mut b)) is .Err(_)
-        assert b.later.len() == 1 && b.running is .Some(_)
-        let _ = sql"ALTER TABLE away RENAME TO clip_exports".exec()?
-        do_later(mut b)?
-        assert b.running is .None && b.films[0].clips[0].export is .Some(x) && x.state == .Done { file: "a.mp4" }
     }
 }

@@ -20,14 +20,22 @@ priv enum Task {
 /// said and what the user wrote.
 priv enum Load {
     Search { source: str, by: clipper.Decider, facts: ports.Facts, options: clipper.SuggestOptions, liked: clipper.Preferences }
-    Export { piece: Piece, folder: str, name: str, anyway: bool }
+    /// Made in `work`, and then moved to `folder`.
+    Export { piece: Piece, folder: str, work: str, name: str, anyway: bool }
 }
 
 /// The player as the user asked for it, until the worker has told the player.
 priv struct Wanted { number: u64, clip: Option<str>, playing: bool }
 
 priv struct Notes {
-    snapshot: shell.ClipsSnapshot
+    /// All but the sources.
+    head: shell.ClipsSnapshot
+    /// The ids of the sources, the newest first.
+    ids: Vec<str> = []
+    sources: Map<str, shell.Source> = Map.new()
+    /// A copy of each source that changed since the page last looked. It is handed over as it is, so the
+    /// interface's thread copies nothing.
+    news: Map<str, shell.Source> = Map.new()
     revision: u64 = 0
     problems: Vec<str> = []
     wanted: Option<Wanted> = .None
@@ -48,7 +56,7 @@ pub shareable service Board {
     // For the page.
     priv fn order(number: u64, o: shell.ClipOrder);
     priv fn revision() -> u64;
-    priv fn snapshot() -> shell.ClipsSnapshot;
+    priv fn snapshot(all: bool) -> shell.ClipsSnapshot;
     priv fn wanted() -> Option<(Option<str>, bool)>;
     priv fn take_problem() -> Option<str>;
     priv fn usage() -> shell.StorageUse;
@@ -57,7 +65,8 @@ pub shareable service Board {
     // For the worker.
     priv fn next(wait_ms: u64) -> Option<Task>;
     priv fn is_closed() -> bool;
-    priv fn publish(s: shell.ClipsSnapshot);
+    /// `changed` are the sources that are new or not as they were.
+    priv fn publish(head: shell.ClipsSnapshot, ids: Vec<str>, changed: Vec<shell.Source>);
     priv fn say(problem: str);
     /// The player has been told what order `number` wants.
     priv fn told_player(number: u64);
@@ -97,7 +106,20 @@ pub layer Board.Live: Board {
         let _ = tasks.try_send(.Order { number, order: o.clone() })
     }
     fn revision() -> u64 { notes.with { mut n => n.revision } }
-    fn snapshot() -> shell.ClipsSnapshot { notes.with { mut n => n.snapshot.clone() } }
+    fn snapshot(all: bool) -> shell.ClipsSnapshot {
+        notes.with { mut n =>
+            let out = n.head.clone()
+            let news = std.mem.take(mut n.news)
+            if all {
+                for id in n.ids { if n.sources.lookup(id) is .Some(x) { out.sources.push(move x) } }
+            } else {
+                let changed = (move news).into_entries()
+                for (_, x) in move changed { out.sources.push(move x) }
+                out.order = .Some(n.ids.clone())
+            }
+            out
+        }
+    }
     fn wanted() -> Option<(Option<str>, bool)> {
         notes.with { mut n => if n.wanted is .Some(w) { .Some((w.clip.clone(), w.playing)) } else { .None } }
     }
@@ -116,10 +138,21 @@ pub layer Board.Live: Board {
 
     fn next(wait_ms: u64) -> Option<Task> { (tasks.recv_timeout(wait_ms * 1_000_000)).ok() }
     fn is_closed() -> bool { tasks.is_closed() }
-    fn publish(s: shell.ClipsSnapshot) {
+    fn publish(head: shell.ClipsSnapshot, ids: Vec<str>, changed: Vec<shell.Source>) {
+        // The copies are made before the lock is taken.
+        let (own, theirs) = (changed.clone(), changed.clone())
         notes.with { mut n =>
-            if n.snapshot == s { return }
-            n.snapshot = s.clone()
+            if own.is_empty() && n.head == head && n.ids == ids { return }
+            n.head = head.clone()
+            if n.ids != ids {
+                n.sources.retain { id, _ => ids.contains(id) }
+                n.news.retain { id, _ => ids.contains(id) }
+                n.ids = ids.clone()
+            }
+            let mine = std.mem.take(mut own)
+            for x in move mine { n.sources.insert(x.id.clone(), move x) }
+            let news = std.mem.take(mut theirs)
+            for x in move news { n.news.insert(x.id.clone(), move x) }
             n.revision += 1
         }
     }
@@ -154,7 +187,7 @@ priv fn release_line(move line: std.sync.Channel<Task>) { std.sync.Channel.relea
 priv fn open_bell() -> std.sync.Channel<u64> { std.sync.Channel.unbounded() }
 priv fn release_bell(move line: std.sync.Channel<u64>) { std.sync.Channel.release(move line) }
 priv fn blank_notes() -> std.sync.Mutex<Notes> {
-    std.sync.Mutex.new(Notes { snapshot: shell.ClipsSnapshot { text_model: .NotKnown, orders_seen: 0 } })
+    std.sync.Mutex.new(Notes { head: shell.ClipsSnapshot { text_model: .NotKnown, orders_seen: 0 } })
 }
 
 /// The picture that is on screen now.
@@ -185,7 +218,7 @@ pub layer PageClips: shell.Clips needs { Board, Films, Screen } {
     let shown: std.sync.Mutex<OnScreen> = nothing_shown()
 
     fn revision() -> u64 { Board.revision() }
-    fn snapshot() -> shell.ClipsSnapshot { Board.snapshot() }
+    fn snapshot(all: bool) -> shell.ClipsSnapshot { Board.snapshot(all) }
     fn playback() -> shell.Playback {
         let p = Films.now()
         let out = shell.Playback { clip: p.clip.clone(), playing: p.playing, at_ms: p.at_ms, picture: on_screen(shown, p) }

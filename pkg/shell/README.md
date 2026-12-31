@@ -67,7 +67,7 @@ Call it once per turn of the loop, after `exchange`. Until the first call the wi
 | Call | When | The app |
 |---|---|---|
 | `Clips.revision()` | every turn | Another number whenever the snapshot would say something new: cheap, a counter |
-| `Clips.snapshot()` | when it changed | Copies what the worker last published. Sources newest first; each one with all of its stages. The shell sorts the clips and cleans every text |
+| `Clips.snapshot(all)` | when it changed | Hands over what the worker last published. Sources newest first; each one with all of its stages. After the first call only the sources that changed, with the ids of all in `order` |
 | `Clips.playback()` | every turn | The player: which clip, whether it plays, the time in the clip and the picture |
 | `Clips.order(o)` | after a click | Starts the work on another thread and returns. `ClipOrder` says what each one means |
 | `Clips.take_problem()` | every turn | Why an order did not start, once, as a sentence without a path |
@@ -75,6 +75,7 @@ Call it once per turn of the loop, after `exchange`. Until the first call the wi
 | `Storage.clear_proxies()` | Clear proxies, confirmed | `usage().clearing` at once, then deletes on another thread |
 
 - **Every order shows at once.** The page applies it to what it knows and works on with that; the next snapshot takes its place. Each order has a number, and a snapshot says in `orders_seen` up to which one it has them; the page shows the later ones on top of it. Give that number once the snapshot has the order, `.Running(0)` for a search and `.Waiting` for an export will do, and also when the order failed or did nothing: that takes it back. Say `take_problem` when the user should know. The player has no number: `playback()` says `playing` from the return of `order`, also while it loads.
+- **Many films.** Sorting the clips and cleaning every text takes long with thousands of words. Call `shell.tidy(source)` on the worker's thread; the page does it itself for a source that comes without. With `order` set, a source that a seen order was about has to be among `sources`, also when the order did nothing.
 - **`ClipsSnapshot.choosing`** is true while the file dialog is open, so that there is only one.
 - **`Cut`, `Correct` and `SetLayout`**: each one makes the last export out of date: drop `Clip.export`, set `changed` and leave the score as it is.
 - **`Clip.words`** are numbered as in the source, with at least one whole sentence before and after the clip; give more after each `Cut`, so that the user can go on. `Correct` changes what the captions say for a word, in every clip that has it; `heard` stays. Without words (`.None`) the page shows `transcript` and offers no cutting.

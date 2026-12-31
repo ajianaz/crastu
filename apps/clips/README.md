@@ -27,7 +27,10 @@ Threads: get the file from `database.ready` first and give it to `Place.database
 
 ## How it works
 
-- **The interface never waits.** `order` puts the order in a line and returns. `work` is the only one that opens the database for the page; it does what waits and then leaves a whole new snapshot. The lock is held only to swap or copy one.
+- **The interface never waits.** `order` puts the order in a line and returns. `work` is the only one that opens the database for the page; it does what waits and then leaves a whole new snapshot. The page gets only the sources that changed, cleaned already, and takes them over without a copy: with 200 films of 15 clips a change of one costs its thread less than 2 ms (`speed_tests.blood`).
+- **An order is stored as a whole or not at all**, in one transaction over the tables of `clipper` and of this package. After a failure everything it touched is read again, and the page is told nothing before that has worked. `fault_tests.blood` lets each statement of each order fail once.
+- **What only waits, waits alone.** The result of a search and how an export ended stay in memory until the database takes them. With a full disk the page still plays and cancels.
+- **An export is made in a folder of its own**, whose name is stored first, and is then moved to the first free name. After a crash the next start removes exactly that folder.
 - **Searches and exports are jobs**, whose input is a number. What was said and what the user wrote stays in memory: the queue is stored.
 - **A source is a content**, not a file: two copies of a film are one source, or their clips would be there twice. While a file is being found it has a name of its own, which it keeps until Crastu ends.
 - **A clip keeps its name** when another search finds it again. The clipper deletes clips nobody touched and gives new numbers, so `clip_names` maps them.

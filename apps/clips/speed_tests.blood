@@ -1,0 +1,32 @@
+/// What the interface's thread pays for a snapshot.
+namespace clips
+
+priv fn large_source(n: u64, title: str) -> shell.Source {
+    let list = [shell.ClipWord { text: "word$i", heard: "word$i", start_ms: i * 400, end_ms: i * 400 + 300 } for i in 0..180u64]
+    let clip = shell.Clip {
+        id: "", title: title.clone(), start_ms: 0, end_ms: 40_000, score: .Some(50), reason: "It opens with a question.", rubric: "1"
+        transcript: std.text.join([w.text.clone() for w in list], " "), words: .Some(shell.ClipWords { first: 0, list, from: 40, to: 100 })
+    }
+    shell.Source { id: "film-$n", name: "film $n.mp4", duration_ms: 1_000_000, finding: .Done, clips: [shell.Clip { id: "film-$n-$c", ..clip.clone() } for c in 0..15u64] }
+}
+
+/// Two hundred films of fifteen clips. The clock of a busy machine jumps, so the best of a few counts.
+test "with many films a change of one costs the page next to nothing" {
+    provide { Machine, StageLive, jobs.Queue.Live, FakeFilms, FakeScreen, Board.Live, PageClips } {
+        let head = shell.ClipsSnapshot { text_model: .None, orders_seen: 0 }
+        let ids = ["film-$n" for n in 0..200u64]
+        Board.publish(head, ids, [shell.tidy(large_source(n, "Before")) for n in 0..200u64])
+        assert shell.Clips.snapshot(true).sources.len() == 200
+        let best = 1_000_000_000u64
+        for i in 0..8u64 {
+            Board.publish(head, ids, [shell.tidy(large_source(100, "After $i"))])
+            let before = std.sys.Clock.now()
+            let s = shell.Clips.snapshot(false)
+            best = std.num.min(best, std.sys.Clock.now() - before)
+            assert s.order == .Some(ids.clone()) && s.sources.len() == 1 && s.sources[0].clips[0].title == "After $i"
+        }
+        assert best < 2_000_000
+        assert shell.Clips.snapshot(true).sources[100].clips[0].title == "After 7"
+        Board.close()
+    }
+}
