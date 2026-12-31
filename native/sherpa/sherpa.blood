@@ -37,11 +37,11 @@ pub fn WhisperConfig.for_release(model_dir: str, size: str) -> WhisperConfig {
 }
 
 /// The C shim. The calls on one handle take turns, so workers may share it. `run` and `load` go
-/// before `run_words` and `load_words`, which are for long jobs.
+/// before `run_words`, `load_words` and a patient `run`, which are for long jobs.
 pub shareable extern service Stt {
     fn open(library_dir: [u8], encoder: [u8], decoder: [u8], tokens: [u8], provider: [u8], threads: i32) -> u64 = "crastu_stt_open"
     fn load(h: u64) -> i32 = "crastu_stt_load"
-    fn run(h: u64, samples: [f32], language: [u8], mut text: [u8], mut heard: [u8]) -> i64 = "crastu_stt_run"
+    fn run(h: u64, samples: [f32], language: [u8], mut text: [u8], mut heard: [u8], patient: i32) -> i64 = "crastu_stt_run"
     fn load_words(h: u64) -> i32 = "crastu_stt_load_words"
     fn run_words(
         h: u64, samples: [f32], language: [u8], mut text: [u8], mut heard: [u8], mut starts: [f32], mut ends: [f32],
@@ -71,7 +71,7 @@ pub layer Whisper(config: WhisperConfig): ports.Transcriber needs { Stt, Gate } 
 
     fn warm_up() fails { ports.Failure } { load(h)? }
     fn transcribe(samples: [f32], options: ports.SpeechOptions) -> ports.Transcript fails { ports.Failure } {
-        provide { Handle(h) } { transcribe_pieces(samples, options, Gate.is_open())? }
+        provide { Handle(h, false) } { transcribe_pieces(samples, options, Gate.is_open())? }
     }
 }
 
@@ -84,9 +84,9 @@ shareable service Model {
     fn hear(samples: [f32], language: str) -> (str, str) fails { ports.Failure };
 }
 
-layer Handle(h: u64): Model needs { Stt } {
+layer Handle(h: u64, patient: bool): Model needs { Stt } {
     fn load() fails { ports.Failure } { load(h)? }
-    fn hear(samples: [f32], language: str) -> (str, str) fails { ports.Failure } { run(h, samples, language)? }
+    fn hear(samples: [f32], language: str) -> (str, str) fails { ports.Failure } { run(h, samples, language, patient)? }
 }
 
 /// Room for the text of one piece. Whisper stops at 448 tokens, which is far less.
@@ -152,10 +152,10 @@ priv fn transcribe_pieces(samples: [f32], options: ports.SpeechOptions, everythi
     ports.Transcript { text, language: detected, took_ms: ((std.perf.now_ns() - began) / 1000000).to_u32() }
 }
 
-priv fn run(h: u64, samples: [f32], language: str) -> (str, str) needs { Stt } fails { ports.Failure } {
+priv fn run(h: u64, samples: [f32], language: str, patient: bool) -> (str, str) needs { Stt } fails { ports.Failure } {
     let text = Vec.filled(TEXT_CAP, 0u8)
     let heard = Vec.filled(LANGUAGE_CAP, 0u8)
-    let n = Stt.run(h, samples, std.bytes.of_str(language), mut text, mut heard)
+    let n = Stt.run(h, samples, std.bytes.of_str(language), mut text, mut heard, if patient { 1 } else { 0 })
     if run_failure(n) is .Some(failure) { fail failure }
     text.truncate(n.to_u64())
     // A token can end in the middle of a character, so the text may not be whole UTF-8.

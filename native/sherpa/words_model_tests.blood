@@ -112,12 +112,12 @@ fn dictate(samples: [f32], pieces: std.sync.Atomic<u64>) -> Option<u64> needs { 
     }
 }
 
-/// A long job: hears `samples` again and again until `over` is set.
-fn work(samples: [f32], pieces: std.sync.Atomic<u64>, over: std.sync.Atomic<bool>) needs { Stt, Engines } {
+/// A long job: hears `samples` again and again until `over` is set, for word times or as a file for its text.
+fn work(as_file: bool, samples: [f32], pieces: std.sync.Atomic<u64>, over: std.sync.Atomic<bool>) needs { Stt, Engines } {
     let h = Engines.take(tiny())
     defer Engines.give_back(h)
     while !over.load(.Acquire) {
-        try { run_words(h, samples, "en")?; pieces.fetch_add(1, .AcqRel) } catch { ports.Failure { .. } => return }
+        try { if as_file { run(h, samples, "en", true)?; } else { run_words(h, samples, "en")?; }; pieces.fetch_add(1, .AcqRel) } catch { ports.Failure { .. } => return }
     }
 }
 
@@ -133,7 +133,7 @@ test "a dictation goes before the long jobs on the same model" {
         assert Stt.load_words(h) == 0
         // Five jobs wait in a row, so a dictation that queued behind them would let four or five pieces by.
         let passed: Vec<Option<u64>> = std.tasks.run_workers(6) { i =>
-            if i > 0 { work(short, pieces, over); return .None }
+            if i > 0 { work(i % 2 == 0, short, pieces, over); return .None }
             // Until the jobs are there.
             while pieces.load(.Acquire) < 2 {}
             let count = dictate(short, pieces)

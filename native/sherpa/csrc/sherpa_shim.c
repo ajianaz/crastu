@@ -443,13 +443,13 @@ static int was_decoded(const Stt *h, const SherpaOnnxOfflineRecognizerResult *r,
 }
 
 // Transcribes one clip of 0.1 to 29 seconds. `language` is a Whisper code, empty to detect it.
-// Returns the length of `text` or a RUN code; `heard` gets the language, padded with zeros.
+// Returns the length of `text` or a RUN code; `heard` gets the language. `patient` gives way to others.
 int64_t crastu_stt_run(uint64_t handle, const float *samples, size_t count, const uint8_t *language,
                        size_t language_len, uint8_t *text, size_t text_cap, uint8_t *heard,
-                       size_t heard_cap) {
+                       size_t heard_cap, int32_t patient) {
   Stt *h = (Stt *)(uintptr_t)handle;
   if (!h) return RUN_NOT_LOADED;
-  take_turn(h, 0);
+  take_turn(h, patient != 0);
   int64_t out;
   const SherpaOnnxOfflineRecognizerResult *r = decode(h, samples, count, language, language_len, 0, &out);
   if (r && was_decoded(h, r, samples, count, heard, heard_cap)) {
