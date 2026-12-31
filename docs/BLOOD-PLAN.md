@@ -192,7 +192,7 @@ Last on purpose: Blood lists Windows as experimental. Re-check its state before 
 | Blood is pre-alpha and breaks between versions | Pin the exact version. Upgrade in its own pull request, between phases, with `blood rewrite` |
 | A compiler bug blocks us, and the project does not take outside pull requests | Keep a minimal reproduction and a workaround list in `docs/blood-issues.md`; three blockers without a workaround in one phase means a new go or no-go |
 | Known gaps in the ownership checker | Shims own their memory and hand out handles; address sanitiser run on the shims |
-| Blood's own TLS and crypto are not audited | Only `tls.awslc` and `crypto.awslc` |
+| Blood's own TLS and crypto are not audited | Only `tls.awslc` and `crypto.awslc`; one exception for token hashes, decision 43 |
 | sherpa-onnx ships `.tar.bz2`, and Blood's archive fetcher takes `.tar.gz` or `.zip` | A pinned fetch script now; our own repacked archive for releases |
 | Coding agents know little Blood | The `blood` skill, `blood guide`, and small slices with tests |
 | Only the owner's Mac can test macOS behaviour | The agent builds and tests on Linux; every macOS slice ends with a short hands-on list |

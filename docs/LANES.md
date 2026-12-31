@@ -2,7 +2,7 @@
 
 How the Blood rewrite runs in parallel. One integrator owns `pkg/ports`, the gate, CI and the merges; every lane is one agent in one worktree with its own folders, so lanes do not touch the same files.
 
-## Wave 1: B1, the dictation spike
+## Wave 1: B1, the dictation spike (merged)
 
 | Lane | Branch and worktree | Owns | Delivers |
 |---|---|---|---|
@@ -13,7 +13,7 @@ How the Blood rewrite runs in parallel. One integrator owns `pkg/ports`, the gat
 
 The lanes meet only in `pkg/ports`. The app lane works against fakes until the integrator wires the real layers.
 
-## Wave 2: the ports, at the same time
+## Wave 2: the ports, at the same time (merged, review fixes follow)
 
 One cloud session per lane, on its own machine. A push runs CI on Linux only. The Rust crates in the last column are the specification.
 
@@ -41,7 +41,7 @@ Lanes on the integrator's machine are limited to four, so they do not slow each 
 
 | Wave | Lanes | Starts when |
 |---|---|---|
-| 3 | App shell views and settings pages; real layers wired into the app; onboarding | Waves 1 and 2 are merged |
+| 3 | Running. Views: `claude/blood-shell`, `pkg/views`. Wiring of the real layers: `feat/wiring`, `apps/crastu` | Waves 1 and 2 are merged |
 | 4 | Removal of the Rust code, ARCHITECTURE.md for Blood | The ports are merged and the owner agrees |
 | 5 | Hands-on test on the owner's Mac: permissions, hotkey, paste, microphone, speed | The app is assembled |
 
