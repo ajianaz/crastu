@@ -108,18 +108,16 @@ test "Unknown keeps a denial but takes a grant away" {
     }
 }
 
-test "the models show the catalogue and a required one stays ticked" {
+test "the models show the catalogue and an unticked one is not downloaded" {
     provide { Fake } {
         let s = setup_at(.Models)
-        send(mut s, .Onboarding(.ToggleModel("silero-vad")))
         let .Models { rows, .. } = screen(s)?.body else { assert false; return }
-        assert rows.len() == 2
+        assert rows.len() == 1
         assert rows[0].name == "Whisper Small" && rows[0].note == "recommended" && rows[0].size == "639.4 MB"
-        assert rows[0].badge.label == "Commercial OK" && rows[0].used_for == "Dictation"
-        assert rows[1].note == "required" && rows[1].selected && !rows[1].enabled
-        send(mut s, .Onboarding(.ToggleModel("whisper-small")))
+        assert rows[0].badge.label == "Commercial OK" && rows[0].used_for == "Dictation" && rows[0].selected
+        send(mut s, rows[0].msg.clone())
         send(mut s, .Onboarding(.Next))
-        assert calls() == ["download silero-vad"]
+        assert calls().is_empty()
     }
 }
 
@@ -138,10 +136,10 @@ test "a model the catalogue does not know gets the careful badge" {
 test "passing the models step starts the downloads once, also by a jump" {
     provide { Fake } {
         let s = setup_at(.Shortcut)
-        assert calls() == ["download whisper-small", "download silero-vad"]
+        assert calls() == ["download whisper-small"]
         assert s.models.is_busy() && s.tick_ms() == Option<u32>.Some(200)
         for to in [Step.Done, Step.Models, Step.Agents] { send(mut s, .Onboarding(.GoTo(to))) }
-        assert calls().len() == 2
+        assert calls().len() == 1
     }
 }
 
@@ -149,7 +147,7 @@ test "a model that is installed is not downloaded again" {
     provide { Fake } {
         change() { mut w => w.installed = ["whisper-small"] }
         let _ = setup_at(.Shortcut)
-        assert calls() == ["download silero-vad"]
+        assert calls().is_empty()
     }
 }
 
@@ -168,14 +166,14 @@ test "with Offline on the setup goes on without downloads and says so once" {
 test "the key and the way to use it are stored and shown" {
     provide { Fake } {
         let s = setup_at(.Shortcut)
-        send(mut s, .Onboarding(.SetHotkey(.F13)))
-        send(mut s, .Onboarding(.SetHold(false)))
+        send(mut s, .Do(.SetHotkey(.F13)))
+        send(mut s, .Do(.SetHold(false)))
         let .Shortcut { keys, key, mode } = screen(s)?.body else { assert false; return }
         assert keys == "F13" && key.selected == 3 && mode.selected == 1
         assert start().shortcut == Shortcut { key: .F13, hold: false }
         send(mut s, .Onboarding(.GoTo(.Done)))
-        let .Done { text } = screen(s)?.body else { assert false; return }
-        assert text == "Try it now. Tap F13 in any app, say a sentence, and tap it again to stop."
+        let .Done { text, .. } = screen(s)?.body else { assert false; return }
+        assert text == "Tap F13 in any app, say a sentence, and tap it again to stop."
     }
 }
 
@@ -187,6 +185,25 @@ test "the agents step copies the command and shows the policy" {
         assert policy == [line("Reads", "Auto"), line("Changes", "Ask"), line("Deletions", "Deny")]
         send(mut s, .Onboarding(.CopyCommand))
         assert FakeControl.world().clipboard == Option<str>.Some(MCP_COMMAND)
+    }
+}
+
+test "the last step says what is not ready and claims nothing else" {
+    provide { Fake } {
+        set_permission(.Accessibility, .Granted)
+        set_permission(.InputMonitoring, .Denied)
+        let s = setup_at(.Done)
+        change() { mut w => w.events = [.Failed { id: "whisper-small", reason: "no space" }] }
+        send(mut s, .Tick(200))
+        assert screen(s)?.title == "Almost there" && !screen(s)?.about.contains("ready")
+        let .Done { waiting, .. } = screen(s)?.body else { assert false; return }
+        assert waiting == [line("Input Monitoring", "Not allowed yet"), line("Whisper Small", "Failed: no space")]
+        set_permission(.InputMonitoring, .Granted)
+        change() { mut w => w.events = [.Done("whisper-small")] }
+        send(mut s, .Tick(400))
+        assert screen(s)?.about == "Everything is ready."
+        let .Done { text, waiting } = screen(s)?.body else { assert false; return }
+        assert waiting.is_empty() && text.starts_with("Try it now. Hold Right ⌥")
     }
 }
 

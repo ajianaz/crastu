@@ -7,9 +7,9 @@ namespace shell
 @derive(Copy, Eq, Show)
 pub enum Step { Welcome, Permissions, Models, Shortcut, Agents, Done }
 
-/// A model offered in the setup. A required one cannot be unticked.
+/// A model offered in the setup.
 @derive(Eq, Show)
-pub struct ModelPick { pub id: str, pub selected: bool = true, pub required: bool = false }
+pub struct ModelPick { pub id: str, pub selected: bool = true }
 
 @derive(Copy, Eq, Show)
 pub struct PermissionState { pub permission: ports.Permission, pub status: ports.PermissionStatus = .Unknown }
@@ -22,7 +22,7 @@ pub struct Onboarding {
         PermissionState { permission: .Accessibility }
         PermissionState { permission: .InputMonitoring }
     ]
-    pub picks: Vec<ModelPick> = [ModelPick { id: "whisper-small" }, ModelPick { id: "silero-vad", required: true }]
+    pub picks: Vec<ModelPick> = [ModelPick { id: "whisper-small" }]
 }
 
 @derive(Eq, Show)
@@ -33,8 +33,6 @@ pub enum OnboardingMsg {
     /// The button of a permission.
     Ask { permission: ports.Permission }
     ToggleModel { id: str }
-    SetHotkey { key: ports.HotkeyKey }
-    SetHold { on: bool }
     CopyCommand
     /// Leaves the setup for now. It comes back at the next start.
     Skip
@@ -90,8 +88,6 @@ pub struct PickRow {
     pub size: str
     pub badge: Badge
     pub selected: bool
-    /// False for a required model.
-    pub enabled: bool
     pub msg: Msg
 }
 
@@ -103,7 +99,8 @@ pub enum StepBody {
     Models { rows: Vec<PickRow>, notice: Option<Notice> }
     Shortcut { keys: str, key: Choices, mode: Choices }
     Agents { title: str, command: str, copy: Button, policy: Vec<Line>, note: str }
-    Done { text: str }
+    /// `waiting`: what is not ready yet, and why.
+    Done { text: str, waiting: Vec<Line> }
 }
 
 @derive(Eq, Show)
@@ -134,7 +131,7 @@ pub fn State.onboarding_screen(s: State) -> Option<OnboardingScreen> {
             msg: .Onboarding(.GoTo(STEPS[i]))
         })
     }
-    let (title, about) = step_text(o.step)
+    let (title, about) = step_text(o.step, not_ready(s, o).is_empty())
     .Some(OnboardingScreen {
         heading: "Set up Crastu"
         steps
@@ -156,14 +153,16 @@ pub fn State.onboarding_screen(s: State) -> Option<OnboardingScreen> {
     })
 }
 
-priv fn step_text(s: Step) -> (str, str) {
+priv fn step_text(s: Step, ready: bool) -> (str, str) {
     match s {
         .Welcome => ("Welcome to Crastu", "Talk instead of typing. It runs locally, works offline, and your AI agents can use it too.")
         .Permissions => ("Give Crastu what it needs", "macOS asks for each one. You can change them later in System Settings, Privacy and Security.")
         .Models => ("Download your first models", "Picked for Indonesian and English on this Mac. Downloads continue in the background.")
         .Shortcut => ("Pick your dictation shortcut", "Choose the key you press to talk.")
         .Agents => ("Let your AI agents use Crastu", "Crastu speaks MCP. Agents such as Claude Code can use your dictations, within the limits you set.")
-        .Done => ("You're set", "Everything is ready.")
+        .Done => if ready { ("You're set", "Everything is ready.") } else {
+            ("Almost there", "You can open Crastu now. Dictation needs these first.")
+        }
     }
 }
 
@@ -179,43 +178,60 @@ priv fn step_body(s: State, o: Onboarding) -> StepBody {
         }
         .Shortcut => .Shortcut {
             keys: hotkey_label(s.shortcut.key)
-            key: Choices {
-                title: "Key"
-                about: ""
-                labels: [hotkey_label(k) for k in HOTKEYS]
-                selected: position(HOTKEYS, s.shortcut.key)
-                msgs: [Msg.Onboarding(.SetHotkey(k)) for k in HOTKEYS]
-            }
-            mode: Choices {
-                title: "How it works"
-                about: ""
-                labels: ["Hold to talk, release to paste", "Tap to start, tap again to stop"]
-                selected: if s.shortcut.hold { 0 } else { 1 }
-                msgs: [.Onboarding(.SetHold(true)), .Onboarding(.SetHold(false))]
-            }
+            key: key_choices(s.shortcut)
+            mode: mode_choices(s.shortcut)
         }
         .Agents => .Agents {
             title: "Add Crastu to Claude Code"
             command: MCP_COMMAND
             copy: button(.Secondary, "Copy", .Onboarding(.CopyCommand))
-            policy: [
-                line("Reads", "Auto")
-                line("Changes", s.agents.snapshot.defaults.change.label())
-                line("Deletions", s.agents.snapshot.defaults.delete.label())
-            ]
+            policy: if s.agents.known {
+                [
+                    line("Reads", "Auto")
+                    line("Changes", s.agents.snapshot.defaults.change.label())
+                    line("Deletions", s.agents.snapshot.defaults.delete.label())
+                ]
+            } else { [] }
             note: "Change them any time in Settings, Agents."
         }
-        .Done => .Done("Try it now. ${try_it(s.shortcut)}")
+        .Done => {
+            let waiting = not_ready(s, o)
+            .Done { text: if waiting.is_empty() { "Try it now. ${try_it(s.shortcut)}" } else { try_it(s.shortcut) }, waiting }
+        }
+    }
+}
+
+/// What dictation still needs: every permission and a speech model on disk.
+priv fn not_ready(s: State, o: Onboarding) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for p in o.permissions {
+        if p.status != ports.PermissionStatus.Granted { out.push(line(permission_name(p.permission), "Not allowed yet")) }
+    }
+    let speech = s.models.rows.any { r => r.info.task == ModelTask.SpeechToText && r.status is .Installed }
+    if !speech {
+        let picks = [p.id.clone() for p in o.picks if p.selected]
+        if picks.is_empty() { out.push(line("Speech model", "None chosen")) }
+        for id in picks {
+            match find_model(s.models, id) {
+                .Some(i) => out.push(line(s.models.rows[i].info.name, status_text(s.models.rows[i].status)))
+                .None => out.push(line(id, "Not in the catalogue"))
+            }
+        }
+    }
+    out
+}
+
+priv fn permission_name(p: ports.Permission) -> str {
+    match p {
+        .Microphone => "Microphone"
+        .Accessibility => "Accessibility"
+        .InputMonitoring => "Input Monitoring"
     }
 }
 
 priv fn permission_row(p: PermissionState) -> PermissionRow {
     let ask = Msg.Onboarding(.Ask(p.permission))
-    let name = match p.permission {
-        .Microphone => "Microphone"
-        .Accessibility => "Accessibility"
-        .InputMonitoring => "Input Monitoring"
-    }
+    let name = permission_name(p.permission)
     let why = match p.permission {
         .Microphone => "To hear you while dictating."
         .Accessibility => "To paste text into the app you are using."
@@ -233,12 +249,11 @@ priv fn permission_row(p: PermissionState) -> PermissionRow {
 priv fn pick_row(m: ModelsState, p: ModelPick) -> PickRow {
     let row = PickRow {
         name: p.id.clone()
-        note: if p.required { "required" } else { "optional" }
+        note: "optional"
         used_for: ""
         size: "TBD"
         badge: Badge { label: "Conditional", tone: .Warn }
         selected: p.selected
-        enabled: !p.required
         msg: .Onboarding(.ToggleModel(p.id.clone()))
     }
     if find_model(m, p.id) is .Some(i) {
@@ -251,7 +266,7 @@ priv fn pick_row(m: ModelsState, p: ModelPick) -> PickRow {
         }
         row.size = size_text(info.size)
         row.badge = licence_badge(info.terms)
-        if !p.required && info.task == ModelTask.SpeechToText { row.note = "recommended" }
+        if info.task == ModelTask.SpeechToText { row.note = "recommended" }
     }
     row
 }
@@ -288,11 +303,9 @@ priv fn update_onboarding(
             s.onboarding = .Some(move o)
         }
         .ToggleModel { id } => {
-            for p in mut o.picks { if p.id == id && !p.required { p.selected = !p.selected } }
+            for p in mut o.picks { if p.id == id { p.selected = !p.selected } }
             s.onboarding = .Some(move o)
         }
-        .SetHotkey { key } => { s.shortcut.key = key; save(mut s, HOTKEY_KEY, .Some(hotkey_word(key))) }
-        .SetHold { on } => { s.shortcut.hold = on; save(mut s, HOLD_KEY, .Some("$on")) }
         .CopyCommand => copy_text(mut s, MCP_COMMAND, "Command copied.")
         .Skip => s.onboarding = .None
         .Finish => if o.step == Step.Done {
