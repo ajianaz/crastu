@@ -1,0 +1,59 @@
+/// Where the logs go, and keeping the user's home folder (and so the account name) out of them.
+namespace logs
+
+/// Moves the log root when set and not empty.
+pub const LOG_DIR_ENV: str = "CRASTU_LOG_DIR"
+
+/// The user's home folder, or `""` when the environment has none.
+pub fn home_folder() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+
+/// `CRASTU_LOG_DIR`, else `~/Library/Logs/Crastu` on macOS and `$XDG_STATE_HOME/crastu/logs` or
+/// `~/.local/state/crastu/logs` elsewhere.
+pub fn log_root(os: std.os.Os) -> str needs { std.sys.Env } fails { ports.Failure } {
+    let given = std.sys.Env.var(LOG_DIR_ENV) ?? ""
+    if !given.is_empty() { return given }
+    let state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if !(os is .MacOs) && !state.is_empty() { return std.path.join(state, "crastu/logs") }
+    let home = home_folder()
+    if home.is_empty() { fail ports.Failure { kind: .Internal, message: "HOME is not set; set $LOG_DIR_ENV" } }
+    std.path.join(home, if os is .MacOs { "Library/Logs/Crastu" } else { ".local/state/crastu/logs" })
+}
+
+/// `text` with the home folder written as `~`: as given, with JSON's `\/`, and percent-encoded.
+/// ASCII case is ignored, because macOS paths ignore it. `/Users/alicebob` is not inside the home
+/// `/Users/alice` and stays. An empty or root home does nothing.
+priv fn hide_home(text: str, home: str) -> str {
+    let n = home.len()
+    while n > 0 && home.byte(n - 1) == '/' { n -= 1 }
+    if n < 2 { return text.clone() }
+    let path = home[0..n].clone()
+    let spaced = path.replace(" ", "%20")
+    let out = text.clone()
+    for form in [path.replace("/", "\\/"), spaced.replace("/", "%2F"), move spaced, move path] {
+        out = hide_path(out, form)
+    }
+    out
+}
+
+priv fn hide_path(text: str, path: str) -> str {
+    // Lower-casing ASCII keeps every offset, so positions in the copy index the original.
+    let hay = std.text.ascii_lower_str(text)
+    let needle = std.text.ascii_lower_str(path)
+    let out = ""
+    let from: u64 = 0
+    while from < text.len() {
+        let at = hay.find_from(needle, from) catch { NotFound => break }
+        let end = at + needle.len()
+        // A name that goes on is another folder. Other scripts' letters count as going on.
+        let goes_on = end < text.len() && (text.byte(end) >= 128 || is_token_byte(text.byte(end)))
+        out.push(text[from..at])
+        out.push(if goes_on { text[at..end] } else { "~" })
+        from = end
+    }
+    out.push(text[from..])
+    out
+}
+
+/// Free text made safe for a file: the home folder hidden, secrets masked, at most `max`
+/// characters. Hiding goes before cutting, so a cut cannot leave half a path.
+priv fn safe_text(text: str, home: str, max: u64) -> str { clean(hide_home(text, home), max) }

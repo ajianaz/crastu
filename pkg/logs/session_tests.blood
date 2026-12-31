@@ -1,0 +1,233 @@
+namespace logs
+
+priv const SECRET: str = "sk-abcdefghijklmnopqrstuvwxyz123456"
+
+priv fn config() -> SessionConfig {
+    SessionConfig { root: "/l", home: "/Users/alice", app: "crastu", version: "1.2.3", modules: ["dictation", "my private notes.txt"] }
+}
+
+/// Memory use that never changes.
+priv layer FixedMemory: Memory {
+    fn resident_bytes() -> Option<u64> { .Some(4096) }
+}
+
+test "a session wired into an app: start, log, sample, finish" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FixedMemory } {
+        std.sys.Clock.Test.advance(std.time.seconds(86400))
+        let session = Session.start(config(), 42)?
+        let dir = session.dir()
+        assert dir == "/l/crastu/19700102T000000Z-42"
+        let perf = Perf.start(session)
+        let dropped: u64 = 0
+        // Without its file the app goes on and logs nowhere.
+        let logged: Result<(), std.sys.IoError> = try {
+            provide { std.Log.Null, log.File(session.events_file()), Safe("/Users/alice") } {
+                std.Log.info("calling with $SECRET", [.Str("file", "/Users/alice/a.wav"), .Str("token", "hunter2"), .Uint("max_tokens", 7)])
+                std.Log.log(.Warn, "net $SECRET", "Authorization: Bearer SECRETBEARER9876")
+                job_event("transcribe", .Finished, .Some(42))
+                job_event("my private transcript", .Failed)
+                tool_event("project_delete", .Denied)
+                tool_event("/etc/passwd", .Allowed)
+                perf.sampler.job("1", "transcribe", .Started, 0)
+                perf.sampler.job("1", "transcribe", .Finished, 120)
+                // Not due yet, then due.
+                perf.tick()
+                std.sys.Clock.Test.advance(std.time.seconds(1))
+                perf.tick(.Some(3))
+                dropped = log.File.dropped()
+            }
+        }
+        dropped += perf.finish()
+        assert logged.is_ok()
+        assert !(std.sys.Fs.exists("$dir/end.json") ?? true)
+        session.finish(.Ok, dropped)
+
+        let events = std.sys.Fs.read_text("$dir/events.jsonl")?
+        assert events.lines().len() == 6
+        for leak in [SECRET, "alice", "hunter2", "SECRETBEARER", "private", "passwd"] { assert !events.contains(leak) }
+        for kept in ["calling with [redacted]", "~/a.wav", "\"max_tokens\":7", "\"job\":\"transcribe\"", "\"ms\":42", "\"job\":\"invalid-name\"", "denied"] {
+            assert events.contains(kept)
+        }
+        let perf_text = std.sys.Fs.read_text("$dir/perf.jsonl")?
+        assert perf_text.lines()[0] == "{\"ts\":\"1970-01-02T00:00:01Z\",\"rss_bytes\":4096,\"queue_depth\":3,\"jobs\":[{\"kind\":\"transcribe\",\"ms\":120}]}"
+        assert perf_text.lines().len() == 2
+        let started = std.json.decode<SessionRecord>(std.sys.Fs.read_text("$dir/session.json")?)?
+        assert started.app == "crastu" && started.version == "1.2.3" && started.pid == 42
+        assert started.modules == ["dictation", "invalid-name"]
+        let ended = std.json.decode<EndRecord>(std.sys.Fs.read_text("$dir/end.json")?)?
+        assert ended.status is .Ok && ended.dropped_lines == 0 && ended.duration_ms == 1000
+    }
+}
+
+test "the version is made safe" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let session = Session.start(SessionConfig { version: "1.0 Bearer ${repeated("A", 30)}", ..config() }, 1)?
+        let dir = session.dir()
+        session.finish(.Error, 3)
+        assert std.json.decode<SessionRecord>(std.sys.Fs.read_text("$dir/session.json")?)?.version == "1.0 [redacted]"
+        let ended = std.json.decode<EndRecord>(std.sys.Fs.read_text("$dir/end.json")?)?
+        assert ended.status is .Error && ended.dropped_lines == 3
+    }
+}
+
+test "an app name cannot leave the root, and a root that cannot be made is a safe failure" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for app in ["..", ".", "", "../x", "a/b", "a\\b", ".hidden", "/abs"] {
+            match try Session.start(SessionConfig { app: app.clone(), ..config() }, 1) {
+                .Ok(s) => {
+                    s.finish(.Ok, 0)
+                    assert false
+                },
+                .Err(e) => assert e.kind is .Internal,
+            }
+        }
+        assert !std.sys.Fs.exists("/l")?
+        std.sys.write_text("/file", "x")?
+        match try Session.start(SessionConfig { root: "/file/alice", ..config() }, 1) {
+            .Ok(s) => {
+                s.finish(.Ok, 0)
+                assert false
+            },
+            .Err(e) => assert !e.message.contains("alice"),
+        }
+    }
+}
+
+/// A run that died: its lock is gone and there is no end record. Returns its folder.
+priv fn dead_run(pid: u32) -> str needs { std.sys.Fs, std.sys.Clock } fails { ports.Failure } {
+    let session = Session.start(config(), pid)?
+    let dir = session.dir()
+    let Session { lock, capture, .. } = move session
+    std.sys.Fs.close_quiet(move lock)
+    if move capture is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    dir
+}
+
+/// What the next run says about the one before it.
+priv fn seen_by_next(pid: u32) -> Option<PreviousRun> needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { ports.Failure } {
+    std.sys.Clock.Test.advance(std.time.seconds(1))
+    let session = Session.start(config(), pid)?
+    let seen = session.previous()
+    session.finish(.Error, 0)
+    seen
+}
+
+test "how the previous run ended" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert seen_by_next(1)? is .None
+        assert seen_by_next(2)? == Option.Some(PreviousRun { name: "19700101T000001Z-1", end: .Finished(.Error) })
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let dir = dead_run(3)?
+        assert seen_by_next(4)? == Option.Some(PreviousRun { name: "19700101T000003Z-3", end: .Crashed { explained: false } })
+        // The same folder while its lock is held.
+        std.sys.Fs.remove_tree("/l/crastu/19700101T000004Z-4")?
+        let lock = std.sys.Fs.open("$dir/session.lock", .Read)?
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking) ?? ()
+        let end = run_end("/l/crastu", "19700101T000003Z-3")
+        std.sys.Fs.close_quiet(move lock)
+        assert end == RunEnd.Running
+        // An end record that cannot be read is no end.
+        std.sys.write_text("$dir/end.json", "{")?
+        assert run_end("/l/crastu", "19700101T000003Z-3") == RunEnd.Crashed { explained: false }
+    }
+}
+
+test "starting prunes old sessions but not the new one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for n in 1u32..6 {
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            Session.start(SessionConfig { keep: 3, ..config() }, n)?.finish(.Ok, 0)
+        }
+        assert session_names("/l/crastu") == ["19700101T000003Z-3", "19700101T000004Z-4", "19700101T000005Z-5"]
+    }
+}
+
+test "a folder that vanishes does not stop the app" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, FixedMemory } {
+        let session = Session.start(config(), 1)?
+        let perf = Perf.start(session)
+        std.sys.Fs.remove_tree("/l") ?? ()
+        assert perf.finish() == 1
+        session.finish(.Ok, 0)
+    }
+}
+
+// The report
+
+test "the report has this run's last events and the previous run's end" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let dir = dead_run(1)?
+        std.sys.write_text("$dir/stderr.raw", "opened /Users/alice/x\nblood trap: bounds_check in a at a.blood:9\nbacktrace:\n  #0 0x1\n")?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let second = Session.start(config(), 2)?
+        let lines = ["{\"seq\":$i,\"msg\":\"key $SECRET at /Users/alice/x\"}" for i in 0u64..100]
+        std.sys.write_text("${second.dir()}/events.jsonl.1", "${std.text.join(lines[0..70].to_vec(), "\n")}\n") ?? ()
+        std.sys.write_text("${second.dir()}/events.jsonl", "${std.text.join(lines[70..].to_vec(), "\n")}\n") ?? ()
+        let text = second.diagnostics()
+        second.finish(.Ok, 0)
+        for want in [
+            "\"version\": \"1.2.3\"", "invalid-name", "{\"seq\":99,", "{\"seq\":60,", "previous run: 19700101T000000Z-1, crashed",
+            "end.json:\n  none", "  blood trap: bounds_check in a at a.blood:9\n", "[redacted]", "~/x",
+        ] { assert text.contains(want) }
+        for leak in [SECRET, "alice", "{\"seq\":59,"] { assert !text.contains(leak) }
+        assert !std.sys.Fs.exists("$dir/stderr.raw")?
+    }
+}
+
+test "the report says what is missing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let session = Session.start(config(), 1)?
+        // Not a session, so not a previous run.
+        std.sys.Fs.make_dir_all("/l/crastu/notes") ?? ()
+        let text = session.diagnostics()
+        session.finish(.Ok, 0)
+        assert text.contains("last events of this run:\n  none")
+        assert text.contains("previous run: none found")
+    }
+    let text = diagnostics_without_session("crastu", "1 /Users/alice", "/Users/alice")
+    assert text.contains("version: 1 ~\n") && text.contains("no log folder")
+}
+
+test "the report is bounded whatever the files hold" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let session = Session.start(config(), 1)?
+        std.sys.write_text("${session.dir()}/events.jsonl", repeated("${repeated("x ", 2500)}\n", 40)) ?? ()
+        let text = session.diagnostics()
+        session.finish(.Ok, 0)
+        assert text.len() <= REPORT_BYTES
+        for line in text.lines() { assert line.len() <= LINE_CHARS + 6 }
+    }
+    let cut = bounded(repeated("a line\n", REPORT_BYTES))
+    assert cut.len() <= REPORT_BYTES && cut.ends_with("line\n[report cut]\n")
+    assert bounded("short\n") == "short\n"
+}
+
+// Power loss
+
+/// A whole session, cut at every write. Whatever is left, the next start works and an end record is
+/// either missing or readable.
+priv layer SessionCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } { std.sys.Fs.make_dir_all("/l")? }
+    fn run() fails { std.sys.IoError } {
+        let s = Session.start(config(), 1) catch { ports.Failure { .. } => fail std.sys.io(.Invalid, "") }
+        s.finish(.Ok, 0)
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let s = Session.start(config(), 2) catch { ports.Failure { .. } => return false }
+        let sound = true
+        for name in session_names(s.app_dir) {
+            let end = std.path.join(std.path.join(s.app_dir, name), END_FILE)
+            if (std.sys.Fs.exists(end) ?? true) && !(run_end(s.app_dir, name) is .Finished(.Ok)) { sound = false }
+        }
+        s.finish(.Ok, 0)
+        sound
+    }
+}
+
+test "a power loss at any write leaves a folder the next start can use" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, SessionCuts } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() >= 4
+        assert sweep.passed()
+    }
+}

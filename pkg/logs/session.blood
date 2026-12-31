@@ -1,0 +1,157 @@
+/// One local folder per run, so that a run that ended badly can be understood afterwards:
+///
+///     <root>/<app>/<UTC start>-<pid>/
+///       session.json   at start: app, version, system, modules
+///       session.lock   held by the running process
+///       events.jsonl   the log (`log.File` behind `logs.Safe`)
+///       perf.jsonl     one performance sample a second
+///       end.json       when the run ends; a folder without it ended badly
+///       crash.txt      the runtime's report of a trap or a fatal signal, added by the next start
+///
+/// Files are `0600` in `0700` folders. Failing to start one must not stop the app: it logs nowhere
+/// and goes on.
+namespace logs
+
+priv const SESSION_FILE: str = "session.json"
+priv const EVENTS_FILE: str = "events.jsonl"
+/// The log is rotated once at this size, so it takes at most twice as much.
+priv const EVENTS_BYTES: u64 = 10_485_760
+
+/// What to record and where. `root` comes from `log_root`, `home` from `home_folder`.
+pub struct SessionConfig {
+    pub root: str,
+    pub home: str,
+    /// The folder under the root, a plain name: `crastu`, `crastu-cli`.
+    pub app: str,
+    pub version: str,
+    pub modules: Vec<str> = [],
+    /// History to keep: a session stays only inside both limits.
+    pub keep: u64 = 20,
+    pub max_bytes: u64 = 52_428_800,
+}
+
+/// A running session. Consume it with `finish`; a process that never gets there ended badly.
+pub linear struct Session {
+    priv app_dir: str,
+    priv name: str,
+    priv home: str,
+    priv started: u64,
+    priv lock: std.os.Fd,
+    /// What catches standard error, and its size at the last `tick`.
+    priv capture: Option<std.os.Fd>,
+    priv captured: u64,
+}
+
+@derive(std.Json)
+priv struct SessionRecord { app: str, version: str, os: str, pid: u32, started: str, modules: Vec<str> }
+
+/// How a run that reached its end went, as the app sees it.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Outcome { Ok, Error }
+
+@derive(std.Json)
+priv struct EndRecord { ended: str, status: Outcome, dropped_lines: u64, duration_ms: u64 }
+
+/// Starts a session: makes its folder, writes `session.json`, turns what crashed runs left behind
+/// into their `crash.txt`, and deletes old sessions. The failure's message holds no path.
+pub fn Session.start(config: SessionConfig, pid: u32) -> Session
+    needs { std.sys.Fs, std.sys.Clock } fails { ports.Failure } {
+    if !is_plain_name(config.app) {
+        fail ports.Failure { kind: .Internal, message: "The log folder's name must be a plain name" }
+    }
+    let app_dir = std.path.join(config.root, config.app)
+    let wall = std.sys.Clock.wall()
+    let claim = try {
+        make_private_dirs(app_dir)?
+        claim_folder(app_dir, "${folder_stamp(wall)}-$pid")?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ports.Failure {
+            kind: if kind is .Denied | .NotPermitted { .Permission } else { .Internal },
+            message: "The log folder cannot be created: ${kind.message()}",
+        },
+    }
+    let Claim { name, lock } = move claim
+    let session = Session { app_dir, name, home: config.home.clone(), started: std.sys.Clock.now(), lock: move lock, capture: .None, captured: 0 }
+    write_private(file_in(session, SESSION_FILE), std.json.encode_pretty(SessionRecord {
+        app: config.app.clone(),
+        version: safe_text(config.version, config.home, 64),
+        os: os_name(),
+        pid,
+        started: std.time.format_rfc3339(wall),
+        modules: [plain_name(m) for m in config.modules],
+    }))
+    for old in session_names(session.app_dir) {
+        if old != session.name && !is_live(session.app_dir, old) { settle_crash(std.path.join(session.app_dir, old), config.home) }
+    }
+    prune(session.app_dir, session.name, config.keep, config.max_bytes)
+    move session
+}
+
+/// The session folder.
+pub fn Session.dir(s: Session) -> str { std.path.join(s.app_dir, s.name) }
+
+priv fn file_in(s: Session, file: str) -> str { std.path.join(s.dir(), file) }
+
+/// The settings of the `log.File` layer for this session: rotated, so the newest lines are kept.
+pub fn Session.events_file(s: Session) -> log.File.Config {
+    log.File.Config { path: file_in(s, EVENTS_FILE), max_bytes: EVENTS_BYTES, keep: 1 }
+}
+
+/// Ends the run by writing `end.json`. `dropped` is how many log lines were lost
+/// (`log.File.dropped()`).
+pub fn Session.finish(move s: Session, outcome: Outcome, dropped: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let dir = s.dir()
+    let Session { started, lock, capture, .. } = move s
+    write_private(std.path.join(dir, END_FILE), std.json.encode_pretty(EndRecord {
+        ended: std.time.format_rfc3339(std.sys.Clock.wall()),
+        status: outcome,
+        dropped_lines: dropped,
+        duration_ms: std.u64.saturating_sub(std.sys.Clock.now(), started) / 1_000_000,
+    }))
+    if move capture is .Some(file) { end_capture(move file, dir) }
+    std.sys.Fs.close_quiet(move lock)
+}
+
+/// How a run ended.
+@derive(Copy, Eq, Show)
+pub enum RunEnd {
+    /// It still runs.
+    Running
+    /// It reached its end with this outcome.
+    Finished(Outcome)
+    /// It crashed or was killed. With `explained`, `crash.txt` says why.
+    Crashed { explained: bool }
+}
+
+/// The run before some session.
+@derive(Eq, Show)
+pub struct PreviousRun { pub name: str, pub end: RunEnd }
+
+/// The run before this one, if its folder is still there.
+pub fn Session.previous(s: Session) -> Option<PreviousRun> needs { std.sys.Fs, std.sys.Clock } {
+    let found: Option<str> = .None
+    for name in session_names(s.app_dir) { if name < s.name { found = .Some(name.clone()) } }
+    let .Some(name) = move found else { return .None }
+    let end = run_end(s.app_dir, name)
+    .Some(PreviousRun { name, end })
+}
+
+priv fn run_end(app_dir: str, name: str) -> RunEnd needs { std.sys.Fs, std.sys.Clock } {
+    let dir = std.path.join(app_dir, name)
+    let end: Option<EndRecord> = try {
+        let text = std.sys.Fs.read_text(std.path.join(dir, END_FILE))?
+        std.json.decode<EndRecord>(text)?
+    }
+    if end is .Some(record) { return .Finished(record.status) }
+    if is_live(app_dir, name) { return .Running }
+    .Crashed { explained: std.sys.Fs.exists(std.path.join(dir, CRASH_FILE)) ?? false }
+}
+
+/// Replaces a file, for the user only. The recorder never fails the app, so an error leaves the file
+/// missing, which reads as "ended badly".
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } { std.sys.write_text(path, text) ?? () }
+
+priv fn os_name() -> str {
+    match std.os.target() { .Linux => "linux", .MacOs => "macos", .Windows => "windows", .Wasm => "wasm" }
+}

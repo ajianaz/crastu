@@ -1,0 +1,167 @@
+namespace logs
+
+/// A session folder that ended and is not running, with `bytes` of events.
+priv fn old_session(name: str, bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/l/$name")?
+    std.sys.Fs.write("/l/$name/events.jsonl", Vec.filled(bytes, 'x'))?
+    std.sys.write_text("/l/$name/end.json", "")?
+    std.sys.write_text("/l/$name/session.lock", "")?
+}
+
+priv fn left() -> Vec<str> needs { std.sys.Fs } {
+    let names = [e.name.clone() for e in std.sys.Fs.list("/l") ?? []]
+    names.sort()
+    names
+}
+
+/// Holds the lock of a session, as its process does.
+priv fn hold(name: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("/l/$name/session.lock", .Read)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    fd
+}
+
+test "session names" {
+    assert is_session_name("20261112T103045Z-1234")
+    assert is_session_name("20261112T103045Z-1234-2")
+    for bad in ["notes", "20261112T103045Z", "20261112T103045Z-", "x0261112T103045Z-1", "20261112T103045Z-1x"] {
+        assert !is_session_name(bad)
+    }
+}
+
+test "stamps are UTC and sort as text" {
+    // A leap day, and 2000-03-01T12:34:56.789Z.
+    assert folder_stamp(std.time.Timestamp { ns: 1_709_164_800_000_000_000 }) == "20240229T000000Z"
+    assert folder_stamp(std.time.Timestamp { ns: 951_914_096_789_000_000 }) == "20000301T123456Z"
+    assert started_at("20000301T123456Z-1") == Option.Some(std.time.Timestamp { ns: 951_914_096_000_000_000 })
+    assert started_at("20001399T123456Z-1") is .None
+}
+
+test "retention keeps the newest" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for n in 1u64..=5 { old_session("2026111${n}T000000Z-1", 10)? }
+        prune("/l", "20261115T000000Z-1", 2, std.u64.MAX)
+        assert left() == ["20261114T000000Z-1", "20261115T000000Z-1"]
+    }
+}
+
+test "retention: the byte limit applies when it is smaller" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for n in 1u64..=4 { old_session("2026111${n}T000000Z-1", 100)? }
+        prune("/l", "20261114T000000Z-1", 100, 250)
+        assert left() == ["20261113T000000Z-1", "20261114T000000Z-1"]
+    }
+}
+
+test "retention stops at the first session that does not fit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // The oldest would fit on its own, but stands behind one that was too big.
+        old_session("20261101T000000Z-1", 10)?
+        old_session("20261102T000000Z-1", 300)?
+        old_session("20261103T000000Z-1", 10)?
+        prune("/l", "20261103T000000Z-1", 100, 250)
+        assert left() == ["20261103T000000Z-1"]
+    }
+}
+
+test "retention never deletes the current session" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        old_session("20261101T000000Z-1", 1000)?
+        old_session("20261102T000000Z-1", 10)?
+        prune("/l", "20261101T000000Z-1", 1, 5)
+        assert left() == ["20261101T000000Z-1"]
+    }
+}
+
+test "retention: a running session stays until its lock is released, and counts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        old_session("20261101T000000Z-1", 10)?
+        old_session("20261102T000000Z-1", 300)?
+        old_session("20261103T000000Z-1", 10)?
+        let lock = hold("20261102T000000Z-1")?
+        prune("/l", "20261103T000000Z-1", 100, 250)
+        assert left() == ["20261102T000000Z-1", "20261103T000000Z-1"]
+        prune("/l", "20261103T000000Z-1", 1, std.u64.MAX)
+        assert left().len() == 2
+        std.sys.Fs.close_quiet(move lock)
+        prune("/l", "20261103T000000Z-1", 1, std.u64.MAX)
+        assert left() == ["20261103T000000Z-1"]
+    }
+}
+
+test "retention leaves other folders and files alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        old_session("20261102T000000Z-1", 1)?
+        old_session("20261103T000000Z-1", 1)?
+        std.sys.Fs.make_dir_all("/l/my-notes")?
+        std.sys.write_text("/l/20261101T000000Z-1", "a file")?
+        prune("/l", "20261103T000000Z-1", 1, std.u64.MAX)
+        assert left() == ["20261101T000000Z-1", "20261103T000000Z-1", "my-notes"]
+        // A missing folder is not an error.
+        prune("/nope", "x", 1, 1)
+    }
+}
+
+test "a lock marks a session as alive" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        make_private_dirs("/l")?
+        let Claim { name, lock } = claim_folder("/l", "20261112T000000Z-7")?
+        assert name == "20261112T000000Z-7"
+        assert is_live("/l", name)
+        // The name is taken: the next one is used.
+        if (try claim_folder("/l", "20261112T000000Z-7")) is .Ok(other) {
+            let Claim { name: second, lock: other_lock } = move other
+            assert second == "20261112T000000Z-7-2"
+            std.sys.Fs.close_quiet(move other_lock)
+        }
+        assert std.sys.Fs.exists("/l/20261112T000000Z-7-2") ?? false
+        std.sys.Fs.close_quiet(move lock)
+        assert !is_live("/l", name)
+        // Without a lock file a folder is not alive.
+        std.sys.Fs.make_dir_all("/l/bare")?
+        assert !is_live("/l", "bare")
+    }
+}
+
+test "without locks age and end.json decide" {
+    let name = "20261112T000000Z-1"
+    let started = started_at(name) ?? std.time.Timestamp { ns: 0 }
+    let after = [(1i64, true, true), (1, false, true), (120, true, false), (120, false, true), (8640, false, true), (11520, false, false)]
+    for (minutes, ended, alive) in after {
+        let now = std.time.Timestamp { ns: started.ns + minutes * 60_000_000_000 }
+        assert lives_without_lock(name, ended, now) == alive
+    }
+    assert lives_without_lock("not a stamp at all", true, started)
+}
+
+/// A file system without locks, like some network homes.
+priv layer NoLocks: std.sys.Fs needs { std.sys.Fs } {
+    fn lock(_fd: std.os.Fd, _how: std.os.FlockMode) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    ..
+}
+
+test "a session starts on a file system without locks" {
+    provide { std.sys.MemFs, NoLocks, std.sys.Clock.Fixed } {
+        make_private_dirs("/l")?
+        let Claim { name, lock } = claim_folder("/l", "19700101T000000Z-7")?
+        assert is_live("/l", name)
+        std.sys.Fs.close_quiet(move lock)
+    }
+}
+
+test "files and folders are private" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.test.TempDir.with_prefix("crastu-logs")?
+        defer tmp.close()?
+        let dir = tmp.join("a/b")?
+        make_private_dirs(dir)?
+        let Claim { name, lock } = claim_folder(dir, "20261112T000000Z-7")?
+        assert is_live(dir, name)
+        write_private("$dir/$name/end.json", "{}")
+        std.sys.Fs.close_quiet(move lock)
+        for path in [tmp.join("a")?, dir.clone(), "$dir/$name"] { assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o700 }
+        for file in ["session.lock", "end.json"] { assert (std.sys.Fs.stat("$dir/$name/$file")?.mode & 0o777) == 0o600 }
+        assert !is_live(dir, name)
+    }
+}

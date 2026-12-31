@@ -1,0 +1,185 @@
+/// `perf.jsonl`: about once a second, frame times, memory, the job queue and the jobs that finished.
+/// Every value is a number or a plain name, so a sample cannot carry user content.
+///
+/// The app's one-second timer calls `Perf.tick`; drawing and job code call `frame` and `job` in
+/// between.
+namespace logs
+
+priv const PERF_FILE: str = "perf.jsonl"
+/// About a day of samples; then one marker line, and later samples are dropped.
+priv const PERF_BYTES: u64 = 10_485_760
+priv const PERF_FULL: str = "{\"full\":true}"
+priv const INTERVAL_NS: u64 = 1_000_000_000
+/// A longer gap between two drawn frames is a pause, not a slow frame: a window draws only when
+/// something changed.
+priv const IDLE_MS: u64 = 500
+/// Frames and finished jobs kept for one sample; a burst of more is cut.
+priv const MAX_FRAMES: u64 = 4096
+priv const MAX_JOBS: u64 = 64
+
+@derive(Eq, Show, std.Json)
+pub struct JobTiming { pub kind: str, pub ms: u64 }
+
+/// One line of `perf.jsonl`. A missing value is left out.
+@derive(Eq, Show, std.Json)
+pub struct PerfSample {
+    @std.Json(omit_empty: true) pub frame_p50_ms: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub frame_p99_ms: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub frame_max_ms: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub rss_bytes: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub queue_depth: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub jobs: Vec<JobTiming> = [],
+}
+
+/// What happened since the last sample. Times are milliseconds on one monotonic clock.
+pub struct Sampler {
+    priv last_frame: Option<u64>,
+    priv frames: Vec<u64>,
+    /// When each running job started, by the job's id.
+    priv started: Map<str, u64>,
+    priv finished: Vec<JobTiming>,
+}
+
+pub fn Sampler.new() -> Sampler {
+    Sampler { last_frame: .None, frames: [], started: Map.new(), finished: [] }
+}
+
+/// A frame was drawn. The gap since the one before counts unless it was a pause.
+pub fn Sampler.frame(mut s: Sampler, now_ms: u64) {
+    if s.last_frame is .Some(last) && now_ms >= last && now_ms - last <= IDLE_MS && s.frames.len() < MAX_FRAMES {
+        s.frames.push(now_ms - last)
+    }
+    s.last_frame = .Some(now_ms)
+}
+
+/// A job changed state. It is timed from when it started; one cancelled in the queue ran for no time
+/// and is left out.
+pub fn Sampler.job(mut s: Sampler, id: str, kind: str, state: JobState, now_ms: u64) {
+    match state {
+        .Queued => {},
+        .Started => if !s.started.contains(id) { s.started.insert(id.clone(), now_ms) },
+        .Finished | .Failed | .Cancelled => {
+            let .Some(start) = s.started.remove(id) else { return }
+            if s.finished.len() < MAX_JOBS {
+                s.finished.push(JobTiming { kind: plain_name(kind), ms: std.u64.saturating_sub(now_ms, start) })
+            }
+        },
+    }
+}
+
+/// The sample for this moment; starts a new window.
+pub fn Sampler.sample(mut s: Sampler, queue_depth: Option<u64>, rss_bytes: Option<u64>) -> PerfSample {
+    let frames = std.mem.take(mut s.frames)
+    frames.sort()
+    PerfSample {
+        frame_p50_ms: percentile(frames, 50),
+        frame_p99_ms: percentile(frames, 99),
+        frame_max_ms: percentile(frames, 100),
+        rss_bytes,
+        queue_depth,
+        jobs: std.mem.take(mut s.finished),
+    }
+}
+
+/// The nearest-rank percentile of sorted values.
+priv fn percentile(sorted: [u64], p: u64) -> Option<u64> {
+    let n = sorted.len()
+    if n == 0 { .None } else { .Some(sorted[(n * p + 99) / 100 - 1]) }
+}
+
+/// The feed of one session. Consume it with `finish`.
+pub linear struct Perf { pub sampler: Sampler, priv lines: LineFile, priv due: u64 }
+
+pub fn Perf.start(session: Session) -> Perf needs { std.sys.Clock } {
+    Perf {
+        sampler: Sampler.new(),
+        lines: open_lines(file_in(session, PERF_FILE), PERF_BYTES),
+        due: std.sys.Clock.now() + INTERVAL_NS,
+    }
+}
+
+/// Writes a sample when a second has passed since the last one. Call it as often as you like.
+pub fn Perf.tick(mut p: Perf, queue_depth: Option<u64> = .None) needs { std.sys.Fs, std.sys.Clock, Memory } {
+    let now = std.sys.Clock.now()
+    if now < p.due { return }
+    p.due = now + INTERVAL_NS
+    write_sample(mut p, queue_depth)
+}
+
+/// Writes one last sample and closes the file. Returns how many samples were lost.
+pub fn Perf.finish(move p: Perf, queue_depth: Option<u64> = .None) -> u64 needs { std.sys.Fs, std.sys.Clock, Memory } {
+    write_sample(mut p, queue_depth)
+    let Perf { lines, .. } = move p
+    let dropped = lines.dropped
+    close_lines(move lines)
+    dropped
+}
+
+@derive(std.Json)
+priv struct PerfLine { ts: str, @std.Json(flatten: true) sample: PerfSample }
+
+priv fn write_sample(mut p: Perf, queue_depth: Option<u64>) needs { std.sys.Fs, std.sys.Clock, Memory } {
+    let sample = p.sampler.sample(queue_depth, Memory.resident_bytes())
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    write_line(mut p.lines, std.json.encode(PerfLine { ts, sample }), PERF_FULL)
+}
+
+/// A file of lines with a size cap. A failed write is counted and the file reopened on the next one,
+/// starting on a fresh line in case half a line got through. At the cap one marker line is written.
+priv linear struct LineFile {
+    path: str,
+    file: Option<std.os.Fd>,
+    cap: u64,
+    written: u64 = 0,
+    torn: bool = false,
+    full: bool = false,
+    dropped: u64 = 0,
+}
+
+priv fn open_lines(move path: str, cap: u64) -> LineFile { LineFile { path, file: .None, cap } }
+
+priv fn write_line(mut f: LineFile, line: str, marker: str) needs { std.sys.Fs } {
+    if f.full {
+        f.dropped += 1
+        return
+    }
+    if f.written + line.len() + 1 > f.cap {
+        f.full = true
+        f.dropped += 1
+        append_line(mut f, marker)
+    } else {
+        append_line(mut f, line)
+    }
+}
+
+priv fn append_line(mut f: LineFile, line: str) needs { std.sys.Fs } {
+    if f.file is .None {
+        let fd = open_private(f.path, .Append) catch {
+            std.sys.IoError { .. } => {
+                f.dropped += 1
+                return
+            },
+        }
+        put_file(mut f.file, .Some(move fd))
+    }
+    let text = if f.torn { "\n$line\n" } else { "$line\n" }
+    let done = if f.file is .Some(fd) { (try std.sys.Fs.write_all(fd, text)).is_ok() } else { false }
+    f.torn = !done
+    if done {
+        f.written += text.len()
+    } else {
+        f.dropped += 1
+        put_file(mut f.file, .None)
+    }
+}
+
+priv fn close_lines(move f: LineFile) needs { std.sys.Fs } {
+    let LineFile { file, .. } = move f
+    if move file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+/// Puts `file` in `slot` and closes what was there.
+priv fn put_file(mut slot: Option<std.os.Fd>, move file: Option<std.os.Fd>) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut slot, move file)
+    if move old is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
