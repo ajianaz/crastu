@@ -1,0 +1,238 @@
+/// The work on files as the app has it: a film that FFmpeg makes is imported, Crastu is closed in the
+/// middle, and after the restart its facts are completed, clips are found and an agent asks for both over the
+/// real socket. With the test model of `native/sherpa` the words are heard, else they are made up.
+///   sh scripts/fetch-native.sh --test-model && blood test apps/crastu --tag ffmpeg
+namespace crastu.engines_tests
+
+const TINY: str = "native/sherpa/test-model"
+const TALK: str = "Nobody told us how this works. We tried it for a month and everything broke. Then one small change saved the whole project. That is the lesson I wish I had learned sooner."
+
+fn has_model() -> bool needs { std.sys.Fs } { std.sys.Fs.exists("$TINY/tiny-tokens.txt") ?? false }
+
+/// As slow as a model: closing the app has to wait for the piece it is on.
+layer MadeUp: crastu.engines.FileEars needs { std.sys.Clock } {
+    fn transcribe(_samples: [f32], _options: ports.SpeechOptions) -> ports.Transcript fails { ports.Failure } { dictation.fakes.transcript(TALK) }
+    fn words(samples: [f32], _options: ports.SpeechOptions) -> Vec<ports.Word> fails { ports.Failure } {
+        std.sys.Clock.sleep(std.time.millis(600))
+        let words: Vec<ports.Word> = []
+        let end = samples.len() * 1_000_000 / ports.SPEECH_RATE.to_u64()
+        let at: u64 = 200_000
+        while at + 1_000_000 < end {
+            for w in TALK.split_whitespace() {
+                if at + 1_000_000 >= end { break }
+                words.push(ports.Word { text: w.clone(), start_us: at, end_us: at + 300_000 })
+                at += if w.ends_with(".") { 1_100_000 } else { 400_000 }
+            }
+        }
+        words
+    }
+}
+
+/// The real engine with the small test model, which the catalogue does not have.
+layer Tiny: crastu.engines.FileEars needs { sherpa.Stt, sherpa.Engines } {
+    fn transcribe(samples: [f32], options: ports.SpeechOptions) -> ports.Transcript fails { ports.Failure } {
+        provide { sherpa.PatientWhisper(tiny()) } { ports.Transcriber.transcribe(samples, options)? }
+    }
+    fn words(samples: [f32], options: ports.SpeechOptions) -> Vec<ports.Word> fails { ports.Failure } {
+        provide { sherpa.Words(tiny()) } { ports.WordFinder.words(samples, options)? }
+    }
+}
+
+fn tiny() -> sherpa.WhisperConfig {
+    sherpa.WhisperConfig { library_dir: .Some("native/sherpa/vendor/lib"), ..sherpa.WhisperConfig.for_release(TINY, "tiny") }
+}
+
+/// Three shots of 16 seconds, with speech when there is some.
+fn make_film(path: str, speech: bool) needs { std.sys.Process, std.sys.Fs } {
+    let command = std.sys.command(crastu.media_programs.find().ffmpeg)
+    let args: Vec<str> = ["-hide_banner", "-loglevel", "error", "-y"]
+    args.append_move(if speech { ["-stream_loop", "-1", "-i", "$TINY/test_wavs/1.wav"] } else { ["-f", "lavfi", "-i", "sine=f=220:r=16000"] })
+    args.append_move([
+        "-filter_complex",
+        "testsrc2=s=640x360:r=25:d=16[a];smptehdbars=s=640x360:r=25:d=16[b];testsrc=s=640x360:r=25:d=16[c];[a][b][c]concat=n=3,format=yuv420p[v]",
+        "-map", "[v]", "-map", "0:a", "-t", "48", "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", path.clone(),
+    ])
+    command.args = move args
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(command)
+    assert ran is .Some(_)
+}
+
+@derive(Copy)
+enum Act { Close, GoOn }
+
+/// Crastu from its start to its end. Returns how long the threads of `engines` took to end, in milliseconds.
+fn run_crastu(dir: str, film: str, act: Act) -> u64 needs {
+    crastu.engines.FileEars, sherpa.Engines, mac_vision.SenseSys, tls.Tls, std.sys.Host, std.os.Libc, std.tasks.Tasks, std.Log
+} {
+    let assert .Ok(catalogue) = try models.Catalogue.builtin()
+    let folder: Option<str> = .Some(dir.clone())
+    let socket = std.path.join(dir, "s/c.sock")
+    let right = std.sync.Channel.new<jobs.Owner>(1)
+    let owned: Option<proxy.OwnedFolder> = .None
+    if crastu.desk_work.own_jobs(folder) is .Some(owner) {
+        owned = .Some(proxy.owned_folder(owner, std.path.join(dir, "proxies")))
+        crastu.desk_work.put_back(right, move owner)
+    }
+    // Free again after a restart.
+    let assert .Some(proxies) = owned
+    let took: u64 = 0
+    provide {
+        crastu.composed_tests.Paper, crastu.composed_tests.LogBook, jobs.Queue.Live, crastu.desk.Live, crastu.approvals.Live, crastu.host_switch.Live(true),
+        crastu.prefs.Stored(store.Settings.in_memory(), true), core.NetGate(true), store.Secrets.Memory, crastu.keys.Live,
+        http.DnsLookup, crastu.text_model.Known, http.ClientFetch(provider.client_config()),
+        tools.SpeechLine, ingest.Desk.Live, crastu.engines.NotYet, media.Ffmpeg(crastu.media_programs.find()),
+        proxy.Disk.Df, proxy.Proxies.Folder(proxies, proxy.Settings { above: 100, keep_free_bytes: 0 }),
+    } {
+        scope {
+            let desk = fork { crastu.desk_work.run(folder, right) }
+            let engines = fork { crastu.engines.run(catalogue, folder) }
+            let host = fork { crastu.host_switch.run(folder, .Some(socket.clone()), "0") }
+            let person = fork { say_yes(film) }
+            match act { .Close => begin(dir, film), .GoOn => go_on(dir, film, socket) }
+            let from = std.sys.Clock.now()
+            crastu.engines.stop()
+            assert crastu.app.wind_down(engines, 20_000)
+            took = (std.sys.Clock.now() - from) / 1_000_000
+            crastu.approvals.Board.close()
+            crastu.host_switch.Switch.close()
+            crastu.desk.Desk.close()
+            std.tasks.Task.join_ok(move engines)
+            std.tasks.Task.join_ok(move host)
+            std.tasks.Task.join_ok(move person)
+            std.tasks.Task.join_ok(move desk)
+        }
+        // The name of a film and what is said in it are the user's.
+        let log = crastu.composed_tests.Logged.text()
+        assert !log.contains("holiday") && !log.contains("lesson")
+    }
+    right.close_drain({ move owner => owner.release() })
+    took
+}
+
+/// Allows every question that says what it is about, until the board is closed.
+fn say_yes(film: str) needs { crastu.approvals.Board, crastu.engines.Ending, std.sys.Clock } {
+    let name = std.path.file_name_view(film) ?? ""
+    while !crastu.engines.Ending.is_set() {
+        for id in crastu.approvals.Board.waiting() {
+            let .Some(q) = crastu.approvals.Board.details(id) else { continue }
+            let args = q.args.encode()
+            // A question about a film names it, and only the first one is about the list.
+            crastu.approvals.Board.answer(id, args == "{}" || args.contains(name))
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Waits for `ready`, for at most two minutes.
+fn wait_until(ready: || -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..12_000 {
+        if ready() { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+fn read_facts(dir: str, film: str) -> Option<ports.Facts> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let read: Option<Option<ports.Facts>> = try {
+        provide { sql.sqlite.Open(crastu.database.ready(dir)?, .{}) } {
+            let .Some(a) = ingest.assets()?.find({ a => a.path == film }) else { return .None }
+            ingest.facts(a.fingerprint)?
+        }
+    }
+    let assert .Some(facts) = read
+    facts
+}
+
+fn is_reading(stage: ports.FactStage) -> bool needs { jobs.Queue } {
+    jobs.Queue.active().any({ j => j.status is .Running { .. } && ingest.stage_of(j) == .Some(stage) })
+}
+
+/// Closes in the middle: the cuts are stored and the words are being heard.
+fn begin(dir: str, film: str) needs { jobs.Queue, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    assert (try ingest.import(film, .Some("en"))).is_ok()
+    assert wait_until({ => read_facts(dir, film) is .Some(f) && f.done.contains(.Cuts) })
+    assert wait_until({ => is_reading(.Words) || read_facts(dir, film) is .Some(f) && f.done.contains(.Words) })
+}
+
+fn go_on(dir: str, film: str, socket: str) needs {
+    jobs.Queue, proxy.Proxies, crastu.host_switch.Switch, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Stdio
+} {
+    assert (try ingest.import(film, .Some("en"))).is_ok()
+    assert wait_until({ => jobs.Queue.active().is_empty() })
+    // The cuts were kept, so nobody looked for them again.
+    assert !jobs.Queue.changes(0).jobs.any({ j => ingest.stage_of(j) == .Some(ports.FactStage.Cuts) })
+    let assert .Some(facts) = read_facts(dir, film)
+    for stage in [ports.FactStage.Probe, .Cuts, .Words, .Sounds] { assert facts.done.contains(stage) }
+    assert facts.cuts_us.len() == 2 && facts.words.len() > 20
+
+    // A smaller copy for the player.
+    let assert .Some(stamp) = proxy.stamp_of(film)
+    let source = proxy.Source { path: film.clone(), fingerprint: facts.fingerprint.clone(), info: facts.info.clone(), stamp }
+    let assert .Ok(.Some(copy)) = try proxy.request(source)
+    assert wait_until({ => jobs.Queue.job(copy) is .Some(j) && j.status.is_finished() })
+    let place = proxy.Proxies.place_for(source, .Preview)
+    assert place.is_proxy()
+    proxy.Proxies.let_go(place.hold)
+
+    assert wait_until({ => crastu.host_switch.Switch.status() is .Running })
+    let token = pair(dir)
+    let list = call_tool(socket, token, "asset_facts", "{}")
+    let assert .Some(.List { items }) = list.get_view("assets")
+    assert items.len() == 1
+    let id = text_of(items[0], "asset")
+    let known = call_tool(socket, token, "asset_facts", "{\"asset\":\"$id\"}")
+    let said = facts.words[0].text.clone()
+    assert known.encode().contains(said)
+    let job = text_of(call_tool(socket, token, "clip_suggest", "{\"source\":\"$id\"}"), "job")
+    assert wait_until({ => text_of(call_tool(socket, token, "job_status", "{\"job\":\"$job\"}"), "state") == "done" })
+    let clips = call_tool(socket, token, "clip_list", "{\"source\":\"$id\"}")
+    let assert .Some(.List { items: found }) = clips.get_view("clips")
+    assert found.len() > 0 && !text_of(found[0], "text").is_empty()
+}
+
+fn text_of(v: std.json.Value, field: str) -> str { if v.get_view(field) is .Some(.Str { value }) { value.clone() } else { "" } }
+
+/// Only a paired agent may start a job.
+fn pair(dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let made: Option<std.Redacted<str>> = try { provide { sql.sqlite.Open(crastu.database.ready(dir)?, .{}), agents.SqlStore } { agents.pair_agent("helper")? } }
+    let assert .Some(token) = made
+    token.expose().to_owned()
+}
+
+/// As `crastu mcp` sends it.
+fn call_tool(socket: str, token: str, name: str, args: str) -> std.json.Value needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let assert .Ok(params) = try std.json.decode<std.json.Value>("{\"agent\":\"helper\",\"token\":\"$token\",\"name\":\"$name\",\"args\":$args}")
+    let assert .Ok(client) = try agents.Client.connect(socket)
+    defer client.close()
+    let answer = try client.call(agents.TOOLS_CALL, params)
+    if answer is .Err(e) { std.sys.Stdio.eprintln("$name: ${e.text()}") }
+    let assert .Ok(v) = answer
+    v
+}
+
+@tag("ffmpeg") @timeout(ms: 300000)
+test "a film is read on after a restart, and an agent finds its facts and clips" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, sherpa.Stt, mac_vision.SenseSys, sherpa.SharedEngines, std.Log.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-films")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let film = std.sys.Fs.resolve(dir)?
+        film = std.path.join(film, "holiday.mp4")
+        let real = has_model()
+        make_film(film, real)
+        let took: Vec<u64> = []
+        for act in [Act.Close, .GoOn] {
+            took.push(if real { provide { Tiny } { run_crastu(dir, film, act) } } else { provide { MadeUp } { run_crastu(dir, film, act) } })
+        }
+        std.sys.Stdio.eprintln("closed in ${took[0]} ms while it was reading, in ${took[1]} ms after it; real model: $real")
+        // Within what quitting waits for a thread, or the program would be cut off.
+        for ms in took { assert ms < crastu.app.QUIT_GRACE_MS || real }
+    }
+}
+
+test "the limit of the proxies is what Settings, Storage wrote" {
+    assert crastu.engines.proxy_settings(.Some("5")).folder_bytes == 5_000_000_000
+    for odd in [Option<str>.None, .Some(""), .Some("0"), .Some("-1"), .Some("many"), .Some("99999999999999")] {
+        assert crastu.engines.proxy_settings(odd) == proxy.Settings {}
+    }
+}

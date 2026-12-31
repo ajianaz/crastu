@@ -23,7 +23,7 @@ fn entries_when(want: crastu.desk.Want, ready: |[shell.HistoryEntry]| -> bool) -
 @inline
 fn with_desk(dir: str, body: || -> ()) needs { crastu.desk.Desk, jobs.Queue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
     scope {
-        let worker = fork { crastu.desk_work.run(.Some(dir.clone())) }
+        let worker = fork { crastu.desk_tests.work(.Some(dir.clone())) }
         body()
         crastu.desk.Desk.close()
         std.tasks.Task.join_ok(move worker)
@@ -368,7 +368,7 @@ test "Delete all counts, says when words are left, and the desk tries again by i
         let dir = tmp.path().clone()
         let path = store.database_file(dir)?
         provide { sql.sqlite.Open(path, .{ busy_ms: 0 }) } { scope {
-            let worker = fork { crastu.desk_work.run(.Some(dir.clone())) }
+            let worker = fork { crastu.desk_tests.work(.Some(dir.clone())) }
             crastu.desk.Desk.tell(spoken(1, "zanzibar"))
             assert entries_when(all()) { e => e.len() == 1 }.len() == 1
             assert shell.Wipe.kept_count() == .Some(1)
@@ -398,4 +398,12 @@ test "every font and its licence is in the repository, and the bundle needs them
         }
         assert crastu.fonts.folder(program) == .Some(fonts)
     }
+}
+
+/// The desk's thread, with the right to the jobs for as long as it works.
+fn work(folder: Option<str>) needs { crastu.desk.Desk, jobs.Queue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let right = std.sync.Channel.new<jobs.Owner>(1)
+    if crastu.desk_work.own_jobs(folder) is .Some(owner) { crastu.desk_work.put_back(right, move owner) }
+    crastu.desk_work.run(folder, right)
+    right.close_drain({ move owner => owner.release() })
 }
