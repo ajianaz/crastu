@@ -1,0 +1,112 @@
+/// Reading and writing video and audio files. `native/mac_media` does it with Apple's frameworks,
+/// `pkg/media` with an FFmpeg program where there is one.
+///
+/// Readers, writers and copies are numbers the layer hands out. Each belongs to one thread at a
+/// time and has to be closed. Times are microseconds from the start of the file.
+namespace ports
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ColourMatrix { Bt601, Bt709, Bt2020 }
+
+@derive(Eq, Show, std.Json)
+pub struct VideoInfo {
+    /// Short lower-case name, such as `h264`, `hevc` or `prores`.
+    pub codec: str
+    /// As the picture is shown, after `rotation`.
+    pub width: u32
+    pub height: u32
+    /// Clockwise degrees the stored picture is turned by to be shown: 0, 90, 180 or 270.
+    pub rotation: u32
+    /// Frames per second as a fraction, such as 30000/1001.
+    pub fps_num: u32
+    pub fps_den: u32
+    pub matrix: ColourMatrix
+    pub full_range: bool
+    /// Every frame stands alone, so seeking is cheap.
+    pub intra_only: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AudioInfo { pub codec: str, pub rate: u32, pub channels: u32 }
+
+@derive(Eq, Show, std.Json)
+pub struct MediaInfo {
+    pub duration_us: u64
+    pub video: Option<VideoInfo>
+    pub audio: Option<AudioInfo>
+}
+
+@derive(Copy, Eq, Show)
+pub enum PixelFormat {
+    /// One byte a pixel, full range.
+    Luma
+    /// Four bytes a pixel, sRGB, opaque.
+    Rgba
+}
+
+@derive(Copy, Eq, Show)
+pub struct VideoWant {
+    pub format: PixelFormat
+    /// Width of the frames given; the height follows. 0 is the size of the file.
+    pub width: u32 = 0
+    /// The first frame given is the one shown at this time.
+    pub start_us: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct FrameInfo { pub at_us: u64, pub width: u32, pub height: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum VideoCodec {
+    /// For delivery.
+    H264 { bits_per_second: u32 }
+    /// Every frame stands alone: ProRes Proxy with Apple's frameworks, else intra-only H.264.
+    Intra
+}
+
+@derive(Copy, Eq, Show)
+pub struct WriteSpec {
+    /// Even numbers.
+    pub width: u32
+    pub height: u32
+    pub fps_num: u32
+    pub fps_den: u32
+    pub codec: VideoCodec
+    /// Stereo sound at this rate, or 0 for none.
+    pub audio_rate: u32
+}
+
+/// Every call may take long, so none belongs on the interface's thread. A file no layer can read
+/// fails with kind `Unsupported`. Messages never hold a path.
+pub shareable service Media {
+    fn probe(path: str) -> MediaInfo fails { Failure };
+
+    fn open_video(path: str, want: VideoWant) -> u64 fails { Failure };
+    /// Replaces `pixels` with the next frame, rows top first without padding. `.None` at the end.
+    fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<FrameInfo> fails { Failure };
+
+    /// Interleaved samples at `rate` with 1 or 2 channels, sample-accurate from `start_us`.
+    fn open_audio(path: str, rate: u32, channels: u32, start_us: u64) -> u64 fails { Failure };
+    /// Appends at most `most` samples and returns how many. 0 at the end.
+    fn read_audio(reader: u64, mut out: Vec<f32>, most: u64) -> u64 fails { Failure };
+
+    /// Writes to `path`, which must not exist. The caller renames it when `finish` succeeded.
+    fn create(path: str, spec: WriteSpec) -> u64 fails { Failure };
+    /// RGBA as `next_frame` gives it. Frame `n` is shown at `n * fps_den / fps_num` seconds.
+    fn write_frame(writer: u64, rgba: [u8]) fails { Failure };
+    /// Interleaved stereo at the rate of the spec.
+    fn write_audio(writer: u64, samples: [f32]) fails { Failure };
+    /// Completes the file and closes the writer, also when it fails.
+    fn finish(writer: u64) fails { Failure };
+
+    /// An intra-only copy of the picture and sound of `source`, no taller than `max_height`, with
+    /// the same times. Nothing is copied before `copy_step`.
+    fn open_copy(source: str, target: str, max_height: u32) -> u64 fails { Failure };
+    /// Copies for a moment. The share done, below 1, or `.None` when the file is complete.
+    fn copy_step(copy: u64) -> Option<f32> fails { Failure };
+
+    /// Closes a reader, or gives up a writer or a copy; what it wrote stays for the caller to
+    /// remove. Closing twice is fine.
+    fn close(id: u64);
+}

@@ -45,6 +45,25 @@ Lanes on the integrator's machine are limited to four, so they do not slow each 
 | 4 | Removal of the Rust code, ARCHITECTURE.md for Blood | The ports are merged and the owner agrees |
 | 5 | Next: the hands-on test on the owner's Mac, [MAC-TEST.md](MAC-TEST.md) | The app is assembled |
 
+## Wave 6: the engines behind the clipper and the editor
+
+Seven open issues, at the same time. They meet in `pkg/ports/media.blood` (files), `pkg/ports/facts.blood` (what is known about a source) and `agents.Toolbox` (tools). No lane waits for another: each tests against its own small fake of the services.
+
+| Lane | Branch | Owns | Issue |
+|---|---|---|---|
+| Media | `feat/media` | `native/mac_media` (Apple), `pkg/media` (an FFmpeg program) | The `Media` service, for #28, #32 and export |
+| Senses | `feat/senses` | `native/mac_vision`, word times in `native/sherpa` | `WordFinder`, `PictureSense`, `SoundSense`, for #28 |
+| Ingest | `claude/blood-data` | `pkg/ingest` | #28 |
+| Proxies | `claude/blood-models` | `pkg/proxy` | #32 |
+| Check | `claude/blood-logs` | `pkg/check` | #29 |
+| Scoring | `claude/blood-text` | `pkg/clipper` | #31 |
+| Mix | `claude/blood-mix` | `pkg/mix`, `native/mac_audio` output | #33 |
+| Render | `claude/blood-render` | `pkg/render` | #35 |
+| Offline and tools | `claude/blood-agents` | `pkg/agents`, `pkg/tools` | #22, and the P1 tools `dictation_history_search` and `transcribe_file` |
+| Pages | `claude/blood-shell` | `pkg/shell`, `pkg/views` | Clipper page, Settings Clipper and Storage |
+
+An issue counts as done when each line of its "Do" and "Done when" is met by code and a test, or is listed by name as something only a Mac or the owner can show. After the merge one lane wires everything into `apps/crastu`.
+
 ## Paused until something needs it
 
-Windows, mobile, and the features of B3 to B6 that did not exist in Rust.
+Windows, mobile, and the voice studio (B3).
