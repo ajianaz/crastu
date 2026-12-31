@@ -1,7 +1,7 @@
 /// What an order changes in what is known, before the app has answered.
 ///
 /// The page shows it at once and works on with it, so that a second click in the same moment builds on
-/// the first one. The next snapshot takes its place, also when the order did nothing.
+/// the first one. A snapshot that has seen the order takes its place, also when it did nothing.
 namespace shell
 
 /// Sends an order and shows what it does.
@@ -14,7 +14,16 @@ priv fn order(mut c: ClipsState, move o: ClipOrder) {
         .Pause => c.playback.playing = false
         _ => apply_order(mut c.known, o)
     }
-    c.orders.push(move o)
+    c.last_order += 1
+    c.unseen.push(Numbered { number: c.last_order, order: o.clone() })
+    c.orders.push(Numbered { number: c.last_order, order: move o })
+}
+
+/// The snapshot may be older than what the user did last: that is shown on top of it.
+priv fn add_unseen(mut c: ClipsState) {
+    let seen = c.known.orders_seen
+    c.unseen.retain { x => x.number > seen }
+    for x in c.unseen { apply_order(mut c.known, x.order) }
 }
 
 /// Something else comes on screen, or the page is left.
@@ -48,14 +57,15 @@ priv fn apply_order(mut known: ClipsSnapshot, o: ClipOrder) {
             for c in mut x.clips { if c.id == clip { c.decision = decision } }
         }
         .Cut { clip, from, to } => on_clip(mut known, clip) { mut c =>
-            if c.words.clone() is .Some(old) {
+            // Undo can name words that the app no longer sends along. It knows them; here is nothing to show.
+            if c.words.clone() is .Some(old) && from <= to && has_word(old, from) && has_word(old, to) {
                 c.start_ms = old.list[from - old.first].start_ms
                 c.end_ms = old.list[to - old.first].end_ms
                 c.words = .Some(ClipWords { from, to, ..old })
             }
         }
         .Correct { clip, word, text } => on_clip(mut known, clip) { mut c =>
-            if c.words.clone() is .Some(old) {
+            if c.words.clone() is .Some(old) && has_word(old, word) {
                 old.list[word - old.first].text = text.text.clone()
                 c.words = .Some(move old)
             }
@@ -68,7 +78,8 @@ priv fn apply_order(mut known: ClipsSnapshot, o: ClipOrder) {
             for c in mut x.clips { if is_exporting(c) && c.export is .Some(e) { let run = e.clone(); run.state = .Cancelled; c.export = .Some(run) } }
         }
         // The app has to answer these first.
-        .ChooseFiles | .MarkClip { .. } | .Play { .. } | .Pause | .ShowFile { .. } => ()
+        .ChooseFiles => known.choosing = true
+        .MarkClip { .. } | .Play { .. } | .Pause | .ShowFile { .. } => ()
     }
 }
 

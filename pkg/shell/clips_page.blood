@@ -81,6 +81,8 @@ pub struct ClipsPage {
     pub export: Button
     pub export_about: Option<str>
     pub find: Button
+    /// What `find` sends away. Show it beside the button.
+    pub sends: Option<str>
     pub undo: Option<Button>
     pub format: Choices
     pub captions: Choices
@@ -123,8 +125,9 @@ priv fn action_label(c: ClipsState, action: ClipAction) -> str {
         }
         .CancelFinding | .CancelReading => "Cancel"
         .ReadAgain => "Read again"
-        .Accept => match selected_clip(c) { .Some(x) if x.decision == Decision.Accepted => "Take back", _ => "Accept clip" }
-        .Reject => match selected_clip(c) { .Some(x) if x.decision == Decision.Rejected => "Restore", _ => "Reject" }
+        .Accept => match selected_clip(c) { .Some(x) if x.decision == Decision.Accepted => "Accepted", _ => "Accept clip" }
+        .Reject => match selected_clip(c) { .Some(x) if x.decision == Decision.Rejected => "Rejected", _ => "Reject" }
+        .TakeBack => match selected_clip(c) { .Some(x) if x.decision == Decision.Rejected => "Restore", _ => "Take back" }
         .Undo => match next_undo(c) {
             .Some(i) => match c.undo[i].change {
                 .Decided { after: .Accepted, .. } => "Undo accept"
@@ -147,13 +150,16 @@ priv fn action_label(c: ClipsState, action: ClipAction) -> str {
 }
 
 /// The page's own words for the palette, where the page is not in view.
-priv fn palette_label(c: ClipsState, action: ClipAction) -> str {
+priv fn palette_label(s: State, action: ClipAction) -> str {
+    let c = s.clips
     match action {
+        // The page with its sentence may not be in view.
+        .Find => match sends_to(s) { .Some(to) => "${action_label(c, .Find)}, with $to", .None => action_label(c, .Find) }
         .CancelFinding => "Cancel finding clips"
         .CancelReading => "Cancel reading the video"
         .ReadAgain => "Read the video again"
-        .Accept => if selected_clip(c) is .Some(x) && x.decision == Decision.Accepted { "Take the clip back" } else { "Accept clip" }
-        .Reject => if selected_clip(c) is .Some(x) && x.decision == Decision.Rejected { "Restore clip" } else { "Reject clip" }
+        .Reject => "Reject clip"
+        .TakeBack => if selected_clip(c) is .Some(x) && x.decision == Decision.Rejected { "Restore clip" } else { "Take the clip back" }
         .PlayPause => if c.playback.playing { "Pause clip" } else { "Play clip" }
         other => action_label(c, other)
     }
@@ -177,6 +183,7 @@ pub fn State.clips_page(s: State) -> ClipsPage {
         export: if exporting { clip_button(s, .Secondary, .CancelExport) } else { clip_button(s, .Secondary, .Export) }
         export_about: export_about(c, list, exporting)
         find: clip_button(s, .Primary, .Find)
+        sends: if at is .Some(_) { find_sends(s) } else { .None }
         undo: if can_do(s, .Undo) { .Some(clip_button(s, .Ghost, .Undo)) } else { .None }
         format: Choices {
             title: "Format"
@@ -230,9 +237,9 @@ priv fn fill_source(s: State, x: Source, mut page: ClipsPage) {
     let shown = sorted(c, [k.clone() for k in left if is_wanted(c, k)])
     page.about = count_text(x, x.clips.len(), c.sort)
     page.hand = hand_part(c, x)
-    if x.clips.is_empty() || c.brief_open { if !(x.finding is .TooLittle { .. }) { page.brief = .Some(brief_part(s)) } }
+    if x.clips.is_empty() || c.brief_open { if !(x.finding is .TooLittle { .. }) { page.brief = .Some(brief_part(c)) } }
     if !x.clips.is_empty() {
-        page.brief_button = .Some(button(.Ghost, if c.brief_open { "Hide what to look for" } else { "What to look for" }, .Clips(.ToggleBrief)))
+        page.brief_button = .Some(button(.Ghost, if c.brief_open { "Hide what to look for" } else if c.brief.trim().is_empty() { "What to look for" } else { "What to look for: in use" }, .Clips(.ToggleBrief)))
         page.by_hand = .Some(clip_button(s, .Ghost, .MarkByHand))
         page.list = .Some(list_part(c, left.len() - shown.len()))
     }

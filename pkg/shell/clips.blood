@@ -17,7 +17,7 @@ pub struct ClipsState {
     /// The app calls `exchange_clips`. Until then the Clipper and its settings are not offered.
     priv connected: bool = false
     priv revision: u64 = 0
-    pub known: ClipsSnapshot = ClipsSnapshot { text_model: .NotKnown }
+    pub known: ClipsSnapshot = ClipsSnapshot { text_model: .NotKnown, orders_seen: 0 }
     pub playback: Playback = Playback {}
     pub storage: StorageUse = StorageUse {}
     /// The source and the clip on screen.
@@ -43,9 +43,15 @@ pub struct ClipsState {
     priv undo: Vec<Undoable> = []
     /// A clip was marked by hand and is not in the snapshot yet.
     priv shows_new: bool = false
-    priv orders: Vec<ClipOrder> = []
+    /// What `exchange_clips` still has to pass on, and what no snapshot has yet.
+    priv orders: Vec<Numbered> = []
+    priv unseen: Vec<Numbered> = []
+    priv last_order: u64 = 0
     priv clear: bool = false
 }
+
+@derive(Eq)
+priv struct Numbered { number: u64, order: ClipOrder }
 
 /// What was done to a clip and can be undone.
 priv struct Undoable { clip: str, change: Change }
@@ -64,10 +70,10 @@ pub enum ClipAction {
     CancelFinding
     CancelReading
     ReadAgain
-    /// Takes the decision back when it is accepted already.
     Accept
-    /// The same for a rejected one.
     Reject
+    /// Back to no decision.
+    TakeBack
     Undo
     PlayPause
     /// Opens the form.
@@ -76,8 +82,8 @@ pub enum ClipAction {
     CancelExport
 }
 
-priv const CLIP_ACTIONS: [ClipAction; 12] = [
-    .AddVideo, .Find, .CancelFinding, .CancelReading, .ReadAgain, .Accept, .Reject, .Undo, .PlayPause, .MarkByHand, .Export, .CancelExport
+priv const CLIP_ACTIONS: [ClipAction; 13] = [
+    .AddVideo, .Find, .CancelFinding, .CancelReading, .ReadAgain, .Accept, .Reject, .TakeBack, .Undo, .PlayPause, .MarkByHand, .Export, .CancelExport
 ]
 
 @derive(Eq, Show)
@@ -123,7 +129,7 @@ priv fn load_clips() -> ClipsState needs { Settings } {
 /// True when the window has something new to show.
 pub fn exchange_clips(mut s: State) -> bool needs { Clips, Storage } {
     let moved = !s.clips.connected
-    for o in std.mem.take(mut s.clips.orders) { Clips.order(o) }
+    for o in std.mem.take(mut s.clips.orders) { Clips.order(o.number, o.order) }
     if std.mem.replace(mut s.clips.clear, false) { Storage.clear_proxies() }
     let revision = Clips.revision()
     if !s.clips.connected || revision != s.clips.revision {
@@ -154,6 +160,7 @@ priv fn take_snapshot(mut c: ClipsState, move new: ClipsSnapshot) {
     // A new source comes on screen: it is the one that was just added.
     let added = !new.sources.is_empty() && !c.known.sources.any({ x => x.id == new.sources[0].id })
     c.known = move new
+    add_unseen(mut c)
     let gone = match c.source { .Some(id) => !c.known.sources.any({ x => x.id == id }), .None => true }
     if gone || added {
         let first: Option<str> = if c.known.sources.is_empty() { .None } else { .Some(c.known.sources[0].id.clone()) }
@@ -278,13 +285,18 @@ priv fn can_do(s: State, action: ClipAction) -> bool {
     let c = s.clips
     if !c.connected { return false }
     // One file dialog at a time.
-    if action is .AddVideo { return !c.orders.any({ o => o is .ChooseFiles }) }
+    if action is .AddVideo { return !c.known.choosing }
     if action is .Undo { return next_undo(c) is .Some(_) }
     if action is .Export { return !any_exporting(c) && !due(c).is_empty() }
     if action is .CancelExport { return any_exporting(c) }
-    if action is .Accept | .Reject | .PlayPause {
+    if action is .Accept | .Reject | .TakeBack | .PlayPause {
         let .Some(clip) = selected_clip(c) else { return false }
-        return action is .PlayPause || !is_exporting(clip)
+        return match action {
+            .Accept => clip.decision != Decision.Accepted && !is_exporting(clip)
+            .Reject => clip.decision != Decision.Rejected && !is_exporting(clip)
+            .TakeBack => clip.decision != Decision.Open && !is_exporting(clip)
+            _ => true
+        }
     }
     let .Some(i) = source_index(c) else { return false }
     let x = c.known.sources[i]
@@ -343,6 +355,7 @@ priv fn do_clip_action(mut s: State, action: ClipAction) {
         .ReadAgain => order(mut s.clips, .ReadAgain { source })
         .Accept => decide(mut s, .Accepted)
         .Reject => decide(mut s, .Rejected)
+        .TakeBack => decide(mut s, .Open)
         .Undo => undo(mut s)
         .PlayPause => play_pause(mut s)
         .Export => { let clips = due(s.clips); export(mut s, move clips, false) }
@@ -350,10 +363,8 @@ priv fn do_clip_action(mut s: State, action: ClipAction) {
     }
 }
 
-/// The same decision again takes it back.
-priv fn decide(mut s: State, to: Decision) {
+priv fn decide(mut s: State, after: Decision) {
     let .Some(clip) = selected_clip(s.clips) else { return }
-    let after = if clip.decision == to { Decision.Open } else { to }
     remember(mut s.clips, clip.id, .Decided { before: clip.decision, after })
     order(mut s.clips, .Decide { clip: clip.id.clone(), decision: after })
 }
