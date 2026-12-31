@@ -68,9 +68,11 @@ priv fn speech_part(s: State) -> SpeechPart {
     let chosen = s.cleanup.speech_model
     let open = button(.Secondary, "Open Models", .Do(.OpenSettings(.Models)))
     let name = match find_model(s.models, chosen) { .Some(i) => s.models.rows[i].info.name.clone(), .None => chosen.clone() }
-    let notice: Option<Notice> = if there.is_empty() {
+    let notice: Option<Notice> = if s.models.unread is .Some(why) {
+        .Some(Notice { tone: .Danger, title: "Could not read the models folder.", text: why.clone(), action: .Some(button(.Secondary, "Try again", .Models(.Refresh))) })
+    } else if there.is_empty() {
         .Some(Notice { tone: .Warn, title: "No speech model is installed.", text: "Dictation needs one. Download it in Models and licences.", action: .Some(open) })
-    } else if !there.any({ m => m.id == chosen }) {
+    } else if s.models.unread is .None && !there.any({ m => m.id == chosen }) {
         .Some(Notice { tone: .Warn, title: "$name is chosen but not installed.", text: "Dictation does not work until you choose another model here or download this one.", action: .Some(open) })
     } else { .None }
     SpeechPart {
@@ -109,11 +111,11 @@ priv fn server_part(s: State) -> ServerPart {
         model: Switch {
             label: "Also edit with a language model"
             on: c.model_on
-            enabled: c.model_on || (c.rules && server is .Some(_) && !is_edited(c))
+            enabled: c.model_on || ready_server(c) is .Some(_)
             msg: .Cleanup(.SetModel(!c.model_on))
         }
         sends: sends_text(server)
-        note: server_note(s, server is .Some(_))
+        note: server_note(s, server)
         kind: Choices {
             title: "Kind of server"
             about: "OpenAI-compatible fits OpenAI, OpenRouter, Groq, Ollama, LM Studio and others."
@@ -147,24 +149,33 @@ priv fn sends_text(server: Option<Server>) -> str {
     "When this is on, the text of each dictation is sent to $to. Turning Offline on stops that; the rules then work alone."
 }
 
-priv fn server_note(s: State, has_server: bool) -> Option<str> {
+priv fn server_note(s: State, server: Option<Server>) -> Option<str> {
     let c = s.cleanup
+    let has_server = server is .Some(_)
+    let key_problem: Option<str> = match server {
+        .Some(x) => if c.key.state == KeyState.Busy { .Some("The key store has not answered yet.") }
+            else if key_fits(c, x) { .None } else { .Some("The saved key is for another server, so nothing is sent. Replace it or remove it below.") }
+        .None => .None
+    }
     if c.model_on {
         if !has_server { return .Some("The stored server cannot be used, so only the rules work. Save a valid address and a model name.") }
+        if !c.rules { return .Some("The cleanup above is off, so nothing is sent.") }
         if s.offline { return .Some("Offline is on: nothing is sent.") }
+        if key_problem is .Some(_) && c.key.state != KeyState.Busy { return key_problem }
         if is_edited(c) { return .Some("The changes below are not saved yet.") }
         return .None
     }
     if !c.rules { return .Some("It works on what the cleanup above made. Turn that on first.") }
     if !has_server || is_edited(c) { return .Some("Save an address and a model name to turn it on.") }
-    .None
+    key_problem
 }
 
 priv fn key_part(c: CleanupState) -> KeyPart {
     let open = c.key.state == KeyState.Absent || (c.key.state == KeyState.Saved && c.replacing)
+    let saved = server_of(c) is .Some(_) && !is_edited(c)
     let buttons: Vec<Button> = []
     if open {
-        buttons.push(Button { label: "Save key", kind: .Primary, enabled: !c.typed_key.reveal().trim().is_empty(), msg: .Cleanup(.SaveKey) })
+        buttons.push(Button { label: "Save key", kind: .Primary, enabled: !c.typed_key.reveal().trim().is_empty() && saved, msg: .Cleanup(.SaveKey) })
         if c.replacing { buttons.push(button(.Secondary, "Keep the old key", .Cleanup(.KeepKey))) }
     } else if c.key.state == KeyState.Saved {
         buttons.push(button(.Secondary, "Replace", .Cleanup(.ReplaceKey)))
@@ -172,11 +183,11 @@ priv fn key_part(c: CleanupState) -> KeyPart {
     }
     KeyPart {
         title: "Key"
-        status: match c.key.state { .Busy => "Asking the system's key store", .Absent => "No key is saved.", .Saved => "A key is saved." }
+        status: match c.key.state { .Busy => "Asking the system's key store", .Absent => "No key is saved.", .Saved => if c.key.origin.is_empty() { "A key is saved." } else { "A key is saved for ${c.key.origin}." } }
         problem: c.key.problem.clone()
         field: if open { .Some(TextField { label: "New key", placeholder: "Paste the key", text: c.typed_key.reveal() }) } else { .None }
         buttons
-        about: "Kept in the system's key store and never shown again. A server on your own computer often needs none."
+        about: "For the saved server only. Kept in the system's key store and never shown again. A server on your own computer often needs none."
     }
 }
 

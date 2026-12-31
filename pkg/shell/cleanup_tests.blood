@@ -156,6 +156,7 @@ test "only an address that the request accepts can be saved" {
 test "a key is written once and never shown again" {
     provide { Fake } {
         let s = open_cleanup()
+        use_server(mut s, HOME, "m")
         assert cleaning(s).server.key.status == "No key is saved." && !cleaning(s).server.key.buttons[0].enabled
         let msg = Msg.Cleanup(.KeyTyped(Secret.new("sk-secret")))
         assert !"$msg".contains("sk-secret")
@@ -166,7 +167,7 @@ test "a key is written once and never shown again" {
         assert exchange(mut s, 0)
         assert last(calls()) == "save_key of 9"
         let k = cleaning(s).server.key
-        assert k.status == "A key is saved." && k.field is .None
+        assert k.status == "A key is saved for https://api.example.com." && k.field is .None
         assert [b.label.clone() for b in k.buttons] == ["Replace", "Remove"]
         send(mut s, .Cleanup(.ReplaceKey))
         let assert .Some(f) = cleaning(s).server.key.field
@@ -176,6 +177,11 @@ test "a key is written once and never shown again" {
         send(mut s, .Do(.OpenSettings(.About)))
         send(mut s, .Do(.OpenSettings(.Dictation)))
         assert cleaning(s).server.key.field is .None
+        // So does closing the window.
+        send(mut s, .Cleanup(.ReplaceKey))
+        send(mut s, .Cleanup(.KeyTyped(Secret.new("half"))))
+        send(mut s, .WindowClosed)
+        assert cleaning(s).server.key.field is .None && s.cleanup.typed_key.reveal() == ""
         for l in FakeControl.world().settings { assert !l.value.contains("sk-secret") }
     }
 }
@@ -183,6 +189,7 @@ test "a key is written once and never shown again" {
 test "removing the key asks first" {
     provide { Fake } {
         let s = open_cleanup()
+        use_server(mut s, HOME, "m")
         save_a_key(mut s)
         send(mut s, .Cleanup(.AskRemoveKey))
         assert s.dialog() is .Some(_)
@@ -217,7 +224,7 @@ test "a key never goes to another server" {
         // Another port is another server.
         use_server(mut s, "https://api.example.com:8443/v2", "other")
         assert !s.cleanup.model_on && stored("cleanup.provider") is .None
-        assert only_toast(s).contains("the saved key was removed and the language model is off")
+        assert only_toast(s).contains("so the language model is off")
         // Not even while the key store has not answered yet.
         assert s.cleanup.key.state == KeyState.Busy
         let _ = exchange(mut s, 0)
@@ -325,4 +332,112 @@ test "the host switch is stored and shows what the host does" {
         let _ = exchange(mut s, 0)
         assert s.agents.host == HostStatus.Off && stored("agents.host") == Option<str>.Some("false")
     }
+}
+
+test "a key whose removal failed is not used for the new server" {
+    provide { Fake } {
+        let s = open_cleanup()
+        use_server(mut s, HOME, "m")
+        save_a_key(mut s)
+        change() { mut w => w.broken = ["remove_key"] }
+        use_server(mut s, "https://other.example.org/v1", "m")
+        // Neither before the key store has answered nor after it failed.
+        for _ in 0..2u64 {
+            assert !cleaning(s).server.trial.button.enabled && !cleaning(s).server.model.enabled
+            send(mut s, .Cleanup(.Test))
+            send(mut s, .Cleanup(.SetModel(true)))
+            let _ = exchange(mut s, 0)
+        }
+        assert !s.cleanup.model_on && !calls().any({ c => c.starts_with("test") })
+        let p = cleaning(s).server
+        assert p.key.status == "A key is saved for https://api.example.com." && p.key.problem is .Some(_)
+        let assert .Some(note) = p.note
+        assert note.starts_with("The saved key is for another server")
+        // Another key replaces it, for the server that is there now.
+        send(mut s, .Cleanup(.ReplaceKey))
+        save_a_key(mut s)
+        assert s.cleanup.key.origin == "https://other.example.org" && cleaning(s).server.model.enabled
+        // One that was stored without its server fits none.
+        change() { mut w => w.key.origin = "" }
+        let _ = exchange(mut s, 0)
+        assert !cleaning(s).server.model.enabled
+    }
+}
+
+test "a stored model with a key for another server says that nothing is sent" {
+    provide { Fake } {
+        change() { mut w =>
+            w.settings = [line("cleanup.provider", "openai"), line("cleanup.base_url", HOME), line("cleanup.model", "m")]
+            w.key = KeyStatus { state: .Saved, origin: "https://old.example.org" }
+        }
+        let s = open_cleanup()
+        assert s.cleanup.model_on
+        let assert .Some(note) = cleaning(s).server.note
+        assert note.contains("so nothing is sent")
+        change() { mut w => w.settings.push(line("cleanup.rules", "false")) }
+        let without = start()
+        let _ = exchange(mut without, 0)
+        assert cleaning(without).server.note == Option<str>.Some("The cleanup above is off, so nothing is sent.")
+    }
+}
+
+test "every server needs a yes of its own, also without a key" {
+    provide { Fake } {
+        let s = open_cleanup()
+        use_server(mut s, "http://localhost:11434/v1", "m")
+        assert stored("cleanup.format") == Option<str>.Some("openai")
+        send(mut s, .Cleanup(.SetModel(true)))
+        use_server(mut s, "http://localhost:11434/v2", "m2")
+        assert s.cleanup.model_on
+        use_server(mut s, HOME, "m2")
+        assert !s.cleanup.model_on && stored("cleanup.provider") is .None && s.cleanup.url == HOME
+        assert only_toast(s).contains("so the language model is off")
+        let _ = exchange(mut s, 0)
+        assert !calls().contains("remove_key")
+    }
+}
+
+test "a key can only be saved for a stored server" {
+    provide { Fake } {
+        let s = open_cleanup()
+        save_a_key(mut s)
+        assert s.cleanup.key.state == KeyState.Absent
+        use_server(mut s, HOME, "m")
+        send(mut s, .Cleanup(.UrlTyped("https://other.example.org")))
+        assert !cleaning(s).server.key.buttons[0].enabled
+        save_a_key(mut s)
+        assert s.cleanup.key.state == KeyState.Absent
+    }
+}
+
+test "a change of kind that cannot be saved changes nothing" {
+    provide { Fake } {
+        let s = open_cleanup()
+        use_server(mut s, HOME, "m")
+        send(mut s, .Cleanup(.SetModel(true)))
+        change() { mut w => w.broken = ["put"] }
+        send(mut s, .Cleanup(.SetKind(.Anthropic)))
+        assert s.cleanup.kind == ServerKind.OpenAi
+        assert stored("cleanup.format") == stored("cleanup.provider") && stored("cleanup.format") == Option<str>.Some("openai")
+    }
+}
+
+test "a models folder that cannot be read is not called empty" {
+    provide { Fake } {
+        change() { mut w => w.broken = ["installed"] }
+        let s = open_window()
+        send(mut s, .Do(.OpenSettings(.Dictation)))
+        let assert .Some(n) = s.dictation_settings().speech.notice
+        assert n.title == "Could not read the models folder."
+        change() { mut w => w.broken = []; w.installed = ["whisper-small"] }
+        let assert .Some(b) = n.action
+        send(mut s, b.msg.clone())
+        assert s.dictation_settings().speech.notice is .None && s.dictation_settings().speech.choice is .Some(_)
+    }
+}
+
+test "the origin names a server by its scheme, host and port" {
+    assert server_origin("https://API.example.com:443/v1/") == server_origin("https://api.example.com")
+    assert server_origin("https://api.example.com:8443") == Option<str>.Some("https://api.example.com:8443")
+    assert server_origin("http://api.example.com") is .None
 }

@@ -1,11 +1,11 @@
 /// The requests of agents that need a yes, one at a time.
 ///
 /// Only the Allow button allows, for one call. Enter does not, nor does Escape, closing the window or
-/// waiting. A request that has just come up cannot be allowed for a moment, so that a click that was
+/// waiting. A request that has just come up cannot be answered for a moment, so that a click that was
 /// meant for something else, or for the request before, does not.
 namespace shell
 
-/// How long a request is on screen before it can be allowed.
+/// How long a request is on screen before it can be answered.
 priv const ARM_MS: u32 = 800
 /// The longest value shown, in characters, and the most arguments.
 priv const VALUE_MAX: u64 = 400
@@ -22,7 +22,8 @@ pub struct ApprovalsState {
     priv queue: Vec<Pending> = []
     /// Answered, but still in the list of the app.
     priv answered: Vec<u64> = []
-    /// How long the first request has been on screen.
+    /// The request on screen at the last `exchange`, and how long it has been there since.
+    priv timed: Option<u64> = .None
     priv shown_ms: u32 = 0
 }
 
@@ -30,7 +31,7 @@ pub struct ApprovalsState {
 pub enum ApprovalsMsg {
     AllowOnce { id: u64 }
     Deny { id: u64 }
-    /// The window was closed.
+    /// The window was closed. It comes back when the request could not have been read yet.
     DenyShown
     /// Enter on the Allow button.
     EnterOnAllow
@@ -49,7 +50,8 @@ pub struct ApprovalView {
     pub warning: Option<str>
     pub args_title: str
     pub args: Vec<Argument>
-    pub args_note: Option<str>
+    /// How many details there are and what is missing. Keep it in view: the details may scroll.
+    pub summary: Option<(Tone, str)>
     /// How many wait behind this one.
     pub queue: Option<str>
     pub deny: Button
@@ -77,13 +79,13 @@ pub fn State.approval(s: State) -> Option<ApprovalView> {
         warning: if r.paired { .None } else { .Some("This caller has no token. The name is only what it calls itself; any program on this computer can use it.") }
         args_title: if r.args.is_empty() { "It gives no further details." } else { "With" }
         args: r.args.clone()
-        args_note: match r.left_out { 0 => .None, 1 => .Some("1 more argument is not shown."), n => .Some("$n more arguments are not shown.") }
+        summary: summary_of(r)
         queue: match behind { 0 => .None, 1 => .Some("1 more request is waiting."), n => .Some("$n more requests are waiting.") }
-        deny: button(.Secondary, "Deny", .Approvals(.Deny(r.id)))
+        deny: Button { label: "Deny", kind: .Secondary, enabled: is_read(s.approvals, r.id), msg: .Approvals(.Deny(r.id)) }
         allow: Button {
             label: "Allow once"
             kind: if r.kind == CallKind.Delete { .Danger } else { .Primary }
-            enabled: s.approvals.shown_ms >= ARM_MS
+            enabled: is_read(s.approvals, r.id)
             msg: .Approvals(.AllowOnce(r.id))
         }
         enter: .Approvals(.EnterOnAllow)
@@ -92,22 +94,34 @@ pub fn State.approval(s: State) -> Option<ApprovalView> {
 
 priv fn update_approvals(mut s: State, msg: ApprovalsMsg) {
     match msg {
-        .AllowOnce { id } => {
-            // Only the request on screen, and only after it could be read.
-            let ready = s.approvals.shown_ms >= ARM_MS && !s.approvals.queue.is_empty() && s.approvals.queue[0].id == id
-            if ready { answer(mut s, id, true) }
-        }
-        .Deny { id } => answer(mut s, id, false)
-        .DenyShown => if !s.approvals.queue.is_empty() { let id = s.approvals.queue[0].id; answer(mut s, id, false) }
+        .AllowOnce { id } => if is_read(s.approvals, id) { answer(mut s, id, true) }
+        .Deny { id } => if is_read(s.approvals, id) { answer(mut s, id, false) }
+        .DenyShown => if s.approvals.timed is .Some(id) && is_read(s.approvals, id) { answer(mut s, id, false) }
         .EnterOnAllow => complain(mut s, "Enter does not allow a request. Click Allow once, or press Space on it.")
     }
+}
+
+/// Whether `id` is on screen, and for long enough to be answered. A second click that was meant for
+/// the request before it answers nothing, neither yes nor no.
+priv fn is_read(a: ApprovalsState, id: u64) -> bool {
+    a.shown_ms >= ARM_MS && a.timed == Option.Some(id) && !a.queue.is_empty() && a.queue[0].id == id
+}
+
+priv fn summary_of(r: Pending) -> Option<(Tone, str)> {
+    let count = r.args.len() + r.left_out
+    if count == 0 { return .None }
+    let text = if count == 1 { "1 detail in all." } else { "$count details in all." }
+    let cut: u64 = 0
+    for x in r.args { if x.cut is .Some(_) { cut += 1 } }
+    if cut > 0 { text.push(if cut == 1 { " 1 is cut." } else { " $cut are cut." }) }
+    if r.left_out > 0 { text.push(if r.left_out == 1 { " 1 is not shown." } else { " ${r.left_out} are not shown." }) }
+    .Some((if cut + r.left_out > 0 { .Warn } else { .Neutral }, text))
 }
 
 /// Takes the request off the screen and notes the answer. Nothing for one that is gone.
 priv fn answer(mut s: State, id: u64, allow: bool) {
     let .Some(i) = s.approvals.queue.find_index({ r => r.id == id }) else { return }
     let _ = s.approvals.queue.try_remove(i)
-    if i == 0 { s.approvals.shown_ms = 0 }
     s.approvals.answered.push(id)
     s.wishes.push(.Answer { id, allow })
 }
@@ -116,7 +130,6 @@ priv fn answer(mut s: State, id: u64, allow: bool) {
 priv fn follow_requests(mut a: ApprovalsState, elapsed_ms: u32) -> bool needs { Approvals } {
     let ids = Approvals.waiting()
     let before = a.queue.len()
-    let first: Option<u64> = if a.queue.is_empty() { .None } else { .Some(a.queue[0].id) }
     let was_ready = a.shown_ms >= ARM_MS
     a.answered.retain { id => ids.contains(id) }
     a.queue.retain { r => ids.contains(r.id) }
@@ -126,7 +139,8 @@ priv fn follow_requests(mut a: ApprovalsState, elapsed_ms: u32) -> bool needs { 
         if Approvals.details(id) is .Some(r) { a.queue.push(prepare(id, r)); moved = true }
     }
     let now: Option<u64> = if a.queue.is_empty() { .None } else { .Some(a.queue[0].id) }
-    if now is .None || now != first {
+    if now is .None || now != a.timed {
+        a.timed = now
         a.shown_ms = 0
         return moved
     }
@@ -166,11 +180,12 @@ priv fn arguments(v: std.json.Value) -> (Vec<Argument>, u64) {
 
 priv fn argument(name: str, v: std.json.Value) -> Argument {
     let (value, more) = match v { .Str { value: text } => visible(text, VALUE_MAX), other => visible(other.encode(), VALUE_MAX) }
-    let (label, _) = visible(name, LABEL_MAX)
+    let (label, unnamed) = visible(name, LABEL_MAX)
+    if unnamed > 0 { label.push("…") }
     Argument {
         name: label
         value: if value.is_empty() { "(empty)" } else { move value }
-        cut: match more { 0 => .None, 1 => .Some("1 more character is not shown."), n => .Some("$n more characters are not shown.") }
+        cut: match more { 0 => if unnamed > 0 { .Some("The name of this detail is cut.") } else { .None }, 1 => .Some("1 more character is not shown."), n => .Some("$n more characters are not shown.") }
     }
 }
 
