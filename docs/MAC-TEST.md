@@ -54,7 +54,7 @@ Apple split the old Accessibility permission in two and did not document which o
 
 ## Preview of a clip
 
-Use two videos of 60 frames a second, one 1920x1080 and one 3840x2160. Play each clip for at least ten seconds, first before its smaller copy is made and then with it.
+Use two videos of 60 frames a second, one 1920x1080 and one 3840x2160 in HDR, as an iPhone records them. Play each clip for at least ten seconds, first before its smaller copy is made and then with it.
 
 1. Picture and sound run together, and the sound has no gaps, also while you resize the window.
 2. Pause, jump and change the clip: the picture follows at once.

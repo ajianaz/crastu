@@ -1,0 +1,116 @@
+/// Films that FFmpeg makes, through `make` and the player, and what is in the files that come out.
+/// `scripts/ci/local-gates.sh` leaves the tag out where there is no FFmpeg, and says so.
+namespace film
+
+priv const PLACES: [str; 4] = ["/usr/local/bin", "/usr/bin", "/opt/homebrew/bin", "/opt/local/bin"]
+
+/// Looks in the places `scripts/ci/local-gates.sh` looks in.
+priv fn programs() -> media.Programs needs { std.sys.Fs } fails { ports.Failure } {
+    for place in PLACES {
+        let p = media.Programs { ffmpeg: "$place/ffmpeg", ffprobe: "$place/ffprobe" }
+        if (std.sys.Fs.exists(p.ffmpeg) ?? false) && (std.sys.Fs.exists(p.ffprobe) ?? false) { return p }
+    }
+    fail lost()
+}
+
+priv fn ffmpeg(p: media.Programs, args: Vec<str>) needs { std.sys.Process } fails { ports.Failure } {
+    let command = std.sys.command(p.ffmpeg)
+    for a in ["-hide_banner", "-loglevel", "error", "-nostdin", "-y"] { std.sys.arg(mut command, a) }
+    for a in args { std.sys.arg(mut command, a) }
+    let _ = std.sys.Process.run(command) catch { _ => fail lost() }
+}
+
+/// What ingest would know about a file with these words.
+priv fn known(path: str, words: Vec<ports.Word>) -> ports.Facts needs { ports.Media } fails { ports.Failure } {
+    ports.Facts { info: ports.Media.probe(path)?, words: words.clone(), ..facts() }
+}
+
+/// All frames of a file, `width` pixels wide.
+priv fn frames_of(path: str, width: u32) -> Vec<Vec<u8>> needs { ports.Media } fails { ports.Failure } {
+    let reader = ports.Media.open_video(path, ports.VideoWant { format: .Rgba, width })?
+    defer ports.Media.close(reader)
+    let out: Vec<Vec<u8>> = []
+    while true {
+        let pixels: Vec<u8> = []
+        if ports.Media.next_frame(reader, mut pixels)? is .None { break }
+        out.push(pixels)
+    }
+    out
+}
+
+priv fn sound_of(path: str) -> Vec<f32> needs { ports.Media } fails { ports.Failure } {
+    let reader = ports.Media.open_audio(path, RATE, 2, 0)?
+    defer ports.Media.close(reader)
+    let out: Vec<f32> = []
+    while ports.Media.read_audio(reader, mut out, 65536)? > 0 {}
+    out
+}
+
+/// Grey, with a white band at the top and a beep in the first tenth of every second.
+priv const FLASHES: str = "color=c=0x505050:s=640x360:r=30000/1001:d=8,drawbox=x=0:y=0:w=640:h=60:color=white:t=fill:enable='lt(mod(t+0.0001,1),0.1)',format=yuv420p"
+priv const BEEPS: str = "aevalsrc='if(lt(mod(t,1),0.1),0.3*sin(2*PI*1000*t),0.02*sin(2*PI*200*t))':s=48000:d=8"
+
+@tag("ffmpeg")
+@timeout(ms: 180000)
+test "a real film goes in and a right one comes out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = programs()?
+        let folder = std.r#test.TempDir.with_prefix("film-make")?
+        defer folder.close() ?? ()
+        let source = "${folder.path()}/source.mp4"
+        ffmpeg(p, ["-f", "lavfi", "-i", FLASHES, "-f", "lavfi", "-i", BEEPS, "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-b:a", "192k", source.clone()])?
+        let f = fonts()?
+        provide { media.Ffmpeg(p) } {
+            // Second 5 to 5.6 is spoken; the words before and after belong to other clips.
+            let words: Vec<ports.Word> = [
+                ports.Word { text: "Selamat", start_us: 5_000_000, end_us: 5_250_000 },
+                ports.Word { text: "pagi.", start_us: 5_300_000, end_us: 5_600_000 },
+            ]
+            let o = FilmOrder { source, facts: known(source, words)?, start_us: 3_500_000, end_us: 6_500_000 }
+            let .Done { path, report } = make(o, f, folder.path(), "clip", false, { (_stage, _share) -> bool => true })? else { fail lost() }
+            for x in report.findings { assert !(x.severity is .P0) && !(x.rule is .TextContrast | .TextOffFrame | .Loudness | .TruePeak) }
+
+            // The frame shown at 3.5 s starts a little before it.
+            let s = stretch_of(o)
+            let info = ports.Media.probe(path)?
+            let assert .Some(v) = info.video
+            assert (v.width, v.height, v.fps_num, v.fps_den) == (1080u32, 1920u32, 30000u32, 1001u32)
+            assert v.codec == "h264" && v.matrix == .Bt709 && !v.full_range
+            assert info.audio.is_some()
+            assert (info.duration_us.to_f64() / 1.0e6 - s.length()).abs() < 0.04
+            let frames = frames_of(path, 108)?
+            assert frames.len() == s.count
+
+            // The first flash and the first beep, both at second 4 of the source.
+            let flash: u64 = 0
+            while flash < frames.len() && frames[flash][54 * 4] < 200 { flash += 1 }
+            let want = 4.0 - s.start()
+            assert flash == std.f64.ceil(want * 30000.0 / 1001.0 - 0.001).to_u64()
+            let sound = sound_of(path)?
+            let loud: f32 = 0.0
+            for x in sound { loud = std.f32.max(loud, x.abs()) }
+            let beep: u64 = 0
+            while beep < sound.len() && sound[beep].abs() < loud * 0.5 { beep += 1 }
+            assert ((beep / 2).to_f64() / 48000.0 - want).abs() < 0.005
+            let lufs = mix.measure_lufs(sound, RATE, 2) ?? 0.0
+            assert (lufs + 14.0).abs() < 1.0 && loud <= 1.0
+
+            // The words are there while they are spoken: nothing else in the lower half is not grey.
+            let bright: Vec<bool> = [has_bright(x, 108) for x in frames]
+            let first = std.f64.ceil((5.0 - s.start()) * 30000.0 / 1001.0 - 0.001).to_u64()
+            for i in 0..first { assert !bright[i] }
+            for i in first..first + 18 { assert bright[i] }
+            // They stay a moment after the last word, no longer.
+            for i in first + 32..frames.len() { assert !bright[i] }
+        }
+    }
+}
+
+priv fn has_bright(frame: Vec<u8>, width: u64) -> bool {
+    let i = frame.len() / 8 * 4
+    while i < frame.len() {
+        if frame[i] > 200 { return true }
+        i += 4
+    }
+    false
+}
