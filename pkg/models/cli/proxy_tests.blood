@@ -1,0 +1,22 @@
+namespace models.cli
+
+/// Opens a tunnel through a proxy that answers `answer`, or stays silent when it is empty.
+priv fn tunnel(answer: str) -> Option<std.sys.IoKind> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let proxy = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move proxy)
+    if !answer.is_empty() { std.sys.Net.send(proxy, answer)? }
+    (try open_tunnel(fd, "example.org:443", 200_000_000)).err().map({ move e => e.kind })
+}
+
+test "a proxy opens the tunnel, refuses it, or runs into the timeout" {
+    provide { std.sys.Host } {
+        assert tunnel("HTTP/1.1 200 Connection Established\r\n\r\n")? is .None
+        assert tunnel("HTTP/1.1 403 Forbidden\r\n\r\n")? == .Some(.Denied)
+        assert tunnel("")? == .Some(.TimedOut)
+        assert tunnel("HTTP/1.1 200")? == .Some(.TimedOut)
+    }
+}

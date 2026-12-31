@@ -24,12 +24,15 @@ pub enum Step { Continue, Stop }
 /// process ends for any reason; its empty file, `<dir>/.<id>.lock`, stays.
 pub fn download(m: Model, dir: str, on_progress: |Progress| -> Step) -> str
     needs { std.sys.Fs, http.Client, ports.NetGate } fails { Error } {
+    check_model(m)?
     let folder = m.folder(dir)
     let total = m.size_bytes()
     try {
-        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.make_dir_all(dir)?
         let .Some(lock) = std.sys.Fs.try_lock_path(folder)? else { fail Error.Busy { id: m.id.clone() } }
         defer lock.release()
+        // Only under the lock, or a removal that is running could take the folder away.
+        std.sys.Fs.make_dir_all(folder)?
         let before: u64 = 0
         for f in m.files {
             download_file("model download ${m.id}", f, folder) { done =>
@@ -48,7 +51,7 @@ priv fn download_file(what: str, f: ModelFile, folder: str, report: |u64| -> Ste
     needs { std.sys.Fs, http.Client, ports.NetGate } fails { Error, std.sys.IoError } {
     let target = std.path.join(folder, f.name)
     if file_len(target)? == .Some(f.size_bytes) && sha256_file(target)? == f.sha256 {
-        let _ = report(f.size_bytes)
+        if report(f.size_bytes) is .Stop { fail Error.Cancelled }
         return
     }
     let part = "$target.part"
@@ -74,17 +77,18 @@ priv fn fill_part(what: str, f: ModelFile, part: str, report: |u64| -> Step)
         std.sys.Fs.remove(part)?
         fail Error.Checksum { file: f.name.clone(), expected: f.sha256.clone(), actual }
     }
-    let _ = report(f.size_bytes)
+    if report(f.size_bytes) is .Stop { fail Error.Cancelled }
 }
 
 /// Fetches what is missing after the first `have` bytes and returns the SHA-256 of the whole part.
 priv fn fetch_rest(what: str, f: ModelFile, part: str, have: u64, report: |u64| -> Step) -> str
     needs { std.sys.Fs, http.Client, ports.NetGate } fails { Error, std.sys.IoError } {
-    let (range, body) = open_range(what, f.url, have)?
+    let (answer, body) = open_range(what, f.url, have)?
     defer http.Client.close_body_quiet(move body)
+    let range = answer.range
     if range.total is .Some(total) && total != f.size_bytes { fail wrong_size(f, total) }
     if range.start != 0 && range.start != have {
-        fail Error.Server { host: host_of(f.url), problem: "asked for byte $have, the body starts at ${range.start}" }
+        fail Error.Server { host: answer.host, problem: "asked for byte $have, the body starts at ${range.start}" }
     }
     let fd = std.sys.Fs.open(part, .ReadWriteCreateNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -96,7 +100,7 @@ priv fn fetch_rest(what: str, f: ModelFile, part: str, have: u64, report: |u64| 
         if report(at) is .Stop { fail Error.Cancelled }
         // One byte more than expected, so that a longer body is noticed.
         let ask = std.num.min(CHUNK, f.size_bytes - at + 1)
-        let chunk = http.Client.read_body(mut body, ask) catch { e => fail body_error(host_of(f.url), e) }
+        let chunk = http.Client.read_body(mut body, ask) catch { e => fail body_error(answer.host, e) }
         if at + chunk.data.len() > f.size_bytes {
             std.sys.Fs.remove(part)?
             fail wrong_size(f, at + chunk.data.len())
@@ -110,8 +114,6 @@ priv fn fetch_rest(what: str, f: ModelFile, part: str, have: u64, report: |u64| 
     std.sys.Fs.sync(fd, .Stable)?
     std.enc.hex_str(hash.finish())
 }
-
-priv fn host_of(url: str) -> str { (try http.parse_url(url)).ok().map({ move u => u.host }).unwrap_or("the server") }
 
 priv fn wrong_size(f: ModelFile, actual: u64) -> Error {
     Error.Size { file: f.name.clone(), expected: f.size_bytes, actual }

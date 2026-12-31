@@ -10,9 +10,9 @@ priv fn route(url: str, move reply: http.StubReply) -> http.StubRoute { http.Stu
 
 /// Asks for `url` from byte 5 and closes the body.
 priv fn ask(url: str) -> Range needs { http.Client, ports.NetGate } fails { Error } {
-    let (range, body) = open_range("test", url, 5)?
+    let (answer, body) = open_range("test", url, 5)?
     http.Client.close_body_quiet(move body)
-    range
+    answer.range
 }
 
 test "a redirect is followed over https with its range, and every address passes the gate" {
@@ -62,4 +62,19 @@ test "a network error names the host, not the URL, and tells a timeout apart" {
     })
     assert !"$e".contains("secret") && "$e".contains("cdn.org")
     assert e.failure().kind == .Timeout
+}
+
+test "an error in the body names the host that sent it" {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Length", "150000") ?? ()
+    let config = http.ClientStubConfig.empty()
+        .with_route(route("https://example.org/a.onnx?token=abc", reply(302, "Location", "https://cdn.org/x")))
+        .with_route(route("https://cdn.org/x", .BodyErr {
+            status: 200, headers, prefix: b"abc".to_vec(), kind: .BodyRead { detail: "cut" },
+        }))
+    provide { std.sys.Host, http.Client.Stub(move config), Gate("") } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        assert failure_of(model(weights()), tmp.path()) is .Some(.Network { host, .. }) && host == "cdn.org"
+    }
 }
