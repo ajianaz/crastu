@@ -27,6 +27,8 @@ enum { QUEUE_CAP = 16 };
 @property(nonatomic, strong, nullable) NSStatusItem *item;
 @property(nonatomic, strong, nonnull) NSMenu *menu;
 @property(nonatomic) uint32_t reopenId;
+/* The observer of the dictation key, see CrastuShellMenuLink. */
+@property(nonatomic, nullable) const void *link;
 - (void)push:(uint32_t)event;
 - (uint32_t)next;
 - (void)choose:(nullable NSMenuItem *)sender;
@@ -35,7 +37,13 @@ enum { QUEUE_CAP = 16 };
 
 @implementation CrastuShellMenu
 - (void)push:(uint32_t)event {
-    if (event == 0 || _count == QUEUE_CAP) return;
+    if (event == 0) return;
+    /* A repeat of what is still waiting adds nothing. So the queue holds each event once, has room
+     * for more kinds than there are, and never drops one. */
+    for (uint32_t i = 0; i < _count; i++) {
+        if (_queue[(_head + i) % QUEUE_CAP] == event) return;
+    }
+    if (_count == QUEUE_CAP) return;
     _queue[(_head + _count) % QUEUE_CAP] = event;
     _count += 1;
 }
@@ -60,10 +68,43 @@ enum { QUEUE_CAP = 16 };
     if ([delegate respondsToSelector:@selector(applicationShouldHandleReopen:hasVisibleWindows:)]) {
         BOOL visible = NO;
         for (NSWindow *window in NSApp.windows) visible = visible || (window.isVisible && window.canBecomeMainWindow);
-        (void)[delegate applicationShouldHandleReopen:NSApp hasVisibleWindows:visible];
+        if (![delegate applicationShouldHandleReopen:NSApp hasVisibleWindows:visible] || visible) return;
+        /* A YES asks for what AppKit's own handler does: bring a minimised window back. */
+        for (NSWindow *window in NSApp.windows) {
+            if (window.isMiniaturized) {
+                [window deminiaturize:nil];
+                return;
+            }
+        }
     }
 }
 @end
+
+/* An open menu runs a loop of its own, and the app's loop, which drains the microphone, waits. So
+ * the menu closes when the dictation key moves. The event tap of native/mac_input says so with this
+ * notification, posted on its own thread; neither package needs the other. */
+#define DICTATION_KEY_MOVED CFSTR("dev.crastu.dictation-key-moved")
+
+/* What the notification finds. It is never freed (one per item), because the tap's thread may be
+ * using it while the menu closes. */
+@interface CrastuShellMenuLink : NSObject
+@property(atomic, weak, nullable) NSMenu *menu;
+@end
+
+@implementation CrastuShellMenuLink
+@end
+
+static void on_key_moved(CFNotificationCenterRef center, void *observer, CFNotificationName name,
+                         const void *object, CFDictionaryRef info) {
+    (void)center; (void)name; (void)object; (void)info;
+    @autoreleasepool {
+        CrastuShellMenuLink *link = (__bridge CrastuShellMenuLink *)observer;
+        /* The main queue is served while a menu is open. Without an open menu this does nothing. */
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [link.menu cancelTracking];
+        });
+    }
+}
 
 static CrastuShellMenu *_Nullable menu_of(uint64_t handle) {
     if (handle == 0 || !NSThread.isMainThread) return nil;
@@ -105,6 +146,11 @@ uint64_t crastu_shell_menu_open(uint32_t reopen_id, const uint8_t *label, size_t
                                                          andSelector:@selector(reopen:reply:)
                                                        forEventClass:kCoreEventClass
                                                           andEventID:kAEReopenApplication];
+        CrastuShellMenuLink *link = [[CrastuShellMenuLink alloc] init];
+        link.menu = menu.menu;
+        menu.link = CFBridgingRetain(link);
+        CFNotificationCenterAddObserver(CFNotificationCenterGetLocalCenter(), menu.link, on_key_moved,
+                                        DICTATION_KEY_MOVED, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         return (uint64_t)(uintptr_t)CFBridgingRetain(menu);
     }
 }
@@ -143,6 +189,7 @@ void crastu_shell_menu_close(uint64_t handle) {
         CrastuShellMenu *menu = CFBridgingRelease((void *)(uintptr_t)handle);
         [NSAppleEventManager.sharedAppleEventManager removeEventHandlerForEventClass:kCoreEventClass
                                                                           andEventID:kAEReopenApplication];
+        CFNotificationCenterRemoveObserver(CFNotificationCenterGetLocalCenter(), menu.link, DICTATION_KEY_MOVED, NULL);
         if (menu.item != nil) [NSStatusBar.systemStatusBar removeStatusItem:menu.item];
     }
 }

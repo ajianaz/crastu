@@ -56,6 +56,12 @@ static bool key_is_down(const struct hotkey *h) {
                                  (CGKeyCode)crastu_input_core_keycode(h->core));
 }
 
+/* An open menu of this app holds up the loop that polls us; native/mac_shell closes it on this. */
+static void tell_key_moved(void) {
+    CFNotificationCenterPostNotification(CFNotificationCenterGetLocalCenter(),
+                                         CFSTR("dev.crastu.dictation-key-moved"), NULL, NULL, true);
+}
+
 static CGEventRef on_event(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *info) {
     (void)proxy;
     struct hotkey *h = info;
@@ -64,16 +70,20 @@ static CGEventRef on_event(CGEventTapProxy proxy, CGEventType type, CGEventRef e
         if (is_stopping(h)) return event;
         CGEventTapEnable(h->tap, true);
         /* The key may have been released while the tap was off. */
+        uint32_t before = crastu_input_core_held(h->core);
         crastu_input_core_resync(h->core, key_is_down(h) ? 1 : 0, now_ns / 1000000);
+        if (crastu_input_core_held(h->core) != before) tell_key_moved();
         return event;
     }
     if (event == NULL) return event;
     if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == CRASTU_INPUT_OWN_EVENT) return event;
+    uint32_t before = crastu_input_core_held(h->core);
     crastu_input_core_feed(h->core, (uint32_t)type,
                            CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode),
                            (uint64_t)CGEventGetFlags(event),
                            crastu_input_event_ms(CGEventGetTimestamp(event), now_ns,
                                                  h->timebase.numer, h->timebase.denom));
+    if (crastu_input_core_held(h->core) != before) tell_key_moved();
     return event;
 }
 
