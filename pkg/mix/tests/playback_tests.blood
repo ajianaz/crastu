@@ -1,0 +1,300 @@
+/// The promise of issue #33: what the device plays is what the export writes.
+namespace mix
+
+/// The scene's voice and music as files, three seconds long.
+fn files() -> Vec<mix.fakes.File> {
+    let voice: Vec<f32> = []
+    for i in 0..LENGTH {
+        let t = i.to_f64() / 48000.0
+        let syllables = 0.5 + 0.5 * std.f64.sin(std.f64.TAU * 3.0 * t)
+        let throat = std.f64.sin(std.f64.TAU * 180.0 * t) + 0.5 * std.f64.sin(std.f64.TAU * 900.0 * t)
+        voice.push((0.4 * syllables * throat).to_f32())
+    }
+    [
+        mix.fakes.File { path: "voice", channels: 1, sound: .Samples { samples: move voice } },
+        mix.fakes.File { path: "music", channels: 2, sound: .Tone { hz: 330.0, level: 0.5, frames: 10 * LENGTH } },
+        mix.fakes.File { path: "picture only", channels: 2, sound: .Nothing },
+    ]
+}
+
+const LENGTH: u64 = 144000
+
+/// Voice over ducked music with fades, a cut inside the voice, a gain ramp, and a generated sound
+/// from memory at the end. The voice comes from `Source`s that read a file as it plays.
+fn show_mix() -> Mixer needs { ports.Media } fails { ports.Failure, Error } {
+    let timeline = Timeline {
+        clips: [
+            Clip { track: .Voice, source: 0, start: 24000, length: 30001, source_offset: 1235, fade_in: 480, fade_out: 960 },
+            Clip { track: .Voice, source: 0, start: 70000, length: 20000, source_offset: 60007, gain: 0.8 },
+            Clip { track: .Music, source: 1, start: 0, length: 100000, source_offset: 48000 * 7 + 11, fade_in: 9600, fade_out: 4800 },
+            Clip { track: .Music, source: 1, start: 98000, length: 30000, fade_in: 2000, fade_out: 12000 },
+            Clip { track: .Voice, source: 2, start: 110000, length: 4800 },
+        ]
+        music_gain: Automation.new([GainPoint { pos: 0, gain: 1.0 }, GainPoint { pos: 90000, gain: 0.6 }])
+    }
+    let chime = mono(sine(880.0, 0.3, 4800, RATE))
+    Mixer.new(move timeline, [Source.of_file("voice")?, Source.of_file("music")?, move chime], Config {})?
+}
+
+/// All of `show_mix`, as an export renders it.
+const SHOW: u64 = 128000
+
+fn bounce_all(mut m: Mixer) -> Vec<f32> needs { ports.Media } fails { ports.Failure } {
+    let out: Vec<f32> = []
+    m.bounce(0, SHOW) { piece => for s in piece { out.push(s) } }?
+    out
+}
+
+/// Plays until the player stops, or the device has taken `most` frames, in blocks of odd sizes.
+fn play_on(mut p: Player, most: u64) -> Vec<f32> needs { Speaker, ports.Media, mix.fakes.Control } fails { ports.Failure } {
+    let _ = mix.fakes.Control.take_tape()
+    p.play()?
+    let sizes: [u64; 6] = [441, 1, 1023, 512, 77, 960]
+    let pulled: u64 = 0
+    let turn: u64 = 0
+    while p.is_playing() && pulled < most {
+        let n = std.num.min(sizes[turn % 6], most - pulled)
+        mix.fakes.Control.pull(n)
+        pulled += n
+        turn += 1
+        if turn % 2 == 0 { p.pump()? }
+    }
+    mix.fakes.Control.take_tape()
+}
+
+/// How late `tape` is against `want`: the shift at which they are closest.
+fn align(tape: [f32], want: [f32]) -> u64 {
+    let best: u64 = 0
+    let least = std.f64.INFINITY
+    for late in 0..200 {
+        let off: f64 = 0.0
+        for i in 0..2000 { off = off + (tape[2 * (late + i)] - want[2 * i]).abs().to_f64() }
+        if off < least { least = off; best = late }
+    }
+    best
+}
+
+/// The largest difference between a tape and the bounce from sample `from`, after aligning them.
+fn worst_difference(tape: [f32], bounce: [f32], from: u64) -> f32 {
+    let want = bounce[(2 * from)..bounce.len()]
+    let late = align(tape, want)
+    let worst: f32 = 0.0
+    for i in 0..std.num.min(tape.len() - 2 * late, want.len()) {
+        worst = std.f32.max(worst, (tape[2 * late + i] - want[i]).abs())
+    }
+    worst
+}
+
+test "live playback equals the bounce, with odd blocks, a pause and a seek" {
+    provide { mix.fakes.World.Live(files()) } {
+        let m = show_mix()?
+        let bounce = bounce_all(mut m)?
+        assert peak_of(bounce) > 0.5
+        let p = Player.new(show_mix()?)
+
+        let first = play_on(mut p, 50_000)?
+        assert Speaker.underruns() == 0
+        assert first.len() == 100_000
+        assert worst_difference(first, bounce, 0) < 1.0e-6
+
+        p.pause()
+        let paused = p.position()
+        assert paused == 50_000 - mix.fakes.LEAD_IN
+        mix.fakes.Control.pull(5000)
+        assert p.position() == paused
+        let second = play_on(mut p, 20_000)?
+        assert worst_difference(second, bounce, paused) < 1.0e-6
+
+        p.seek(97_531)?
+        assert p.position() == 97_531
+        p.pause()
+        let last = play_on(mut p, 1_000_000)?
+        assert worst_difference(last, bounce, 97_531) < 1.0e-6
+        assert !p.is_playing()
+        assert p.position() == SHOW
+        assert Speaker.underruns() == 0
+        assert mix.fakes.Control.open_files() == 0
+    }
+}
+
+test "at the export's gain the preview equals the export, at its own gain it is quieter" {
+    provide { mix.fakes.World.Live(files()) } {
+        let m = show_mix()?
+        let level = m.match_loudness(0, SHOW, -9.0)?
+        assert level.gain > 1.2
+        assert ((level.lufs ?? 0.0) + 9.0).abs() <= 0.1
+        let wav: Vec<u8> = []
+        let _ = m.export_wav(0, SHOW, .Some(-9.0)) { piece => wav.push_bytes(piece) }?
+        let export = audio.decode_wav(wav)?
+
+        let p = Player.new(show_mix()?)
+        let plain = play_on(mut p, 40_000)?
+        assert worst_difference(plain, export.samples, 0) > 0.1
+        p.seek(0)?
+        p.set_gain(level.gain)?
+        p.pause()
+        let loud = play_on(mut p, 1_000_000)?
+        assert worst_difference(loud, export.samples, 0) < 1.0e-6
+    }
+}
+
+test "a gain change while playing goes on from what is heard" {
+    provide { mix.fakes.World.Live(files()) } {
+        let p = Player.new(show_mix()?)
+        let _ = play_on(mut p, 30_000)?
+        let heard = p.position()
+        p.set_gain(0.5)?
+        assert p.is_playing()
+        assert p.position() == heard
+        assert mix.fakes.Control.starts() == 2
+        let _ = p.into_mixer()
+        assert mix.fakes.Control.open_files() == 0
+    }
+}
+
+test "a device that starves is counted and playback goes on without losing a sample" {
+    provide { mix.fakes.World.Live(files()) } {
+        let m = show_mix()?
+        let bounce = bounce_all(mut m)?
+        let p = Player.new(show_mix()?)
+        p.play()?
+        // Nobody pumps while the device takes more than the ring holds.
+        mix.fakes.Control.pull(mix.fakes.LEAD_IN + mix.fakes.RING + 500)
+        assert Speaker.underruns() == 500
+        assert p.position() == mix.fakes.RING
+        let before = mix.fakes.Control.take_tape()
+        p.pump()?
+        mix.fakes.Control.pull(1000)
+        assert Speaker.underruns() == 500
+        let after = mix.fakes.Control.take_tape()
+        let lead = 2 * mix.fakes.LEAD_IN
+        let ring = 2 * mix.fakes.RING
+        assert first_difference(before[lead..(lead + ring)], bounce[0..ring]) == .None
+        assert first_difference(after, bounce[ring..(ring + 2000)]) == .None
+    }
+}
+
+test "a failure pauses the player where it was" {
+    provide { mix.fakes.World.Live(files()) } {
+        let gone = ports.Failure { kind: .Device, message: "gone" }
+        let p = Player.new(show_mix()?)
+        mix.fakes.Control.break_start(gone)
+        assert (try p.play()) is .Err(_)
+        assert !p.is_playing()
+        let _ = play_on(mut p, 40_000)?
+        let heard = p.position()
+        mix.fakes.Control.break_files(gone)
+        let failed = false
+        for _ in 0..50 {
+            mix.fakes.Control.pull(1000)
+            if (try p.pump()) is .Err(f) { failed = true; assert f == gone; break }
+        }
+        assert failed
+        assert !p.is_playing()
+        assert p.position() > heard
+        assert mix.fakes.Control.open_files() == 0
+    }
+}
+
+test "playing at the end starts over, and an empty timeline plays nothing" {
+    provide { mix.fakes.World.Live(files()) } {
+        let p = Player.new(show_mix()?)
+        p.seek(std.u64.MAX)?
+        assert p.position() == SHOW
+        p.play()?
+        assert p.position() == 0
+        let empty = Player.new(Mixer.new(Timeline {}, [], Config {})?)
+        empty.play()?
+        empty.pump()?
+        assert !empty.is_playing()
+    }
+}
+
+test "cuts, fades and the duck of the whole show leave no click" {
+    provide { mix.fakes.World.Live(files()) } {
+        let m = show_mix()?
+        assert find_clicks(bounce_all(mut m)?, 2) == []
+    }
+}
+
+test "files are read a little ahead, from any frame, and closed when their clip is over" {
+    provide { mix.fakes.World.Live(files()) } {
+        let clip = Clip { track: .Music, source: 0, start: 500, length: 20000, source_offset: 48000 * 20 + 13 }
+        let m = Mixer.new(Timeline { clips: [clip] }, [Source.of_file("music")?], Config {})?
+        let out: Vec<f32> = Vec.filled(8000, 0.0)
+        for start in [0u64, 3000, 15001] {
+            m.seek(start)
+            m.pull(mut out)?
+            for pos in [start + 700, start + 3999] {
+                for c in 0..2 {
+                    let want = mix.fakes.tone_at(330.0, 0.5, clip.source_offset + pos - clip.start, c)
+                    assert out[2 * (pos - start) + c] == want
+                }
+            }
+        }
+        assert m.streams[0].samples.len() <= 2 * 2 * READ_FRAMES + 4096
+        assert mix.fakes.Control.largest_read() <= 2 * READ_FRAMES
+        // The step within what was decoded needed no new reader, the jump did.
+        assert mix.fakes.Control.opened() == 2
+        m.seek(30000)
+        m.pull(mut out)?
+        assert peak_of(out) == 0.0
+        assert mix.fakes.Control.open_files() == 0
+    }
+}
+
+test "a rate whose frames fall between microseconds starts on the right one" {
+    provide { mix.fakes.World.Live([mix.fakes.File { path: "x", channels: 1, sound: .Tone { hz: 700.0, level: 0.5, frames: 10_000_000 } }]) } {
+        for (rate, offset) in [(44100u32, 1_234_567u64), (48000, 5), (22050, 99_991), (11025, 7)] {
+            let clip = Clip { track: .Music, source: 0, start: 0, length: 5000, source_offset: offset }
+            let m = Mixer.new(Timeline { clips: [clip] }, [Source.of_file("x")?], Config { sample_rate: rate })?
+            let out: Vec<f32> = Vec.filled(2000, 0.0)
+            m.pull(mut out)?
+            assert out[1600] == mix.fakes.tone_at(700.0, 0.5, offset + 800, 0)
+            m.close()
+        }
+    }
+}
+
+test "a file ends before its clip, or has no sound at all" {
+    provide { mix.fakes.World.Live(files()) } {
+        let clip = Clip { track: .Voice, source: 0, start: 0, length: 10000, source_offset: LENGTH - 4000 }
+        let beyond = Clip { source_offset: std.u64.MAX - 5, ..clip }
+        let m = Mixer.new(Timeline { clips: [clip, beyond] }, [Source.of_file("voice")?], Config {})?
+        let out: Vec<f32> = Vec.filled(20000, 0.0)
+        m.pull(mut out)?
+        assert peak_of(out[0..8000]) > 0.1
+        assert peak_of(out[8000..20000]) == 0.0
+        assert (try Source.of_file("picture only")) is .Err(ports.Failure { kind: .Unsupported, .. })
+    }
+}
+
+/// What an app's worker does; it builds the player itself, because a task owns what it makes.
+fn play_out() -> u64 needs { Speaker, ports.Media } fails { ports.Failure, Error } {
+    let p = Player.new(show_mix()?)
+    p.play()?
+    while p.is_playing() { p.pump()? }
+    p.position()
+}
+
+test "a worker plays while the device pulls from its own thread" {
+    provide { mix.fakes.World.Live(files()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let m = show_mix()?
+        let want = energy(bounce_all(mut m)?)
+        let (end, tape) = scope {
+            let worker = fork { play_out() ?? 0 }
+            let tape: Vec<f32> = []
+            while !std.tasks.Task.is_finished(worker) {
+                mix.fakes.Control.pull(64)
+                tape.append_move(mix.fakes.Control.take_tape())
+            }
+            let end = std.tasks.Task.join_ok(move worker)
+            tape.append_move(mix.fakes.Control.take_tape())
+            (end, move tape)
+        }
+        assert end == SHOW
+        // The device may starve here, so there can be gaps, but every sample comes out once. It
+        // stops within a few frames of the end, and the show ends in a fade.
+        assert (energy(tape) / want - 1.0).abs() < 1.0e-6
+    }
+}

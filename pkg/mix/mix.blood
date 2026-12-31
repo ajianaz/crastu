@@ -1,19 +1,22 @@
-/// One mixer for preview and export. A `Timeline` of voice and music `Clip`s plays `Source`s
-/// through clip gain and fades, a voice bus that ducks the music bus, a master gain and a
-/// true-peak `Limiter`. `Mixer.process` serves the output device and `Mixer.bounce` serves export;
-/// `Mixer.export_wav` adds loudness to a target and a 24-bit WAV.
+/// One mixer for preview and export. A `Timeline` of voice and music `Clip`s plays `Source`s, from
+/// memory or read from a file as they play, through clip gain and fades, a voice bus that ducks
+/// the music bus, a master gain and a true-peak `Limiter`.
 ///
-/// The promise: rendering in blocks of any size gives sample-for-sample the output of rendering in
-/// one go. It holds because time is an integer sample position and every stage is either a pure
-/// function of that position or a causal filter that steps one sample at a time.
+/// `Player` plays it through a `Speaker`. `Mixer.bounce` hands it to an export piece by piece,
+/// `Mixer.match_loudness` finds the gain for a loudness and `Mixer.export_wav` writes a WAV.
 ///
-/// Limits, for the clipper to lift: an export holds the mix and the WAV in memory (at most 93
-/// minutes at 48 kHz), and a mixer owns its sources, so building another one copies the PCM.
+/// The promise: rendering in blocks of any size, from any position, gives sample-for-sample the
+/// output of rendering in one go. It holds because time is an integer sample position and every
+/// stage is either a pure function of that position or a filter with a short memory that steps one
+/// sample at a time. So what is heard is what is exported.
+///
+/// Nothing holds a whole file or export in memory; a clip keeps a fraction of a second. Sources
+/// in memory are for short generated sound, which `PcmCache` keeps.
 namespace mix
 
 @derive(Copy, Eq, Show)
 pub enum Error {
-    /// The sample rate is zero.
+    /// The sample rate is zero, or more than a WAV file can name.
     SampleRate
     /// A source is neither mono nor stereo.
     Channels { source: u64 }
@@ -23,10 +26,8 @@ pub enum Error {
     Gain
     /// The limiter's ceiling is above full scale, where a device and a WAV file clip.
     Ceiling
-    /// The span does not fit in memory. Render it in pieces with `Mixer.process`.
+    /// More than a WAV file can hold, which is 4 hours at 48 kHz.
     TooLong { frames: u64 }
-    /// The sample rate or the length does not fit in a WAV header.
-    Wav
 }
 
 /// Decibels to a linear gain.

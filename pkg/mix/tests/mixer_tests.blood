@@ -3,7 +3,7 @@ namespace mix
 
 test "a cut lands on the event sample" {
     let m = solo(Clip { track: .Music, source: 0, start: 1000, length: 500 }, mono(Vec.filled(4000, 0.5)))?
-    let out = m.bounce(0, 2000)?
+    let out = rendered(mut m, 0, 2000)
     let first: u64 = 2000
     let last: u64 = 0
     for i in 0..2000 {
@@ -19,7 +19,7 @@ test "a clip plays its source from the offset at its start, mono on both sides" 
     for i in 0..20000 { ramp.push(i.to_f32() * 1.0e-5) }
     let want = ramp.clone()
     let clip = Clip { track: .Music, source: 0, start: 1000, length: 5000, source_offset: 250, gain: 0.5 }
-    let out = bounced(solo(clip, mono(move ramp))?, 0, 7000)?
+    let out = bounced(solo(clip, mono(move ramp))?, 0, 7000)
     for pos in [1500u64, 2000, 4000, 5900] {
         assert out[pos * 2] == want[250 + pos - 1000] * 0.5
         assert out[pos * 2 + 1] == out[pos * 2]
@@ -29,7 +29,7 @@ test "a clip plays its source from the offset at its start, mono on both sides" 
 
 test "a source is silent past its end and a partial frame is not played" {
     let clip = Clip { track: .Music, source: 0, start: 0, length: 1000 }
-    let out = bounced(solo(clip, wide(Vec.filled(401, 0.5)))?, 0, 1000)?
+    let out = bounced(solo(clip, wide(Vec.filled(401, 0.5)))?, 0, 1000)
     assert out[2 * 199] == 0.5
     assert peak_of(out[400..2000]) == 0.0
 }
@@ -44,7 +44,7 @@ test "buses, channels and the music gain are routed as documented" {
         ]
         music_gain: Automation.new([GainPoint { pos: 0, gain: 0.0 }, GainPoint { pos: 50000, gain: 1.0 }])
     }
-    let out = bounced(Mixer.new(move timeline, [wide(move voice), wide(move music)], Config {})?, 0, 60000)?
+    let out = bounced(Mixer.new(move timeline, [wide(move voice), wide(move music)], Config {})?, 0, 60000)
     // Music at a tenth of its ramp, not ducked. The ramp does not touch the voice.
     assert (out[10000] - 0.04).abs() < 1.0e-6
     assert (out[10001] - 0.02).abs() < 1.0e-6
@@ -67,7 +67,7 @@ test "no clicks at cuts, fades and ducking" {
         Clip { track: .Music, source: 1, start: 100, length: 80333, source_offset: 411 },
     ] }
     let sources = [mono(sine(300.0, 0.5, n, RATE)), wide(sine_stereo(200.0, 0.4, n))]
-    let out = bounced(Mixer.new(move timeline, sources.to_vec(), Config {})?, 0, n)?
+    let out = bounced(Mixer.new(move timeline, sources.to_vec(), Config {})?, 0, n)
     assert peak_of(out) > 0.3
     assert max_jump(out) < 0.08
     // The detector does catch a hard cut.
@@ -86,14 +86,14 @@ test "ducking lowers the music by the set amount and brings it back" {
         Clip { track: .Music, source: 1, start: 0, length: n },
     ] }
     let sources = [mono(Vec.filled(n, 0.0)), mono(sine(500.0, 0.4, n, RATE))]
-    let out = bounced(Mixer.new(move timeline, sources.to_vec(), Config {})?, 0, n)?
+    let out = bounced(Mixer.new(move timeline, sources.to_vec(), Config {})?, 0, n)
     let free = level_db(out, 9600)
     assert (level_db(out, RATE + 9600) - free + 12.0).abs() < 0.3
     assert (level_db(out, 2 * RATE + 24000) - free).abs() < 0.3
 }
 
 test "a loud mix never passes the ceiling and is limited, not clipped" {
-    let out = bounced(scene(8.0)?, 0, SCENE)?
+    let out = bounced(scene(8.0)?, 0, SCENE)
     let ceiling = db_to_gain(-1.0)
     let peak = peak_of(out)
     assert peak <= ceiling
@@ -107,7 +107,7 @@ test "a loud mix never passes the ceiling and is limited, not clipped" {
 test "bad input is refused" {
     let clip = Clip { track: .Voice, source: 3, start: 0, length: 10 }
     assert (try Mixer.new(Timeline { clips: [clip] }, [], Config {})) is .Err(.UnknownSource { clip: 0, source: 3 })
-    assert (try Mixer.new(Timeline {}, [Source { channels: 3, samples: [] }], Config {})) is .Err(.Channels { source: 0 })
+    assert (try Mixer.new(Timeline {}, [Source.Memory { channels: 3, samples: [] }], Config {})) is .Err(.Channels { source: 0 })
     assert (try Mixer.new(Timeline {}, [], Config { sample_rate: 0 })) is .Err(.SampleRate)
     assert (try Mixer.new(Timeline {}, [], Config { master_gain: std.f32.NAN })) is .Err(.Gain)
     assert (try Mixer.new(Timeline {}, [], Config { ceiling_db: 0.1 })) is .Err(.Ceiling)
@@ -118,9 +118,7 @@ test "bad input is refused" {
     let bent = Automation.new([GainPoint { pos: 0, gain: std.f32.NAN }])
     assert (try Mixer.new(Timeline { music_gain: move bent }, [], Config {})) is .Err(.Gain)
     let empty = Mixer.new(Timeline {}, [], Config {})?
-    assert (try empty.bounce(0, std.u64.MAX)) is .Err(.TooLong { .. })
-    assert empty.bounce(10, 5)?.len() == 0
-    assert peak_of(empty.bounce(0, 10)?) == 0.0
+    assert peak_of(rendered(mut empty, 0, 10)) == 0.0
 }
 
 test "positions near the end of time and samples that are not numbers do no harm" {
@@ -133,7 +131,7 @@ test "positions near the end of time and samples that are not numbers do no harm
         Clip { track: .Voice, source: 0, start: std.u64.MAX - 5, length: 100 },
     ] }
     let m = Mixer.new(move timeline, [mono(move bad)], Config {})?
-    let out = m.bounce(0, 3000)?
+    let out = rendered(mut m, 0, 3000)
     for s in out { assert std.f32.is_finite(s) }
     assert peak_of(out) > 0.2
     let odd: Vec<f32> = Vec.filled(7, 1.0)
