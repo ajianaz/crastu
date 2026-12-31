@@ -23,6 +23,9 @@ test "text is as wide as HarfBuzz makes it" {
         assert units(f, "\"Ta\" 'Vo'") == 8923.0
         assert units(f, "é è Ž") == 4790.0
         assert units(f, "") == 0.0
+        // Control characters take no room and leave the kerning alone; a tab is a space.
+        assert units(f, "A\u{AD}V\u{200D}A\u{FE0F}TAR") == 7982.0
+        assert units(f, "Hello\tWorld") == 11465.0
     }
 }
 
@@ -42,6 +45,20 @@ test "a broken kerning table gives numbers, not traps" (seed: u64, mut t: std.Ta
     for g in 0u64..40 { assert pair_kerning(k, gpos, g, 40 - g).abs() < 1 << 40 }
 }
 
+@timeout(ms: 1000)
+test "a small table that claims huge counts is read at once" {
+    // One Latin script whose language claims 16000 features; each is `kern` and claims 27000 lookups.
+    let gpos = Vec.filled<u8>(60, 0)
+    for (at, byte) in [(5u64, 10u8), (7, 30), (9, 50), (11, 1), (17, 8), (19, 2), (24, 0x3E)] { gpos[at] = byte }
+    let latn = b"latn"
+    let kern = b"kern"
+    for i in 0u64..4 {
+        gpos[12 + i] = latn[i]
+        gpos[32 + i] = kern[i]
+    }
+    assert read_kerning(gpos).lookups.is_empty()
+}
+
 /// The page of the golden picture: a title and a caption in the middle of a karaoke word.
 priv fn caption_page() -> Composition {
     let words: Vec<WordTiming> = [
@@ -53,7 +70,7 @@ priv fn caption_page() -> Composition {
         pop_in: .Some(PopIn { from_scale: 0.8, curve: .Spring { spring: Spring { duration: 0.35, bounce: 0.4 } } }),
         ..CaptionStyle.new()
     }
-    let title = TitleLayer {
+    let title = LayerKind.Title {
         text: "Perjalanan ke Jawa", font_size: 72.0, color: Rgba.rgb(255, 255, 255),
         area: Rect.new(0.1, 0.08, 0.8, 0.1), enter: .None,
     }
@@ -61,8 +78,8 @@ priv fn caption_page() -> Composition {
         version: COMPOSITION_VERSION, width: 1080, height: 1920, fps: 30, duration: 3.0,
         layers: [
             Layer.new(0.0, 3.0, .Solid { color: Rgba.rgb(24, 40, 56) }),
-            Layer.new(0.0, 3.0, .Title { title }),
-            Layer.new(0.0, 3.0, .Caption { caption: CaptionLayer { words, style } }),
+            Layer.new(0.0, 3.0, title),
+            Layer.new(0.0, 3.0, .Caption { words, style }),
         ],
     }
 }
@@ -103,8 +120,8 @@ test "the golden caption frame" {
         assert r.surface.pixels != pixels
         r.draw(render_at(comp, 1.4, f), f)
         assert r.surface.pixels == pixels
-        assert std.enc.hex_str(std.crypto.sha256(pixels)) == "f4ef45dc165ddf1e3498061c1efb61c72ed3427c829b599c8504f40f6ed19186"
-        assert frame_key(comp, 1.4, f) == "13299fb40ece524643cf67d8b647fa396cb9541439558ae3c09183c4c34b6f86"
+        assert std.enc.hex_str(std.crypto.sha256(pixels)) == "086d668edd4807e2b4cd4de27ff8132450e6a343cd04c86581b5c7a4e6c62cc2"
+        assert frame_key(comp, 1.4, f) == "a09bf30a46c0f571695d9495db5aa99196b9ce14a71df1023346eb5bd7ef48d1"
     }
 }
 
