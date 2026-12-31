@@ -1,0 +1,90 @@
+/// The job queue. A job is data, a kind and its input, and the app's `Worker` layer knows how to
+/// run each kind. Heavy GPU work has its own slots, so it never runs more often than the machine
+/// can take, while light CPU jobs keep going.
+namespace jobs
+
+/// Which slots a job waits for.
+@derive(Copy, Eq, Show)
+pub enum Gate { Cpu, Gpu }
+
+@derive(Eq)
+pub enum Status {
+    Queued
+    /// `progress` runs from 0.0 to 1.0, `message` is for people.
+    Running { progress: f32, message: str }
+    /// What the worker returned, as JSON.
+    Done { result: str }
+    Failed { reason: str }
+    Cancelled
+    /// Crastu ended before the job did. Only after a restart, see `recover`.
+    Interrupted
+}
+
+pub fn Status.is_finished(s: Status) -> bool { !(s is .Queued | .Running { .. }) }
+
+/// Times are Unix milliseconds. No `Show`: input and result hold paths and transcripts.
+@derive(Eq)
+pub struct Job {
+    pub id: core.Id<core.Job>
+    /// Such as `transcribe`.
+    pub kind: str
+    pub gate: Gate
+    /// JSON the worker understands. It is stored, so never put a secret in it.
+    pub input: str
+    pub status: Status
+    pub queued_ms: i64
+    pub started_ms: Option<i64>
+    pub finished_ms: Option<i64>
+}
+
+/// The jobs that changed, oldest change first, and the cursor to pass next time.
+pub struct Changes { pub cursor: u64, pub jobs: Vec<Job> }
+
+/// Runs jobs. The app provides one layer that covers every kind.
+pub shareable service Worker {
+    /// Returns the result as JSON. Between steps, report with `Queue.progress` and stop early when
+    /// `Queue.is_cancelled`; what a cancelled job returns is dropped.
+    fn run(job: Job) -> str fails { ports.Failure };
+}
+
+pub shareable service Queue {
+    /// Fails once the queue is closed.
+    fn submit(kind: str, gate: Gate, input: str) -> core.Id<core.Job> fails { ports.Failure };
+    fn job(id: core.Id<core.Job>) -> Option<Job>;
+    /// Jobs that have not finished, oldest first.
+    fn active() -> Vec<Job>;
+    /// Every job that changed after `cursor`, in its latest state; start at 0. Steps between two
+    /// calls are merged, the final state is never lost. The interface and `save` poll this.
+    fn changes(cursor: u64) -> Changes;
+    /// Drops a queued job at once and asks a running one to stop. False when there is nothing to
+    /// cancel: the job is unknown or finished.
+    fn cancel(id: core.Id<core.Job>) -> bool;
+    fn is_cancelled(id: core.Id<core.Job>) -> bool;
+    fn progress(id: core.Id<core.Job>, fraction: f32, message: str);
+    /// Lets the running jobs end and starts no others; `run_jobs` then returns.
+    fn close();
+    /// For `run_jobs`: waits for a job, marks it as running and hands it over. `.None` when closed.
+    priv fn take(gate: Gate) -> Option<Job>;
+    /// For `run_jobs`: the end of a job that `take` handed over.
+    priv fn finish(id: core.Id<core.Job>, outcome: Status);
+}
+
+/// How many jobs run at once behind each gate, at least one.
+@derive(Copy)
+pub struct Slots { pub cpu: u64 = 2, pub gpu: u64 = 1 }
+
+/// Runs jobs until the queue is closed. Fork it next to the interface.
+pub fn run_jobs(slots: Slots) needs { Queue, Worker, std.tasks.Tasks } {
+    let cpu = std.num.max(slots.cpu, 1)
+    let total = cpu + std.num.max(slots.gpu, 1)
+    std.tasks.for_n_unordered(total, total) { i => serve(if i < cpu { .Cpu } else { .Gpu }) }
+}
+
+priv fn serve(gate: Gate) needs { Queue, Worker } {
+    while Queue.take(gate) is .Some(job) {
+        let outcome: Status = try { .Done { result: Worker.run(job)? } } catch {
+            ports.Failure { message, .. } => .Failed { reason: message }
+        }
+        Queue.finish(job.id, outcome)
+    }
+}

@@ -1,0 +1,172 @@
+/// The live `Queue`: a `Book` of jobs behind one lock, and a channel of waiting ids per gate.
+namespace jobs
+
+pub layer Queue.Live: Queue needs { std.sys.Clock, std.sys.Random } {
+    let book: std.sync.Mutex<Book> = new_book()
+    let cpu: std.sync.Channel<core.Id<core.Job>> = new_line()
+    defer release_line(move cpu)
+    let gpu: std.sync.Channel<core.Id<core.Job>> = new_line()
+    defer release_line(move gpu)
+
+    fn submit(kind: str, gate: Gate, input: str) -> core.Id<core.Job> fails { ports.Failure } {
+        let id = submit_to(book, kind, gate, input)?
+        // Refused only after `close`; the job then stays queued, as the others in the line do.
+        let _ = match gate { .Cpu => cpu.send(id), .Gpu => gpu.send(id) }
+        id
+    }
+    fn job(id: core.Id<core.Job>) -> Option<Job> { book.with { mut b => b.job(id) } }
+    fn active() -> Vec<Job> { book.with { mut b => b.active() } }
+    fn changes(cursor: u64) -> Changes { book.with { mut b => b.changes_after(cursor) } }
+    fn cancel(id: core.Id<core.Job>) -> bool {
+        let now = now_ms()
+        book.with { mut b => b.cancel(id, now) }
+    }
+    fn is_cancelled(id: core.Id<core.Job>) -> bool { book.with { mut b => b.is_cancelled(id) } }
+    fn progress(id: core.Id<core.Job>, fraction: f32, message: str) {
+        book.with { mut b => b.progress(id, fraction, message) }
+    }
+    fn close() {
+        book.with { mut b => b.closed = true }
+        cpu.close()
+        gpu.close()
+    }
+    fn take(gate: Gate) -> Option<Job> { match gate { .Cpu => take_from(book, cpu), .Gpu => take_from(book, gpu) } }
+    fn finish(id: core.Id<core.Job>, outcome: Status) {
+        let now = now_ms()
+        book.with { mut b => b.finish(id, outcome, now) }
+    }
+}
+
+priv fn new_book() -> std.sync.Mutex<Book> { std.sync.Mutex.new(Book {}) }
+
+priv fn new_line() -> std.sync.Channel<core.Id<core.Job>> { std.sync.Channel.unbounded() }
+
+priv fn release_line(move line: std.sync.Channel<core.Id<core.Job>>) { std.sync.Channel.release(move line) }
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+priv fn submit_to(book: std.sync.Mutex<Book>, kind: str, gate: Gate, input: str) -> core.Id<core.Job>
+    needs { std.sys.Clock, std.sys.Random } fails { ports.Failure } {
+    let fresh = core.new_id<core.Job>() catch {
+        _ => fail ports.Failure { kind: .Internal, message: "No random numbers for a job id" }
+    }
+    let now = now_ms()
+    let added = book.with { mut b => b.add(fresh, kind, gate, input, now) }
+    added ?? fail ports.Failure { kind: .Internal, message: "The job queue is closed" }
+}
+
+/// Waits for the next job in `line` that is still wanted. `.None` once the queue is closed.
+priv fn take_from(book: std.sync.Mutex<Book>, line: std.sync.Channel<core.Id<core.Job>>) -> Option<Job> needs { std.sys.Clock } {
+    while true {
+        let id = line.recv() catch { std.sync.ChannelClosed {} => return .None }
+        let now = now_ms()
+        let (closed, job) = book.with { mut b => (b.closed, b.start(id, now)) }
+        if closed || job is .Some(_) { return job }
+    }
+    .None
+}
+
+// The book: plain state and its rules, no lock and no clock.
+
+priv struct Entry {
+    job: Job
+    cancelled: bool = false
+    /// The number of its last change.
+    changed: u64 = 0
+}
+
+priv struct Book {
+    /// In the order of submission.
+    entries: Map<core.Id<core.Job>, Entry> = Map.new()
+    changes: u64 = 0
+    closed: bool = false
+    last: core.Id<core.Job> = core.Id { uuid: std.Uuid.nil() }
+}
+
+/// Adds a queued job under `fresh`, or under the id after the last one when that would not sort
+/// behind it, so ids always sort by submission. `.None` when the queue is closed.
+priv fn Book.add(mut b: Book, fresh: core.Id<core.Job>, kind: str, gate: Gate, input: str, now: i64) -> Option<core.Id<core.Job>> {
+    if b.closed { return .None }
+    let id = if fresh > b.last { fresh } else { core.Id<core.Job> { uuid: b.last.uuid.after() } }
+    b.last = id
+    b.changes += 1
+    b.entries.insert(id, Entry {
+        job: Job {
+            id, kind: kind.clone(), gate, input: input.clone(),
+            status: .Queued, queued_ms: now, started_ms: .None, finished_ms: .None,
+        },
+        changed: b.changes,
+    })
+    .Some(id)
+}
+
+priv fn Book.job(b: Book, id: core.Id<core.Job>) -> Option<Job> {
+    let .Some(entry) = b.entries.get_view(id) else { return .None }
+    .Some(entry.job.clone())
+}
+
+priv fn Book.active(b: Book) -> Vec<Job> {
+    [e.job.clone() for e in b.entries.values_view() if !e.job.status.is_finished()]
+}
+
+priv fn Book.changes_after(b: Book, cursor: u64) -> Changes {
+    let changed: Vec<(u64, u64)> = []
+    let entries = b.entries.values_view()
+    for i in 0..entries.len() { if entries[i].changed > cursor { changed.push((entries[i].changed, i)) } }
+    changed.sort()
+    Changes { cursor: b.changes, jobs: [entries[c.1].job.clone() for c in changed] }
+}
+
+priv fn Book.is_cancelled(b: Book, id: core.Id<core.Job>) -> bool {
+    match b.entries.get_view(id) { .Some(entry) => entry.cancelled, .None => false }
+}
+
+/// Marks a job as running and returns it, unless it was cancelled while it waited or the queue
+/// has closed.
+priv fn Book.start(mut b: Book, id: core.Id<core.Job>, now: i64) -> Option<Job> {
+    if b.closed || !(b.status(id) is .Some(.Queued)) { return .None }
+    b.set(id, .Running { progress: 0.0, message: "" })
+    let _ = b.entries.modify(id) { mut e => e.job.started_ms = .Some(now) }
+    b.job(id)
+}
+
+/// Ignored for a job that is not running.
+priv fn Book.progress(mut b: Book, id: core.Id<core.Job>, fraction: f32, message: str) {
+    if b.status(id) is .Some(.Running { .. }) {
+        // Not a number reads as no progress.
+        let progress: f32 = if fraction >= 1.0 { 1.0 } else if fraction > 0.0 { fraction } else { 0.0 }
+        b.set(id, .Running { progress, message: message.clone() })
+    }
+}
+
+priv fn Book.cancel(mut b: Book, id: core.Id<core.Job>, now: i64) -> bool {
+    let .Some(status) = b.status(id) else { return false }
+    if status.is_finished() { return false }
+    let _ = b.entries.modify(id) { mut e => e.cancelled = true }
+    if status is .Queued { b.end(id, .Cancelled, now) }
+    true
+}
+
+/// A job that was asked to stop ends as cancelled, whatever it returned.
+priv fn Book.finish(mut b: Book, id: core.Id<core.Job>, outcome: Status, now: i64) {
+    b.end(id, if b.is_cancelled(id) { .Cancelled } else { outcome.clone() }, now)
+}
+
+priv fn Book.end(mut b: Book, id: core.Id<core.Job>, move status: Status, now: i64) {
+    b.set(id, move status)
+    let _ = b.entries.modify(id) { mut e => e.job.finished_ms = .Some(now) }
+}
+
+priv fn Book.status(b: Book, id: core.Id<core.Job>) -> Option<Status> {
+    let .Some(entry) = b.entries.get_view(id) else { return .None }
+    .Some(entry.job.status.clone())
+}
+
+priv fn Book.set(mut b: Book, id: core.Id<core.Job>, move status: Status) {
+    b.changes += 1
+    let number = b.changes
+    let _ = b.entries.modify(id) { mut e =>
+        e.job.status = status.clone()
+        e.changed = number
+    }
+}
