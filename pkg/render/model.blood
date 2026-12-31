@@ -1,0 +1,158 @@
+/// The composition: plain, versioned data with validation. All times are seconds on one timeline.
+namespace render
+
+/// Written into every `Composition`. Bump it when a field changes meaning.
+pub const COMPOSITION_VERSION: u32 = 1
+
+/// The largest frame side.
+pub const MAX_SIDE: u32 = 16384
+
+/// Why a composition or a style cannot be used. `at` says where.
+@derive(Eq, Show)
+pub enum Invalid {
+    Parse { message: str }
+    Version { version: u32 }
+    EmptyFrame
+    TooLarge
+    BadFps
+    /// Not finite, or negative where that makes no sense.
+    BadNumber { at: str }
+    /// Ends before it starts, starts before the word in front of it, or contains a space.
+    BadWord { at: str }
+}
+
+pub fn Invalid.message(e: Invalid) -> str {
+    match e {
+        .Parse { message } => "does not parse: $message",
+        .Version { version } => "version $version is not supported by this build",
+        .EmptyFrame => "the frame has no width or no height",
+        .TooLarge => "a frame side is over $MAX_SIDE pixels",
+        .BadFps => "the frame rate must be at least 1",
+        .BadNumber { at } => "not a finite, non-negative number: $at",
+        .BadWord { at } => "a word is out of order or contains a space: $at",
+    }
+}
+
+priv fn unparsed(e: std.json.Bad) -> Invalid {
+    let field = if e.field is .Some(f) { " in $f" } else { "" }
+    Invalid.Parse { message: "expected ${e.expected}$field at byte ${e.at}" }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Composition {
+    pub version: u32
+    pub width: u32
+    pub height: u32
+    pub fps: u32
+    pub duration: f64
+    /// Drawn bottom to top.
+    pub layers: Vec<Layer>
+}
+
+/// Shown while `start <= t < start + duration`.
+@derive(Eq, Show, std.Json)
+pub struct Layer {
+    pub start: f64
+    pub duration: f64
+    /// 0 to 1, over everything the layer draws.
+    pub opacity: f64
+    pub kind: LayerKind
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum LayerKind {
+    /// Fills the frame.
+    Solid { color: Rgba }
+    Image { asset: str, area: Rect }
+    /// `source_start` is the asset time shown at the layer's start.
+    Video { asset: str, area: Rect, source_start: f64 }
+    Title { @std.Json(flatten) title: TitleLayer }
+    Caption { @std.Json(flatten) caption: CaptionLayer }
+}
+
+/// One block of text, wrapped and centred in its area.
+@derive(Eq, Show, std.Json)
+pub struct TitleLayer {
+    pub text: str
+    /// In frame pixels.
+    pub font_size: f64
+    pub color: Rgba
+    /// Fractions of the frame.
+    pub area: Rect
+    /// Runs from the layer's start; the title fades in with its progress.
+    pub enter: Option<PopIn>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CaptionLayer {
+    /// In spoken order.
+    pub words: Vec<WordTiming>
+    pub style: CaptionStyle
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WordTiming { pub text: str, pub start: f64, pub end: f64 }
+
+pub fn WordTiming.new(text: str, start: f64, end: f64) -> WordTiming {
+    WordTiming { text: text.clone(), start, end }
+}
+
+/// A layer at full opacity.
+pub fn Layer.new(start: f64, duration: f64, move kind: LayerKind) -> Layer {
+    Layer { start, duration, opacity: 1.0, kind }
+}
+
+pub fn Layer.is_active(l: Layer, t: f64) -> bool { t >= l.start && t < l.start + l.duration }
+
+/// Reads and validates, so a composition from a newer build is an error and never half understood.
+pub fn Composition.from_json(json: str) -> Composition fails { Invalid } {
+    let comp = std.json.decode<Composition>(json) catch { e => { fail unparsed(e) } }
+    comp.validate()?
+    comp
+}
+
+pub fn Composition.to_json(c: Composition) -> str { std.json.encode<Composition>(c) }
+
+/// The time of frame `index`.
+pub fn Composition.frame_time(c: Composition, index: u64) -> f64 {
+    if c.fps == 0 { 0.0 } else { index.to_f64() / c.fps.to_f64() }
+}
+
+/// What an editor should refuse. Rendering is safe without it: bad numbers count as 0 there.
+pub fn Composition.validate(c: Composition) fails { Invalid } {
+    if c.version == 0 || c.version > COMPOSITION_VERSION { fail Invalid.Version { version: c.version } }
+    if c.width == 0 || c.height == 0 { fail Invalid.EmptyFrame }
+    if c.width > MAX_SIDE || c.height > MAX_SIDE { fail Invalid.TooLarge }
+    if c.fps == 0 { fail Invalid.BadFps }
+    if !is_time(c.duration) { fail Invalid.BadNumber { at: "composition duration" } }
+    for i in 0..c.layers.len() {
+        let layer = c.layers[i]
+        if !is_time(layer.start) || !is_time(layer.duration) || !layer.opacity.is_finite() {
+            fail Invalid.BadNumber { at: "layer $i start, duration or opacity" }
+        }
+        if layer.kind is .Caption { caption } {
+            check_style_version(caption.style)?
+            check_words(caption.words, i)?
+        }
+    }
+}
+
+priv fn check_words(words: [WordTiming], layer: u64) fails { Invalid } {
+    let last = 0.0
+    for i in 0..words.len() {
+        let w = words[i]
+        if !is_time(w.start) || !is_time(w.end) { fail Invalid.BadNumber { at: "layer $layer word $i" } }
+        if w.end < w.start || w.start < last || has_space(w.text) {
+            fail Invalid.BadWord { at: "layer $layer word $i" }
+        }
+        last = w.start
+    }
+}
+
+priv fn is_time(v: f64) -> bool { v.is_finite() && v >= 0.0 }
+
+priv fn has_space(text: str) -> bool {
+    for c in text.chars() { if std.text.is_whitespace(c) { return true } }
+    false
+}

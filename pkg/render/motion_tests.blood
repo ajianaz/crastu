@@ -1,0 +1,93 @@
+namespace render
+
+priv const EASINGS: [Easing; 5] = [
+    Easing.Linear, Easing.CubicIn, Easing.CubicOut, Easing.CubicInOut, Easing.BackOut { overshoot: 1.70158 },
+]
+
+priv fn near(a: f64, b: f64, tolerance: f64) -> bool { (a - b).abs() < tolerance }
+
+test "every easing is exact at and beyond its ends" {
+    for e in EASINGS {
+        for x in [0.0f64, -3.0, std.f64.NAN, std.f64.NEG_INFINITY] { assert e.at(x) == 0.0 }
+        for x in [1.0f64, 9.0, std.f64.INFINITY] { assert e.at(x) == 1.0 }
+    }
+}
+
+test "easings have their known values" {
+    assert Easing.Linear.at(0.25) == 0.25
+    assert Easing.CubicIn.at(0.5) == 0.125
+    assert Easing.CubicOut.at(0.5) == 0.875
+    assert Easing.CubicInOut.at(0.25) == 0.0625
+    assert Easing.CubicInOut.at(0.5) == 0.5
+    assert Easing.CubicInOut.at(0.75) == 0.9375
+    // 1 + 2.70158 * (-0.5)^3 + 1.70158 * 0.25
+    assert near(EASINGS[4].at(0.5), 1.0876975, 1.0e-6)
+    assert EASINGS[4].at(0.7) > 1.0
+}
+
+test "easings without overshoot never go back" {
+    for e in EASINGS[0..4] {
+        let last = 0.0
+        for i in 0u64..=1000 {
+            let v = e.at(i.to_f64() / 1000.0)
+            assert v >= last
+            last = v
+        }
+    }
+}
+
+test "a spring without bounce is critically damped" {
+    // omega t = 1 gives 1 - 2/e.
+    let s = Spring { duration: std.f64.TAU, bounce: 0.0 }
+    assert near(s.at(1.0), 1.0 - 2.0 / std.f64.E, 1.0e-12)
+    assert s.at(0.0) == 0.0
+    assert s.at(-1.0) == 0.0
+    assert s.at(s.settle_time()) == 1.0
+    let last = 0.0
+    for i in 0u64..400 {
+        let v = s.at(i.to_f64() * 0.05)
+        assert v >= last && v <= 1.0
+        last = v
+    }
+}
+
+test "a bouncy spring overshoots and settles without a visible jump" {
+    let s = Spring { duration: 0.5, bounce: 0.5 }
+    let peak = 0.0
+    for i in 0u64..2000 { peak = std.f64.max(peak, s.at(i.to_f64() * 0.001)) }
+    assert peak > 1.05
+    assert s.at(10.0) == 1.0
+    assert near(s.at(s.settle_time() - 1.0e-9), 1.0, 1.0e-3)
+}
+
+test "a spring with impossible numbers still gives a number" {
+    let nan = std.f64.NAN
+    for s in [Spring { duration: 0.0, bounce: 0.5 }, Spring { duration: -1.0, bounce: 3.0 }, Spring { duration: nan, bounce: nan }] {
+        for t in [-1.0f64, 0.0, 0.01, 1.0, std.f64.INFINITY, nan] { assert s.at(t).is_finite() }
+    }
+}
+
+test "an ease without a duration jumps at its start" {
+    let c = Curve.Ease { easing: .Linear, duration: 0.0 }
+    assert c.at(-0.1) == 0.0
+    assert c.at(0.0) == 1.0
+}
+
+test "infinite time is the end of a curve" {
+    assert Curve.Spring { spring: Spring { duration: 0.5, bounce: 0.3 } }.at(std.f64.INFINITY) == 1.0
+    assert Curve.Ease { easing: .Linear, duration: 1.0e-320 }.at(1.0) == 1.0
+}
+
+test "curves give the same bits on every machine" {
+    let curves = [
+        Curve.Ease { easing: .CubicInOut, duration: 0.4 },
+        Curve.Ease { easing: .BackOut { overshoot: 2.0 }, duration: 0.3 },
+        Curve.Spring { spring: Spring { duration: 0.6, bounce: 0.35 } },
+        Curve.Spring { spring: Spring { duration: 0.6, bounce: 0.0 } },
+    ]
+    let bits = std.bytes.Bytes.new()
+    for c in curves {
+        for i in 0u64..200 { bits.push_u64_le(c.at(i.to_f64() * 0.0137).to_bits()) }
+    }
+    assert std.enc.hex_str(std.crypto.sha256(bits)) == "0bdfa2ef31bd7242a07c0dff967fc715a3911a396ee52a4ef1fba645640e123b"
+}
