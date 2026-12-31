@@ -30,28 +30,10 @@ pub enum Made {
 /// false. It may only use shareable services. Belongs on a worker.
 pub fn make(order: FilmOrder, fonts: render.Fonts, folder: str, name: str, anyway: bool, keep_going: (Stage, f32) -> bool) -> Made
     needs { ports.Media, std.sys.Fs, std.tasks.Tasks } fails { ports.Failure } {
-    let comp = composition_of(order)
-    if comp.frames() == 0 || order.facts.info.video is .None {
-        fail ports.Failure { kind: .Unsupported, message: "There is nothing to export" }
-    }
-    let s = stretch_of(order)
-    let sound = order.facts.info.audio.is_some()
-    let mixer = mixer_of(order, s, order.source)?
-    if !keep_going(.Listening, 0.0) { return .Cancelled }
-    if sound {
-        level(mut mixer, (s.length() * RATE.to_f64()).to_u64()) catch { e => { mixer.close(); fail e } }
-        mixer.seek(0)
-    }
-    if !keep_going(.Listening, 1.0) { return .Cancelled }
-
     let stem = file_stem(name)
     let part = claim(folder, stem, "part")?
-    let spec = render.ExportSpec {
-        codec: .H264 { bits_per_second: bits_for(comp) }, audio_rate: if sound { RATE } else { 0 },
-    }
-    let checker = check.Checker.new(subject_of(order, comp), check.Preset.new(), RATE)
-    let (end, report) = draw(order, comp, fonts, part, spec, move mixer, move checker, keep_going) catch { e => { drop_file(part); fail e } }
-    if end is .Cancelled {
+    let made = draw(order, fonts, part, keep_going) catch { e => { drop_file(part); fail e } }
+    let .Some(report) = made else {
         drop_file(part)
         return .Cancelled
     }
@@ -59,7 +41,10 @@ pub fn make(order: FilmOrder, fonts: render.Fonts, folder: str, name: str, anywa
         drop_file(part)
         return .Stopped { report }
     }
-    let _ = keep_going(.Finishing, 0.0)
+    if !keep_going(.Finishing, 0.0) {
+        drop_file(part)
+        return .Cancelled
+    }
     let path = claim(folder, stem, "mp4") catch { e => { drop_file(part); fail e } }
     // It replaces the empty file that holds the name.
     std.sys.Fs.rename(part, path) catch {
@@ -72,19 +57,43 @@ pub fn make(order: FilmOrder, fonts: render.Fonts, folder: str, name: str, anywa
     .Done { path, report }
 }
 
+/// What `make` would say about the film, without a file. `.None` when `keep_going` stopped it.
+pub fn judge(order: FilmOrder, fonts: render.Fonts, keep_going: (Stage, f32) -> bool) -> Option<check.Report>
+    needs { ports.Media, std.sys.Fs, std.tasks.Tasks } fails { ports.Failure } {
+    // The names that the renderer gives and changes stay in memory; the source comes through `Media`.
+    provide { std.sys.MemFs, Unwritten } { draw(order, fonts, "film", keep_going)? }
+}
+
 /// Bytes of video frames that readers may hold.
 priv const HELD: u64 = 256 << 20
 
-priv fn draw(
-    order: FilmOrder, comp: render.Composition, fonts: render.Fonts, part: str, spec: render.ExportSpec, move mixer: mix.Mixer,
-    move checker: check.Checker, keep_going: (Stage, f32) -> bool,
-) -> (render.ExportEnd, check.Report) needs { ports.Media, std.sys.Fs, std.tasks.Tasks } fails { ports.Failure } {
-    provide { Judging(move checker, comp.clone(), fonts.clone()), Watched, OneFile(order.source.clone()), Mixed(move mixer), render.FileFrames(HELD) } {
-        let end = render.export(comp, fonts, part, spec, { (done, all) -> bool => keep_going(.Drawing, done.to_f32() / all.to_f32()) }) catch {
+/// Renders into `path`. `.None` when it was stopped; what is written until then stays.
+priv fn draw(order: FilmOrder, fonts: render.Fonts, path: str, keep_going: (Stage, f32) -> bool) -> Option<check.Report>
+    needs { ports.Media, std.sys.Fs, std.tasks.Tasks } fails { ports.Failure } {
+    let comp = composition_of(order)
+    if comp.frames() == 0 || order.facts.info.video is .None {
+        fail ports.Failure { kind: .Unsupported, message: "There is nothing to export" }
+    }
+    let s = stretch_of(order)
+    let sound = order.facts.info.audio.is_some()
+    let mixer = mixer_of(order, s, order.source)?
+    if !keep_going(.Listening, 0.0) { return .None }
+    if sound {
+        level(mut mixer, (s.length() * RATE.to_f64()).to_u64()) catch { e => { mixer.close(); fail e } }
+        mixer.seek(0)
+    }
+    if !keep_going(.Listening, 1.0) { return .None }
+
+    let spec = render.ExportSpec {
+        codec: .H264 { bits_per_second: bits_for(comp) }, audio_rate: if sound { RATE } else { 0 },
+    }
+    let checker = check.Checker.new(subject_of(order, comp), check.Preset.new(), RATE)
+    provide { Judging(move checker, comp.clone(), fonts.clone()), Watched, OneFile(order.source.clone()), Mixed(move mixer), render.FileFrames(HELD, 0, 0) } {
+        let end = render.export(comp, fonts, path, spec, { (done, all) -> bool => keep_going(.Drawing, done.to_f32() / all.to_f32()) }) catch {
             ports.Failure { kind, message } => fail ports.Failure { kind, message },
             e => fail ports.Failure { kind: .Unsupported, message: "The clip cannot be drawn: ${e.message()}" },
         }
-        (end, Judge.report())
+        if end is .Cancelled { .None } else { .Some(Judge.report()) }
     }
 }
 

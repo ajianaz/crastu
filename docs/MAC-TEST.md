@@ -52,6 +52,16 @@ Apple split the old Accessibility permission in two and did not document which o
 4. The three font choices and the light and dark themes look right.
 5. Quit from the menu. The app is gone from Activity Monitor within about ten seconds.
 
+## Preview of a clip
+
+Use two videos of 60 frames a second, one 1920x1080 and one 3840x2160 in HDR, as an iPhone records them. Play each clip for at least ten seconds, first before its smaller copy is made and then with it.
+
+1. Picture and sound run together, and the sound has no gaps, also while you resize the window.
+2. Pause, jump and change the clip: the picture follows at once.
+3. Change the captions and the layout while it plays. It plays on from the same place.
+4. Pause, and note the lines with `film: played` in the log: frames shown and dropped, and the time for one. [PREVIEW.md](PREVIEW.md) says what they mean.
+5. Export the clip, and open the file next to the preview, paused at the same moment. The colours look the same.
+
 ## Optional
 
 1. A server for cleaning up text: save a key, restart, and the key is still used.

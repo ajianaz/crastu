@@ -51,11 +51,11 @@ int32_t crastu_media_probe(const uint8_t *path, size_t path_len, crastu_media_fa
 
 /* `matrix` is used where neither the frames nor the file name one. Width and height are the size
  * of the frames given, after the rotation. `table` takes the file's red, green and blue to sRGB, as
- * crastu_pixels_read_deep wants it, or has no entries. Every open sets `status`, and returns NULL unless it is
+ * crastu_pixels_read_deep wants it, or has no entries. `max_fps` leaves out frames as crastu_pixels_wanted says. Every open sets `status`, and returns NULL unless it is
  * CRASTU_MEDIA_OK. */
 void *crastu_media_open_video(const uint8_t *path, size_t path_len, uint32_t width, uint32_t height, uint32_t rgba,
                               uint32_t matrix, const uint16_t *table, size_t table_len, uint64_t start_us,
-                              int32_t *status);
+                              uint32_t max_fps, int32_t *status);
 /* `pixels` holds width * height bytes, times four for RGBA. */
 int32_t crastu_media_next_frame(void *reader, uint8_t *pixels, size_t pixels_len, uint64_t *at_us);
 
