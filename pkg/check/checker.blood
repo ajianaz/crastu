@@ -1,0 +1,120 @@
+/// Takes a clip step by step and puts the report together.
+namespace check
+
+pub struct Checker {
+    priv subject: Subject
+    priv preset: Preset
+    priv heard: Heard
+    priv light: Vec<f32>
+    priv layers: Vec<TextLayer>
+    priv still: Stillness
+    priv flashes: Flashes
+    priv frames: u64
+}
+
+/// `rate` is the sample rate of all sound given.
+pub fn Checker.new(move subject: Subject, preset: Preset, rate: u32) -> Checker {
+    let layers = text_layers(subject.composition, subject.words, preset)
+    Checker {
+        subject, preset: preset.clone(),
+        heard: Heard { mix: new_meter(rate), voice: new_meter(rate), music: new_meter(rate), peak: new_peak_meter(preset.true_peak) },
+        light: light_table(), layers, still: new_stillness(preset.frozen), flashes: new_flashes(preset.flashes), frames: 0,
+    }
+}
+
+/// The next samples of the finished sound, interleaved stereo from the start of the clip.
+pub fn Checker.mix(mut c: Checker, samples: [f32]) {
+    push_sound(mut c.heard.mix, samples)
+    push_peak(mut c.heard.peak, samples)
+}
+
+/// The next samples of the voice alone, as loud as it is in the mix.
+pub fn Checker.voice(mut c: Checker, samples: [f32]) { push_sound(mut c.heard.voice, samples) }
+
+/// The next samples of everything that is not voice, as loud as it is in the mix.
+pub fn Checker.music(mut c: Checker, samples: [f32]) { push_sound(mut c.heard.music, samples) }
+
+/// The next frame of the finished picture: RGBA, rows top first without padding. Give every frame,
+/// or fast flashing cannot be seen; the size may be smaller than the clip's. `layout` is the one the
+/// clip was rendered with.
+pub fn Checker.frame<L: render.TextLayout>(mut c: Checker, at_us: u64, width: u32, height: u32, rgba: [u8], layout: L)
+    requires width > 0 && height > 0 && rgba.len() == width.to_u64() * height.to_u64() * 4 {
+    let comp: view render.Composition = c.subject.composition
+    let t = to_seconds(at_us)
+    let until = t + comp.frame_time(1)
+    // Text is judged behind an image too: nobody writes under a photo.
+    let moving: Hidden = .Yes
+    for i in 0..comp.layers.len() {
+        if comp.layers[i].kind is .Video { area, .. } && comp.layers[i].is_active(t) && is_visible(comp.layers[i]) {
+            let h = hidden(comp.layers, i, area_of(area), t)
+            if h is .No || moving is .Yes { moving = h }
+        }
+    }
+    let shown = [[x for x in shown_at(l, t, layout) if !(hidden(comp.layers, l.index, x.area, t) is .Yes)] for l in c.layers]
+    let boxes: Vec<ports.Area> = []
+    for list in shown { for s in list { boxes.push(s.area) } }
+    let no_faces: Vec<ports.FaceSpan> = []
+    let faces: [ports.FaceSpan] = if c.subject.faces is .Some(f) { f } else { no_faces }
+    let (below, unseen) = source_texts(c.subject, t)
+    let view = View { width, height, rgba, table: c.light }
+    for k in 0..c.layers.len() { see_text(mut c.layers[k], shown[k], boxes, c.preset, faces, below, unseen, t, until, view) }
+    let grid = read_grid(width, height, rgba, c.light)
+    see_stillness(mut c.still, t, until, grid.tone, boxes, moving)
+    see_flashes(mut c.flashes, t, until, grid)
+    c.frames += 1
+}
+
+pub fn Checker.finish(move c: Checker) -> Report {
+    let report = Report { findings: [], skipped: [] }
+    finish_peak(mut c.heard.peak)
+    check_sound(c.heard, c.preset, c.subject.words, c.subject.composition, mut report)
+    if c.frames == 0 {
+        for rule in [Rule.Frozen, Rule.Flashing, Rule.TextOffFrame, Rule.TextUnderInterface, Rule.TextOverFace, Rule.TextOverText, Rule.TextContrast, Rule.CaptionJoins] {
+            skip(mut report, rule, "the picture of the clip")
+        }
+    } else {
+        let unsure = false
+        for s in still_stretches(mut c.still) {
+            if s.worst > 0.0 {
+                unsure = true
+                continue
+            }
+            report.findings.push(picture_finding(.P1, .Frozen, s, .None, "The picture stands still for ${short(s.end - s.start)} s while a video plays.", "Cut this part out, or check the source: it may have dropped frames."))
+        }
+        if unsure { skip(mut report, .Frozen, BEHIND_IMAGE) }
+        for s in stretches(mut c.flashes.tracker) {
+            let together = s.worst >= TOGETHER
+            report.findings.push(picture_finding(
+                if together { .P0 } else { .P1 }, .Flashing, s, .Some(s.place),
+                if together {
+                    "The picture flashes more than ${c.preset.flashes} times a second. That can cause seizures."
+                } else {
+                    "A fast pattern of light and dark, such as moving stripes, may count as flashing."
+                },
+                "Slow it down, make it weaker or cut it.",
+            ))
+        }
+        for l in mut c.layers { text_findings(mut l, c.preset, mut report.findings) }
+        if c.subject.faces is .None && !c.layers.is_empty() { skip(mut report, .TextOverFace, "where the faces are") }
+        let hidden_text = false
+        for l in mut c.layers { if !stretches(mut l.over_unseen).is_empty() { hidden_text = true } }
+        if hidden_text { skip(mut report, .TextOverText, BEHIND_IMAGE) }
+        if !all_have(c.subject, .Texts) && !c.layers.is_empty() { skip(mut report, .TextOverText, "the texts in the source") }
+    }
+    if c.subject.words is .Some(words) {
+        check_words(c.subject.composition, words, c.preset, mut report)
+    } else {
+        for rule in [Rule.TextOffWord, Rule.EndsInWord] { skip(mut report, rule, "the times of the words") }
+    }
+    check_source(c.subject, c.preset, mut report)
+    for k in 0..c.subject.composition.layers.len() {
+        let l = c.subject.composition.layers[k]
+        if l.kind is .Caption { words, style } { check_pauses(words, style, l, k, c.preset, mut report) }
+    }
+    sort_findings(mut report.findings)
+    report
+}
+
+priv fn picture_finding(severity: Severity, rule: Rule, s: Seen, place: Option<ports.Area>, move message: str, fix: str) -> Finding {
+    Finding { severity, rule, start_us: to_us(s.start), end_us: to_us(s.end), place, layer: .None, message, fix: fix.clone() }
+}

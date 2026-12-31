@@ -6,7 +6,7 @@
 #   network-rule.sh [ROOT]      checks a tree, the repository by default
 #   network-rule.sh --self-test checks that planted cases are caught
 set -u
-gated="pkg/models pkg/models/cli pkg/cleanup apps/crastu"
+gated="pkg/models pkg/models/cli pkg/provider apps/crastu"
 # Only names the layers for others to provide.
 layers_only="pkg/models/online.blood"
 
@@ -27,8 +27,9 @@ owner_of() {
     echo "$d"
 }
 
-# code_of FILE: numbered lines without the ones that are only a comment.
-code_of() { grep -nvE '^[[:space:]]*(//|\*|/\*)' "$1"; }
+# code_of FILE: numbered lines without comments. A `//` in the middle of a line counts after a space,
+# so that addresses stay.
+code_of() { sed -E 's,/\*[^*]*\*/,,g; s,(^|[[:space:]])//.*$,,' "$1" | grep -nvE '^[[:space:]]*(\*|/\*|$)'; }
 
 check() (
     cd "$1" || exit 1
@@ -48,7 +49,8 @@ check() (
     for f in $(find pkg native apps -type f \( -name '*.blood' -o -name '*.c' -o -name '*.h' -o -name '*.m' -o -name '*.mm' -o -name '*.cc' -o -name '*.cpp' \) ! -name '*_tests.blood' 2>/dev/null | sort); do
         case "$f" in *.blood) calls=$blood_calls ;; *) calls=$native_calls ;; esac
         lines=$(code_of "$f" | grep -E "$calls") || continue
-        if is_gated "$(owner_of "$f")"; then continue; fi
+        # The gate is asked in Blood, so C and Objective-C never connect, wherever they are.
+        case "$f" in *.blood) if is_gated "$(owner_of "$f")"; then continue; fi ;; esac
         fail "$f opens a connection outside of the packages behind ports.NetGate:
 $lines"
     done
@@ -110,6 +112,9 @@ self_test() {
     beside "a lookup next to a gated file" pkg/models/new.blood '// NetGate is not asked
 fn f() needs { std.sys.Dns } { std.sys.Dns.resolve(h)? }'
     beside "a connect next to a gated file" pkg/models/new.blood 'fn f() { std.sys.Net.connect(a, .None)? }'
+    beside "a gate that is only a comment" pkg/models/new.blood 'fn f() needs { http.Client } {} // NetGate'
+    beside "a client after a comment" pkg/models/new.blood '/* note */ fn f() needs { http.Client } {}'
+    beside "Objective-C in a gated folder" apps/crastu/a.m 'NSURLSession *s;'
     echo 'fn get() needs { http.Client } {}' > "$tree/pkg/models/get.blood"
     if check "$tree" > /dev/null; then echo "network rule: does not catch a package that skips the gate"; missed=1; fi
     exit "$missed"

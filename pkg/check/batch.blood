@@ -1,0 +1,79 @@
+/// Clips of one batch that show the same footage.
+namespace check
+
+/// A stretch of a source, in the source's time.
+@derive(Eq, Show, std.Json)
+pub struct Piece { pub source: str, pub start_us: u64, pub end_us: u64 }
+
+/// A clip and what it is cut from.
+@derive(Eq, Show, std.Json)
+pub struct BatchClip { pub id: str, pub pieces: Vec<Piece> }
+
+/// The pieces a composition shows, by the asset of its video layers.
+pub fn pieces_of(c: render.Composition) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for l in c.layers {
+        let .Video { asset, source_start, .. } = l.kind else { continue }
+        out.push(Piece { source: asset.clone(), start_us: to_us(source_start), end_us: to_us(source_start + l.duration) })
+    }
+    out
+}
+
+/// The finding belongs to `clip`; `other` came before it in the batch. `share` is the part of the
+/// shorter clip that both show.
+@derive(Eq, Show, std.Json)
+pub struct Repeat { pub clip: str, pub other: str, pub share: f64, pub finding: Finding }
+
+/// Every pair that shares more than the preset allows, in the order of the batch.
+pub fn check_batch(clips: [BatchClip], p: Preset) -> Vec<Repeat> {
+    let plain = [merged(c.pieces) for c in clips]
+    let out: Vec<Repeat> = []
+    for b in 0..clips.len() {
+        for a in 0..b {
+            let shorter = std.num.min(length(plain[a]), length(plain[b]))
+            if shorter == 0 { continue }
+            let share = overlap(plain[a], plain[b]).to_f64() / shorter.to_f64()
+            if share <= p.repeat_share { continue }
+            let finding = Finding {
+                severity: .P2, rule: .RepeatsClip, start_us: 0, end_us: length(plain[b]), place: .None, layer: .None,
+                message: "${short(share * 100.0)}% of this clip or of another one in the batch is the same footage.",
+                fix: "Export only the better one, or move their edges apart.",
+            }
+            out.push(Repeat { clip: clips[b].id.clone(), other: clips[a].id.clone(), share, finding })
+        }
+    }
+    out
+}
+
+/// Sorted, with what overlaps joined, so that a picture in a picture counts once.
+priv fn merged(pieces: [Piece]) -> Vec<Piece> {
+    let sorted = [x.clone() for x in pieces if x.end_us > x.start_us]
+    sorted.sort_by({ (a: Piece, b: Piece) -> Ordering => if a.source == b.source { a.start_us.cmp(b.start_us) } else { a.source.cmp(b.source) } })
+    let out: Vec<Piece> = []
+    for x in sorted {
+        let n = out.len()
+        if n > 0 && out[n - 1].source == x.source && x.start_us <= out[n - 1].end_us {
+            out[n - 1].end_us = std.num.max(out[n - 1].end_us, x.end_us)
+        } else {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+priv fn length(pieces: [Piece]) -> u64 {
+    let sum: u64 = 0
+    for x in pieces { sum += x.end_us - x.start_us }
+    sum
+}
+
+priv fn overlap(a: [Piece], b: [Piece]) -> u64 {
+    let sum: u64 = 0
+    for x in a {
+        for y in b {
+            if x.source != y.source { continue }
+            sum += std.u64.saturating_sub(std.num.min(x.end_us, y.end_us), std.num.max(x.start_us, y.start_us))
+        }
+    }
+    sum
+}

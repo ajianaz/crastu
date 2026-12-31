@@ -1,0 +1,112 @@
+namespace clipper
+
+/// A clip begins at or before its first word and ends at or after its last, inside no other word.
+priv fn check_between_words(facts: ports.Facts, c: Candidate) {
+    for w in facts.words {
+        assert !(w.start_us < c.span.start_us && c.span.start_us < w.end_us)
+        assert !(w.start_us < c.span.end_us && c.span.end_us < w.end_us)
+    }
+}
+
+test "clips are whole sentences of the wanted length without overlap" {
+    let facts = spoken(talk(40))
+    let options = short_clips()
+    let got = suggest(facts, options)?
+    assert got.len() >= 5
+    for i in 0..got.len() {
+        let c = got[i]
+        assert c.text.starts_with("The team tells") && c.text.ends_with(".")
+        assert c.span.len_us() >= options.shortest_us && c.span.len_us() <= options.longest_us
+        check_between_words(facts, c)
+        for j in 0..i { assert !overlaps(got[j].span, c.span, options.overlap_percent) }
+        if i > 0 { assert got[i - 1].score.total >= c.score.total }
+        assert c.score.scorer == .Heuristic
+    }
+    assert suggest(facts, options)? == got
+}
+
+test "the best moments come first" {
+    let good = "Why do most people never save money? The secret is to pay yourself first every month. So the point is simple and it works."
+    let dull = "and then it was um like uh going on and on um like that uh because of it and more."
+    let facts = spoken("${talk(4)} $dull $good ${talk(4)}")
+    let got = suggest(facts, short_clips())?
+    assert got[0].text.starts_with("Why do most people")
+    assert got[0].score.reason.contains("It opens with a question.")
+    assert got[0].score.total > got[got.len() - 1].score.total
+}
+
+test "laughter at the end counts, laughter elsewhere does not" {
+    let facts = spoken(talk(2))
+    let end = facts.words[facts.words.len() - 1].end_us
+    let last = facts.words.len() - 1
+    let plain_total = heuristic_score(current_rubric(), facts.words, 0, last, facts).total
+    facts.sounds = [ports.SoundSpan { kind: .Laughter, start_us: 0, end_us: 1_000_000 }]
+    assert heuristic_score(current_rubric(), facts.words, 0, last, facts).total == plain_total
+    facts.sounds = [ports.SoundSpan { kind: .Laughter, start_us: end + 200_000, end_us: end + 2_000_000 }]
+    assert heuristic_score(current_rubric(), facts.words, 0, last, facts).total > plain_total
+}
+
+test "a clip never crosses a cut in the air around its words" {
+    let facts = spoken_from(talk(2), 5_000_000)
+    let first = facts.words[0]
+    let end = facts.words[facts.words.len() - 1].end_us
+    facts.cuts_us = [first.start_us - 50_000, end + 100_000]
+    let got = suggest(facts, short_clips())?
+    assert got[0].span == Span { start_us: first.start_us - 50_000, end_us: end + 100_000 }
+    // A cut long before the words does not pull the clip to it across a silence of seconds.
+    facts.cuts_us = [1_000_000]
+    assert suggest(facts, short_clips())?[0].span.start_us == first.start_us - LEAD_US
+}
+
+test "without punctuation or pauses there are still clips" {
+    let words = [ports.Word { text: "kata$i", start_us: i * 300_000, end_us: i * 300_000 + 300_000 } for i in 0..200]
+    let facts = facts_with(words, 60_000_000)
+    let got = suggest(facts, short_clips())?
+    assert got.len() >= 3
+    for c in got { check_between_words(facts, c) }
+}
+
+test "decided moments are not suggested again" {
+    let facts = spoken(talk(40))
+    let first = suggest(facts, short_clips())?
+    let options = short_clips()
+    options.decided = [first[0].span, first[1].span]
+    for c in suggest(facts, options)? {
+        assert !overlaps(c.span, first[0].span, 20) && !overlaps(c.span, first[1].span, 20)
+    }
+}
+
+test "words that were not looked for are a failure, no words are an empty list" {
+    let facts = spoken("")
+    assert suggest(facts, .{})?.is_empty()
+    facts.done = [.Probe, .Cuts]
+    assert (try suggest(facts, .{})) is .Err(f) && f.kind == .Unsupported
+    assert suggest(spoken("Too short."), .{})?.is_empty()
+}
+
+test "any times in the facts give valid clips" {
+    verify.property(seed: 31, trials: 400) { mut t =>
+        let words: Vec<ports.Word> = []
+        for _ in 0..t.pick(120) {
+            let start = t.pick(60_000_000)
+            let text: [str; 5] = ["ya", "so", "end.", "", "why?"]
+            words.push(ports.Word { text: text[t.pick(5)].clone(), start_us: start, end_us: t.pick(60_000_000) })
+        }
+        if t.pick(2) == 0 { words.sort_by({ (a: ports.Word, b: ports.Word) -> Ordering => a.start_us.cmp(b.start_us) }) }
+        let facts = facts_with(words, 50_000_000)
+        facts.cuts_us = [i * 3_000_000 for i in 0..t.pick(10)]
+        let options = SuggestOptions { shortest_us: 2_000_000, longest_us: 30_000_000 }
+        let got = suggest(facts, options) ?? return false
+        got.all({ c => c.span.end_us <= 50_000_000 && c.first_word <= c.last_word && !c.text.is_empty() && c.span.len_us() >= 2_000_000 && c.span.len_us() <= 30_000_000 })
+    }
+}
+
+test "an hour of talk is quick" {
+    let facts = spoken(talk(750))
+    assert facts.info.duration_us > 3_000_000_000
+    let started = std.perf.now_ns()
+    let got = suggest(facts, .{})?
+    // An unoptimised test build takes a fifth of a second; this only catches a blow-up.
+    assert std.perf.now_ns() - started < 3_000_000_000
+    assert got.len() == 30
+}

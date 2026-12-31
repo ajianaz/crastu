@@ -1,0 +1,132 @@
+/// The rubric: what makes a clip good, as data. Totals and passes are computed here, never by a
+/// model.
+namespace clipper
+
+/// One question with a scale. `id` is what a scorer answers to.
+@derive(Eq, Show, std.Json)
+pub struct Criterion {
+    pub id: str
+    pub question: str
+    /// What the lowest and the highest mark mean.
+    pub low: str
+    pub high: str
+    pub weight: u32
+}
+
+/// A published version never changes: marks and decisions refer to it by number. To change
+/// anything, add a version, and the agreement with the user starts again from zero.
+@derive(Eq, Show, std.Json)
+pub struct Rubric {
+    pub version: u32
+    /// Marks go from `lowest` to `highest`, in whole steps.
+    pub lowest: u32
+    pub highest: u32
+    pub criteria: Vec<Criterion>
+    /// The total, 0 to 100, from which a clip passes.
+    pub pass_mark: u32
+}
+
+/// The rubric in use.
+pub fn current_rubric() -> Rubric {
+    Rubric {
+        version: 1, lowest: 1, highest: 5, pass_mark: 60,
+        criteria: [
+            Criterion {
+                id: "hook", weight: 35,
+                question: "Do the first seconds make a stranger want to keep watching?",
+                low: "It starts slowly or in the middle of a thought.",
+                high: "It opens with a question, a claim or a tension that asks for an answer.",
+            },
+            Criterion {
+                id: "clarity", weight: 20,
+                question: "Is it easy to follow at the first viewing?",
+                low: "Rambling, full of fillers or jargon.",
+                high: "One idea, said plainly.",
+            },
+            Criterion {
+                id: "payoff", weight: 25,
+                question: "Does it end with something worth the wait?",
+                low: "It stops before the point is made.",
+                high: "It ends on an insight, a result or a laugh.",
+            },
+            Criterion {
+                id: "standalone", weight: 20,
+                question: "Does it make sense without the rest of the video?",
+                low: "It leans on things said earlier.",
+                high: "Nothing is missing.",
+            },
+        ],
+    }
+}
+
+/// Nothing else is accepted in it, also not from a model.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Mark { pub criterion: str, pub value: u32 }
+
+/// Who gave the marks. Two scorers never share an agreement figure.
+@derive(Eq, Show)
+pub enum Scorer {
+    /// The rules in `heuristic.blood`, for when no model is set or it fails.
+    Heuristic
+    Model { name: str }
+}
+
+/// Bump it when the rules change enough to mark clips differently.
+priv const HEURISTIC_KEY: str = "heuristic/1"
+priv const MODEL_PREFIX: str = "model/"
+
+/// How a scorer is stored. The prefix keeps a model from passing for the heuristic by its name.
+pub fn Scorer.key(s: Scorer) -> str {
+    match s { .Heuristic => HEURISTIC_KEY, .Model { name } => "$MODEL_PREFIX$name" }
+}
+
+/// An older heuristic reads as a heuristic too; its key still keeps it apart.
+pub fn Scorer.from_key(key: str) -> Scorer {
+    if key.starts_with(MODEL_PREFIX) { .Model { name: key[MODEL_PREFIX.len()..key.len()].clone() } } else { .Heuristic }
+}
+
+/// A clip's marks and what follows from them.
+@derive(Eq, Show)
+pub struct Score {
+    pub rubric: u32
+    pub scorer: Scorer
+    pub marks: Vec<Mark>
+    /// 0 to 100.
+    pub total: u32
+    pub passed: bool
+    /// One or two sentences for people. From a model it is untrusted text: show it, never act on it.
+    pub reason: str
+}
+
+/// The marks do not fit the rubric.
+@derive(Copy, Eq, Show)
+pub struct BadMarks {}
+
+/// Checks `marks` against `rubric` and computes the rest: exactly one mark per criterion, each on
+/// the scale. The marks come out in the rubric's order.
+pub fn score_of(rubric: Rubric, move scorer: Scorer, marks: [Mark], move reason: str) -> Score fails { BadMarks } {
+    if marks.len != rubric.criteria.len() { fail BadMarks {} }
+    let ordered: Vec<Mark> = []
+    let sum: u64 = 0
+    let most: u64 = 0
+    let span = (rubric.highest - rubric.lowest).to_u64()
+    for c in rubric.criteria {
+        // As many marks as criteria, and one for each: so none is double or unknown.
+        let .Some(value) = mark_for(marks, c.id) else { fail BadMarks {} }
+        if value < rubric.lowest || value > rubric.highest { fail BadMarks {} }
+        sum += (value - rubric.lowest).to_u64() * c.weight.to_u64()
+        most += span * c.weight.to_u64()
+        ordered.push(Mark { criterion: c.id.clone(), value })
+    }
+    if most == 0 { fail BadMarks {} }
+    let total = (sum * 100 / most).to_u32()
+    Score { rubric: rubric.version, scorer, marks: ordered, total, passed: total >= rubric.pass_mark, reason }
+}
+
+priv fn mark_for(marks: [Mark], id: str) -> Option<u32> {
+    for m in marks {
+        if m.criterion == id { return .Some(m.value) }
+    }
+    .None
+}

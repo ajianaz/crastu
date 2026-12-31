@@ -1,0 +1,51 @@
+/// `export_check` for agents.
+namespace check
+
+/// Checks a clip that Crastu knows. The app provides it: it finds the clip, reads or renders it and
+/// feeds a `Checker`.
+pub service ClipChecks {
+    /// `.None` when there is no such clip. The message of a failure holds no path.
+    fn check(clip: str) -> Option<Report> fails { ports.Failure };
+}
+
+priv const TOOL: str = "export_check"
+priv const TOOL_ARGS: str = r#"{"type":"object","properties":{"clip":{"type":"string","description":"The clip's id."}},"required":["clip"]}"#
+
+/// Adds `export_check` to the tools below it. It takes the id of a clip, never a path.
+pub layer CheckTool: agents.Toolbox needs { agents.Toolbox, ClipChecks } {
+    fn specs() -> Vec<agents.ToolSpec> {
+        let all = agents.Toolbox.specs()
+        all.push(agents.ToolSpec {
+            name: "export_check", risk: .Read,
+            description: "Check a clip before export: loudness, music under the voice, frozen or flashing picture, captions. Findings go from P0 (breaks the clip, blocks its export) to P3 (polish), each with a time in microseconds, a place and a fix. `skipped` names rules that could not run.",
+            input_schema: std.json.decode<std.json.Value>(TOOL_ARGS) ?? std.json.Value.Null,
+        })
+        all
+    }
+    fn call(name: str, args: std.json.Value) -> std.json.Value fails { agents.ToolError } {
+        if name != TOOL { return agents.Toolbox.call(name, args)? }
+        let clip = clip_arg(args)?
+        let checked = ClipChecks.check(clip) catch { ports.Failure { message, .. } => fail .Failed { message } }
+        let .Some(report) = checked else { fail .Failed { message: "there is no such clip" } }
+        report_json(report)
+    }
+}
+
+/// The report, and whether it blocks.
+priv fn report_json(report: Report) -> std.json.Value {
+    let text = "{\"blocks\":${blocks(report.findings)},\"findings\":${std.json.encode(report.findings)},\"skipped\":${std.json.encode(report.skipped)}}"
+    std.json.decode<std.json.Value>(text) ?? std.json.Value.Null
+}
+
+priv fn clip_arg(args: std.json.Value) -> str fails { agents.ToolError } {
+    if args.get_view("clip") is .Some(v) && v is .Str { value } {
+        // An id, so nothing that could be read as a path.
+        let plain = !value.is_empty() && value.len() <= 128
+        for i in 0..value.len() {
+            let b = value.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { plain = false }
+        }
+        if plain { return value.clone() }
+    }
+    fail .InvalidArgs { message: "`clip` must be the id of a clip" }
+}

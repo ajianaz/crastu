@@ -1,0 +1,226 @@
+/// Loudness and true peak of a stereo stream, step by step. `audio` and `mix` measure a whole buffer
+/// at once; this keeps one energy per 10 ms and nothing else.
+namespace check
+
+/// Slots of 10 ms.
+priv const SLOTS: u64 = 100
+/// ITU-R BS.1770-4.
+priv const LUFS_OFFSET: f64 = -0.691
+priv const SILENT: f64 = -120.0
+
+priv fn energy_to_lufs(e: f64) -> f64 { if e <= 1.0e-12 { SILENT } else { LUFS_OFFSET + 10.0 * std.f64.log10(e) } }
+
+/// A biquad filter for both channels.
+priv struct Biquad {
+    b0: f64, b1: f64, b2: f64, a1: f64, a2: f64
+    z1: [f64; 2] = [0.0; 2]
+    z2: [f64; 2] = [0.0; 2]
+}
+
+@inline
+priv fn Biquad.step(mut f: Biquad, channel: u64, x: f64) -> f64 {
+    let y = f.b0 * x + f.z1[channel]
+    f.z1[channel] = f.b1 * x - f.a1 * y + f.z2[channel]
+    f.z2[channel] = f.b2 * x - f.a2 * y
+    y
+}
+
+/// The high shelf of the K weighting at any sample rate; the numbers give the filter that the
+/// standard lists for 48 kHz.
+priv fn k_shelf(rate: f64) -> Biquad {
+    let k = std.f64.tan(std.f64.PI * 1681.974450955533 / rate)
+    let q = 0.7071752369554196
+    let vh = std.f64.pow(10.0, 3.999843853973347 / 20.0)
+    let vb = std.f64.pow(vh, 0.4996667741545416)
+    let a0 = 1.0 + k / q + k * k
+    Biquad {
+        b0: (vh + vb * k / q + k * k) / a0, b1: 2.0 * (k * k - vh) / a0, b2: (vh - vb * k / q + k * k) / a0,
+        a1: 2.0 * (k * k - 1.0) / a0, a2: (1.0 - k / q + k * k) / a0,
+    }
+}
+
+/// The high pass of the K weighting.
+priv fn k_high_pass(rate: f64) -> Biquad {
+    let k = std.f64.tan(std.f64.PI * 38.13547087602444 / rate)
+    let q = 0.5003270373238773
+    let a0 = 1.0 + k / q + k * k
+    Biquad { b0: 1.0, b1: -2.0, b2: 1.0, a1: 2.0 * (k * k - 1.0) / a0, a2: (1.0 - k / q + k * k) / a0 }
+}
+
+/// K-weighted energy of a stream, one mean per 10 ms.
+priv struct Meter {
+    rate: u64
+    shelf: Biquad
+    high_pass: Biquad
+    frames: u64
+    sum: f64
+    count: u64
+    slots: Vec<f32>
+}
+
+priv fn new_meter(rate: u32) -> Meter {
+    let r = std.num.max(rate, 1000).to_f64()
+    Meter { rate: std.num.max(rate, 1000).to_u64(), shelf: k_shelf(r), high_pass: k_high_pass(r), frames: 0, sum: 0.0, count: 0, slots: [] }
+}
+
+/// Interleaved stereo. A sample that is not a finite number counts as silence.
+priv fn push_sound(mut m: Meter, samples: [f32]) {
+    for i in 0..samples.len() / 2 {
+        for c in 0u64..2 {
+            let x = samples[2 * i + c]
+            let y = m.high_pass.step(c, m.shelf.step(c, if x.is_finite() { x.to_f64() } else { 0.0 }))
+            m.sum = m.sum + y * y
+        }
+        m.frames += 1
+        m.count += 1
+        if m.frames * SLOTS / m.rate > m.slots.len() {
+            m.slots.push((m.sum / m.count.to_f64()).to_f32())
+            m.sum = 0.0
+            m.count = 0
+        }
+    }
+}
+
+/// The mean energy of the slots `from..to`, kept inside the stream.
+priv fn mean_energy(slots: [f32], from: u64, to: u64) -> f64 {
+    let end = std.num.min(to, slots.len())
+    if from >= end { return 0.0 }
+    let sum = 0.0
+    for i in from..end { sum = sum + slots[i].to_f64() }
+    sum / (end - from).to_f64()
+}
+
+/// Integrated loudness after BS.1770-4: blocks of 400 ms every 100 ms, gated at -70 LUFS and then
+/// at 10 LU under what is left. `.None` when nothing passes.
+priv fn integrated(slots: [f32]) -> Option<f64> {
+    let blocks: Vec<f64> = []
+    let at: u64 = 0
+    while at + 40 <= slots.len() {
+        blocks.push(mean_energy(slots, at, at + 40))
+        at += 10
+    }
+    let floor = std.f64.pow(10.0, (-70.0 - LUFS_OFFSET) / 10.0)
+    let .Some(first) = mean_above(blocks, floor) else { return .None }
+    let .Some(gated) = mean_above(blocks, std.f64.max(floor, first / 10.0)) else { return .None }
+    .Some(energy_to_lufs(gated))
+}
+
+priv fn mean_above(values: [f64], floor: f64) -> Option<f64> {
+    let sum = 0.0
+    let n: u64 = 0
+    for v in values {
+        if v > floor {
+            sum = sum + v
+            n += 1
+        }
+    }
+    if n == 0 { .None } else { .Some(sum / n.to_f64()) }
+}
+
+// True peak
+
+priv const TAPS: u64 = 32
+
+/// The true peak of a stereo stream by 4x interpolation, as `mix.true_peak` measures a buffer. Only
+/// a peak above `floor` is looked for between the samples, which skips nearly all of the work.
+priv struct PeakMeter {
+    weights: Vec<f32>
+    /// The most that interpolation can add to the samples around it.
+    most_gain: f32
+    /// The last `TAPS - 1` frames of the left and of the right channel, then the new ones.
+    left: Vec<f32>
+    right: Vec<f32>
+    /// Linear.
+    peak: f32
+    floor: f32
+    frames: u64
+    /// The frame of the highest peak.
+    at: u64
+}
+
+priv fn new_peak_meter(floor_db: f64) -> PeakMeter {
+    let weights: Vec<f32> = []
+    let most: f32 = 1.0
+    for row in 1u64..4 {
+        let raw: Vec<f64> = []
+        let sum = 0.0
+        for k in 0..TAPS {
+            let x = std.f64.PI * (k.to_f64() - 15.0 - row.to_f64() / 4.0)
+            let w = std.f64.sin(x) / x * 0.5 * (1.0 + std.f64.cos(x / 16.0))
+            raw.push(w)
+            sum = sum + w
+        }
+        let size: f32 = 0.0
+        for w in raw {
+            let v = (w / sum).to_f32()
+            weights.push(v)
+            size = size + v.abs()
+        }
+        most = std.f32.max(most, size)
+    }
+    PeakMeter {
+        weights, most_gain: most, left: Vec.filled(TAPS - 1, 0.0), right: Vec.filled(TAPS - 1, 0.0),
+        peak: 0.0, floor: std.f64.pow(10.0, floor_db / 20.0).to_f32(), frames: 0, at: 0,
+    }
+}
+
+priv fn push_peak(mut p: PeakMeter, samples: [f32]) {
+    for i in 0..samples.len() / 2 {
+        let l = samples[2 * i]
+        let r = samples[2 * i + 1]
+        p.left.push(if l.is_finite() { l } else { 0.0 })
+        p.right.push(if r.is_finite() { r } else { 0.0 })
+    }
+    for channel in [p.left.view_of(), p.right.view_of()] {
+        let (peak, at) = peak_in(channel, p.weights, std.f32.max(p.peak, p.floor) / p.most_gain)
+        if peak > p.peak {
+            p.peak = peak
+            p.at = std.u64.saturating_sub(p.frames + at, TAPS - 1)
+        }
+    }
+    p.frames += samples.len() / 2
+    keep_last(mut p.left, TAPS - 1)
+    keep_last(mut p.right, TAPS - 1)
+}
+
+/// The taps after the last sample count as silence.
+priv fn finish_peak(mut p: PeakMeter) {
+    let silence: Vec<f32> = Vec.filled(2 * TAPS, 0.0)
+    push_peak(mut p, silence)
+}
+
+/// The highest value, of the samples and between them, and its index. The first `TAPS - 1` samples
+/// were there before. Between samples it looks only where one of the taps is above `worth`.
+priv fn peak_in(x: [f32], weights: [f32], worth: f32) -> (f32, u64) {
+    let peak: f32 = 0.0
+    let at: u64 = 0
+    let hot: u64 = 0
+    for i in 0..TAPS - 1 { if i < x.len() && x[i].abs() > worth { hot = i + 1 } }
+    for i in (TAPS - 1)..x.len() {
+        let v = x[i].abs()
+        if v > peak {
+            peak = v
+            at = i
+        }
+        if v > worth { hot = i + 1 }
+        // `hot` is one past the last loud sample; its window still reaches it.
+        if hot == 0 || i + 1 - hot >= TAPS { continue }
+        let window = x[i + 1 - TAPS..i + 1]
+        for row in 0u64..3 {
+            let w = weights[row * TAPS..(row + 1) * TAPS]
+            let sum: f32 = 0.0
+            for k in 0..TAPS { sum = sum + w[k] * window[k] }
+            if sum.abs() > peak {
+                peak = sum.abs()
+                at = i
+            }
+        }
+    }
+    (peak, at)
+}
+
+priv fn keep_last(mut v: Vec<f32>, n: u64) {
+    let from = v.len() - n
+    for i in 0..n { v[i] = v[from + i] }
+    v.truncate(n)
+}

@@ -1,0 +1,129 @@
+namespace check
+
+test "a picture that stands still while a video plays, even under captions" {
+    let r = checked(clean(), Preset.new(), { n => moving(W, H, if n >= 10 && n < 40 { 10 } else { n }) })
+    assert rules(r) == "Frozen"
+    assert r.findings[0].start_us == 1_000_000 && r.findings[0].end_us == 4_000_000
+    // Under the limit of two seconds it is a pause.
+    assert rules(checked(clean(), Preset.new(), { n => moving(W, H, if n >= 10 && n < 28 { 10 } else { n }) })) == ""
+}
+
+test "encoding noise does not hide a frozen picture, and a slow drift is not frozen" {
+    let noisy = checked(clean(), Preset.new(), { n =>
+        let p = moving(W, H, 3)
+        for i in 0..p.len() { if i % 4 != 3 { p[i] = p[i] + ((i * 7 + n * 13) % 3).to_u8() } }
+        p
+    })
+    assert rules(noisy) == "Frozen"
+    let drift = checked(clean(), Preset.new(), { n => flat(W, H, render.Rgba.rgb(20 + n.to_u8(), 20 + n.to_u8(), 20 + n.to_u8())) })
+    assert rules(drift) == ""
+}
+
+test "a composition of stills is meant to stand still" {
+    let clip = clean()
+    for k in 0u64..2 { clip.comp.layers[k].kind = .Image { asset: "a", area: render.Rect.new(0.0, 0.0, 1.0, 1.0) } }
+    assert rules(checked(clip, Preset.new(), { _n => moving(W, H, 0) })) == ""
+}
+
+/// Feeds one second-long pattern at 30 frames a second to the flash rule alone.
+priv fn flashes_at(picture: u64 -> Vec<u8>) -> Vec<Seen> {
+    let f = new_flashes(3)
+    let table = light_table()
+    for n in 0u64..60 {
+        let t = n.to_f64() / 30.0
+        see_flashes(mut f, t, t + 1.0 / 30.0, read_grid(W.to_u32(), H.to_u32(), picture(n), table))
+    }
+    stretches(mut f.tracker)
+}
+
+/// Grey `on` or `off` for `half` frames each, over the top `rows` rows.
+priv fn blink(n: u64, half: u64, on: u8, off: u8, rows: u64) -> Vec<u8> {
+    let v = if n / half % 2 == 0 { on } else { off }
+    let p = flat(W, H, render.Rgba.rgb(off, off, off))
+    for i in 0..rows * W { for c in 0u64..3 { p[4 * i + c] = v } }
+    p
+}
+
+test "flashing follows WCAG's limits" {
+    // 5 flashes a second over everything, and 3 of them.
+    assert flashes_at({ n => blink(n, 3, 200, 20, H) }).len() == 1
+    assert flashes_at({ n => blink(n, 5, 200, 20, H) }).is_empty()
+    // Too weak: under 10% of the luminance. Too bright: the darker state is over 0.80.
+    assert flashes_at({ n => blink(n, 3, 90, 60, H) }).is_empty()
+    assert flashes_at({ n => blink(n, 3, 255, 236, H) }).is_empty()
+    // A strip smaller than a quarter of any field (a third of the height), and one just over it.
+    assert flashes_at({ n => blink(n, 3, 200, 20, 6) }).is_empty()
+    assert flashes_at({ n => blink(n, 3, 200, 20, 12) }).len() == 1
+}
+
+test "saturated red flashes count although their light hardly changes" {
+    let red = render.Rgba.rgb(150, 0, 0)
+    let grey = render.Rgba.rgb(75, 75, 75)
+    assert (light_table()[75] - 0.2126 * light_table()[150]).abs() < 0.1
+    assert flashes_at({ n => flat(W, H, if n / 3 % 2 == 0 { red } else { grey }) }).len() == 1
+    assert flashes_at({ n => flat(W, H, if n / 5 % 2 == 0 { red } else { grey }) }).is_empty()
+}
+
+test "a flashing clip is P0 and blocks" {
+    let clip = clean()
+    // Ten frames a second can carry five flashes.
+    let r = checked(clip, Preset.new(), { n => if n >= 30 && n < 50 && n % 2 == 0 { flat(W, H, render.Rgba.rgb(150, 150, 150)) } else { moving(W, H, n) } })
+    assert r.findings[0].rule is .Flashing && blocks(r.findings)
+    assert r.findings[0].start_us >= 2_900_000 && r.findings[0].end_us <= 5_500_000
+}
+
+test "two seconds of standstill, from both sides" {
+    for (frames, found) in [(19u64, false), (21, true)] {
+        let r = checked(clean(), Preset.new(), { n => moving(W, H, if n >= 10 && n < 10 + frames { 10 } else { n }) })
+        assert (rules(r) == "Frozen") == found
+    }
+}
+
+/// Upright stripes, `wide` pixels each, that move `step` pixels a frame.
+priv fn stripes(n: u64, wide: u64, step: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(W * H * 4)
+    for _y in 0..H { for x in 0..W {
+        let v: u8 = if (x + n * step) / wide % 2 == 0 { 220 } else { 20 }
+        for c in [v, v, v, 255u8] { out.push(c) }
+    } }
+    out
+}
+
+test "stripes that move past are named, but only a true flash is beyond doubt" {
+    let pan = flashes_at({ n => stripes(n, 3, 1) })
+    assert pan.len() == 1 && pan[0].worst < TOGETHER
+    assert flashes_at({ n => blink(n, 3, 200, 20, H) })[0].worst >= TOGETHER
+    // Slow enough, stripes are nothing at all.
+    assert flashes_at({ n => stripes(n / 4, 3, 1) }).is_empty()
+    let r = checked(clean(), Preset.new(), { n => stripes(n, 1, 1) })
+    let found = false
+    for f in r.findings { if f.rule is .Flashing { found = true } }
+    assert found && !blocks(r.findings)
+}
+
+test "how fast is too fast, from both sides" {
+    // Of 30 frames a second: 15 / 4 = 3.75 flashes and 15 / 5 = 3.
+    assert flashes_at({ n => blink(n, 4, 200, 20, H) }).len() == 1
+    assert flashes_at({ n => blink(n, 5, 200, 20, H) }).is_empty()
+}
+
+test "two halves that flash in turn are a flash each" {
+    let halves = flashes_at({ n =>
+        let p = flat(W, H, render.Rgba.rgb(20, 20, 20))
+        for y in 0..H { for x in 0..W { if (x < W / 2) == (n / 3 % 2 == 0) { for c in 0u64..3 { p[(y * W + x) * 4 + c] = 200 } } } }
+        p
+    })
+    assert halves.len() == 1 && halves[0].worst >= TOGETHER
+}
+
+test "the field that flashes most together counts, not the fullest" {
+    let flashing: Vec<bool> = Vec.filled(CELLS, false)
+    let ups: Vec<bool> = Vec.filled(CELLS, false)
+    for y in 0..SIDE { for x in 0..SIDE {
+        // Stripes at the right, and at the left a good third of a field that turns together.
+        if x >= SIDE - SIDE / 3 { flashing[y * SIDE + x] = true; ups[y * SIDE + x] = x % 2 == 0 }
+        if x < 6 { flashing[y * SIDE + x] = true; ups[y * SIDE + x] = true }
+    } }
+    let assert .Some(hit) = worst_field(flashing, ups)
+    assert hit.worst == 1.0 && hit.place.x < 0.5
+}
