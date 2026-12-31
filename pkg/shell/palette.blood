@@ -57,7 +57,7 @@ pub struct PaletteView { pub query: str, pub placeholder: str, pub rows: Vec<Pal
 pub fn State.palette_view(s: State) -> Option<PaletteView> {
     let .Some(p) = s.palette else { return .None }
     let rows: Vec<PaletteRow> = []
-    for e in found(p.query, s.offline_locked) {
+    for e in found(p.query, offered(s)) {
         rows.push(PaletteRow {
             group: e.group.clone()
             label: e.label.clone()
@@ -77,20 +77,26 @@ pub fn State.palette_view(s: State) -> Option<PaletteView> {
 @derive(Eq, Show)
 priv struct Entry { group: str, label: str, command: Command }
 
+/// Which commands do something in this run.
+@derive(Copy)
+priv struct Offered { offline: bool = true, fonts: bool = false }
+
+priv fn offered(s: State) -> Offered { Offered { offline: !s.offline_locked, fonts: s.about.has_fonts } }
+
 /// Every command in the order of an empty query. While `CRASTU_OFFLINE` decides, the Offline ones
-/// are left out; the Privacy page says why.
-priv fn entries(offline_locked: bool) -> Vec<Entry> {
+/// are left out; the Privacy page says why. So are the fonts while there are none.
+priv fn entries(o: Offered) -> Vec<Entry> {
     let out: Vec<Entry> = [Entry { group: "Go to", label: p.title(), command: .Go(p) } for p in PAGES]
     for p in SETTINGS_PAGES { out.push(Entry { group: "Settings", label: p.title(), command: .OpenSettings(p) }) }
     for a in ACTIONS { out.push(Entry { group: "Dictation", label: a.label(), command: .Perform(a) }) }
-    if !offline_locked {
+    if o.offline {
         out.push(Entry { group: "Network", label: "Turn Offline on", command: .SetOffline(true) })
         out.push(Entry { group: "Network", label: "Turn Offline off", command: .SetOffline(false) })
     }
     out.push(Entry { group: "View", label: "Toggle the sidebar", command: .ToggleSidebar })
     out.push(Entry { group: "View", label: "Toggle the inspector", command: .ToggleInspector })
     for t in THEMES { out.push(Entry { group: "Appearance", label: "Theme: ${t.label()}", command: .SetTheme(t) }) }
-    for f in FONTS { out.push(Entry { group: "Appearance", label: "Font: ${f.label()}", command: .SetFont(f) }) }
+    if o.fonts { for f in FONTS { out.push(Entry { group: "Appearance", label: "Font: ${f.label()}", command: .SetFont(f) }) } }
     for d in DENSITIES { out.push(Entry { group: "Appearance", label: "Density: ${d.label()}", command: .SetDensity(d) }) }
     out
 }
@@ -100,8 +106,8 @@ priv struct Rank { late: u8, length: u64, index: u64 }
 
 /// The entries where every word of `query` is in the group or the label, at most `MAX_ROWS`. A
 /// label that starts with the first word comes first, then shorter labels, then the list order.
-priv fn found(query: str, offline_locked: bool) -> Vec<Entry> {
-    let all = entries(offline_locked)
+priv fn found(query: str, o: Offered) -> Vec<Entry> {
+    let all = entries(o)
     let words = [w.clone() for w in std.text.lower(query).split(" ") if !w.is_empty()]
     let ranks: Vec<Rank> = []
     for i in 0..all.len() {
@@ -136,11 +142,11 @@ priv fn update_palette(mut s: State, move msg: PaletteMsg) -> Option<Command> {
         .Typed { text } => if text != p.query { s.palette = .Some(Palette { query: move text }) }
         .Up => s.palette = .Some(Palette { selected: if p.selected > 0 { p.selected - 1 } else { 0 }, ..p })
         .Down => {
-            let rows = found(p.query, s.offline_locked).len()
+            let rows = found(p.query, offered(s)).len()
             s.palette = .Some(Palette { selected: if p.selected + 1 < rows { p.selected + 1 } else { p.selected }, ..p })
         }
         .Enter => {
-            let rows = found(p.query, s.offline_locked)
+            let rows = found(p.query, offered(s))
             if p.selected < rows.len() {
                 s.palette = .None
                 return .Some(rows[p.selected].command)
