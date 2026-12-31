@@ -43,7 +43,7 @@ test "unknown tools and methods are refused whatever the policy says" {
         assert (try host.answer("1", "bogus", .Null)) is .Err(_)
         assert (try host.answer("1", "tools.call.x", .Null)) is .Err(_)
         let names = host.tools().map { t => t.name.clone() }
-        assert names == ["asset_delete", "clip_reject", "fetch_page", "job_cancel", "job_status", "project_list"]
+        assert names == ["asset_delete", "clip_reject", "diary_read", "fetch_page", "job_cancel", "job_status", "project_list"]
         assert std.json.encode(host.answer("1.2.3", PING, .Null)?) == r#"{"version":"1.2.3"}"#
     }
 }
@@ -182,6 +182,44 @@ test "a refused request of a tool is logged with its name and host only" {
         assert app[1].activity.agent == "crastu" && app[1].activity.tool == "network"
         assert app[1].activity.decision == "refused: update check from updates.example"
         assert app[0].activity.decision == "refused: odd from an unknown host"
+    }
+}
+
+test "a tool that reads something private asks on every call, whatever the policy says" {
+    provide { std.sys.Clock.Live, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools, PlainDiary, Beside, NoRefusals } {
+        let host = Host.new()?
+        set_policy_default(.Change, .Auto)?
+        set_policy_default(.Delete, .Auto)?
+        let page = json_of(r#"{"page":"../1"}"#)
+        provide { DenyAsk } {
+            for caller in [paired("tole"), unpaired("x")] {
+                let refused = try host.call(caller, "diary_read", page)
+                assert refused == .Err(.NotApproved { tool: "diary_read", risk: .Read })
+            }
+        }
+        provide { Says(true) } {
+            // It runs with the arguments that were shown.
+            assert host.call(paired("tole"), "diary_read", page)? == json_str("dear \"page one\"")
+            assert AgentStore.recent_activity(1)?[0].activity.decision == "approved"
+            // Nobody is asked about arguments that make no sense.
+            assert (try host.call(paired("tole"), "diary_read", no_args())) is .Err(.Tool { .. })
+            assert AgentStore.recent_activity(1)?[0].activity.decision == "bad arguments"
+        }
+        AgentStore.put_policy_row(row("tole", "delete", "maybe"))?
+        provide { DenyAsk } { assert (try host.call(paired("tole"), "diary_read", page)) is .Err(.NotApproved { .. }) }
+    }
+}
+
+test "what the app was refused before a call is not put on the agent" {
+    provide { std.sys.Clock.Live, MemoryStore([]), NoJobs, CoreTools, Offline, RefusalLog, ClipTools, DenyAsk } {
+        let host = Host.new()?
+        let _ = try ports.NetGate.check("text cleanup", "https://api.example/v1")
+        assert (try host.call(paired("tole"), "fetch_page", no_args())).is_err()
+        let lines = AgentStore.recent_activity(10)?.map { e => "${e.activity.agent} ${e.activity.tool} ${e.activity.decision}" }
+        assert lines == [
+            "tole fetch_page auto", "tole fetch_page refused: page fetch from example.org",
+            "crastu network refused: text cleanup from api.example",
+        ]
     }
 }
 
