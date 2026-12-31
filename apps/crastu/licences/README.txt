@@ -3,7 +3,7 @@ the file next to this one.
 
 Crastu            Apache-2.0           crastu.txt
 sherpa-onnx       Apache-2.0           sherpa-onnx.txt
-ONNX Runtime      MIT                  onnxruntime.txt
+ONNX Runtime      MIT                  onnxruntime.txt   its own parts: onnxruntime-notices.txt
 Blood             MIT                  blood.txt         the runtime and the libraries of the compiler
 AWS-LC            Apache-2.0 and ISC   aws-lc.txt        encrypted connections; holds more notices
 Argon2            CC0-1.0 or Apache-2.0  argon2.txt

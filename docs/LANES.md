@@ -41,7 +41,7 @@ Lanes on the integrator's machine are limited to four, so they do not slow each 
 
 | Wave | Lanes | Starts when |
 |---|---|---|
-| 3 | Running. Views: `claude/blood-shell`, `pkg/views`. Wiring of the real layers: `feat/wiring`, `apps/crastu` | Waves 1 and 2 are merged |
+| 3 | Views and wiring are merged: the app is one program. Running: menu bar item, reopen and Keychain (`feat/mac-shell`, `native/mac_shell`); model choice, cleanup provider, agent host switch, approval dialog and fonts (`claude/blood-shell`) | Waves 1 and 2 are merged |
 | 4 | Removal of the Rust code, ARCHITECTURE.md for Blood | The ports are merged and the owner agrees |
 | 5 | Hands-on test on the owner's Mac: permissions, hotkey, paste, microphone, speed | The app is assembled |
 
