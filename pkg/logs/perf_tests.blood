@@ -1,0 +1,127 @@
+namespace logs
+
+test "frame gaps become p50, p99 and max" {
+    let s = Sampler.new()
+    let t: u64 = 1000
+    s.frame(t)
+    for _ in 0..99 {
+        t += 10
+        s.frame(t)
+    }
+    s.frame(t + 100)
+    let sample = s.sample(.None, .Some(7))
+    assert sample == PerfSample { frame_p50_ms: .Some(10), frame_p99_ms: .Some(10), frame_max_ms: .Some(100), rss_bytes: .Some(7) }
+    // A new window starts empty.
+    assert s.sample(.None, .None) == PerfSample {}
+}
+
+test "percentiles use the nearest rank" {
+    let hundred = [n for n in 1u64..=100]
+    assert percentile(hundred, 50) == Option.Some(50u64)
+    assert percentile(hundred, 99) == Option.Some(99u64)
+    assert percentile(hundred, 100) == Option.Some(100u64)
+    assert percentile([7], 50) == Option.Some(7u64)
+    assert percentile([], 50) is .None
+}
+
+test "a pause and a clock that went back are not slow frames" {
+    let s = Sampler.new()
+    s.frame(0)
+    s.frame(IDLE_MS + 1)
+    assert s.sample(.None, .None) == PerfSample {}
+    // The next frame is measured from the one that ended the pause.
+    s.frame(IDLE_MS + 17)
+    assert s.sample(.None, .None).frame_max_ms == Option.Some(16u64)
+    s.frame(5)
+    assert s.sample(.None, .None) == PerfSample {}
+}
+
+test "the frame window is bounded" {
+    let s = Sampler.new()
+    for i in 0..MAX_FRAMES + 100 { s.frame(i) }
+    assert s.frames.len() == MAX_FRAMES
+}
+
+test "a job is timed from its start to its end" {
+    let s = Sampler.new()
+    s.job("a", "transcribe", .Queued, 0)
+    s.job("a", "transcribe", .Started, 100)
+    s.job("b", "render", .Started, 150)
+    s.job("a", "transcribe", .Finished, 400)
+    s.job("b", "render", .Failed, 450)
+    // Cancelled in the queue, and an end without a start: neither ran.
+    s.job("c", "render", .Queued, 0)
+    s.job("c", "render", .Cancelled, 5)
+    let sample = s.sample(.Some(2), .None)
+    assert sample.queue_depth == Option.Some(2u64)
+    assert sample.jobs == [JobTiming { kind: "transcribe", ms: 300 }, JobTiming { kind: "render", ms: 300 }]
+    assert s.sample(.None, .None).jobs.is_empty()
+}
+
+test "a job kind is always a plain name and a burst is cut" {
+    let s = Sampler.new()
+    for i in 0..MAX_JOBS + 10 {
+        let kind = if i == 0 { "/Users/a/secret" } else { "k" }
+        s.job("$i", kind, .Started, 0)
+        s.job("$i", kind, .Cancelled, 1)
+    }
+    let jobs = s.sample(.None, .None).jobs
+    assert jobs.len() == MAX_JOBS
+    assert jobs[0].kind == "invalid-name"
+}
+
+test "a line file counts what it lost and goes on when it can" {
+    provide { std.sys.MemFs } {
+        let f = open_lines("/later/perf.jsonl", 1000)
+        write_line(mut f, "lost", "full")
+        write_line(mut f, "lost too", "full")
+        assert f.dropped == 2
+        std.sys.Fs.make_dir_all("/later") ?? ()
+        write_line(mut f, "kept", "full")
+        assert f.dropped == 2
+        close_lines(move f)
+        // Nothing was written before, so no line can be torn.
+        assert std.sys.Fs.read_text("/later/perf.jsonl")? == "kept\n"
+    }
+}
+
+test "after a failed write the next line starts fresh" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/perf.jsonl", "first\n")?
+        // A file opened for reading: the write fails.
+        let f = LineFile { path: "/perf.jsonl", file: .Some(std.sys.Fs.open("/perf.jsonl", .Read)?), cap: 1000 }
+        write_line(mut f, "fails", "full")
+        write_line(mut f, "works", "full")
+        assert f.dropped == 1
+        close_lines(move f)
+        assert std.sys.Fs.read_text("/perf.jsonl")? == "first\n\nworks\n"
+    }
+}
+
+test "a line file stops at its cap with one marker" {
+    provide { std.sys.MemFs } {
+        let f = open_lines("/perf.jsonl", 20)
+        for line in ["0123456789", "0123456789", "later", "later too"] { write_line(mut f, line, "full") }
+        assert f.dropped == 3
+        close_lines(move f)
+        assert std.sys.Fs.read_text("/perf.jsonl")? == "0123456789\nfull\n"
+    }
+}
+
+test "VmRSS is read in bytes" {
+    assert parse_vm_rss("Name:\tcrastu\nVmPeak:\t  9999 kB\nVmRSS:\t   12345 kB\nThreads:\t4\n") == Option.Some(12345u64 * 1024)
+    for bad in ["", "VmRSS:\tlots\n", "VmRSS:\t5 MB\n", "VmRSS: ${std.u64.MAX} kB"] { assert parse_vm_rss(bad) is .None }
+}
+
+/// The figure is resident memory and not address space: untouched memory must not show, touched
+/// memory must. The bound is under the 64 MiB touched, so a machine that compresses some still passes.
+test "this process's resident memory follows what it touches" {
+    provide { std.sys.SystemFs, Memory.Live } {
+        let before = Memory.resident_bytes() ?? 0
+        assert before > 1_048_576
+        let block: Vec<u8> = Vec.filled(67_108_864, 1)
+        let after = Memory.resident_bytes() ?? 0
+        assert after >= before + 50_331_648
+        assert block[block.len() - 1] == 1
+    }
+}

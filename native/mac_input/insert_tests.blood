@@ -1,0 +1,319 @@
+namespace mac_input
+
+/// How the fake system behaves. The defaults are a paste that works.
+struct World {
+    front: i32 = 7
+    /// `activate` brings the app forward after this long; `.None` never.
+    returns_after_ms: Option<u64> = .Some(20)
+    running: bool = true
+    can_post: bool = true
+    secure: bool = false
+    /// The app that comes back has a password field.
+    secure_after_activate: bool = false
+    promise: Promise = Promise.Written
+    paste_posts: bool = true
+    reads_after_ms: Option<u64> = .Some(30)
+    /// Focus moves away while the paste waits to be read.
+    leaves_during_paste: bool = false
+    copied_by_other: bool = false
+    /// The target answers from this long after the paste on; `.None` never.
+    answers_after_ms: Option<u64> = .Some(0)
+    /// While the old clipboard is read, the user switches app or a password field opens.
+    leaves_during_promise: bool = false
+    secure_during_promise: bool = false
+    /// How many restores the system refuses first.
+    refused_restores: u32 = 0
+}
+
+struct Fake {
+    world: World
+    now: u64 = 1000
+    front: i32 = 0
+    front_at: Option<u64> = .None
+    read_at: Option<u64> = .None
+    posted_at: Option<u64> = .None
+    restored_at: u64 = 0
+    secure: bool = false
+    restores: u32 = 0
+    typed: u64 = 0
+}
+
+service Seen {
+    fn state() -> Fake;
+    fn typed() -> Vec<u16>;
+}
+
+fn fake_state(w: World) -> std.sync.Mutex<(Fake, Vec<u16>)> {
+    std.sync.Mutex.new((Fake { world: w.clone(), front: w.front, secure: w.secure }, Vec.new<u16>()))
+}
+
+layer FakeHost(world: World): TextHost, Seen {
+    let st: std.sync.Mutex<(Fake, Vec<u16>)> = fake_state(world)
+
+    fn now_ms() -> u64 { st.with({ (mut s: (Fake, Vec<u16>)) -> u64 => s.0.now }) }
+    fn spin(ms: u32) {
+        st.with({ (mut s: (Fake, Vec<u16>)) -> () =>
+            s.0.now = s.0.now + ms.to_u64()
+            if s.0.front_at is .Some(at) {
+                if s.0.now >= at {
+                    s.0.front = 7
+                    s.0.secure = s.0.world.secure_after_activate
+                }
+            }
+        })
+    }
+    fn secure() -> bool { st.with({ (mut s: (Fake, Vec<u16>)) -> bool => s.0.secure }) }
+    fn can_post() -> bool { world.can_post }
+    fn front() -> Option<ports.FocusTarget> {
+        .Some(app(st.with({ (mut s: (Fake, Vec<u16>)) -> i32 => s.0.front })))
+    }
+    fn activate(_pid: i32) -> bool {
+        st.with({ (mut s: (Fake, Vec<u16>)) -> () =>
+            if s.0.world.returns_after_ms is .Some(ms) { s.0.front_at = .Some(s.0.now + ms) }
+        })
+        world.running
+    }
+    fn responsive(_pid: i32) -> bool {
+        st.with({ (mut s: (Fake, Vec<u16>)) -> bool =>
+            let since = s.0.now - (s.0.posted_at ?? s.0.now)
+            let answers = if s.0.world.answers_after_ms is .Some(ms) { since >= ms } else { false }
+            if !answers { s.0.now = s.0.now + 100 }
+            answers
+        })
+    }
+    fn post_paste() -> bool {
+        st.with({ (mut s: (Fake, Vec<u16>)) -> () =>
+            s.0.posted_at = .Some(s.0.now)
+            if s.0.world.reads_after_ms is .Some(ms) { s.0.read_at = .Some(s.0.now + ms) }
+            if s.0.world.leaves_during_paste { s.0.front = 99 }
+        })
+        world.paste_posts
+    }
+    fn post_text(units: [u16]) -> bool {
+        st.with({ (mut s: (Fake, Vec<u16>)) -> () =>
+            s.0.typed = s.0.typed + 1
+            for u in units { s.1.push(u) }
+        })
+        true
+    }
+    fn promise(_text: str) -> Promise {
+        st.with({ (mut s: (Fake, Vec<u16>)) -> () =>
+            if s.0.world.leaves_during_promise { s.0.front = 99 }
+            if s.0.world.secure_during_promise { s.0.secure = true }
+        })
+        world.promise
+    }
+    fn reads() -> u32 {
+        st.with({ (mut s: (Fake, Vec<u16>)) -> u32 =>
+            if s.0.read_at is .Some(at) { if s.0.now >= at { 1 } else { 0 } } else { 0 }
+        })
+    }
+    fn restore() -> Restore {
+        let count = st.with({ (mut s: (Fake, Vec<u16>)) -> u32 =>
+            s.0.restores = s.0.restores + 1
+            s.0.restored_at = s.0.now
+            s.0.restores
+        })
+        if world.copied_by_other { .Changed } else if count <= world.refused_restores { .Failed } else { .Back }
+    }
+    fn state() -> Fake { st.with({ (mut s: (Fake, Vec<u16>)) -> Fake => s.0.clone() }) }
+    fn typed() -> Vec<u16> { st.with({ (mut s: (Fake, Vec<u16>)) -> Vec<u16> => s.1.clone() }) }
+}
+
+fn app(pid: i32) -> ports.FocusTarget {
+    ports.FocusTarget { pid, bundle_id: "dev.example", name: "Example" }
+}
+
+fn failure_of(text: str) -> Option<ports.FailureKind> needs { TextHost } {
+    try {
+        let _ = insert_text(text, app(7))?
+        Option<ports.FailureKind>.None
+    } catch { ports.Failure { kind, .. } => .Some(kind) }
+}
+
+test "a paste is restored once read, but not within 250 ms of Cmd+V" {
+    provide { FakeHost(World {}) } {
+        let r = insert_text("halo", app(7))?
+        assert r == ports.InsertReport { how: .Paste, clipboard_restored: true, took_ms: 255 }
+        let s = Seen.state()
+        assert s.restores == 1
+        assert s.restored_at - (s.posted_at ?? 0) == 250
+        assert Seen.state().typed == 0
+    }
+}
+
+test "a clipboard somebody else changed is reported as not restored" {
+    provide { FakeHost(World { copied_by_other: true }) } {
+        let r = insert_text("halo", app(7))?
+        assert r.how == ports.InsertMethod.Paste
+        assert !r.clipboard_restored
+    }
+}
+
+test "a late read is still given time to settle" {
+    provide { FakeHost(World { reads_after_ms: .Some(400) }) } {
+        assert insert_text("halo", app(7))?.how == ports.InsertMethod.Paste
+        let s = Seen.state()
+        assert s.restored_at - (s.posted_at ?? 0) == 450
+    }
+}
+
+test "a slow target gets the paste when it catches up, and nothing is typed" {
+    provide { FakeHost(World { reads_after_ms: .Some(3000), answers_after_ms: .Some(2900) }) } {
+        let r = insert_text("halo", app(7))?
+        assert r.how == ports.InsertMethod.Paste
+        assert r.clipboard_restored
+        assert Seen.state().restores == 1
+        assert Seen.state().typed == 0
+        assert Seen.state().restored_at - (Seen.state().posted_at ?? 0) >= 3050
+    }
+}
+
+test "a target that never answers is a timeout, restored and not typed" {
+    provide { FakeHost(World { reads_after_ms: .None, answers_after_ms: .None }) } {
+        assert failure_of("halo") == .Some(.Timeout)
+        let s = Seen.state()
+        assert s.restores == 1
+        assert s.typed == 0
+        let waited = s.restored_at - (s.posted_at ?? 0)
+        assert waited >= SLOW_LIMIT_MS && waited < SLOW_LIMIT_MS + 200
+    }
+}
+
+test "focus or a password field that changes before Cmd+V stops the paste" {
+    provide { FakeHost(World { leaves_during_promise: true }) } {
+        assert failure_of("halo") == .Some(.Internal)
+        let s = Seen.state()
+        assert s.posted_at is .None
+        assert s.restores == 1
+        assert s.typed == 0
+    }
+    provide { FakeHost(World { secure_during_promise: true }) } {
+        assert failure_of("halo") == .Some(.Unsupported)
+        let s = Seen.state()
+        assert s.posted_at is .None
+        assert s.restores == 1
+        assert s.typed == 0
+    }
+}
+
+test "a refused restore is tried once more" {
+    provide { FakeHost(World { refused_restores: 1 }) } {
+        assert insert_text("halo", app(7))?.clipboard_restored
+        assert Seen.state().restores == 2
+    }
+    provide { FakeHost(World { refused_restores: 9 }) } {
+        let r = insert_text("halo", app(7))?
+        assert r.how == ports.InsertMethod.Paste
+        assert !r.clipboard_restored
+        assert Seen.state().restores == 2
+    }
+}
+
+test "a paste the target ignores is given up, restored, and typed" {
+    provide { FakeHost(World { reads_after_ms: .None }) } {
+        let r = insert_text("halo", app(7))?
+        assert r.how == ports.InsertMethod.Type
+        assert r.clipboard_restored
+        assert r.took_ms >= 1250 && r.took_ms < 1350
+        assert Seen.state().restores == 1
+        assert Seen.typed() == std.utf16.utf8_to_utf16("halo")
+    }
+}
+
+test "a shortcut that cannot be sent restores the clipboard and types" {
+    provide { FakeHost(World { paste_posts: false }) } {
+        assert insert_text("halo", app(7))?.how == ports.InsertMethod.Type
+        assert Seen.state().restores == 1
+    }
+}
+
+test "a clipboard that cannot be saved is left alone" {
+    provide { FakeHost(World { promise: .Untouched }) } {
+        let r = insert_text("halo", app(7))?
+        assert r.how == ports.InsertMethod.Type
+        assert r.clipboard_restored
+        assert Seen.state().restores == 0
+    }
+}
+
+test "a broken promise is restored before typing" {
+    provide { FakeHost(World { promise: .Broken }) } {
+        assert insert_text("halo", app(7))?.how == ports.InsertMethod.Type
+        assert Seen.state().restores == 1
+    }
+}
+
+test "the target comes back to the front first" {
+    provide { FakeHost(World { front: 99 }) } {
+        assert insert_text("halo", app(7))?.how == ports.InsertMethod.Paste
+        assert Seen.state().front == 7
+    }
+}
+
+test "an app that stays behind or has quit gets nothing" {
+    provide { FakeHost(World { front: 99, returns_after_ms: .None }) } {
+        assert failure_of("halo") == .Some(.Timeout)
+        assert Seen.state().restores == 0
+        assert Seen.state().typed == 0
+    }
+    provide { FakeHost(World { front: 99, running: false }) } {
+        assert failure_of("halo") == .Some(.Internal)
+    }
+}
+
+test "a password field is refused, also one in the app that comes back" {
+    provide { FakeHost(World { secure: true }) } { assert failure_of("halo") == .Some(.Unsupported) }
+    provide { FakeHost(World { front: 99, secure_after_activate: true }) } {
+        assert failure_of("halo") == .Some(.Unsupported)
+        assert Seen.state().typed == 0
+    }
+}
+
+test "without the permission nothing is tried" {
+    provide { FakeHost(World { can_post: false }) } { assert failure_of("halo") == .Some(.Permission) }
+}
+
+test "typing never goes to another app" {
+    provide { FakeHost(World { reads_after_ms: .None, leaves_during_paste: true }) } {
+        assert failure_of("halo") == .Some(.Internal)
+        assert Seen.state().restores == 1
+        assert Seen.state().typed == 0
+    }
+}
+
+test "empty text touches nothing" {
+    provide { FakeHost(World { front: 99 }) } {
+        let r = insert_text("", app(7))?
+        assert r.clipboard_restored
+        assert Seen.state().restores == 0
+        assert Seen.state().front == 99
+    }
+}
+
+test "chunks hold at most 20 units and never split a surrogate pair" {
+    let text = "ab🙂👍🏽日本語".repeat(9)
+    let units = std.utf16.utf8_to_utf16(text)
+    let from: u64 = 0
+    let shortened = false
+    while from < units.len() {
+        let end = chunk_end(units, from)
+        assert end > from && end - from <= CHUNK_UNITS
+        assert !std.utf16.is_low_surrogate(units[from])
+        assert !std.utf16.is_high_surrogate(units[end - 1])
+        shortened = shortened || (end < units.len() && end - from < CHUNK_UNITS)
+        from = end
+    }
+    assert from == units.len()
+    // The text really puts a pair on a boundary.
+    assert shortened
+}
+
+test "long text is typed whole" {
+    let text = "Halo café, 日本語 🙂👍🏽. ".repeat(12)
+    provide { FakeHost(World { promise: .Untouched }) } {
+        assert insert_text(text, app(7))?.how == ports.InsertMethod.Type
+        assert Seen.typed() == std.utf16.utf8_to_utf16(text)
+        assert Seen.state().typed > 10
+    }
+}

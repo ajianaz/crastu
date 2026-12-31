@@ -1,0 +1,113 @@
+/// The pill's window: where it sits and that it stays out of the way.
+namespace crastu.app
+
+test "the pill window is a click-through overlay that cannot take focus" {
+    let spec = window_spec(Shown { pill: crastu.pill.Pill { calm: true }, origin: .None })
+    assert spec.kind.surface_mode(false) == .OverlayHud { ignores_mouse: true }
+    assert spec.motion == .Reduced
+}
+
+test "the window sits at the bottom centre of the usable display" {
+    let mac = bottom_centre([0.0, 80.0, 1440.0, 800.0], false)
+    assert mac == ui.app.Point.new(420.0, 80.0)
+    let second = bottom_centre([1440.0, 0.0, 1920.0, 1080.0], true)
+    assert second == ui.app.Point.new(2100.0, 1080.0 - crastu.pill.HEIGHT)
+}
+
+test "a quit from the system reaches the app" {
+    let sh = ui.app.Shell.new<Win, crastu.shortcuts.Action>()
+    declare(Shown { pill: crastu.pill.Pill {} }, mut sh)
+    let assert .Some(i) = sh.quit_msg
+    assert sh.msgs[i] == .Quit
+}
+
+test "each shortcut asks for its own action" {
+    let scene = ui.Scene.open<crastu.shortcuts.Action>(64, crastu.pill.WIDTH, crastu.pill.HEIGHT)
+    let shell = ui.FakeShell {}
+    let asked: Vec<crastu.shortcuts.Action> = []
+    let _ = scene.step_with(asked, mut shell, ui.OutlineText {}, { _s, mut v => crastu.shortcuts.bind(mut v) })
+    for a in [crastu.shortcuts.Action.Quit, .PasteLast, .CopyLast] {
+        scene.input_with(
+            mut asked,
+            .Key { key: .Hotkey { id: crastu.shortcuts.id(a) } },
+            { _s, mut v => crastu.shortcuts.bind(mut v) },
+            { mut s, move action, move cmds =>
+                s.push(action)
+                cmds
+            },
+        )
+    }
+    assert asked == [.Quit, .PasteLast, .CopyLast]
+}
+
+/// A driver over the fakes that holds one text no app took.
+priv fn with_kept_text() -> dictation.Driver
+    needs { ports.Hotkey, ports.Mic, ports.Inserter, dictation.fakes.Control }
+{
+    let refused = ports.Failure { kind: .Unsupported, message: "No" }
+    let _ = dictation.fakes.Control.apply(.BreakInsert { reason: .Some(move refused) })
+    let _ = dictation.fakes.Control.apply(.Key { event: .Down { at_ms: 0 } })
+    let d = dictation.Driver.new(.RightOption)
+    let _ = d.turn(0, [])
+    let _ = dictation.fakes.Control.apply(.Hear { samples: 800, level: 0.2 })
+    let _ = dictation.fakes.Control.apply(.Key { event: .Up { at_ms: 500 } })
+    for job in d.turn(500, []) {
+        let _ = d.turn(600, [.Transcribed { id: job.id, result: .Ok(dictation.fakes.transcript("kept words")) }])
+    }
+    let _ = d.turn(700, [])
+    d
+}
+
+test "a copied text is let go, and stays kept when the clipboard refuses it" {
+    provide { dictation.fakes.Fakes } {
+        let d = with_kept_text()
+        assert d.kept_count() == 1
+        copy_last(mut d, { _text => false })
+        assert d.kept_count() == 1
+        let clipboard = ""
+        copy_last(mut d, { text =>
+            clipboard = text.clone()
+            true
+        })
+        assert clipboard == "kept words" && d.kept_count() == 0
+    }
+}
+
+/// Is stuck in its first transcription until `gate` closes, and reports every call to `started`.
+priv layer StuckTranscriber(gate: std.sync.Channel<u64>, started: std.sync.Channel<u64>): ports.Transcriber {
+    fn warm_up() fails { ports.Failure } {}
+    fn transcribe(_samples: [f32], _options: ports.SpeechOptions) -> ports.Transcript fails { ports.Failure } {
+        let _ = started.try_send(1)
+        let _: Result<u64, std.sync.ChannelClosed> = try gate.recv()
+        dictation.fakes.transcript("too late")
+    }
+}
+
+priv fn serve_stuck(gate: std.sync.Channel<u64>, started: std.sync.Channel<u64>, jobs: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>) {
+    provide { StuckTranscriber(gate, started) } { dictation.serve(jobs, replies, ports.SpeechOptions { language: .None }) }
+}
+
+test "quitting does not wait for a stuck transcription, and drops the recordings behind it" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let jobs = std.sync.Channel.new<dictation.Job>(0)
+        let replies = std.sync.Channel.new<dictation.Reply>(0)
+        let gate = std.sync.Channel.new<u64>(0)
+        let started = std.sync.Channel.new<u64>(0)
+        let stuck = false
+        let ended = false
+        scope {
+            let worker = fork { serve_stuck(gate, started, jobs, replies) }
+            for id in 1..4 { let _ = jobs.try_send(dictation.Job { id, samples: [0.0] }) }
+            let first = started.recv_timeout(5_000_000_000) is .Ok(_)
+            stuck = first && !wind_down(jobs, worker, 50)
+            gate.close()
+            ended = wind_down(jobs, worker, 5_000)
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert stuck && ended && started.len() == 0
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move replies)
+        std.sync.Channel.release(move gate)
+        std.sync.Channel.release(move started)
+    }
+}

@@ -1,2 +1,197 @@
 /// macOS hotkey, text insertion and permissions behind `ports` services.
+///
+/// An app provides `mac_input.InputSys` and the layers it needs: `MacHotkey`, `MacInserter` (over
+/// `MacTextHost`) and `MacPermissions`. `InputSys` is not shareable on purpose: insertion and the
+/// clipboard belong to the main thread. On other systems the layers exist and answer `Unsupported`.
+///
+/// - `hold.blood` and `insert.blood` decide, without system calls.
+/// - `c/` holds the system calls. Nothing there logs or calls back into Blood.
 namespace mac_input
+
+pub extern service InputSys {
+    priv fn hotkey_start(key: u32, mut hotkey: u64) -> i32 = "crastu_input_hotkey_start"
+    priv fn hotkey_next(hotkey: u64, mut at_ms: u64) -> u32 = "crastu_input_hotkey_next"
+    priv fn hotkey_stop(hotkey: u64) = "crastu_input_hotkey_stop"
+
+    priv fn now_ms() -> u64 = "crastu_input_now_ms"
+    priv fn spin(ms: u32) = "crastu_input_spin"
+    priv fn secure() -> i32 = "crastu_input_secure"
+    priv fn can_post() -> i32 = "crastu_input_can_post"
+    priv fn frontmost(
+        mut pid: i32,
+        mut bundle: [u8],
+        mut bundle_len: u64,
+        mut name: [u8],
+        mut name_len: u64,
+    ) -> i32 = "crastu_input_frontmost"
+    priv fn activate(pid: i32) -> i32 = "crastu_input_activate"
+    priv fn responsive(pid: i32) -> i32 = "crastu_input_responsive"
+    priv fn post_paste() -> i32 = "crastu_input_post_paste"
+    priv fn post_text(units: [u16]) -> i32 = "crastu_input_post_text"
+    priv fn clip_open(scratch: u32) -> u64 = "crastu_input_clip_open"
+    priv fn clip_close(clip: u64) = "crastu_input_clip_close"
+    priv fn clip_promise(clip: u64, text: [u8]) -> i32 = "crastu_input_clip_promise"
+    priv fn clip_reads(clip: u64) -> u32 = "crastu_input_clip_reads"
+    priv fn clip_restore(clip: u64) -> i32 = "crastu_input_clip_restore"
+
+    priv fn permission_status(permission: u32) -> u32 = "crastu_input_permission_status"
+    priv fn permission_request(permission: u32) = "crastu_input_permission_request"
+    priv fn permission_settings(permission: u32) = "crastu_input_permission_settings"
+}
+
+// Results of the C functions, see c/mac_input.h.
+priv const OK: i32 = 0
+priv const NO_PERMISSION: i32 = 1
+priv const TIMEOUT: i32 = 2
+priv const UNSUPPORTED: i32 = 3
+priv const UNTOUCHED: i32 = 5
+priv const CHANGED: i32 = 6
+
+// Hotkey
+
+@derive(Copy)
+priv struct Listener { handle: u64, hold: Hold }
+
+priv fn new_listener() -> std.sync.Mutex<Listener> {
+    std.sync.Mutex.new(Listener { handle: 0, hold: .Idle })
+}
+
+priv fn close_listener(l: std.sync.Mutex<Listener>) needs { InputSys } {
+    let old = l.with({ (mut s: Listener) -> u64 =>
+        let handle = s.handle
+        s = Listener { handle: 0, hold: .Idle }
+        handle
+    })
+    if old != 0 { InputSys.hotkey_stop(old) }
+}
+
+priv fn key_code(key: ports.HotkeyKey) -> u32 {
+    match key { .RightOption => 0, .RightCommand => 1, .Fn => 2, .F13 => 3 }
+}
+
+priv fn edge_of(code: u32) -> Option<Edge> {
+    match code { 1 => .Some(.Down), 2 => .Some(.Up), 3 => .Some(.Other), _ => .None }
+}
+
+priv fn start_failure(code: i32) -> ports.Failure {
+    if code == NO_PERMISSION {
+        ports.Failure { kind: .Permission, message: "Allow Crastu under Input Monitoring to use the dictation key" }
+    } else if code == TIMEOUT {
+        ports.Failure { kind: .Timeout, message: "The system did not start the dictation key in time" }
+    } else if code == UNSUPPORTED {
+        ports.Failure { kind: .Unsupported, message: "The dictation key needs macOS" }
+    } else {
+        ports.Failure { kind: .Internal, message: "The system refused to watch the dictation key" }
+    }
+}
+
+/// Times are milliseconds since the Mac started, not counting sleep.
+pub layer MacHotkey: ports.Hotkey needs { InputSys } {
+    let listener: std.sync.Mutex<Listener> = new_listener()
+    defer close_listener(listener)
+
+    /// Starting again replaces the earlier key.
+    fn start(key: ports.HotkeyKey) fails { ports.Failure } {
+        close_listener(listener)
+        let handle: u64 = 0
+        let code = InputSys.hotkey_start(key_code(key), mut handle)
+        if code != OK { fail start_failure(code) }
+        listener.with({ (mut s: Listener) -> () => s.handle = handle })
+    }
+
+    fn poll() -> Option<ports.HotkeyEvent> {
+        let handle = listener.with({ (mut s: Listener) -> u64 => s.handle })
+        if handle == 0 { return .None }
+        while true {
+            let at_ms: u64 = 0
+            let .Some(edge) = edge_of(InputSys.hotkey_next(handle, mut at_ms)) else { return .None }
+            let event = listener.with({ (mut s: Listener) -> Option<ports.HotkeyEvent> => s.hold.step(edge, at_ms) })
+            if event is .Some(_) { return event }
+        }
+        .None
+    }
+
+    fn stop() { close_listener(listener) }
+}
+
+// Insertion
+
+priv fn open_clipboard() -> u64 needs { InputSys } { InputSys.clip_open(0) }
+priv fn close_clipboard(clip: u64) needs { InputSys } { InputSys.clip_close(clip) }
+
+/// The real `TextHost`. It holds one clipboard handle, and gives the clipboard back when it ends.
+pub layer MacTextHost: TextHost needs { InputSys } {
+    let clip: u64 = open_clipboard()
+    defer close_clipboard(clip)
+
+    fn now_ms() -> u64 { InputSys.now_ms() }
+    fn spin(ms: u32) { InputSys.spin(ms) }
+    fn secure() -> bool { InputSys.secure() != 0 }
+    fn can_post() -> bool { InputSys.can_post() != 0 }
+    fn front() -> Option<ports.FocusTarget> {
+        let pid: i32 = 0
+        let bundle: [u8; 256] = [0u8; 256]
+        let name: [u8; 512] = [0u8; 512]
+        let bundle_len: u64 = 0
+        let name_len: u64 = 0
+        if InputSys.frontmost(mut pid, mut bundle, mut bundle_len, mut name, mut name_len) != OK { return .None }
+        .Some(ports.FocusTarget {
+            pid,
+            bundle_id: std.bytes.to_str(bundle[0..bundle_len]) ?? "",
+            name: std.bytes.to_str(name[0..name_len]) ?? "",
+        })
+    }
+    fn activate(pid: i32) -> bool { InputSys.activate(pid) == OK }
+    fn responsive(pid: i32) -> bool { InputSys.responsive(pid) != 0 }
+    fn post_paste() -> bool { InputSys.post_paste() == OK }
+    fn post_text(units: [u16]) -> bool { InputSys.post_text(units) == OK }
+    fn promise(text: str) -> Promise { promise_of(InputSys.clip_promise(clip, text)) }
+    fn reads() -> u32 { InputSys.clip_reads(clip) }
+    fn restore() -> Restore { restore_of(InputSys.clip_restore(clip)) }
+}
+
+priv fn promise_of(code: i32) -> Promise {
+    if code == OK { .Written } else if code == UNTOUCHED || code == UNSUPPORTED { .Untouched } else { .Broken }
+}
+
+priv fn restore_of(code: i32) -> Restore {
+    if code == OK { .Back } else if code == CHANGED { .Changed } else { .Failed }
+}
+
+/// Blocks for at least 250 ms, and for up to about 6 seconds when the target does not answer.
+/// Typing long text comes on top. Call it on the main thread. `clipboard_restored` is also true when the clipboard was
+/// never touched, and false when somebody else copied something meanwhile, which is then kept.
+pub layer MacInserter: ports.Inserter needs { TextHost } {
+    fn focused() -> Option<ports.FocusTarget> { TextHost.front() }
+    fn insert(text: str, target: ports.FocusTarget) -> ports.InsertReport fails { ports.Failure } {
+        if !(std.os.target() is .MacOs) {
+            fail ports.Failure { kind: .Unsupported, message: "Inserting text needs macOS" }
+        }
+        insert_text(text, target)?
+    }
+}
+
+// Permissions
+
+priv fn permission_code(p: ports.Permission) -> u32 {
+    match p { .Microphone => 0, .Accessibility => 1, .InputMonitoring => 2 }
+}
+
+/// Accessibility has no "not asked" on macOS, so it reads as `Denied` until it is granted.
+/// Asking for the microphone needs `NSMicrophoneUsageDescription` in the app's Info.plist and does
+/// nothing without it.
+pub layer MacPermissions: ports.Permissions needs { InputSys } {
+    fn status(p: ports.Permission) -> ports.PermissionStatus {
+        match InputSys.permission_status(permission_code(p)) {
+            0 => .Granted,
+            1 => .Denied,
+            2 => .NotAsked,
+            _ => .Unknown,
+        }
+    }
+    fn request(p: ports.Permission) { InputSys.permission_request(permission_code(p)) }
+    fn open_settings(p: ports.Permission) { InputSys.permission_settings(permission_code(p)) }
+}
+
+/// Everything an app needs, as one name to `provide`.
+pub layer Mac = { InputSys, MacHotkey, MacTextHost, MacInserter, MacPermissions }

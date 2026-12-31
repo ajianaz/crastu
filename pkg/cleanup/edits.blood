@@ -1,0 +1,96 @@
+/// Tells an edited text from an answer to it. A wrong "no" costs a little polish, because the
+/// text from the rules is used instead; a wrong "yes" would put words in the user's mouth.
+namespace cleanup
+
+/// How a chatty answer begins. A text that begins so itself may keep it.
+priv const OPENERS: [str; 11] = [
+    "sure", "certainly", "okay", "ok", "absolutely", "here", "here's", "tentu", "baik", "berikut", "maaf",
+]
+
+/// Losing or gaining one of these turns a sentence around. Every word in "n't" counts too.
+priv const NEGATIONS: [str; 28] = [
+    "not", "no", "never", "none", "nothing", "nobody", "neither", "nor", "cannot", "without", "dont", "cant", "wont",
+    "didnt", "doesnt", "isnt", "arent", "wasnt",
+    "tidak", "tak", "tanpa", "bukan", "jangan", "belum", "nggak", "enggak", "gak", "ga",
+]
+
+/// More new words than this in a row are an answer or a comment, not a correction.
+priv const MAX_NEW_RUN: u64 = 3
+
+priv fn is_edit_of(original: str, reply: str) -> bool {
+    let from = plain_words(original)
+    let to = plain_words(reply)
+    if from.len() == 0 || to.len() == 0 { return false }
+    if reply.len() > original.len() * 3 / 2 + 40 { return false }
+    if reply.contains("<dictation>") || reply.contains("</dictation>") { return false }
+    if line_breaks(original) != line_breaks(reply) { return false }
+    if to[0] != from[0] && one_of(to[0], OPENERS) { return false }
+    if negations(from) != negations(to) || numbers(from) != numbers(to) { return false }
+    let kept = kept_words(from, to)
+    // Words may go (false starts, repetitions), but few may come.
+    kept.count * 2 >= from.len() && kept.count * 4 >= to.len() * 3 && kept.longest_new_run <= MAX_NEW_RUN
+}
+
+priv fn plain_words(s: str) -> Vec<str> {
+    [w.low.replace("’", "'") for w in split_words(s).items if w.core != ""]
+}
+
+priv fn line_breaks(s: str) -> u64 { std.text.count(s.trim(), "\n") }
+
+priv fn negations(words: [str]) -> u64 {
+    let n: u64 = 0
+    for w in words {
+        if w.ends_with("n't") || one_of(w, NEGATIONS) { n += 1 }
+    }
+    n
+}
+
+/// The numbers in order, in digits or in words. An edit has the same ones.
+priv fn numbers(words: [str]) -> Vec<str> { [w.clone() for w in words if is_number(w)] }
+
+@derive(Copy)
+priv struct Kept { count: u64, longest_new_run: u64 }
+
+/// The longest common subsequence of the two texts, and the longest run of words in `to` outside
+/// it. Order counts: "the capital of France is Paris" reuses the words of a question, not its order.
+priv fn kept_words(from: [str], to: [str]) -> Kept {
+    let width = to.len + 1
+    // best[i * width + j]: the common words of from[i..] and to[j..].
+    let best: Vec<u32> = Vec.filled<u32>((from.len + 1) * width, 0)
+    for up in 0..from.len {
+        let i = from.len - 1 - up
+        for left in 0..to.len {
+            let j = to.len - 1 - left
+            best[i * width + j] = if same_word(from[i], to[j]) {
+                best[(i + 1) * width + j + 1] + 1
+            } else {
+                std.num.max(best[(i + 1) * width + j], best[i * width + j + 1])
+            }
+        }
+    }
+    let i: u64 = 0
+    let run: u64 = 0
+    let longest: u64 = 0
+    for j in 0..to.len {
+        while i < from.len && !same_word(from[i], to[j]) && best[(i + 1) * width + j] == best[i * width + j] { i += 1 }
+        if i < from.len && same_word(from[i], to[j]) {
+            i += 1
+            run = 0
+        } else {
+            run += 1
+            longest = std.num.max(longest, run)
+        }
+    }
+    Kept { count: best[0].to_u64(), longest_new_run: longest }
+}
+
+/// Equal, or in a word of four letters or more: one edit apart (a corrected spelling) or with
+/// another ending (`open` and `opened`, `kabar` and `kabarnya`).
+priv fn same_word(a: str, b: str) -> bool {
+    if a == b { return true }
+    let shorter = std.num.min(a.len(), b.len())
+    let extra = std.num.max(a.len(), b.len()) - shorter
+    if shorter < 4 || extra > 3 || !is_plain(a) || !is_plain(b) { return false }
+    if a.starts_with(b) || b.starts_with(a) { return true }
+    extra <= 1 && std.text.damerau_levenshtein(a, b, 1) is .Some(_)
+}

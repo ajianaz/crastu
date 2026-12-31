@@ -1,0 +1,108 @@
+/// Jobs in the database, so that a list of past work survives a restart and work that was cut off
+/// is known. The queue itself never waits for the disk.
+namespace jobs
+
+/// The jobs table. Run `store.migrate` on it once after opening the database.
+pub fn jobs_schema() -> store.Schema {
+    store.Schema { part: "jobs", steps: [["CREATE TABLE jobs (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        gate TEXT NOT NULL,
+        input TEXT NOT NULL,
+        status TEXT NOT NULL,
+        progress REAL NOT NULL DEFAULT 0,
+        -- The progress message, the result or the reason, by status.
+        detail TEXT NOT NULL DEFAULT '',
+        queued_ms INTEGER NOT NULL,
+        started_ms INTEGER,
+        finished_ms INTEGER
+    ) WITHOUT ROWID"]] }
+}
+
+@derive(sql.Row)
+priv struct JobRow {
+    id: str
+    kind: str
+    gate: str
+    input: str
+    status: str
+    progress: f32
+    detail: str
+    queued_ms: i64
+    started_ms: Option<i64>
+    finished_ms: Option<i64>
+}
+
+/// Writes what `Queue.changes` returned, all or nothing.
+pub fn save(jobs: [Job]) needs { sql.Db } fails { sql.Error } {
+    if jobs.is_empty() { return }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for job in jobs { save_one(tx, job)? }
+    })?
+}
+
+priv fn save_one(tx: sql.Tx, job: Job) needs { sql.Db } fails { sql.Error } {
+    let gate = match job.gate { .Cpu => "cpu", .Gpu => "gpu" }
+    let (status, progress, detail): (str, f32, str) = match job.status {
+        .Queued => ("queued", 0.0, ""),
+        .Running { progress, message } => ("running", progress, message.clone()),
+        .Done { result } => ("done", 1.0, result.clone()),
+        .Failed { reason } => ("failed", 0.0, reason.clone()),
+        .Cancelled => ("cancelled", 0.0, ""),
+        .Interrupted => ("interrupted", 0.0, ""),
+    }
+    let _ = tx.exec(sql"INSERT INTO jobs (id, kind, gate, input, status, progress, detail, queued_ms, started_ms, finished_ms)
+        VALUES (${job.id.uuid.text()}, ${job.kind}, $gate, ${job.input}, $status, $progress, $detail,
+            ${job.queued_ms}, ${job.started_ms}, ${job.finished_ms})
+        ON CONFLICT(id) DO UPDATE SET status = excluded.status, progress = excluded.progress, detail = excluded.detail,
+            started_ms = excluded.started_ms, finished_ms = excluded.finished_ms")?
+}
+
+/// Call once at the start, before the first `save`, and only from the process that runs the queue:
+/// every job that a previous run left queued or running becomes `Interrupted`. Returns those jobs,
+/// oldest first. None starts again on its own; `Queue.submit` with the same input does that.
+pub fn recover() -> Vec<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.wall().ns / 1000000
+    let rows = sql.tx_write(|mut tx: sql.Tx| -> Vec<JobRow> {
+        let rows = tx.query_as<JobRow>(sql"SELECT id, kind, gate, input, 'interrupted' AS status, 0.0 AS progress, '' AS detail,
+            queued_ms, started_ms, $now AS finished_ms FROM jobs WHERE status IN ('queued', 'running') ORDER BY id")?
+        let _ = tx.exec(sql"UPDATE jobs SET status = 'interrupted', progress = 0, detail = '', finished_ms = $now
+            WHERE status IN ('queued', 'running')")?
+        rows
+    })?
+    from_rows(rows)?
+}
+
+/// The latest saved jobs, newest first.
+pub fn recent(limit: u32) -> Vec<Job> needs { sql.Db } fails { sql.Error } {
+    from_rows(sql"SELECT id, kind, gate, input, status, progress, detail, queued_ms, started_ms, finished_ms
+        FROM jobs ORDER BY id DESC LIMIT $limit".query_as<JobRow>()?)?
+}
+
+priv fn from_rows(rows: [JobRow]) -> Vec<Job> fails { sql.Error } {
+    let jobs: Vec<Job> = []
+    for row in rows { jobs.push(from_row(row)?) }
+    jobs
+}
+
+priv fn from_row(row: JobRow) -> Job fails { sql.Error } {
+    let detail = row.detail.clone()
+    Job {
+        id: core.parse_id<core.Job>(row.id) catch { std.Malformed { .. } => fail .Decode },
+        kind: row.kind.clone(),
+        gate: match row.gate { "cpu" => .Cpu, "gpu" => .Gpu, _ => fail .Decode },
+        input: row.input.clone(),
+        status: match row.status {
+            "queued" => .Queued,
+            "running" => .Running { progress: row.progress, message: detail },
+            "done" => .Done { result: detail },
+            "failed" => .Failed { reason: detail },
+            "cancelled" => .Cancelled,
+            "interrupted" => .Interrupted,
+            _ => fail .Decode,
+        },
+        queued_ms: row.queued_ms,
+        started_ms: row.started_ms,
+        finished_ms: row.finished_ms,
+    }
+}

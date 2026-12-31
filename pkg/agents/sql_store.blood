@@ -1,0 +1,243 @@
+/// `AgentStore` on SQLite, with the tables of the Rust version, so an existing `crastu.db` works.
+namespace agents
+
+/// Applied in order; the position plus one is the version. Never edit one that has shipped.
+priv fn migrations() -> Vec<Vec<str>> {
+    [
+        [
+            "CREATE TABLE projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            )",
+            "CREATE TABLE activity (
+                id INTEGER PRIMARY KEY,
+                at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                agent TEXT NOT NULL,
+                tool TEXT NOT NULL,
+                risk TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                outcome TEXT NOT NULL
+            )",
+        ],
+        [
+            "CREATE TABLE agents (
+                name TEXT PRIMARY KEY,
+                token_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                revoked INTEGER NOT NULL DEFAULT 0
+            )",
+            "ALTER TABLE activity ADD COLUMN paired INTEGER NOT NULL DEFAULT 0",
+        ],
+        [
+            "CREATE TABLE agent_policy (
+                agent TEXT NOT NULL,
+                risk TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                PRIMARY KEY (agent, risk)
+            )",
+        ],
+        ["CREATE INDEX activity_agent_paired ON activity (agent, paired, id)"],
+    ]
+}
+
+priv fn store_failed(e: sql.Error) -> StoreError {
+    let why = match e {
+        .Busy => "it is busy",
+        .Connection => "it cannot be opened",
+        .Decode => "it holds a value of the wrong kind",
+        _ => "a statement failed",
+    }
+    StoreError { message: "the database cannot be used: $why" }
+}
+
+priv const VERSION_SQL: str = "SELECT version FROM _crastu_migrations WHERE module = 'host'"
+
+/// Brings the tables up to date. Without pending steps it takes no write lock.
+priv fn migrate_store() needs { sql.Db } fails { StoreError } {
+    let steps = migrations()
+    let known = steps.len().to_i64()
+    // A new database has no version table yet; a real problem shows again below.
+    if (try sql.scalar_opt<i64>(VERSION_SQL, [])) is .Ok(.Some(v)) && v == known { return }
+    let version = apply_pending(steps, known) catch { e => fail store_failed(e) }
+    if version > known {
+        fail StoreError { message: "the database is from a newer version of Crastu" }
+    }
+}
+
+/// Applies the steps after the stored version and returns the version it found. The version is read
+/// inside the write transaction, so two processes cannot both apply a step.
+priv fn apply_pending(steps: [Vec<str>], known: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write<i64>() { mut tx =>
+        let _ = tx.exec(sql.frag("CREATE TABLE IF NOT EXISTS _crastu_migrations (
+            module TEXT PRIMARY KEY,
+            version INTEGER NOT NULL,
+            applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        )"))?
+        let version = tx.scalar_opt<i64>(sql.frag(VERSION_SQL))? ?? 0
+        if version < known {
+            for i in version.to_u64()..steps.len() {
+                for statement in steps[i] { let _ = tx.exec(sql.unsafe_raw(statement))? }
+            }
+            let _ = tx.exec(sql"INSERT INTO _crastu_migrations (module, version) VALUES ('host', $known)
+                ON CONFLICT (module) DO UPDATE SET version = excluded.version,
+                applied_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')")?
+        }
+        version
+    }?
+}
+
+@derive(sql.Row)
+priv struct AgentRow { name: str, token_hash: str, created_at: str, revoked: i64 }
+
+@derive(sql.Row)
+priv struct PolicyRowDb { agent: str, risk: str, decision: str }
+
+@derive(sql.Row)
+priv struct ActivityRow {
+    at: str
+    agent: str
+    tool: str
+    risk: str
+    decision: str
+    outcome: str
+    paired: i64
+}
+
+@derive(sql.Row)
+priv struct ProjectRow { id: str, name: str, created_at: str }
+
+priv const POLICY_SQL: str = "SELECT agent, risk, decision FROM agent_policy ORDER BY rowid"
+priv const ACTIVITY_COLUMNS: str = "at, agent, tool, risk, decision, outcome, paired"
+
+priv fn entry(r: ActivityRow) -> ActivityEntry {
+    ActivityEntry {
+        at: r.at.clone(),
+        activity: Activity {
+            agent: r.agent.clone(),
+            paired: r.paired != 0,
+            tool: r.tool.clone(),
+            risk: r.risk.clone(),
+            decision: r.decision.clone(),
+            outcome: r.outcome.clone(),
+        },
+    }
+}
+
+priv fn to_policy_rows(rows: [PolicyRowDb]) -> Vec<PolicyRow> {
+    let out: Vec<PolicyRow> = []
+    for r in rows {
+        out.push(PolicyRow { agent: r.agent.clone(), risk: r.risk.clone(), decision: r.decision.clone() })
+    }
+    out
+}
+
+priv fn write_policy(rows: [PolicyRow], only_if_damaged: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write<bool>() { mut tx =>
+        let write = true
+        if only_if_damaged {
+            let stored = tx.query_as<PolicyRowDb>(sql.frag(POLICY_SQL))?
+            write = (try policy_from_rows(to_policy_rows(stored))).is_err()
+        }
+        if write {
+            let _ = tx.exec(sql.frag("DELETE FROM agent_policy"))?
+            for row in rows {
+                let _ = tx.exec(put_policy_query(row))?
+            }
+        }
+        write
+    }?
+}
+
+priv fn put_policy_query(row: PolicyRow) -> sql.Query {
+    sql"INSERT INTO agent_policy (agent, risk, decision) VALUES (${row.agent}, ${row.risk}, ${row.decision})
+        ON CONFLICT (agent, risk) DO UPDATE SET decision = excluded.decision"
+}
+
+/// Migrates the database, then serves it.
+pub layer SqlStore: AgentStore needs { sql.Db } fails { StoreError } {
+    let _ready: () = migrate_store()?
+
+    fn agents() -> Vec<StoredAgent> fails { StoreError } {
+        let rows = sql.query_as<AgentRow>(
+            "SELECT name, token_hash, created_at, revoked FROM agents ORDER BY rowid", [],
+        ) catch { e => fail store_failed(e) }
+        rows.map { r => StoredAgent {
+            name: r.name.clone(),
+            token_hash: r.token_hash.clone(),
+            created_at: r.created_at.clone(),
+            revoked: r.revoked != 0,
+        } }
+    }
+    fn add_agent(name: str, token_hash: str) -> bool fails { StoreError } {
+        let n = sql.exec(
+            "INSERT OR IGNORE INTO agents (name, token_hash) VALUES (?, ?)",
+            [sql.text(name), sql.text(token_hash)],
+        ) catch { e => fail store_failed(e) }
+        n > 0
+    }
+    fn set_token_hash(name: str, token_hash: str) -> bool fails { StoreError } {
+        let n = sql.exec(
+            "UPDATE agents SET token_hash = ? WHERE name = ? AND revoked = 0",
+            [sql.text(token_hash), sql.text(name)],
+        ) catch { e => fail store_failed(e) }
+        n > 0
+    }
+    fn revoke_agent(name: str) -> bool fails { StoreError } {
+        let n = sql.exec("UPDATE agents SET revoked = 1 WHERE name = ?", [sql.text(name)]) catch {
+            e => fail store_failed(e),
+        }
+        n > 0
+    }
+
+    fn policy_rows() -> Vec<PolicyRow> fails { StoreError } {
+        let rows = sql.query_as<PolicyRowDb>(POLICY_SQL, []) catch { e => fail store_failed(e) }
+        to_policy_rows(rows)
+    }
+    fn put_policy_row(row: PolicyRow) fails { StoreError } {
+        let _ = put_policy_query(row).exec() catch { e => fail store_failed(e) }
+    }
+    fn delete_policy_row(agent: str, risk: str) fails { StoreError } {
+        let _ = sql.exec(
+            "DELETE FROM agent_policy WHERE agent = ? AND risk = ?",
+            [sql.text(agent), sql.text(risk)],
+        ) catch { e => fail store_failed(e) }
+    }
+    fn replace_policy_rows(rows: [PolicyRow]) fails { StoreError } {
+        let _ = write_policy(rows, false) catch { e => fail store_failed(e) }
+    }
+    fn replace_damaged_policy_rows(rows: [PolicyRow]) -> bool fails { StoreError } {
+        write_policy(rows, true) catch { e => fail store_failed(e) }
+    }
+
+    fn log(a: Activity) fails { StoreError } {
+        let _ = sql.exec(
+            "INSERT INTO activity (agent, tool, risk, decision, outcome, paired) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(a.agent), sql.text(a.tool), sql.text(a.risk),
+                sql.text(a.decision), sql.text(a.outcome), sql.bool(a.paired),
+            ],
+        ) catch { e => fail store_failed(e) }
+    }
+    fn recent_activity(limit: u64) -> Vec<ActivityEntry> fails { StoreError } {
+        let n = std.num.min(limit, std.i64.MAX.to_u64()).to_i64()
+        let rows = sql.query_as<ActivityRow>(
+            "SELECT $ACTIVITY_COLUMNS FROM activity ORDER BY id DESC LIMIT ?", [sql.int(n)],
+        ) catch { e => fail store_failed(e) }
+        rows.map { r => entry(r) }
+    }
+    fn last_paired_call(agent: str) -> Option<ActivityEntry> fails { StoreError } {
+        let row = sql.query_opt<ActivityRow>(
+            "SELECT $ACTIVITY_COLUMNS FROM activity WHERE agent = ? AND paired = 1 ORDER BY id DESC LIMIT 1",
+            [sql.text(agent)],
+        ) catch { e => fail store_failed(e) }
+        match row { .Some(r) => .Some(entry(r)), .None => .None }
+    }
+
+    fn projects() -> Vec<Project> fails { StoreError } {
+        let rows = sql.query_as<ProjectRow>(
+            "SELECT id, name, created_at FROM projects ORDER BY created_at DESC, id DESC", [],
+        ) catch { e => fail store_failed(e) }
+        rows.map { r => Project { id: r.id.clone(), name: r.name.clone(), created_at: r.created_at.clone() } }
+    }
+}

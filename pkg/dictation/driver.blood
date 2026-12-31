@@ -1,0 +1,239 @@
+namespace dictation
+
+/// A recording for the worker. `Job` and `Reply` have no `Show`: they hold what the user said.
+pub struct Job { pub id: u64, pub samples: Vec<f32> }
+
+pub enum Reply {
+    Transcribed { id: u64, result: Result<ports.Transcript, ports.Failure> }
+    /// The model could not be loaded.
+    WarmUpFailed { reason: ports.Failure }
+}
+
+priv struct Clip { id: u64, samples: Vec<f32> }
+
+/// Runs the machine against the services. Call `turn` a few dozen times a second from the interface
+/// thread; it never waits for the recogniser.
+pub struct Driver {
+    priv machine: Machine
+    priv key: ports.HotkeyKey
+    priv key_ready: bool
+    priv next_key_try_ms: u64
+    priv key_failure: Option<ports.Failure>
+    /// The recording in progress.
+    priv live: Vec<f32>
+    /// Finished recordings that the worker has not been given yet.
+    priv clips: Vec<Clip>
+    priv lost_samples: u64
+    priv paste_asked: bool
+    /// The app in front when the insertion of this turn began.
+    priv focus_before: Option<ports.FocusTarget>
+    priv stopped: bool
+}
+
+/// The hotkey needs a permission that the user may grant at any moment, so it is tried again.
+pub const KEY_RETRY_MS: u64 = 2_000
+
+pub fn Driver.new(key: ports.HotkeyKey, limits: Limits = Limits {}) -> Driver {
+    Driver {
+        machine: Machine.new(limits)
+        key
+        key_ready: false
+        next_key_try_ms: 0
+        key_failure: .None
+        live: []
+        clips: []
+        lost_samples: 0
+        paste_asked: false
+        focus_before: .None
+        stopped: false
+    }
+}
+
+/// Why the hotkey does not work, while it does not.
+pub fn Driver.key_failure(d: Driver) -> Option<ports.Failure> { d.key_failure.clone() }
+
+/// How many dictated texts no app took. They are kept in memory until pasted, copied, pushed out
+/// by newer ones or the driver stops.
+pub fn Driver.kept_count(d: Driver) -> u64 { d.machine.kept_count() }
+
+/// The newest kept text, for a copy action. Never put it in a log or a message.
+pub fn Driver.last_kept(d: Driver) -> Option<str> { d.machine.last_kept() }
+
+/// Call after `last_kept` was copied.
+pub fn Driver.release_last(mut d: Driver) { d.machine.release_last() }
+
+/// Inserts the newest kept text into the app that has focus at the next turn. Nothing does this
+/// without the user asking, because the focus may be somewhere else by now.
+pub fn Driver.paste_last(mut d: Driver) { d.paste_asked = true }
+
+pub fn Driver.phase(d: Driver, now_ms: u64) -> ports.DictationPhase { d.machine.phase(now_ms) }
+
+pub fn Driver.is_idle(d: Driver) -> bool { d.machine.is_idle() }
+
+/// True once the system accepted the hotkey.
+pub fn Driver.is_key_ready(d: Driver) -> bool { d.key_ready }
+
+/// Samples lost in all recordings so far. `Mic.dropped` starts again with each recording.
+/// Every rise is worth a line in the log.
+pub fn Driver.lost_samples(d: Driver) -> u64 { d.lost_samples }
+
+/// One round: answers from the worker, key events, audio, time. Returns the recordings to
+/// transcribe now; send them to `serve` in this order.
+pub fn Driver.turn(mut d: Driver, now_ms: u64, move replies: Vec<Reply>) -> Vec<Job>
+    needs { ports.Hotkey, ports.Mic, ports.Inserter }
+{
+    let jobs: Vec<Job> = []
+    if d.stopped { return jobs }
+    for reply in move replies {
+        match move reply {
+            .Transcribed { id, result } => d.handle(now_ms, .Transcribed { id, result: move result }, mut jobs)
+            .WarmUpFailed { reason } => d.handle(now_ms, .Trouble { reason: move reason }, mut jobs)
+        }
+    }
+    d.start_key(now_ms, mut jobs)
+    d.take_keys(now_ms, .None, mut jobs)
+    if d.paste_asked {
+        d.paste_asked = false
+        d.handle(now_ms, .PasteLast { target: ports.Inserter.focused() }, mut jobs)
+    }
+    let level: f32 = 0.0
+    if d.machine.is_recording() {
+        let _ = ports.Mic.drain(mut d.live)
+        level = ports.Mic.level()
+    }
+    d.focus_before = .None
+    d.handle(now_ms, .Tick { level }, mut jobs)
+    // What the key did during an insertion is taken now, while the focus can still be compared.
+    let before = std.mem.replace(mut d.focus_before, .None)
+    if before is .Some(_) { d.take_keys(now_ms, before, mut jobs) }
+    jobs
+}
+
+/// Hands the queued key events to the machine. `before` is the focus before an insertion during
+/// which these events came.
+priv fn Driver.take_keys(mut d: Driver, now_ms: u64, before: Option<ports.FocusTarget>, mut jobs: Vec<Job>)
+    needs { ports.Hotkey, ports.Mic, ports.Inserter }
+{
+    while d.key_ready {
+        let .Some(event) = ports.Hotkey.poll() else { break }
+        match event {
+            .Down { at_ms } => {
+                let now = ports.Inserter.focused()
+                if before.is_some() && before != now {
+                    d.handle(now_ms, .Down { at_ms, target: .None }, mut jobs)
+                    let reason = ports.Failure { kind: .Internal, message: "Was still inserting. Press the key again" }
+                    d.handle(now_ms, .Trouble { reason: move reason }, mut jobs)
+                } else {
+                    d.handle(now_ms, .Down { at_ms, target: move now }, mut jobs)
+                }
+            }
+            .Up { at_ms } => d.handle(now_ms, .Up { at_ms }, mut jobs)
+            .Cancelled { .. } => d.handle(now_ms, .Cancelled, mut jobs)
+        }
+    }
+}
+
+/// Ends the flow for good: lets go of the microphone and the hotkey, and forgets the recording, the
+/// waiting texts and the kept ones. Later turns do nothing.
+pub fn Driver.stop(mut d: Driver) needs { ports.Hotkey, ports.Mic } {
+    if d.machine.is_recording() { ports.Mic.stop() }
+    if d.key_ready { ports.Hotkey.stop() }
+    d.key_ready = false
+    d.live.clear()
+    d.clips.clear()
+    d.machine = Machine.new(d.machine.limits)
+    d.stopped = true
+}
+
+priv fn Driver.start_key(mut d: Driver, now_ms: u64, mut jobs: Vec<Job>)
+    needs { ports.Hotkey, ports.Mic, ports.Inserter }
+{
+    if d.key_ready || now_ms < d.next_key_try_ms { return }
+    let key = d.key
+    let result: Result<(), ports.Failure> = try ports.Hotkey.start(key)
+    match move result {
+        .Ok(_) => {
+            d.key_ready = true
+            d.key_failure = .None
+        }
+        .Err(reason) => {
+            d.next_key_try_ms = now_ms + KEY_RETRY_MS
+            // Say it once, not every two seconds.
+            let news = if d.key_failure is .Some(known) { known != reason } else { true }
+            if news {
+                d.key_failure = .Some(reason.clone())
+                d.handle(now_ms, .Trouble { reason: move reason }, mut jobs)
+            }
+        }
+    }
+}
+
+/// Feeds one event to the machine and carries out what it asks for, including what follows from it.
+priv fn Driver.handle(mut d: Driver, now_ms: u64, move event: Event, mut jobs: Vec<Job>)
+    needs { ports.Mic, ports.Inserter }
+{
+    let todo: Vec<Command> = []
+    d.machine.step(now_ms, move event, mut todo)
+    while !todo.is_empty() {
+        let next: Vec<Command> = []
+        for command in move todo {
+            let answer = d.carry_out(move command, mut jobs)
+            if move answer is .Some(e) { d.machine.step(now_ms, move e, mut next) }
+        }
+        todo = move next
+    }
+}
+
+priv fn Driver.carry_out(mut d: Driver, move command: Command, mut jobs: Vec<Job>) -> Option<Event>
+    needs { ports.Mic, ports.Inserter }
+{
+    match move command {
+        .StartMic => {
+            d.live.clear()
+            let result: Result<(), ports.Failure> = try ports.Mic.start()
+            match move result {
+                .Ok(_) => .None
+                .Err(reason) => .Some(.MicFailed { reason: move reason })
+            }
+        }
+        .StopMic { id } => {
+            d.close_mic()
+            let samples = std.mem.take(mut d.live)
+            let count = samples.len()
+            if count > 0 { d.clips.push(Clip { id, samples: move samples }) }
+            .Some(.Captured { id, samples: count })
+        }
+        .DropMic => {
+            d.close_mic()
+            d.live.clear()
+            .None
+        }
+        .Transcribe { id } => {
+            if d.take_clip(id) is .Some(samples) { jobs.push(Job { id, samples: move samples }) }
+            .None
+        }
+        .Forget { id } => {
+            let _ = d.take_clip(id)
+            .None
+        }
+        .Insert { id, text, target } => {
+            // Without a focused app there is nothing to compare with; the target stands in.
+            d.focus_before = .Some(ports.Inserter.focused() ?? target.clone())
+            let result: Result<ports.InsertReport, ports.Failure> = try ports.Inserter.insert(text, target)
+            .Some(.Inserted { id, result: move result })
+        }
+    }
+}
+
+/// Stops the microphone and takes what was still queued, so nothing leaks into the next recording.
+priv fn Driver.close_mic(mut d: Driver) needs { ports.Mic } {
+    ports.Mic.stop()
+    let _ = ports.Mic.drain(mut d.live)
+    d.lost_samples += ports.Mic.dropped()
+}
+
+priv fn Driver.take_clip(mut d: Driver, id: u64) -> Option<Vec<f32>> {
+    let .Some(i) = d.clips.find_index({ c => c.id == id }) else { return .None }
+    let clip = d.clips.remove(i) ?? return .None
+    .Some(clip.samples)
+}

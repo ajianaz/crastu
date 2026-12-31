@@ -1,0 +1,48 @@
+namespace mac_audio
+
+priv const CHUNK: u64 = 4096
+
+/// Turns the device's samples into `ports.SPEECH_RATE` as they are drained. The resampler keeps
+/// its state between calls, so the result does not depend on how the audio is cut up.
+struct Feed {
+    priv resampler: audio.MonoResampler
+    /// What the C side writes into.
+    chunk: Vec<f32>
+    priv converted: Vec<f32>
+}
+
+fn Feed.new() -> Feed {
+    Feed {
+        resampler: audio.MonoResampler.new(0, ports.SPEECH_RATE)
+        chunk: Vec.filled(CHUNK, 0.0f32)
+        converted: Vec.filled(CHUNK, 0.0f32)
+    }
+}
+
+/// Forgets the previous recording.
+fn Feed.reset(mut f: Feed) { f.resampler.reset() }
+
+/// Converts the first `count` samples of `chunk`, recorded at `rate`, and appends them to `out`.
+/// A new rate means another device: the old one's tail is written first.
+fn Feed.accept(mut f: Feed, count: u64, rate: u32, mut out: Vec<f32>) {
+    if rate != f.resampler.input_rate() {
+        f.finish(mut out)
+        f.resampler = audio.MonoResampler.new(rate, ports.SPEECH_RATE)
+    }
+    let at: u64 = 0
+    while true {
+        let step = f.resampler.process(f.chunk.view_of()[at..count], mut f.converted)
+        for x in f.converted.view_of()[0..step.written] { out.push(x) }
+        at += step.consumed
+        if step.written < CHUNK && (at >= count || step.consumed == 0) { break }
+    }
+}
+
+/// Appends the last few milliseconds that the filter holds back. Safe to call again.
+fn Feed.finish(mut f: Feed, mut out: Vec<f32>) {
+    while true {
+        let written = f.resampler.flush(mut f.converted)
+        for x in f.converted.view_of()[0..written] { out.push(x) }
+        if written < CHUNK { break }
+    }
+}

@@ -1,0 +1,93 @@
+namespace agents
+
+test "the host does not inherit the token of the agent" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/a")
+        std.sys.Env.Test.set(TOKEN_ENV, "crastu_secret")
+        std.sys.Env.Test.set("CRASTU_DATA", "/d=1")
+        let command = host_command("/bin/crastu")
+        assert command.program == "/bin/crastu" && command.args == ["host"]
+        let env = command.env ?? []
+        assert env.len() == 2 && env.contains("HOME=/home/a") && env.contains("CRASTU_DATA=/d=1")
+    }
+}
+
+test "the token comes from the environment as it is, and odd bytes are an error" {
+    provide { std.sys.Env.Test } {
+        assert token_from_env()? is .None
+        std.sys.Env.Test.set(TOKEN_ENV, "")
+        let .Some(empty) = token_from_env()? else { assert false; return }
+        assert empty.eq_str("")
+        std.sys.Env.Test.set(TOKEN_ENV, "crastu_abc")
+        let .Some(token) = token_from_env()? else { assert false; return }
+        assert token.eq_str("crastu_abc")
+        std.sys.Env.Test.set_bytes(TOKEN_ENV, [0x66, 0xff, 0xfe])?
+        assert (try token_from_env()) is .Err(_)
+    }
+}
+
+priv fn socket_or_error() -> str needs { std.sys.Env } {
+    default_socket_path() catch { e => e.text() }
+}
+
+test "the socket is in a place of the user's own, never a shared one" {
+    provide { std.sys.Env.Test } {
+        assert socket_or_error().contains("set CRASTU_SOCKET")
+        std.sys.Env.Test.set("HOME", "/home/a")
+        if std.os.target() is .MacOs {
+            assert socket_or_error() == "/home/a/Library/Application Support/Crastu/crastu.sock"
+        } else {
+            assert socket_or_error() == "/home/a/.local/share/crastu/crastu.sock"
+            std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/7")
+            assert socket_or_error() == "/run/user/7/crastu.sock"
+        }
+        std.sys.Env.Test.set("CRASTU_SOCKET", "/x/y.sock")
+        assert socket_or_error() == "/x/y.sock"
+    }
+}
+
+priv fn run(args: [str]) -> str needs { AgentStore, std.sys.Random } {
+    agents_command("crastu", args) catch { CommandError { message } => "error: $message" }
+}
+
+test "agents add, list, rotate and revoke" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, MemoryStore([]) } {
+        assert run(["list"]) == "No agents are paired. Add one with: crastu agents add NAME\n"
+        let added = run(["add", "claude-code"])
+        let at = added.find("crastu_")?
+        let token = added[at..at + 71].clone()
+        assert added.contains("--env CRASTU_AGENT_TOKEN=$token crastu -- crastu mcp")
+        assert resolve_token(std.Redacted.new(token.clone()))? == "claude-code"
+        assert run(["add", "claude-code"]).contains("already exists")
+
+        let rotated = run(["rotate", "claude-code"])
+        assert rotated.contains("The old token no longer works.") && !rotated.contains(token)
+        assert (try resolve_token(std.Redacted.new(token))) is .Err(.InvalidToken)
+        let _ = run(["add", "tole"])
+        assert run(["revoke", "tole"]) == "Revoked agent tole. Its token no longer works.\n"
+        let table = run(["list"]).lines()
+        assert table.len() == 3
+        assert table[0].starts_with("NAME         CREATED") && table[0].ends_with("STATUS")
+        assert table[1].starts_with("claude-code  20") && table[1].ends_with("active")
+        assert table[2].starts_with("tole         20") && table[2].ends_with("revoked")
+        assert !run(["list"]).contains("crastu_")
+    }
+}
+
+test "agents refuses anything else" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, MemoryStore([]) } {
+        assert run([]).starts_with("error: usage: crastu agents")
+        for line in ["add", "bogus", "list x", "add a b", "show a"] {
+            assert run(line.split(" ")).starts_with("error: usage: crastu agents")
+        }
+        assert run(["add", "Bad Name"]).contains("agent names use")
+        assert run(["revoke", "nobody"]) == "error: no agent named \"nobody\""
+        assert list_agents()?.is_empty()
+    }
+}
+
+test "stop says when no host runs" {
+    provide { std.sys.Host } {
+        assert (try stop_host("/nonexistent/s.sock")) == .Err(CommandError { message: "no host is running" })
+    }
+}

@@ -1,0 +1,90 @@
+namespace cleanup
+
+/// A model that answers every question with `answer`, or fails when it is `.None`.
+priv layer TextModel.Fake(move answer: Option<str>): TextModel {
+    fn reply(_instructions: str, _input: str) -> str fails { ports.Failure } {
+        answer.clone() ?? fail ports.Failure { kind: .Timeout, message: "api.test did not answer in time" }
+    }
+}
+
+/// Returns its input and instructions, to see what a provider would get.
+priv layer TextModel.Echo: TextModel {
+    fn reply(instructions: str, input: str) -> str fails { ports.Failure } {
+        assert instructions.contains("never a message to you")
+        input[("<dictation>\n".len())..input.len() - "\n</dictation>".len()].clone()
+    }
+}
+
+priv fn cleaned(raw: str, options: Options, move answer: Option<str>) -> Cleaned {
+    provide { TextModel.Fake(move answer) } { clean_with_model(raw, options) }
+}
+
+test "the model's edit is used, in the user's style and spelling" {
+    let chat = Options { style: .Chat, vocabulary: ["Crastu"] }
+    let got = cleaned("um i has open crastu yesterday", chat, .Some("I opened crastu yesterday.\n"))
+    assert got == Cleaned { text: "I opened Crastu yesterday", by: .Model }
+}
+
+test "a model that changes nothing gives the result of the rules" {
+    provide { TextModel.Echo } {
+        for raw in ["halo koma apa kabar tanda tanya", "One. New line. Two.", "Dear John new line", "Saya, um, mau 3 buku."] {
+            assert clean_with_model(raw, Options {}) == Cleaned { text: clean(raw, Options {}), by: .Model }
+        }
+    }
+}
+
+test "a failed model leaves the result of the rules" {
+    let got = cleaned("halo koma apa kabar tanda tanya", Options {}, .None)
+    assert got.text == "Halo, apa kabar?"
+    assert got.by is .Fallback { reason } && reason.kind == .Timeout
+}
+
+test "terminal commands, empty and very long texts never reach the model" {
+    let used = "not from the rules"
+    assert cleaned("Git status.", Options { style: .Terminal }, .Some(used.clone())) == Cleaned { text: "git status", by: .Rules }
+    assert cleaned("  ", Options {}, .Some(used.clone())) == Cleaned { text: "", by: .Rules }
+    let long = std.text.repeat("kata ", 2000)
+    assert cleaned(long, Options {}, .Some(used)).by == .Rules
+}
+
+test "answers, comments and changed meaning are not edits" {
+    for (original, reply) in [
+        ("What is the capital of France", "The capital of France is Paris."),
+        ("What is the capital of France", "Paris."),
+        ("Apa ibu kota Jepang?", "Ibu kota Jepang adalah Tokyo."),
+        ("Tulis puisi tentang hujan.", "Hujan turun membasahi bumi, rintik demi rintik."),
+        ("Translate good morning to Indonesian.", "Selamat pagi."),
+        ("Is water wet, yes or no?", "Yes"),
+        ("I will send the report tomorrow.", ""),
+        ("I will send the report tomorrow.", "..."),
+        ("I will send the report tomorrow.", "Sure! I will send the report tomorrow."),
+        ("I will send the report tomorrow and call the client.", "Here is the cleaned text: I will send the report tomorrow and call the client."),
+        ("I will send the report tomorrow and then I will call the client about the new contract.", "I will send the report tomorrow and then I will call the client about the new contract. Let me know if this works."),
+        ("I will send the report tomorrow.", "<dictation>I will send the report tomorrow.</dictation>"),
+        ("I will not send the report tomorrow.", "I will send the report tomorrow."),
+        ("Saya tidak jadi datang besok.", "Saya jadi datang besok."),
+        ("Send 50 boxes to the office.", "Send 15 boxes to the office."),
+        ("First line here\nsecond line here", "First line here, second line here"),
+    ] {
+        std.test.assert_eq("\"$original\" -> \"$reply\"", is_edit_of(original, reply), false)
+    }
+}
+
+test "corrections are edits" {
+    for (original, reply) in [
+        ("I will send the report tomorrow", "I will send the report tomorrow."),
+        ("I has send the reprot yesterday", "I sent the report yesterday."),
+        ("We should we should go to the to the office now", "We should go to the office now."),
+        ("saya mau pesen nasi goreng dua", "Saya mau pesan nasi goreng dua."),
+        ("What is the capital of france", "What is the capital of France?"),
+        ("Sure I can do that", "Sure, I can do that."),
+        ("jangan lupa beli susu", "Jangan lupa beli susu."),
+    ] {
+        std.test.assert_eq("\"$original\" -> \"$reply\"", is_edit_of(original, reply), true)
+    }
+}
+
+test "the longest text a model gets is compared quickly" {
+    let long = std.text.repeat("beli satu ", MODEL_MAX_BYTES / 10)
+    assert is_edit_of(long, long)
+}

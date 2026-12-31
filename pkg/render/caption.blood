@@ -1,0 +1,74 @@
+/// Captions: pages of words with highlight, pop-in and karaoke fill, all worked out from the word
+/// timings and `t`.
+namespace render
+
+/// The words shown at `t`: the last page whose first word has started, until `linger` seconds after
+/// its last word.
+priv fn page_at(words: [WordTiming], per_page: u64, linger: f64, t: f64) -> [WordTiming] from { words } {
+    let per = std.num.max(per_page, 1)
+    let page = words[0..0]
+    let at: u64 = 0
+    while at < words.len() && finite(words[at].start) <= t {
+        let next = at + std.num.min(per, words.len() - at)
+        page = words[at..next]
+        at = next
+    }
+    let end = 0.0
+    for w in page { end = std.f64.max(end, finite(w.end)) }
+    if t < end + std.f64.max(finite(linger), 0.0) { page } else { words[0..0] }
+}
+
+priv fn draw_caption<L: TextLayout>(words: [WordTiming], style: CaptionStyle, t: f64, opacity: f64, frame: Rect, layout: L, mut ops: Vec<Op>) {
+    let page = page_at(words, style.words_per_page, style.linger, t)
+    // The page as one text, so it wraps and kerns as a sentence, and where each word starts in it.
+    let text = ""
+    let starts: Vec<u64> = []
+    for w in page {
+        let word = w.text.trim()
+        if text.len() > 0 && word.len() > 0 { text.push(" ") }
+        starts.push(text.len())
+        text.push(word)
+    }
+    let font_size = std.f64.max(finite(style.font_size), 0.0)
+    let lines = lay_out(layout, text, font_size, to_pixels(style.area, frame))
+    let line: u64 = 0
+    for i in 0..page.len() {
+        let word = page[i].text.trim()
+        let at = starts[i]
+        while line < lines.len() && lines[line].end <= at { line += 1 }
+        if word.len() == 0 || line == lines.len() { continue }
+        let row = lines[line]
+        let rect = Rect {
+            x: row.rect.x + layout.width(text[row.start..at], font_size),
+            w: layout.width(word, font_size),
+            ..row.rect
+        }
+        let run = TextRun {
+            text: move word, rect, font_size, color: style.color, scale: 1.0, opacity, clip: .None,
+        }
+        draw_word(style, move run, t, finite(page[i].start), finite(page[i].end), mut ops)
+    }
+}
+
+/// `run` is the word at rest; `start..end` is when it is spoken.
+priv fn draw_word(style: CaptionStyle, move run: TextRun, t: f64, start: f64, end: f64, mut ops: Vec<Op>) {
+    let speaking = t >= start && t < end
+    if t < start { run.opacity = run.opacity * unit(finite(style.unspoken_opacity)) }
+    if style.pop_in is .Some(p) { run.scale = p.at(t - start).0 }
+    if speaking && style.highlight is .Some(h) { run.color = h.color }
+    if style.karaoke is .Some(k) {
+        if speaking {
+            // Two halves that meet at the split and never overlap, so a translucent word keeps one
+            // colour. Around the word they leave room for ink outside its box.
+            let shown = run.rect.scaled(run.scale)
+            let split = shown.x + shown.w * unit((t - start) / (end - start))
+            let room = shown.h
+            let left = Rect.new(shown.x - room, shown.y - room, split - shown.x + room, 3.0 * room)
+            let rest = TextRun { clip: .Some(Rect { x: split, w: shown.x + shown.w + room - split, ..left }), ..run.clone() }
+            ops.push(.Text { run: rest })
+            run.clip = .Some(left)
+        }
+        if t >= start { run.color = k.fill }
+    }
+    ops.push(.Text { run })
+}

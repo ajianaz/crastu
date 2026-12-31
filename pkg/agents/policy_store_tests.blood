@@ -1,0 +1,44 @@
+namespace agents
+
+test "values the policy does not allow are refused and not stored" {
+    provide { std.sys.Clock.Live, MemoryStore([]) } {
+        for (risk, d) in [(Risk.Read, Decision.Deny), (Risk.Read, Decision.Ask), (Risk.Change, Decision.Deny)] {
+            assert (try set_policy_default(risk, d)) is .Err(.NotAllowed)
+            assert (try set_policy_override("tole", risk, .Some(d))) is .Err(.NotAllowed)
+        }
+        assert (try set_policy_override("Bad Name", .Delete, .Some(.Deny))) is .Err(.InvalidName)
+        assert (try set_policy_override("", .Delete, .Some(.Auto))) is .Err(.InvalidName)
+        assert load_policy()? == Policy.new()
+        assert AgentStore.policy_rows()?.is_empty()
+    }
+}
+
+test "defaults and overrides are stored, and an override can be cleared" {
+    provide { std.sys.Clock.Live, MemoryStore([]) } {
+        set_policy_default(.Delete, .Auto)?
+        set_policy_override("tole", .Change, .Some(.Auto))?
+        let p = load_policy()?
+        assert p.default_for(.Delete) == .Auto && p.default_for(.Change) == .Ask
+        assert p.override_for("tole", .Change) == .Some(.Auto)
+        set_policy_override("tole", .Change, .None)?
+        assert load_policy()?.override_for("tole", .Change) == .None
+    }
+}
+
+test "a damaged row fails the whole policy, and only a damaged policy is reset" {
+    provide { std.sys.Clock.Live, MemoryStore([]) } {
+        for bad in [
+            row("", "delete", "maybe"), row("tole", "delete", "maybe"), row("tole", "gamble", "deny"),
+            row("tole", "read", "deny"), row("tole", "change", "deny"), row("", "change", "deny"),
+        ] {
+            set_policy_override("other", .Delete, .Some(.Deny))?
+            AgentStore.put_policy_row(bad)?
+            assert (try load_policy()) is .Err(.Damaged { .. })
+            assert reset_damaged_policy()?
+            assert load_policy()? == Policy.new()
+        }
+        set_policy_override("tole", .Delete, .Some(.Deny))?
+        assert !reset_damaged_policy()?
+        assert load_policy()?.override_for("tole", .Delete) == .Some(.Deny)
+    }
+}

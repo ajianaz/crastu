@@ -1,0 +1,81 @@
+/// The real HTTP client against a server on this machine. TLS is not part of it: `Clear` sends the
+/// catalogue's https addresses to the server as clear text.
+namespace models
+
+priv layer Clear(port: u16): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        http.Client.open(http.ClientRequest { url: "http://127.0.0.1:$port/m", ..req.clone() })?
+    }
+    ..
+}
+
+/// Answers one request per entry of `cuts`: the file from the offset asked, hung up after that many
+/// bytes when the entry holds a number. Returns the offsets asked.
+priv fn serve(listener: std.os.Fd, body: [u8], cuts: [Option<u64>]) -> Vec<u64> needs { std.sys.Net } fails { std.sys.IoError } {
+    let asked: Vec<u64> = []
+    for cut in cuts {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let head = std.bytes.Bytes.new()
+        while !(head.to_str() ?? "").contains("\r\n\r\n") {
+            if std.sys.Net.recv_upto(peer, mut head, 4096)? == 0 { return asked }
+        }
+        let start: u64 = 0
+        for line in (head.to_str() ?? "").lines() {
+            let lower = std.text.lower(line)
+            if lower.starts_with("range: bytes=") { start = std.num.parse_u64(lower.replace("range: bytes=", "").replace("-", "").trim()) ?? 0 }
+        }
+        asked.push(start)
+        let total = body.len()
+        let status = if start > 0 { "206 Partial Content\r\nContent-Range: bytes $start-${total - 1}/$total" } else { "200 OK" }
+        let end = if cut is .Some(n) { start + n } else { total }
+        std.sys.Net.send(peer, "HTTP/1.1 $status\r\nContent-Length: ${total - start}\r\nConnection: close\r\n\r\n")?
+        std.sys.Net.send(peer, body[start..end])?
+    }
+    asked
+}
+
+test "over a socket, a cut download resumes and ends identical, past the client's 8 MiB buffer limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let dir = tmp.path()
+        let body: Vec<u8> = [(i % 253).to_u8() for i in 0..11_000_000u64]
+        let m = model(body)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let config = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+        let (first, kept, second, asked) = scope {
+            let server = fork { serve(listener, body, [.Some(3_000_000), .None])? }
+            let (first, kept, second) = provide {
+                http.LiteralLookup, tls.awslc.Sys, tls.awslc.Live, http.Client.Reactor(config), Clear(port), Gate("")
+            } {
+                let first = failure_of(m, dir)
+                let kept = (file_len("$dir/tiny/a.onnx.part") ?? .None) ?? 0
+                (first, kept, failure_of(m, dir))
+            }
+            (first, kept, second, server.join().ok() ?? [])
+        }
+        assert first is .Some(.Network)
+        assert kept > 0 && kept <= 3_000_000
+        assert second is .None
+        assert asked == [0u64, kept]
+        assert sha256_file("$dir/tiny/a.onnx")? == sha(body)
+    }
+}
+
+test "the internet layer refuses clear text and private addresses" {
+    provide { std.sys.Host, std.tasks.PoolTasks, models.Online } {
+        assert refusal("http://example.org/") is .Some(.Request { kind: .Insecure, .. })
+        assert refusal("https://127.0.0.1:9/") is .Some(.Request { kind: .PrivateAddress, .. })
+    }
+}
+
+/// How the client refuses to open `url`.
+priv fn refusal(url: str) -> Option<http.ClientError> needs { http.Client } {
+    try {
+        http.Client.open(http.ClientRequest.get(url))?.close()?
+        .None
+    } catch { e => .Some(e) }
+}

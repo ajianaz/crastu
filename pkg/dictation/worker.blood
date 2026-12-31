@@ -1,0 +1,49 @@
+namespace dictation
+
+/// Transcribes until `jobs` is closed. Loads the model first, so the first dictation does not wait
+/// for it.
+///
+/// Run it in a `fork`, with the layer provided inside the fork:
+///
+/// ```text
+/// let worker = fork { provide { SomeTranscriber } { dictation.serve(jobs, replies, options) } }
+/// ```
+///
+/// The layer then belongs to the worker's thread alone. Taking `ports.Transcriber` from outside the
+/// fork would need the service to be `shareable`; this way the contract stays as it is.
+pub fn serve(
+    jobs: std.sync.Channel<Job>,
+    replies: std.sync.Channel<Reply>,
+    options: ports.SpeechOptions,
+) needs { ports.Transcriber } {
+    let ready: Result<(), ports.Failure> = try ports.Transcriber.warm_up()
+    if move ready is .Err(reason) { let _ = replies.try_send(.WarmUpFailed { reason: move reason }) }
+    while true {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let result: Result<ports.Transcript, ports.Failure> = try ports.Transcriber.transcribe(job.samples, options)
+        let _ = replies.try_send(.Transcribed { id: job.id, result: move result })
+    }
+}
+
+/// Ends `serve`: recordings it has not started are dropped, and the one it is on is its last.
+pub fn hang_up(jobs: std.sync.Channel<Job>) {
+    let dropped: Vec<Job> = []
+    let _ = jobs.drain(mut dropped)
+    jobs.close()
+}
+
+/// `Driver.turn` between two channels: takes the answers that arrived and sends the new recordings.
+/// Never waits. Both channels must be unbounded (`std.sync.Channel.new(0)`).
+pub fn Driver.turn_with(
+    mut d: Driver,
+    now_ms: u64,
+    jobs: std.sync.Channel<Job>,
+    replies: std.sync.Channel<Reply>,
+) needs { ports.Hotkey, ports.Mic, ports.Inserter } {
+    let arrived: Vec<Reply> = []
+    let _ = replies.drain(mut arrived)
+    let ready = d.turn(now_ms, move arrived)
+    for job in move ready {
+        let _ = jobs.try_send(move job)
+    }
+}

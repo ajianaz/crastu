@@ -1,0 +1,104 @@
+/// One ranged GET over `http.Client`. Every address asked, redirects included, passes
+/// `ports.NetGate` first and is https.
+namespace models
+
+priv const MAX_REDIRECTS: u32 = 5
+
+/// Connecting gets 20 s, the answer 30 s, and so does any pause in the body. There is no limit on
+/// the whole transfer: large models on slow lines take hours.
+priv const TIMEOUT: http.ClientTimeout = http.ClientTimeout {
+    connect_ms: 20_000, headers_ms: 30_000, total_ms: 0, idle_ms: 30_000,
+}
+
+/// What a ranged GET answered. `start` is where the body begins: the offset asked for, or 0 when the
+/// server ignored the range. `total` is the size of the whole file, when the server said so.
+@derive(Copy, Eq, Show)
+priv struct Range { start: u64, total: Option<u64> }
+
+/// Asks for `url` from byte `offset`. The caller closes the body.
+priv fn open_range(what: str, url: str, offset: u64) -> (Range, http.BodyHandle) from {}
+    needs { http.Client, ports.NetGate } fails { Error } {
+    let at = parse_https(url)?
+    for _ in 0..=MAX_REDIRECTS {
+        let here = http.url_text(at)
+        ports.NetGate.check(what, here) catch { reason => fail Error.Refused { reason } }
+        let opened = http.Client.open(request(here, offset)) catch { e => fail network_error(at.host, e) }
+        let (status, headers, body) = opened.into_parts()
+        errdefer http.Client.close_body_quiet(move body)
+        if http.is_redirect(status) {
+            at = redirect(at, headers.get("location"))?
+            http.Client.close_body_quiet(move body)
+            continue
+        }
+        let range = match status {
+            200 => Range { start: 0, total: content_length(headers) }
+            206 => parse_content_range(headers.get("content-range") ?? "")
+                ?? fail Error.Server { host: at.host, problem: "a part without a readable Content-Range" }
+            _ => fail Error.Server { host: at.host, problem: "HTTP $status" }
+        }
+        return (range, move body)
+    }
+    fail Error.Server { host: at.host, problem: "more than $MAX_REDIRECTS redirects" }
+}
+
+priv fn request(url: str, offset: u64) -> http.ClientRequest {
+    let req = http.ClientRequest.get(url).with_timeout(TIMEOUT)
+    req.headers.set("User-Agent", "crastu-models") ?? ()
+    if offset > 0 { req.headers.set("Range", "bytes=$offset-") ?? () }
+    req
+}
+
+priv fn parse_https(url: str) -> http.Url fails { Error } {
+    let at = http.parse_url(url) catch { _ => fail Error.Server { host: "the catalogue", problem: "not a web address" } }
+    if at.scheme != .Https { fail Error.Server { host: at.host, problem: "not an https address" } }
+    at
+}
+
+priv fn redirect(from: http.Url, location: Option<str>) -> http.Url fails { Error } {
+    let to = http.resolve_location(from, location ?? "") catch {
+        _ => fail Error.Server { host: from.host.clone(), problem: "a redirect without a usable address" }
+    }
+    if to.scheme != .Https { fail Error.Server { host: from.host.clone(), problem: "a redirect away from https" } }
+    to
+}
+
+priv fn content_length(headers: http.ClientHeaders) -> Option<u64> {
+    let .Some(text) = headers.get("content-length") else { return .None }
+    (try std.num.parse_u64(text)).ok()
+}
+
+/// `bytes 100-199/200`; the total is `*` when the server does not know it.
+priv fn parse_content_range(value: str) -> Option<Range> {
+    let text = value.trim()
+    if !text.starts_with("bytes ") { return .None }
+    let slash = text.find("/") ?? return .None
+    let dash = text.find("-") ?? return .None
+    if dash > slash { return .None }
+    let start = std.num.parse_u64(text[6..dash]) ?? return .None
+    let size = text[slash + 1..text.len()]
+    if size == "*" { return .Some(Range { start, total: .None }) }
+    let total = std.num.parse_u64(size) ?? return .None
+    .Some(Range { start, total: .Some(total) })
+}
+
+priv fn network_error(host: str, e: http.ClientError) -> Error {
+    match e {
+        .Request { kind: .Cancelled, .. } => .Cancelled
+        // `describe` names the URL, which may carry a signed query: only the host goes out.
+        .Request { method, kind, .. } => Error.Network {
+            host: host.clone()
+            problem: http.ClientError.Request { method, url: host.clone(), kind: kind.clone() }.describe()
+            timed_out: kind is .Timeout
+        }
+        .Response { .. } => Error.Server { host: host.clone(), problem: "a malformed answer" }
+    }
+}
+
+/// An error while the body was arriving. The client calls a body that ends before its promised length
+/// a malformed response; here that is a cut connection, which the next download resumes.
+priv fn body_error(host: str, e: http.ClientError) -> Error {
+    match e {
+        .Response { .. } => Error.Network { host: host.clone(), problem: "the connection ended early", timed_out: false }
+        .Request { .. } => network_error(host, e)
+    }
+}

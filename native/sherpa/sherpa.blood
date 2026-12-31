@@ -1,2 +1,144 @@
-/// Speech recognition through sherpa-onnx behind `ports.Transcriber`.
+/// Speech to text with Whisper, through the sherpa-onnx C API. The app provides
+/// `sherpa.Stt` (the C shim) and `sherpa.Whisper(config)` and asks for `ports.Transcriber`.
 namespace sherpa
+
+/// Where the model runs. Core ML works on macOS only; elsewhere sherpa-onnx falls back to the CPU.
+@derive(Copy, Eq, Show)
+pub enum Provider { Cpu, CoreMl }
+
+/// The model files are names inside `model_dir`.
+@derive(Eq, Show)
+pub struct WhisperConfig {
+    pub model_dir: str
+    pub encoder: str
+    pub decoder: str
+    pub tokens: str
+    pub provider: Provider = .Cpu
+    /// 0 picks the performance cores, up to 4.
+    pub threads: u32 = 0
+    /// The folder with the sherpa-onnx and ONNX Runtime libraries. `.None` looks next to the
+    /// executable, then in the bundle's `Contents/Frameworks`.
+    pub library_dir: Option<str> = .None
+}
+
+/// The configuration for a folder of the sherpa-onnx model releases, with the int8 files. `size` is
+/// the prefix of its files: `tiny`, `small` or `turbo`.
+pub fn WhisperConfig.for_release(model_dir: str, size: str) -> WhisperConfig {
+    WhisperConfig {
+        model_dir: model_dir.clone()
+        encoder: "$size-encoder.int8.onnx"
+        decoder: "$size-decoder.int8.onnx"
+        tokens: "$size-tokens.txt"
+    }
+}
+
+/// The C shim. Every call takes the handle's lock, so workers may share it.
+pub shareable extern service Stt {
+    fn open(library_dir: [u8], encoder: [u8], decoder: [u8], tokens: [u8], provider: [u8], threads: i32) -> u64 = "crastu_stt_open"
+    fn load(h: u64) -> i32 = "crastu_stt_load"
+    fn run(h: u64, samples: [f32], language: [u8], mut text: [u8], mut heard: [u8]) -> i64 = "crastu_stt_run"
+    fn close(h: u64) = "crastu_stt_close"
+}
+
+/// Loads the model on `warm_up` or on the first transcription, keeps it, and frees it with the
+/// layer. Audio without speech gives an empty transcript and never reaches the model.
+pub layer Whisper(config: WhisperConfig): ports.Transcriber needs { Stt } {
+    let h: u64 = open(config)
+    defer release(h)
+
+    fn warm_up() fails { ports.Failure } { load(h)? }
+    fn transcribe(samples: [f32], options: ports.SpeechOptions) -> ports.Transcript fails { ports.Failure } {
+        provide { Handle(h) } { transcribe_pieces(samples, options)? }
+    }
+}
+
+/// One loaded model, as `transcribe_pieces` sees it. Tests put a fake here, because an
+/// `extern service` cannot have one.
+shareable service Model {
+    /// Loads the model when it is not loaded yet.
+    fn load() fails { ports.Failure };
+    /// The text of one piece and Whisper's code for its language. An empty `language` detects it.
+    fn hear(samples: [f32], language: str) -> (str, str) fails { ports.Failure };
+}
+
+layer Handle(h: u64): Model needs { Stt } {
+    fn load() fails { ports.Failure } { load(h)? }
+    fn hear(samples: [f32], language: str) -> (str, str) fails { ports.Failure } { run(h, samples, language)? }
+}
+
+/// Room for the text of one piece. Whisper stops at 448 tokens, which is far less.
+const TEXT_CAP: u64 = 65536
+
+const LANGUAGE_CAP: u64 = 16
+
+priv fn open(config: WhisperConfig) -> u64 needs { Stt } {
+    let dir = config.model_dir
+    let library_dir = config.library_dir ?? ""
+    let provider = match config.provider { .Cpu => "cpu", .CoreMl => "coreml" }
+    Stt.open(
+        std.bytes.of_str(library_dir),
+        std.bytes.of_str("$dir/${config.encoder}"),
+        std.bytes.of_str("$dir/${config.decoder}"),
+        std.bytes.of_str("$dir/${config.tokens}"),
+        std.bytes.of_str(provider),
+        std.num.min(config.threads, 64).to_i32(),
+    )
+}
+
+priv fn release(h: u64) needs { Stt } { Stt.close(h) }
+
+/// The LOAD codes of csrc/sherpa_shim.c as failures. No message holds a path.
+pub fn load_failure(code: i32) -> Option<ports.Failure> {
+    let (kind, message) = match code {
+        0 => return .None,
+        1 => (ports.FailureKind.Model, "The speech model's encoder file is missing"),
+        2 => (ports.FailureKind.Model, "The speech model's decoder file is missing"),
+        3 => (ports.FailureKind.Model, "The speech model's tokens file is missing"),
+        4 => (ports.FailureKind.Model, "The speech model files are not a Whisper model"),
+        5 => (ports.FailureKind.Internal, "The speech library could not be opened"),
+        6 => (ports.FailureKind.Internal, "The speech library has the wrong version"),
+        7 => (ports.FailureKind.Model, "The speech model could not be loaded. Its files may be damaged"),
+        _ => (ports.FailureKind.Internal, "The speech model could not be prepared"),
+    }
+    .Some(ports.Failure { kind, message })
+}
+
+priv fn load(h: u64) needs { Stt } fails { ports.Failure } {
+    if load_failure(Stt.load(h)) is .Some(failure) { fail failure }
+}
+
+priv fn transcribe_pieces(samples: [f32], options: ports.SpeechOptions) -> ports.Transcript needs { Model } fails { ports.Failure } {
+    let began = std.perf.now_ns()
+    let pieces = split_speech(samples)
+    let text = ""
+    // Set by the caller or by the first piece with words, so one recording stays in one language.
+    let language = match options.language { .Some(tag) => whisper_language(tag), .None => "" }
+    let detected: Option<str> = .None
+    if pieces.len() > 0 { Model.load()? }
+    for piece in pieces {
+        let (heard_text, heard) = Model.hear(samples[piece.start..piece.end], language)?
+        let words = heard_text.trim()
+        if words == "" { continue }
+        if text != "" { text.push(piece_separator(heard)) }
+        text.push(words)
+        if detected is .None && heard != "" { detected = .Some(bcp47(heard)) }
+        if language == "" { language = heard }
+    }
+    ports.Transcript { text, language: detected, took_ms: ((std.perf.now_ns() - began) / 1000000).to_u32() }
+}
+
+priv fn run(h: u64, samples: [f32], language: str) -> (str, str) needs { Stt } fails { ports.Failure } {
+    let text = Vec.filled(TEXT_CAP, 0u8)
+    let heard = Vec.filled(LANGUAGE_CAP, 0u8)
+    let n = Stt.run(h, samples, std.bytes.of_str(language), mut text, mut heard)
+    if n == -2 {
+        fail ports.Failure { kind: .Unsupported, message: "The speech model does not know this language" }
+    }
+    if n < 0 {
+        fail ports.Failure { kind: .Internal, message: "The speech model could not process the recording" }
+    }
+    text.truncate(n.to_u64())
+    heard.truncate(heard.find_index { b => b == 0 } ?? LANGUAGE_CAP)
+    // A token can end in the middle of a character, so the text may not be whole UTF-8.
+    (std.text.from_utf8_lossy(text), std.text.from_utf8_lossy(heard))
+}

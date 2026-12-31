@@ -1,0 +1,65 @@
+namespace models
+
+priv fn reply(status: u16, header: str, value: str) -> http.StubReply {
+    let headers = http.ClientHeaders.new()
+    headers.set(header, value) ?? ()
+    .Ok { status, headers, body: b"abc".to_vec() }
+}
+
+priv fn route(url: str, move reply: http.StubReply) -> http.StubRoute { http.StubRoute.any(.Url { url: url.clone() }, move reply) }
+
+/// Asks for `url` from byte 5 and closes the body.
+priv fn ask(url: str) -> Range needs { http.Client, ports.NetGate } fails { Error } {
+    let (range, body) = open_range("test", url, 5)?
+    http.Client.close_body_quiet(move body)
+    range
+}
+
+test "a redirect is followed over https with its range, and every address passes the gate" {
+    let config = http.ClientStubConfig.empty()
+        .with_route(route("https://a.org/m", reply(302, "Location", "https://cdn.org/x?sig=1")))
+        .with_route(route("https://cdn.org/x?sig=1", reply(206, "Content-Range", "bytes 5-7/8")))
+    provide { http.Client.Stub(config.clone()), Gate("") } {
+        assert ask("https://a.org/m")? == Range { start: 5, total: .Some(8) }
+        assert offsets() == [5u64, 5]
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+    provide { http.Client.Stub(config.clone()), Gate("cdn.org") } {
+        assert (try ask("https://a.org/m")) is .Err(.Refused)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "leaving https, a loop and an error page are refused" {
+    let config = http.ClientStubConfig.empty()
+        .with_route(route("https://a.org/clear", reply(302, "Location", "http://a.org/m")))
+        .with_route(route("https://a.org/loop", reply(302, "Location", "/loop")))
+        .with_route(route("https://a.org/nowhere", reply(302, "X", "y")))
+        .with_route(route("https://a.org/gone", reply(404, "X", "y")))
+        .with_route(route("https://a.org/part", reply(206, "X", "y")))
+    provide { http.Client.Stub(move config), Gate("") } {
+        for path in ["clear", "loop", "nowhere", "gone", "part"] {
+            assert (try ask("https://a.org/$path")) is .Err(.Server)
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0
+        let before = http.ClientStubCtrl.request_count()
+        assert (try ask("http://a.org/m")) is .Err(.Server)
+        assert http.ClientStubCtrl.request_count() == before
+    }
+}
+
+test "Content-Range is parsed" {
+    assert parse_content_range("bytes 100-199/200") == .Some(Range { start: 100, total: .Some(200) })
+    assert parse_content_range("bytes 5-9/*") == .Some(Range { start: 5, total: .None })
+    for bad in ["", "items 1-2/3", "bytes x-2/3", "bytes 1/2-3", "bytes */8", "bytes 1-2/x"] {
+        assert parse_content_range(bad) is .None
+    }
+}
+
+test "a network error names the host, not the URL, and tells a timeout apart" {
+    let e = network_error("cdn.org", http.ClientError.Request {
+        method: .Get, url: "https://cdn.org/x?sig=secret", kind: .Timeout { phase: .Idle },
+    })
+    assert !"$e".contains("secret") && "$e".contains("cdn.org")
+    assert e.failure().kind == .Timeout
+}

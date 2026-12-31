@@ -1,0 +1,84 @@
+/// Motion as pure functions of time. Every curve is evaluated in closed form at an elapsed time and
+/// nothing is stepped, so a value never depends on which times were asked for before.
+///
+/// Blood's own `motion` package is not used: its springs are `f32` and stop at 4 seconds, its spring
+/// parameters mean something else, and its back curve has a fixed overshoot.
+namespace render
+
+/// Easing over normalised time. Exactly 0 up to time 0 and exactly 1 from time 1.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+pub enum Easing {
+    Linear
+    CubicIn
+    CubicOut
+    CubicInOut
+    /// Goes past the target and settles back; 1.70158 is the usual overshoot.
+    BackOut { overshoot: f64 }
+}
+
+pub fn Easing.at(e: Easing, time: f64) -> f64 {
+    let x = unit(time)
+    let u = 1.0 - x
+    match e {
+        .Linear => x,
+        .CubicIn => x * x * x,
+        .CubicOut => 1.0 - u * u * u,
+        .CubicInOut => if x < 0.5 { 4.0 * x * x * x } else { 1.0 - 4.0 * u * u * u },
+        .BackOut { overshoot: c } => {
+            // At the ends the formula is right only up to rounding.
+            if x == 0.0 || x == 1.0 { x } else { 1.0 - (c + 1.0) * u * u * u + c * u * u }
+        }
+    }
+}
+
+/// A damped spring from 0 to 1. `duration` is the period of the undamped spring in seconds, as in
+/// SwiftUI's `Spring(duration:bounce:)`; `bounce` goes from 0 (no overshoot) to just below 1.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Spring { pub duration: f64, pub bounce: f64 }
+
+/// Angular frequency and damping ratio, usable whatever the inputs are.
+priv fn Spring.params(s: Spring) -> (f64, f64) {
+    let d = std.f64.max(finite(s.duration), 1.0e-6)
+    (std.f64.TAU / d, 1.0 - std.f64.clamp(finite(s.bounce), 0.0, 0.99))
+}
+
+/// Seconds after which the spring reads exactly 1. What is left by then is about 1e-4: the envelope
+/// `e^(-zeta omega t)` times a factor of at most about 8.
+pub fn Spring.settle_time(s: Spring) -> f64 {
+    let (omega, zeta) = s.params()
+    std.f64.ln(8.0e4) / (zeta * omega)
+}
+
+pub fn Spring.at(s: Spring, elapsed: f64) -> f64 {
+    if !(elapsed > 0.0) { return 0.0 }
+    if elapsed >= s.settle_time() { return 1.0 }
+    let (omega, zeta) = s.params()
+    let decay = std.f64.exp(-zeta * omega * elapsed)
+    if zeta >= 1.0 - 1.0e-9 {
+        1.0 - decay * (1.0 + omega * elapsed)
+    } else {
+        let wd = omega * std.f64.sqrt(1.0 - zeta * zeta)
+        1.0 - decay * (std.f64.cos(wd * elapsed) + zeta * omega / wd * std.f64.sin(wd * elapsed))
+    }
+}
+
+/// Progress over elapsed seconds.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+pub enum Curve {
+    Ease { easing: Easing, duration: f64 }
+    Spring { spring: Spring }
+}
+
+pub fn Curve.at(c: Curve, elapsed: f64) -> f64 {
+    match c {
+        .Ease { easing, duration } => {
+            let t = if elapsed.is_nan() { 0.0 } else { elapsed }
+            let d = finite(duration)
+            if d > 0.0 { easing.at(t / d) } else if t >= 0.0 { 1.0 } else { 0.0 }
+        }
+        .Spring { spring } => spring.at(elapsed),
+    }
+}

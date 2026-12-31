@@ -1,0 +1,129 @@
+/// Known token formats, JWTs and URL userinfo.
+namespace logs
+
+/// A token prefix and the fewest token characters that must follow it.
+priv struct TokenShape { prefix: str, min: u64 }
+
+priv const TOKEN_SHAPES: [TokenShape; 32] = [
+    TokenShape { prefix: "sk-", min: 10 },
+    TokenShape { prefix: "hf_", min: 16 },
+    TokenShape { prefix: "ghp_", min: 20 },
+    TokenShape { prefix: "gho_", min: 20 },
+    TokenShape { prefix: "ghu_", min: 20 },
+    TokenShape { prefix: "ghs_", min: 20 },
+    TokenShape { prefix: "ghr_", min: 20 },
+    TokenShape { prefix: "github_pat_", min: 20 },
+    TokenShape { prefix: "xoxb-", min: 10 },
+    TokenShape { prefix: "xoxa-", min: 10 },
+    TokenShape { prefix: "xoxp-", min: 10 },
+    TokenShape { prefix: "xoxr-", min: 10 },
+    TokenShape { prefix: "xoxs-", min: 10 },
+    TokenShape { prefix: "xapp-", min: 10 },
+    TokenShape { prefix: "AKIA", min: 16 },
+    TokenShape { prefix: "ASIA", min: 16 },
+    TokenShape { prefix: "sk_live_", min: 10 },
+    TokenShape { prefix: "sk_test_", min: 10 },
+    TokenShape { prefix: "rk_live_", min: 10 },
+    TokenShape { prefix: "rk_test_", min: 10 },
+    TokenShape { prefix: "whsec_", min: 20 },
+    TokenShape { prefix: "GOCSPX-", min: 20 },
+    TokenShape { prefix: "AIza", min: 30 },
+    TokenShape { prefix: "glpat-", min: 16 },
+    TokenShape { prefix: "ya29.", min: 20 },
+    TokenShape { prefix: "npm_", min: 30 },
+    TokenShape { prefix: "dop_v1_", min: 20 },
+    TokenShape { prefix: "shpat_", min: 20 },
+    TokenShape { prefix: "pypi-", min: 20 },
+    TokenShape { prefix: "gsk_", min: 20 },
+    TokenShape { prefix: "xai-", min: 20 },
+    TokenShape { prefix: "sk_", min: 24 },
+]
+
+/// The part of a Slack incoming-webhook URL whose path is the secret.
+priv const SLACK_HOOK: str = "hooks.slack.com/services/"
+
+/// Words that precede a credential (`Bearer abc`).
+priv const SCHEMES: [str; 4] = ["bearer", "basic", "digest", "token"]
+
+/// The length of the token at the beginning of `b`, if it has a known format.
+priv fn token_len(b: [u8]) -> Option<u64> {
+    for shape in TOKEN_SHAPES {
+        let n = shape.prefix.len()
+        if b.starts_with(shape.prefix) && run_capped(b, n, { c => is_token_byte(c) }) >= shape.min {
+            return .Some(n + run(b, n, { c => is_token_byte(c) }))
+        }
+    }
+    // Crastu agent tokens: `crastu_` and hex.
+    if b.starts_with("crastu_") && run_capped(b, 7, { c => std.text.is_ascii_hexdigit(c) }) >= 16 {
+        return .Some(7 + run(b, 7, { c => std.text.is_ascii_hexdigit(c) }))
+    }
+    // SendGrid: `SG.`, 22 characters, a dot, 43 characters.
+    if b.starts_with("SG.") && run_capped(b, 3, { c => is_token_byte(c) }) == 22 && has_at(b, 25, '.')
+        && run_capped(b, 26, { c => is_token_byte(c) }) >= 43
+    {
+        return .Some(26 + run(b, 26, { c => is_token_byte(c) }))
+    }
+    let hook = SLACK_HOOK.len()
+    if b.starts_with(SLACK_HOOK) && run_capped(b, hook, { c => is_token_byte(c) || c == '/' }) >= 20 {
+        return .Some(hook + run(b, hook, { c => is_token_byte(c) || c == '/' }))
+    }
+    // Telegram bot tokens: 8 to 10 digits, a colon, 35 characters.
+    let digits = run_capped(b, 0, { c => std.text.is_ascii_digit(c) })
+    if digits >= 8 && digits <= 10 && has_at(b, digits, ':')
+        && run_capped(b, digits + 1, { c => is_token_byte(c) }) >= 35
+    {
+        return .Some(digits + 1 + run(b, digits + 1, { c => is_token_byte(c) }))
+    }
+    for scheme in SCHEMES {
+        let word = scheme.len()
+        let n = word + run_capped(b, word, { c => is_blank(c) })
+        if n > word && equals_word(b[0..word], scheme)
+            && run_capped(b, n, { c => is_credential_byte(c) }) >= 8 && !b[n..].starts_with("[redacted")
+        {
+            return .Some(n + run(b, n, { c => is_credential_byte(c) }))
+        }
+    }
+    .None
+}
+
+priv fn is_credential_byte(c: u8) -> bool { !std.text.is_ascii_space(c) && !is_quote(c) }
+
+/// Whether `b` is the lower-case `word`, in any case.
+priv fn equals_word(b: [u8], word: str) -> bool {
+    if b.len() != word.len() { return false }
+    for i in 0..b.len() {
+        if std.text.ascii_lower(b[i]) != word.byte(i) { return false }
+    }
+    true
+}
+
+/// The run of token and dot bytes a JWT candidate sits in, scanned once: every `eyJ` inside the
+/// same run asks whether two dots follow it, which the last two dots answer.
+@derive(Copy)
+priv struct JwtRun { end: u64 = 0, last_dot: Option<u64> = .None, dot_before: Option<u64> = .None }
+
+/// The length of the JWT that starts at `i`: the run from there, at least 20 bytes with two dots.
+priv fn jwt_len(mut r: JwtRun, b: [u8], i: u64) -> Option<u64> {
+    if i >= r.end {
+        r.end = i + run(b, i, { c => is_name_byte(c) })
+        r.last_dot = .None
+        r.dot_before = .None
+        for k in i..r.end {
+            if b[k] == '.' {
+                r.dot_before = r.last_dot
+                r.last_dot = .Some(k)
+            }
+        }
+    }
+    let n = r.end - i
+    if n >= 20 && r.dot_before is .Some(dot) && dot >= i { .Some(n) } else { .None }
+}
+
+/// The length of `user:pass@` at the start of a URL's authority, `@` included.
+priv fn userinfo_len(b: [u8]) -> Option<u64> {
+    let end = run(b, 0, { c => is_credential_byte(c) && c != '/' && c != '?' && c != '#' })
+    for k in 0..end {
+        if b[end - 1 - k] == '@' { return .Some(end - k) }
+    }
+    .None
+}

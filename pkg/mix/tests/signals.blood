@@ -1,0 +1,102 @@
+/// Signals and scenes for the tests. The scenes use whole-number arithmetic and exact `f32`
+/// steps only, so the Rust crate that produced the golden values had the same input bits.
+namespace mix
+
+const RATE: u64 = 48000
+
+/// Deterministic noise in -1 to 1, the generator of the Rust tests.
+@derive(Copy)
+struct Noise { state: u64 }
+
+@overflow(wrap)
+fn Noise.next(mut n: Noise) -> f32 {
+    n.state = n.state * 6364136223846793005 + 1442695040888963407
+    (n.state >> 40).to_f32() / 8388608.0 - 1.0
+}
+
+fn saw(i: u64, period: u64) -> f32 { (i % period).to_f32() / period.to_f32() * 2.0 - 1.0 }
+
+fn flat(value: f32, frames: u64) -> Vec<f32> { Vec.filled(frames, value) }
+
+fn sine(freq: f64, amp: f32, frames: u64, rate: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        out.push(amp * std.f64.sin(std.f64.TAU * freq * i.to_f64() / rate.to_f64()).to_f32())
+    }
+    out
+}
+
+fn stereo(left: [f32], right: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(left.len() * 2)
+    for i in 0..left.len() { out.push(left[i]); out.push(right[i]) }
+    out
+}
+
+/// A stereo sine with the right side lower and at another frequency.
+fn sine_stereo(freq: f64, amp: f32, frames: u64) -> Vec<f32> {
+    stereo(sine(freq, amp, frames, RATE), sine(freq * 1.5, amp * 0.8, frames, RATE))
+}
+
+/// The same 997 Hz sine at `db` dBFS on both sides.
+fn tone(db: f64, seconds: u64, rate: u64) -> Vec<f32> {
+    let mono = sine(997.0, db_to_gain(db), seconds * rate, rate)
+    stereo(mono, mono)
+}
+
+fn mono(move samples: Vec<f32>) -> Source { Source { channels: 1, samples } }
+fn wide(move samples: Vec<f32>) -> Source { Source { channels: 2, samples } }
+
+/// One second: two voice clips over music that fades, ramps, is ducked and is cut to noise.
+const SCENE: u64 = 48000
+
+fn scene(master_gain: f32) -> Mixer fails { Error } {
+    let voice: Vec<f32> = []
+    let music: Vec<f32> = []
+    let noise: Vec<f32> = []
+    let rng = Noise { state: 7 }
+    for i in 0..SCENE {
+        voice.push(0.7 * saw(i, 267) * ((i % 16000).to_f32() / 16000.0))
+        music.push(0.6 * saw(i, 436))
+        music.push(0.48 * saw(i, 291))
+        noise.push(0.5 * rng.next())
+        noise.push(0.5 * rng.next())
+    }
+    let timeline = Timeline {
+        clips: [
+            Clip { track: .Voice, source: 0, start: 9000, length: 14000, fade_in: 480, fade_out: 960 },
+            Clip { track: .Voice, source: 0, start: 30000, length: 10000, source_offset: 5000, gain: 0.8 },
+            Clip { track: .Music, source: 1, start: 0, length: 32000, fade_in: 4800, fade_out: 2400 },
+            Clip { track: .Music, source: 2, start: 31000, length: 17000, fade_in: 3000, fade_out: 6000 },
+        ]
+        music_gain: Automation.new([
+            GainPoint { pos: 0, gain: 0.5 }, GainPoint { pos: 16000, gain: 0.5 }, GainPoint { pos: 32000, gain: 1.0 },
+        ])
+    }
+    Mixer.new(move timeline, [mono(move voice), wide(move music), wide(move noise)], Config { duck_release_ms: 100.0, master_gain })?
+}
+
+/// One clip of one source on an otherwise empty timeline.
+fn solo(clip: Clip, move source: Source) -> Mixer fails { Error } {
+    Mixer.new(Timeline { clips: [clip] }, [move source], Config {})?
+}
+
+fn bounced(move m: Mixer, from: u64, to: u64) -> Vec<f32> fails { Error } { m.bounce(from, to)? }
+
+fn peak_of(samples: [f32]) -> f32 {
+    let peak: f32 = 0.0
+    for s in samples { peak = std.f32.max(peak, s.abs()) }
+    peak
+}
+
+fn energy(samples: [f32]) -> f64 {
+    let sum: f64 = 0.0
+    for s in samples { sum = sum + s.to_f64() * s.to_f64() }
+    sum
+}
+
+/// The first sample at which the bits differ, or `.None` when all are the same.
+fn first_difference(a: [f32], b: [f32]) -> Option<u64> {
+    if a.len() != b.len() { return .Some(std.num.min(a.len(), b.len())) }
+    for i in 0..a.len() { if a[i].to_bits() != b[i].to_bits() { return .Some(i) } }
+    .None
+}

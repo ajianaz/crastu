@@ -1,0 +1,103 @@
+/// The timeline as data, and the rule that turns it into events. Time is an integer sample
+/// position at the mixer's rate.
+namespace mix
+
+/// Shortest fade at either edge of every clip, in samples (1.3 ms at 48 kHz). A cut without a fade
+/// is a step in the signal, which is heard as a click.
+pub const MIN_FADE: u64 = 64
+
+/// Which bus a clip plays on. The voice bus ducks the music bus.
+@derive(Copy, Eq, Show)
+pub enum Track { Voice, Music }
+
+/// A piece of a source placed on the timeline.
+@derive(Copy, Eq, Show)
+pub struct Clip {
+    pub track: Track
+    /// Index into the mixer's sources.
+    pub source: u64
+    pub start: u64
+    pub length: u64
+    /// Frame of the source that plays at `start`.
+    pub source_offset: u64 = 0
+    /// Linear gain of the whole clip.
+    pub gain: f32 = 1.0
+    /// Fades in samples: at least `MIN_FADE`, at most half the clip.
+    pub fade_in: u64 = 0
+    pub fade_out: u64 = 0
+}
+
+/// First sample after the clip.
+pub fn Clip.end(c: Clip) -> u64 { c.start.saturating_add(c.length) }
+
+/// The clip's gain times both fades at timeline sample `pos`; zero outside the clip.
+pub fn Clip.gain_at(c: Clip, pos: u64) -> f32 {
+    if pos < c.start || pos >= c.end() { return 0.0 }
+    let i = pos - c.start
+    let g = c.gain
+    let fade_in = fade_length(c.fade_in, c.length)
+    if i < fade_in { g = g * smooth(i.to_f32() / fade_in.to_f32()) }
+    let fade_out = fade_length(c.fade_out, c.length)
+    let from_end = c.length - 1 - i
+    if from_end < fade_out { g = g * smooth(from_end.to_f32() / fade_out.to_f32()) }
+    g
+}
+
+priv fn fade_length(fade: u64, length: u64) -> u64 {
+    std.num.min(std.num.max(fade, MIN_FADE), length / 2)
+}
+
+/// `End` sorts before `Start`, so a clip stops before the next one begins on the same sample.
+@derive(Copy, Eq, Ord, Show)
+pub enum EventKind { End, Start }
+
+/// A clip becomes active or inactive at a sample position. Sorts by position first.
+@derive(Copy, Eq, Ord, Show)
+pub struct Event { pub pos: u64, pub kind: EventKind, pub clip: u64 }
+
+@derive(Eq, Show)
+pub struct Timeline {
+    /// Voice and music in any order.
+    pub clips: Vec<Clip> = []
+    /// Gain of the music bus over time, before ducking.
+    pub music_gain: Automation = Automation {}
+}
+
+/// Every non-empty clip as a start and an end, sorted.
+pub fn Timeline.events(t: Timeline) -> Vec<Event> {
+    let events: Vec<Event> = Vec.with_capacity(t.clips.len() * 2)
+    for i in 0..t.clips.len() {
+        let c = t.clips[i]
+        if c.length == 0 { continue }
+        events.push(Event { pos: c.start, kind: .Start, clip: i })
+        events.push(Event { pos: c.end(), kind: .End, clip: i })
+    }
+    events.sort()
+    events
+}
+
+/// Where the voice bus is active: the union of the voice clips, sorted and merged.
+pub fn Timeline.voice_spans(t: Timeline) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    for c in t.clips {
+        if c.track == .Voice && c.length > 0 { spans.push(Span { start: c.start, end: c.end() }) }
+    }
+    spans.sort()
+    let merged: Vec<Span> = []
+    for s in spans {
+        let n = merged.len()
+        if n > 0 && s.start <= merged[n - 1].end {
+            merged[n - 1].end = std.num.max(merged[n - 1].end, s.end)
+        } else {
+            merged.push(s)
+        }
+    }
+    merged
+}
+
+/// The first sample after every clip.
+pub fn Timeline.end(t: Timeline) -> u64 {
+    let end: u64 = 0
+    for c in t.clips { end = std.num.max(end, c.end()) }
+    end
+}

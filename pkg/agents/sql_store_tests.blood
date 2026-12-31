@@ -1,0 +1,163 @@
+namespace agents
+
+priv fn stored_policy_with_delete_auto() -> Policy {
+    let p = Policy.new()
+    let _ = p.set_default(.Delete, .Auto)
+    let _ = p.set_override("tole", .Delete, .Deny)
+    p
+}
+
+test "the policy and the agents survive a reopen, and the tables are made once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("agents")?
+        defer dir.close()?
+        let path = dir.join("crastu.db")?
+        provide { sql.sqlite.Open(path, .{}), SqlStore } {
+            replace_policy(stored_policy_with_delete_auto())?
+            assert AgentStore.add_agent("tole", "h")?
+        }
+        provide { sql.sqlite.Open(path, .{}), SqlStore } {
+            assert load_policy()? == stored_policy_with_delete_auto()
+            assert AgentStore.agents()?.len() == 1
+            assert sql.scalar<i64>("SELECT version FROM _crastu_migrations WHERE module = 'host'", [])? == 4
+        }
+    }
+}
+
+test "a database that is up to date opens while another connection holds the write lock" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("agents")?
+        defer dir.close()?
+        let path = dir.join("crastu.db")?
+        provide { sql.sqlite.Open(path, .{}), SqlStore } {
+            let held = sql.Db.begin(.Immediate)?
+            provide { sql.sqlite.Open(path, busy_ms: 0), SqlStore } { assert AgentStore.agents()?.is_empty() }
+            sql.Db.rollback(held)?
+        }
+    }
+}
+
+test "a database of a newer version is refused" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            provide { SqlStore } { let _ = AgentStore.agents()? }
+            let _ = sql.exec("UPDATE _crastu_migrations SET version = 99", [])?
+            let refused = try { provide { SqlStore } { let _ = AgentStore.agents()?; "" } } catch {
+                StoreError { message } => message,
+            }
+            assert refused.contains("newer version")
+        }
+    }
+}
+
+test "a replace that fails keeps the old policy and leaves the database usable" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, SqlStore } {
+            let old = stored_policy_with_delete_auto()
+            replace_policy(old)?
+            sql.exec_script("CREATE TRIGGER no_other BEFORE INSERT ON agent_policy WHEN NEW.agent = 'other'
+                BEGIN SELECT RAISE(ABORT, 'refused'); END;")?
+            let new = Policy.new()
+            assert new.set_override("other", .Delete, .Deny)
+            assert (try replace_policy(new)).is_err()
+            assert load_policy()? == old
+            replace_policy(Policy.new())?
+            assert load_policy()? == Policy.new()
+        }
+    }
+}
+
+test "a commit that fails is rolled back" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, SqlStore } {
+            sql.exec_script("CREATE TABLE parent (id INTEGER PRIMARY KEY);
+                CREATE TABLE child (p INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+                CREATE TRIGGER orphan AFTER INSERT ON agent_policy BEGIN INSERT INTO child VALUES (999); END;")?
+            assert (try replace_policy(Policy.new())).is_err()
+            assert AgentStore.policy_rows()?.is_empty()
+            sql.exec_script("DROP TRIGGER orphan")?
+            replace_policy(Policy.new())?
+            assert load_policy()? == Policy.new()
+        }
+    }
+}
+
+test "a reader never sees the policy half replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("agents")?
+        defer dir.close()?
+        let path = dir.join("crastu.db")?
+        provide { sql.sqlite.Open(path, .{}), SqlStore } { replace_policy(stored_policy_with_delete_auto())? }
+        let done = std.sync.Atomic.new<bool>(false)
+        scope {
+            let reader = fork {
+                let whole: Result<bool, str> = try {
+                    provide { sql.sqlite.Open(path, .{}), SqlStore } { .Ok(read_until(done)?) }
+                } catch { _ => .Err("a read failed") }
+                whole
+            }
+            let written: Result<(), str> = try {
+                provide { sql.sqlite.Open(path, .{}), SqlStore } {
+                    for _ in 0..200 { replace_policy(stored_policy_with_delete_auto())? }
+                    .Ok(())
+                }
+            } catch { _ => .Err("a write failed") }
+            done.store(true, .Release)
+            assert reader.join_ok() == .Ok(true)
+            assert written == .Ok(())
+        }
+        let _ = std.sync.Atomic.into_inner(move done)
+    }
+}
+
+/// Whether every read gave the whole policy.
+priv fn read_until(done: std.sync.Atomic<bool>) -> bool needs { AgentStore } fails { PolicyError } {
+    let whole = true
+    let last = false
+    while !last {
+        last = done.load(.Acquire)
+        whole = whole && load_policy()? == stored_policy_with_delete_auto()
+    }
+    whole
+}
+
+test "a lost update hands out no new token and keeps the old one" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, SqlStore } {
+            let old = pair_agent("tole")?
+            // Stands for a revoke by another process between the check and the update.
+            sql.exec_script("CREATE TRIGGER skip BEFORE UPDATE ON agents BEGIN SELECT RAISE(IGNORE); END;")?
+            assert (try rotate_token("tole")) is .Err(.RevokedAgent { .. })
+            assert resolve_token(old)? == "tole"
+        }
+    }
+}
+
+priv fn holds(bytes: [u8], text: str) -> bool {
+    let n = text.len()
+    let needle: [u8] = text
+    for i in 0..bytes.len() {
+        if i + n > bytes.len() { return false }
+        if bytes[i..i + n].eq(needle) { return true }
+    }
+    false
+}
+
+test "the database files hold the hash of a token and never the token" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("agents")?
+        defer dir.close()?
+        provide { sql.sqlite.Open(dir.join("crastu.db")?, .{}), SqlStore } {
+            let token = pair_agent("tole")?
+            let bytes = std.bytes.Bytes.new()
+            // The journal files too, while the database is open.
+            for entry in std.sys.Fs.list(dir.path())? {
+                std.sys.Fs.read_into(dir.join(entry.name)?, mut bytes)?
+            }
+            let secret = token.expose().to_owned().replace(TOKEN_PREFIX, "")
+            assert secret.len() == 64
+            assert !holds(bytes.view_of(), secret)
+            assert holds(bytes.view_of(), hash_token(token))
+        }
+    }
+}

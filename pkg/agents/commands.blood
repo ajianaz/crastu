@@ -1,0 +1,174 @@
+/// The agent commands of the `crastu` program. The program provides the services; these functions
+/// hold the behaviour, so the app and a headless build answer the same way.
+namespace agents
+
+/// The variable the MCP server reads the token from. Never an argument: other processes of the user
+/// can read those.
+pub const TOKEN_ENV: str = "CRASTU_AGENT_TOKEN"
+
+/// A command that ended with an error, as text for stderr. It never holds a token.
+@derive(Eq, Show)
+pub struct CommandError { pub message: str }
+
+priv fn command_failed(message: str) -> CommandError { CommandError { message: message.clone() } }
+
+// crastu host, crastu stop
+
+/// Runs the host at `socket` until `stop_host` or the end of the task scope around it.
+pub fn run_host(socket: str, version: str)
+    needs {
+        std.tasks.Tasks, std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Stdio,
+        Toolbox, AgentStore, Approver, Refusals
+    } fails { CommandError } {
+    let host = Host.new() catch {
+        RegistryError { problems } => fail command_failed("the tools cannot be registered: ${std.text.join(problems, "; ")}"),
+    }
+    let listener = listen(socket) catch { e => fail command_failed(e.text()) }
+    defer listener.close()
+    std.sys.Stdio.eprintln("crastu host listening on $socket")
+    serve(host, version, listener)
+}
+
+pub fn stop_host(socket: str) needs { std.sys.Unix, std.sys.Net } fails { CommandError } {
+    let client = Client.connect(socket) catch { _ => fail command_failed("no host is running") }
+    defer client.close()
+    let _ = client.call(SHUTDOWN, .Null) catch { e => fail command_failed(e.text()) }
+}
+
+// crastu mcp
+
+priv fn host_answers(socket: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    match try Client.connect(socket) {
+        .Ok(client) => {
+            let answered = (try client.call(PING, .Null)).is_ok()
+            client.close()
+            answered
+        }
+        .Err(_) => false,
+    }
+}
+
+/// `<program> host`, with this process's environment without the agent's token: the host does not
+/// need it.
+priv fn host_command(program: str) -> std.sys.Command needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let key = e.key.to_str() catch { std.Malformed { .. } => continue }
+        if key == TOKEN_ENV { continue }
+        let value = e.value.to_str() catch { std.Malformed { .. } => continue }
+        env.push("$key=$value")
+    }
+    let command = std.sys.command(program)
+    std.sys.arg(mut command, "host")
+    command.env = .Some(env)
+    command
+}
+
+priv const START_TRIES: u64 = 200
+priv const START_PAUSE_MS: i64 = 50
+
+/// Waits for a host at `socket`, starting `<program> host` in its own session when none answers, so
+/// that it outlives this process.
+pub fn ensure_host(program: str, socket: str)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Clock } fails { CommandError } {
+    if host_answers(socket) { return }
+    let command = host_command(program)
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
+    }) catch { e => fail command_failed("cannot start the host: $e") }
+    match move child.detach() {
+        .Ok(_) => (),
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            child.abort()
+        }
+    }
+    for _ in 0..START_TRIES {
+        std.sys.Clock.sleep(std.time.millis(START_PAUSE_MS))
+        if host_answers(socket) { return }
+    }
+    fail command_failed("the host did not start at $socket")
+}
+
+/// The token from the environment. One that is set but wrong, even an empty one, is returned: the
+/// host then refuses every call instead of treating the agent as unpaired.
+pub fn token_from_env() -> Option<std.Redacted<str>> needs { std.sys.Env } fails { CommandError } {
+    let .Some(raw) = std.sys.Env.var_bytes(TOKEN_ENV) else { return .None }
+    let text = raw.to_str() catch { _ => fail command_failed("$TOKEN_ENV is not valid text") }
+    .Some(std.Redacted.new(text))
+}
+
+/// Runs the MCP server until the client disconnects. Provide `SocketBackend` after `ensure_host`.
+pub fn run_mcp(agent: str, version: str)
+    needs { Backend, std.sys.Env, std.sys.Stdio } fails { CommandError } {
+    let token = token_from_env()?
+    serve_mcp(agent, token, version) catch { e => fail command_failed(e.message) }
+}
+
+// crastu agents
+
+/// `args` are the words after `agents`. Returns the text for stdout. That text holds the new token
+/// after `add` and `rotate`: print it and keep it nowhere.
+pub fn agents_command(program: str, args: [str]) -> str
+    needs { AgentStore, std.sys.Random } fails { CommandError } {
+    let sub: str = if args.len() > 0 { args[0].clone() } else { "" }
+    if args.len() == 1 && sub == "list" {
+        return agent_table(program, list_agents() catch { e => fail command_failed(e.text()) })
+    }
+    if args.len() == 2 {
+        let name = args[1].clone()
+        match sub {
+            "add" => {
+                let token = pair_agent(name) catch { e => fail command_failed(e.text()) }
+                return token_message(program, token, "Paired agent $name")
+            }
+            "rotate" => {
+                let token = rotate_token(name) catch { e => fail command_failed(e.text()) }
+                let text = token_message(program, token, "New token for agent $name")
+                return "$text\nThe old token no longer works.\n"
+            }
+            "revoke" => {
+                revoke_agent(name) catch { e => fail command_failed(e.text()) }
+                return "Revoked agent $name. Its token no longer works.\n"
+            }
+            _ => ()
+        }
+    }
+    fail command_failed("usage: $program agents <add NAME | list | revoke NAME | rotate NAME>")
+}
+
+priv fn token_message(program: str, token: std.Redacted<str>, heading: str) -> str {
+    let shown: view str = token.expose()
+    "$heading. The token is shown once and cannot be shown again:
+
+  $shown
+
+Give it to the agent as an environment variable; it is never taken as an argument. For Claude Code:
+
+  claude mcp add --transport stdio --env $TOKEN_ENV=$shown crastu -- $program mcp
+
+That line puts the token in your shell history and, briefly, in the process list (the arguments of
+`claude`). The safer way is the `env` block of the client's own configuration file.
+"
+}
+
+priv fn agent_table(program: str, agents: [AgentRecord]) -> str {
+    if agents.is_empty() { return "No agents are paired. Add one with: $program agents add NAME\n" }
+    let width: u64 = 4
+    for a in agents { width = std.num.max(width, a.name.len()) }
+    let out = ""
+    push_cell(mut out, "NAME", width)
+    push_cell(mut out, "CREATED", 24)
+    out.push("STATUS\n")
+    for a in agents {
+        push_cell(mut out, a.name, width)
+        push_cell(mut out, a.created_at, 24)
+        out.push(if a.revoked { "revoked\n" } else { "active\n" })
+    }
+    out
+}
+
+priv fn push_cell(mut out: str, text: str, width: u64) {
+    out.push(text)
+    for _ in text.len()..width + 2 { out.push(" ") }
+}

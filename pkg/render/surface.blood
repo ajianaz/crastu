@@ -1,0 +1,116 @@
+/// The pixels of a frame, and the fills that need no font. Edges round to whole pixels and blending
+/// is integer arithmetic, so the same display list gives the same bytes on every machine.
+namespace render
+
+/// Tightly packed RGBA8, top row first. It starts opaque black and stays opaque.
+pub struct Surface { pub width: u32, pub height: u32, pub pixels: Vec<u8> }
+
+/// Empty (0 by 0) when a side is over `MAX_SIDE`.
+pub fn Surface.new(width: u32, height: u32) -> Surface {
+    if width > MAX_SIDE || height > MAX_SIDE { return Surface { width: 0, height: 0, pixels: [] } }
+    let s = Surface { width, height, pixels: Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 0) }
+    s.clear()
+    s
+}
+
+pub fn Surface.clear(mut s: Surface) {
+    fill_rect(mut s, Rect.new(0.0, 0.0, s.width.to_f64(), s.height.to_f64()), Rgba.rgb(0, 0, 0), 1.0)
+}
+
+/// Red, green, blue and alpha at a pixel inside the frame.
+pub fn Surface.pixel(s: Surface, x: u32, y: u32) -> Rgba requires x < s.width && y < s.height {
+    let i = (y.to_u64() * s.width.to_u64() + x.to_u64()) * 4
+    Rgba { r: s.pixels[i], g: s.pixels[i + 1], b: s.pixels[i + 2], a: s.pixels[i + 3] }
+}
+
+/// Draws a frame with every text run as a solid block of its scaled box: where a word is, how big and
+/// in which colour, without a font. For tests of the composition.
+pub fn draw_blocks(frame: Frame) -> Surface {
+    let s = Surface.new(frame.width, frame.height)
+    for op in frame.ops {
+        if op is .Text { run } {
+            let box = to_box(run.rect.scaled(run.scale))
+            if run.clip is .Some(c) { box = meet(box, to_box(c)) }
+            s.fill_box(box, run.color, run.opacity)
+        } else {
+            fill_op(mut s, op)
+        }
+    }
+    s
+}
+
+/// Everything but text. Image and video decoding is not here yet, so assets are flat placeholders.
+priv fn fill_op(mut s: Surface, op: Op) {
+    match op {
+        .Fill { rect, color, opacity } => fill_rect(mut s, rect, color, opacity),
+        .Asset { kind, rect, opacity, .. } => {
+            let color = if kind is .Image { Rgba.rgb(90, 90, 90) } else { Rgba.rgb(60, 60, 100) }
+            fill_rect(mut s, rect, color, opacity)
+        }
+        .Text { .. } => (),
+    }
+}
+
+priv fn fill_rect(mut s: Surface, rect: Rect, color: Rgba, opacity: f64) {
+    s.fill_box(to_box(rect), color, opacity)
+}
+
+priv fn Surface.fill_box(mut s: Surface, area: PixelBox, color: Rgba, opacity: f64) {
+    let r = meet(area, bounds(s))
+    let a = alpha_of(color, opacity)
+    if a == 0 || is_empty(r) { return }
+    let stride = s.width.to_u64() * 4
+    let solid = pack(color)
+    for y in r.y0.to_u64()..r.y1.to_u64() {
+        let row = s.pixels.slice_mut(y * stride + r.x0.to_u64() * 4, y * stride + r.x1.to_u64() * 4)
+        let i: u64 = 0
+        while i + 4 <= row.len() {
+            if a == 255 { std.bytes.store_u32_le_slice(mut row, i, solid) } else { blend(mut row, i, color, a) }
+            i += 4
+        }
+    }
+}
+
+priv fn bounds(s: Surface) -> PixelBox {
+    PixelBox { x0: 0, y0: 0, x1: s.width.to_i64(), y1: s.height.to_i64() }
+}
+
+priv fn pack(c: Rgba) -> u32 {
+    c.r.to_u32() | (c.g.to_u32() << 8) | (c.b.to_u32() << 16) | 0xFF00_0000
+}
+
+priv fn alpha_of(c: Rgba, opacity: f64) -> u32 {
+    std.f64.round(c.a.to_f64() * unit(finite(opacity))).to_u32()
+}
+
+/// Puts `color` over the opaque pixel at byte `i`; `a` is 0 to 255.
+@inline
+priv fn blend(mut px: [u8], i: u64, color: Rgba, a: u32) {
+    px[i] = mix(color.r, px[i], a)
+    px[i + 1] = mix(color.g, px[i + 1], a)
+    px[i + 2] = mix(color.b, px[i + 2], a)
+}
+
+@inline
+priv fn mix(src: u8, dst: u8, a: u32) -> u8 {
+    ((src.to_u32() * a + dst.to_u32() * (255 - a) + 127) / 255).to_u8()
+}
+
+/// Whole pixels, `x0..x1` by `y0..y1`.
+@derive(Copy, Eq, Show)
+priv struct PixelBox { x0: i64, y0: i64, x1: i64, y1: i64 }
+
+priv fn to_box(r: Rect) -> PixelBox {
+    PixelBox { x0: edge(r.x), y0: edge(r.y), x1: edge(r.x + r.w), y1: edge(r.y + r.h) }
+}
+
+priv fn meet(a: PixelBox, b: PixelBox) -> PixelBox {
+    PixelBox {
+        x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0),
+        x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1),
+    }
+}
+
+priv fn is_empty(b: PixelBox) -> bool { b.x0 >= b.x1 || b.y0 >= b.y1 }
+
+priv fn edge(v: f64) -> i64 { std.f64.round(std.f64.clamp(finite(v), -1.0e9, 1.0e9)).to_i64() }

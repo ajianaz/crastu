@@ -1,0 +1,54 @@
+/// The benchmark behind bench.sh. It is a tagged test and not a program, because a program would
+/// give the whole package file access. Without bench.sh's variables it does nothing.
+namespace sherpa
+
+priv const RUNS: u64 = 3
+
+fn since_ms(began: u64) -> u64 { (std.perf.now_ns() - began) / 1000000 }
+
+fn peak_mb() -> u64 { (std.perf.peak_rss_bytes() ?? 0) / 1000000 }
+
+@tag("bench") @timeout(ms: 1800000)
+test "benchmark a model" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let dir = std.os.env("CRASTU_BENCH_MODEL") ?? ""
+        if dir == "" { return }
+        let size = std.os.env("CRASTU_BENCH_SIZE") ?? "tiny"
+        let threads = std.text.parse_u64(std.os.env("CRASTU_BENCH_THREADS") ?? "0")?
+        let provider = std.os.env("CRASTU_BENCH_PROVIDER") ?? "cpu"
+        let config = WhisperConfig {
+            library_dir: .Some(VENDOR)
+            threads: threads.to_u32()
+            provider: if provider == "coreml" { .CoreMl } else { .Cpu }
+            ..WhisperConfig.for_release(dir, size)
+        }
+        provide { Stt, Whisper(config) } {
+            let began = std.perf.now_ns()
+            ports.Transcriber.warm_up()?
+            std.sys.Stdio.eprintln("$size on $provider: loaded in ${since_ms(began)} ms, peak memory ${peak_mb()} MB")
+            for path in (std.os.env("CRASTU_BENCH_WAVS") ?? "").split("\n") {
+                if path == "" { continue }
+                let .Some(samples) = read_wav(std.sys.Fs.read(path)?) else {
+                    std.sys.Stdio.eprintln("skipped, not a 16-bit mono WAV at 16 kHz: $path")
+                    continue
+                }
+                let clip_ms = samples.len() * 1000 / ports.SPEECH_RATE.to_u64()
+                let times = ""
+                let best: u64 = std.u64.MAX
+                let text = ""
+                for _ in 0..RUNS {
+                    let t = ports.Transcriber.transcribe(samples, ports.SpeechOptions { language: .None })?
+                    times.push("${t.took_ms} ms, ")
+                    best = std.num.min(best, t.took_ms.to_u64())
+                    text = t.text.clone()
+                }
+                let thousandths = best * 1000 / std.num.max(clip_ms, 1)
+                let rtf = "${thousandths / 1000}."
+                std.text.push_u64_pad_start(mut rtf, thousandths % 1000, 3, std.text.Char('0'))
+                std.sys.Stdio.eprintln("${clip_ms} ms clip: ${times}best real-time factor $rtf")
+                std.sys.Stdio.eprintln("  $text")
+            }
+            std.sys.Stdio.eprintln("peak memory ${peak_mb()} MB")
+        }
+    }
+}

@@ -1,0 +1,157 @@
+/// The MCP server as a client sees it, first with a fake host and then with the real one.
+namespace agents
+
+priv service Seen { fn calls() -> Vec<str> }
+
+priv fn new_seen() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new(Vec.new<str>()) }
+priv fn drop_seen(move m: std.sync.Mutex<Vec<str>>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+/// A host with one read tool, and a change tool that the policy refuses. Notes who called what.
+priv layer FakeHost: Backend, Seen {
+    let seen: std.sync.Mutex<Vec<str>> = new_seen()
+    defer drop_seen(move seen)
+
+    fn list() -> Vec<ToolInfo> fails { Refused } {
+        [
+            ToolInfo { name: "project_list", description: "List projects.", risk: "read", input_schema: json_of(NO_ARGS) },
+            ToolInfo { name: "clip_reject", description: "Reject a clip.", risk: "change", input_schema: json_of(NO_ARGS) },
+        ]
+    }
+    fn call(params: CallParams) -> std.json.Value fails { Refused } {
+        let token = match params.token { .Some(t) => t.expose().to_owned(), .None => "no token" }
+        let args = std.json.encode(params.args)
+        seen.with { mut all => all.push("${params.agent} ${params.name} $args $token") }
+        if params.name == "clip_reject" { fail Refused { message: "clip_reject needs approval in the Crastu app" } }
+        json_of(r#"[{"name":"Money Talk #12"}]"#)
+    }
+    fn calls() -> Vec<str> { seen.with { mut all => all.clone() } }
+}
+
+priv const HELLO: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#
+priv const READY: str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+
+priv fn call_line(id: u64, tool: str, args: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}"
+}
+
+/// Feeds a whole client session and returns the answers, one per line.
+priv fn session(token: Option<std.Redacted<str>>, lines: [str]) -> Vec<str>
+    needs { Backend, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { Refused, std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.feed_text("$HELLO\n$READY\n")
+    for l in lines { std.sys.Stdio.Capture.feed_text("$l\n") }
+    serve_mcp("claude-code", token, "1.2.3")?
+    std.sys.Stdio.Capture.stdout_text()?.lines()
+}
+
+test "the handshake announces the tools, and the list shows their risk" {
+    provide { std.sys.Stdio.Capture, FakeHost } {
+        let out = session(.None, [r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#])?
+        assert out.len() == 2
+        assert out[0].contains("\"capabilities\":{\"tools\":{}}")
+        assert out[0].contains("\"name\":\"crastu\",\"version\":\"1.2.3\"")
+        assert out[1].contains("\"name\":\"project_list\"") && out[1].contains("Reject a clip. (risk: change)")
+        assert out[1].contains("\"inputSchema\":{\"type\":\"object\"")
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+test "calls go to the host with the label, the arguments and the token" {
+    provide { std.sys.Stdio.Capture, FakeHost } {
+        let out = session(.None, [call_line(2, "project_list", "{}")])?
+        assert out[1].contains("Money Talk #12") && !out[1].contains("isError")
+        let _ = session(.Some(std.Redacted.new("crastu_t")), [call_line(2, "clip_reject", r#"{"clip":"c1"}"#)])?
+        let _ = session(.Some(std.Redacted.new("")), [call_line(2, "project_list", "{}")])?
+        assert Seen.calls() == [
+            "claude-code project_list {} no token",
+            "claude-code clip_reject {\"clip\":\"c1\"} crastu_t",
+            // An empty token is still a token, which the host refuses.
+            "claude-code project_list {} ",
+        ]
+    }
+}
+
+test "a refusal is a tool error, and an unknown tool never reaches the host" {
+    provide { std.sys.Stdio.Capture, FakeHost } {
+        let out = session(.None, [call_line(2, "clip_reject", "{}"), call_line(3, "nope", "{}")])?
+        assert out[1].contains("needs approval") && out[1].contains("\"isError\":true")
+        assert out[2].contains("unknown tool") && out[2].contains("\"error\"")
+        assert Seen.calls().len() == 1
+    }
+}
+
+test "an empty token stays a token on the socket" {
+    let wire = call_to_wire(CallParams { agent: "a", token: .Some(std.Redacted.new("")), name: "n", args: .Null })
+    assert call_from_wire(wire)?.token is .Some(_)
+    let without = call_to_wire(CallParams { agent: "a", name: "n", args: .Null })
+    assert call_from_wire(without)?.token is .None
+    // The Rust shim leaves the field out.
+    assert call_from_wire(json_of(r#"{"agent":"a","name":"n"}"#))?.token is .None
+}
+
+priv fn all_sessions(token: str, revoked: bool) -> Vec<str>
+    needs { Backend, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { Refused, std.Malformed } {
+    let calls = [call_line(2, "project_list", "{}"), call_line(3, "job_cancel", r#"{"job":"my-secret-argument"}"#)]
+    let all: Vec<str> = []
+    if !revoked { all.append_move(session(.None, calls)?) }
+    all.append_move(session(.Some(std.Redacted.new(token.clone())), calls)?)
+    if !revoked { all.append_move(session(.Some(std.Redacted.new("crastu_nope")), calls)?) }
+    all
+}
+
+@timeout(ms: 30000)
+test "from an MCP client to the database: paired, unpaired, wrong and revoked" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Unix.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.Stdio.Capture,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("ag")?
+        defer dir.close()?
+        let path = dir.join("s.sock")?
+        let db = dir.join("crastu.db")?
+        let token = provide { sql.sqlite.Open(db, .{}), SqlStore } { pair_agent("tole")?.into_inner() }
+        scope {
+            let server = fork {
+                let served: Result<bool, str> = try {
+                    provide { sql.sqlite.Open(db, .{}), SqlStore, NoJobs, CoreTools, DenyAsk, NoRefusals } {
+                        .Ok(host_at(Host.new()?, path))
+                    }
+                } catch { _ => .Err("the host did not start") }
+                served
+            }
+            assert wait_for_host(path)
+            let first: Result<Vec<str>, str> = try {
+                provide { SocketBackend(path) } { .Ok(all_sessions(token, false)?) }
+            } catch { _ => .Err("the first sessions failed") }
+            // Another process revokes the agent while the host runs: it acts on the next call.
+            let second: Result<Vec<str>, str> = try {
+                provide { sql.sqlite.Open(db, .{}), SqlStore } { revoke_agent("tole")? }
+                provide { SocketBackend(path) } { .Ok(all_sessions(token, true)?) }
+            } catch { _ => .Err("the second sessions failed") }
+            let _ = raw_exchange(path, STOP_LINE)
+            assert server.join_ok() == .Ok(true)
+            let .Ok(out) = move first else { assert false; return }
+            let .Ok(revoked) = move second else { assert false; return }
+            assert out.len() == 9 && revoked.len() == 3
+            assert !out[1].contains("isError") && out[2].contains("needs approval")
+            assert !out[4].contains("isError") && out[5].contains("needs approval")
+            assert out[7].contains("not valid") && out[8].contains("not valid")
+            assert revoked[1].contains("revoked") && revoked[2].contains("revoked")
+        }
+        provide { sql.sqlite.Open(db, .{}), SqlStore } {
+            let log = AgentStore.recent_activity(100)?
+            let lines: Vec<str> = []
+            for i in 0..log.len() {
+                let a = log[log.len() - 1 - i].activity.clone()
+                lines.push("${a.agent} ${a.paired} ${a.tool} ${a.decision} ${a.outcome}")
+                assert !"$a".contains("crastu_") && !"$a".contains("secret")
+            }
+            assert lines == [
+                "claude-code false project_list auto ok", "claude-code false job_cancel not approved blocked",
+                "tole true project_list auto ok", "tole true job_cancel not approved blocked",
+                "claude-code false project_list bad token blocked", "claude-code false job_cancel bad token blocked",
+                "claude-code false project_list bad token blocked", "claude-code false job_cancel bad token blocked",
+            ]
+        }
+    }
+}

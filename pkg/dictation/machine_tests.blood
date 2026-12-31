@@ -1,0 +1,323 @@
+/// The decisions, without services: events and a scripted clock in, commands and phases out.
+namespace dictation.machine_tests
+
+priv fn app(name: str) -> ports.FocusTarget {
+    ports.FocusTarget { pid: 1, bundle_id: "com.example.$name", name: name.clone() }
+}
+
+priv fn failure(kind: ports.FailureKind, message: str) -> ports.Failure { ports.Failure { kind, message: message.clone() } }
+
+priv struct Rig { m: dictation.Machine, now: u64 }
+
+priv fn rig() -> Rig { Rig { m: dictation.Machine.new(dictation.Limits {}), now: 1_000 } }
+
+/// One event at the current time, and what the machine asked for.
+priv fn Rig.send(mut r: Rig, move event: dictation.Event) -> Vec<dictation.Command> {
+    let out: Vec<dictation.Command> = []
+    r.m.step(r.now, move event, mut out)
+    out
+}
+
+priv fn Rig.tick(mut r: Rig, ms: u64) -> Vec<dictation.Command> {
+    r.now += ms
+    r.send(.Tick { level: 0.5 })
+}
+
+priv fn Rig.phase(r: Rig) -> ports.DictationPhase { r.m.phase(r.now) }
+
+priv fn Rig.down(mut r: Rig, name: str) -> Vec<dictation.Command> { r.send(.Down { at_ms: r.now, target: .Some(app(name)) }) }
+
+/// Holds the key for a second and lets go: the recording `id` ends with sound in it.
+priv fn Rig.speak(mut r: Rig, id: u64, name: str) -> Vec<dictation.Command> {
+    assert r.down(name) == [.StartMic]
+    let _ = r.tick(1_000)
+    assert r.send(.Up { at_ms: r.now }) == [.StopMic { id }]
+    r.send(.Captured { id, samples: 16_000 })
+}
+
+priv fn said(id: u64, text: str) -> dictation.Event {
+    .Transcribed { id, result: .Ok(ports.Transcript { text: text.clone(), language: .None, took_ms: 5 }) }
+}
+
+priv fn landed(id: u64) -> dictation.Event {
+    .Inserted { id, result: .Ok(ports.InsertReport { how: .Paste, clipboard_restored: true, took_ms: 5 }) }
+}
+
+test "hold, talk, release: one text goes to the app that had focus" {
+    let r = rig()
+    assert r.phase() == .Idle && r.m.is_idle()
+    assert r.down("Notes") == [.StartMic]
+    assert r.tick(500).is_empty()
+    assert r.phase() == .Listening { level: 0.5, elapsed_ms: 500 }
+    assert r.send(.Up { at_ms: r.now }) == [.StopMic { id: 1 }]
+    assert r.send(.Captured { id: 1, samples: 8_000 }) == [.Transcribe { id: 1 }]
+    assert r.phase() == .Transcribing
+    assert r.send(said(1, " hello  there ")).is_empty()
+    assert r.phase() == .Inserting
+    assert r.tick(16) == [.Insert { id: 1, text: "hello there", target: app("Notes") }]
+    assert r.tick(16).is_empty()
+    assert r.send(landed(1)).is_empty()
+    assert r.phase() == .Done { characters: 11 }
+    let _ = r.tick(1_500)
+    assert r.phase() == .Idle && r.m.is_idle()
+}
+
+test "the key's clock may start elsewhere than the driver's clock" {
+    let r = rig()
+    let _ = r.send(.Down { at_ms: 9_000_000, target: .Some(app("Notes")) })
+    r.now += 40
+    assert r.send(.Up { at_ms: 9_000_800 }) == [.StopMic { id: 1 }]
+}
+
+test "a slip of the finger records nothing" {
+    let r = rig()
+    let _ = r.down("Notes")
+    assert r.send(.Up { at_ms: r.now + 199 }) == [.DropMic]
+    assert r.m.is_idle()
+}
+
+test "a shortcut cancels the recording, and its key up does nothing" {
+    let r = rig()
+    let _ = r.down("Notes")
+    let _ = r.tick(400)
+    assert r.send(.Cancelled) == [.DropMic]
+    assert r.m.is_idle()
+    assert r.send(.Up { at_ms: r.now }).is_empty()
+    assert r.send(.Cancelled).is_empty()
+}
+
+test "cancelling keeps the recording that was finished before" {
+    let r = rig()
+    assert r.speak(1, "Notes") == [.Transcribe { id: 1 }]
+    let _ = r.down("Notes")
+    assert r.send(.Cancelled) == [.DropMic]
+    let _ = r.send(said(1, "first"))
+    assert r.tick(16) == [.Insert { id: 1, text: "first", target: app("Notes") }]
+}
+
+test "a second key down is ignored, and the first key up ends the recording" {
+    let r = rig()
+    let _ = r.down("Notes")
+    let _ = r.tick(300)
+    assert r.down("Mail").is_empty()
+    assert r.send(.Up { at_ms: r.now }) == [.StopMic { id: 1 }]
+    assert r.send(.Up { at_ms: r.now }).is_empty()
+}
+
+test "speaking again while transcribing loses nothing, doubles nothing and keeps the order" {
+    let r = rig()
+    assert r.speak(1, "Notes") == [.Transcribe { id: 1 }]
+    assert r.down("Mail") == [.StartMic]
+    assert r.phase() == .Listening { level: 0.0, elapsed_ms: 0 }
+    // The first text is ready while the key is held: it waits for the key up.
+    assert r.send(said(1, "one")).is_empty()
+    assert r.tick(500).is_empty()
+    assert r.send(.Up { at_ms: r.now }) == [.StopMic { id: 2 }]
+    assert r.send(.Captured { id: 2, samples: 8_000 }) == [.Transcribe { id: 2 }]
+    // The second text is ready first in line only after the first landed.
+    assert r.send(said(2, "two")).is_empty()
+    assert r.tick(16) == [.Insert { id: 1, text: "one", target: app("Notes") }]
+    assert r.tick(16).is_empty()
+    let _ = r.send(landed(1))
+    assert r.tick(16) == [.Insert { id: 2, text: "two", target: app("Mail") }]
+    // Repeated answers change nothing.
+    assert r.send(said(1, "one")).is_empty() && r.send(said(2, "two")).is_empty()
+    let _ = r.send(landed(2))
+    assert r.send(landed(2)).is_empty() && r.tick(16).is_empty()
+    assert r.phase() == .Done { characters: 3 }
+}
+
+test "one recording at a time is transcribed, and a full queue refuses before the user speaks" {
+    let r = rig()
+    assert r.speak(1, "Notes") == [.Transcribe { id: 1 }]
+    assert r.speak(2, "Notes").is_empty()
+    assert r.speak(3, "Notes").is_empty()
+    assert r.down("Notes").is_empty()
+    assert r.phase() is .Failed { .. }
+    assert r.send(said(1, "one")) == [.Transcribe { id: 2 }]
+}
+
+test "the longest recording ends by itself and its text is kept" {
+    let r = rig()
+    let _ = r.down("Notes")
+    assert r.tick(299_999).is_empty()
+    assert r.tick(1) == [.StopMic { id: 1 }]
+    assert r.send(.Captured { id: 1, samples: 4_800_000 }) == [.Transcribe { id: 1 }]
+    assert r.send(.Up { at_ms: r.now }).is_empty()
+    assert r.phase() == .Transcribing
+}
+
+test "an empty transcript inserts nothing" {
+    let r = rig()
+    let _ = r.speak(1, "Notes")
+    assert r.send(said(1, " \n\t ")).is_empty()
+    assert r.m.is_idle() && r.tick(16).is_empty()
+}
+
+test "no focused app fails before the user speaks" {
+    let r = rig()
+    assert r.send(.Down { at_ms: 1, target: .None }).is_empty()
+    assert r.phase() is .Failed { .. }
+    assert !r.m.is_recording()
+}
+
+test "every failed step shows its reason and goes back to idle by itself" {
+    let reason = failure(.Device, "It broke")
+    let shown: ports.DictationPhase = .Failed { reason: reason.clone() }
+
+    let mic = rig()
+    let _ = mic.down("Notes")
+    assert mic.send(.MicFailed { reason: reason.clone() }).is_empty()
+    assert mic.phase() == shown && !mic.m.is_recording()
+    let _ = mic.tick(3_999)
+    assert mic.phase() == shown
+    let _ = mic.tick(1)
+    assert mic.m.is_idle()
+
+    let speech = rig()
+    let _ = speech.speak(1, "Notes")
+    let _ = speech.send(.Transcribed { id: 1, result: .Err(reason.clone()) })
+    assert speech.phase() == shown
+    let _ = speech.tick(4_000)
+    assert speech.m.is_idle()
+
+    let insert = rig()
+    let _ = insert.speak(1, "Notes")
+    let _ = insert.send(said(1, "hello"))
+    let _ = insert.tick(16)
+    let _ = insert.send(.Inserted { id: 1, result: .Err(reason.clone()) })
+    assert insert.phase() == shown
+    // Never tried again: some of the text may have landed.
+    assert insert.tick(4_000).is_empty()
+    assert insert.m.is_idle()
+
+    let silent = rig()
+    let _ = silent.down("Notes")
+    let _ = silent.tick(1_000)
+    let _ = silent.send(.Up { at_ms: silent.now })
+    assert silent.send(.Captured { id: 1, samples: 0 }).is_empty()
+    assert silent.phase() == .Failed { reason: failure(.Device, "No sound came from the microphone") }
+
+    let other = rig()
+    let _ = other.send(.Trouble { reason: reason.clone() })
+    assert other.phase() == shown
+}
+
+test "a recogniser that never answers times out, and its late answer is dropped" {
+    let r = rig()
+    let _ = r.speak(1, "Notes")
+    let _ = r.speak(2, "Notes")
+    assert r.tick(118_999).is_empty()
+    // The worker is still on the first: sending the second now would only let it time out too.
+    assert r.tick(1) == [.Forget { id: 1 }]
+    assert r.phase() is .Failed { .. }
+    assert r.tick(500_000).is_empty()
+    assert r.down("Notes").is_empty() && !r.m.is_recording()
+    assert "${r.phase()}".contains("Still stuck")
+    assert r.send(.Up { at_ms: r.now }).is_empty()
+    assert r.send(said(1, "too late")) == [.Transcribe { id: 2 }]
+    assert r.tick(16).is_empty()
+    let _ = r.send(said(2, "in time"))
+    assert r.tick(16) == [.Insert { id: 2, text: "in time", target: app("Notes") }]
+}
+
+test "a text waits until the key is up, also when no recording runs" {
+    let r = rig()
+    let _ = r.speak(1, "Notes")
+    let _ = r.down("Notes")
+    let _ = r.send(said(1, "one"))
+    assert r.tick(300_000) == [.StopMic { id: 2 }]
+    let _ = r.send(.Captured { id: 2, samples: 1 })
+    assert r.tick(16).is_empty() && r.tick(16).is_empty()
+    let _ = r.send(.Up { at_ms: r.now })
+    assert r.tick(16) == [.Insert { id: 1, text: "one", target: app("Notes") }]
+
+    let refused = rig()
+    let _ = refused.speak(1, "Notes")
+    let _ = refused.send(.Down { at_ms: refused.now, target: .None })
+    let _ = refused.send(said(1, "one"))
+    assert refused.tick(16).is_empty()
+    // A key up that never comes does not hold the text back for ever.
+    assert refused.tick(330_000) == [.Insert { id: 1, text: "one", target: app("Notes") }]
+}
+
+/// A text that the app refuses: it ends in the kept list.
+priv fn Rig.refuse(mut r: Rig, id: u64, text: str, kind: ports.FailureKind) {
+    let _ = r.speak(id, "Notes")
+    let _ = r.send(said(id, text))
+    assert r.tick(16).len() == 1
+    let _ = r.send(.Inserted { id, result: .Err(failure(kind, "No")) })
+}
+
+test "whatever stops an insertion, the text is kept and pasted only when asked" {
+    for kind in [ports.FailureKind.Permission, .Device, .Model, .Timeout, .Offline, .Unsupported, .Internal] {
+        let r = rig()
+        r.refuse(1, "secret words", kind)
+        assert r.m.kept_count() == 1 && r.m.last_kept() == .Some("secret words")
+        assert !"${r.phase()}".contains("secret")
+        assert r.tick(60_000).is_empty()
+        assert r.send(.PasteLast { target: .Some(app("Mail")) }).is_empty()
+        assert r.phase() == .Inserting && r.m.kept_count() == 0
+        assert r.tick(16) == [.Insert { id: 2, text: "secret words", target: app("Mail") }]
+        let _ = r.send(landed(2))
+        assert r.phase() == .Done { characters: 12 } && r.m.kept_count() == 0
+    }
+}
+
+test "paste last goes ahead of a waiting recording, and a second failure keeps the text" {
+    let r = rig()
+    r.refuse(1, "one", .Timeout)
+    assert r.speak(2, "Notes") == [.Transcribe { id: 2 }]
+    let _ = r.send(.PasteLast { target: .Some(app("Mail")) })
+    assert r.tick(16) == [.Insert { id: 3, text: "one", target: app("Mail") }]
+    let _ = r.send(.Inserted { id: 3, result: .Err(failure(.Timeout, "Busy")) })
+    assert r.m.last_kept() == .Some("one")
+    let _ = r.send(said(2, "two"))
+    assert r.tick(16) == [.Insert { id: 2, text: "two", target: app("Notes") }]
+}
+
+test "paste last without a text or without an app loses nothing" {
+    let r = rig()
+    let _ = r.send(.PasteLast { target: .Some(app("Mail")) })
+    assert r.m.is_idle()
+    r.refuse(1, "one", .Internal)
+    let _ = r.send(.PasteLast { target: .None })
+    assert r.phase() is .Failed { .. } && r.m.kept_count() == 1
+}
+
+test "at most five texts are kept, and the oldest goes first" {
+    let r = rig()
+    for id in 1..8 { r.refuse(id, "text $id", .Unsupported) }
+    assert r.m.kept_count() == 5 && r.m.last_kept() == .Some("text 7")
+    for _ in 0..4 { r.m.release_last() }
+    assert r.m.last_kept() == .Some("text 3")
+}
+
+test "a failure during a recording is shown after it" {
+    let r = rig()
+    let _ = r.speak(1, "Notes")
+    let _ = r.down("Notes")
+    let _ = r.send(.Transcribed { id: 1, result: .Err(failure(.Model, "It broke")) })
+    let _ = r.tick(60_000)
+    assert r.phase() is .Listening { .. }
+    let _ = r.send(.Cancelled)
+    let _ = r.tick(16)
+    assert r.phase() is .Failed { .. }
+}
+
+test "the meter stays between 0 and 1" {
+    let r = rig()
+    let _ = r.down("Notes")
+    let _ = r.send(.Tick { level: 7.0 })
+    assert r.phase() == .Listening { level: 1.0, elapsed_ms: 0 }
+    let _ = r.send(.Tick { level: std.f32.NAN })
+    assert r.phase() == .Listening { level: 0.0, elapsed_ms: 0 }
+}
+
+test "tidy trims and collapses white space and keeps the words" {
+    assert dictation.tidy("  Halo,\n\n apa\tkabar? ") == "Halo, apa kabar?"
+    assert dictation.tidy("a\u{a0}\u{3000}b") == "a b"
+    assert dictation.tidy("um, UM - 'ok'") == "um, UM - 'ok'"
+    assert dictation.tidy(" \n ") == ""
+    assert dictation.tidy("日本 語 👍") == "日本 語 👍"
+}

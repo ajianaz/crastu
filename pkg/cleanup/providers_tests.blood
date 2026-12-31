@@ -1,0 +1,189 @@
+/// The provider layers against a server on this machine that gives one canned answer. No request
+/// leaves the machine, and there is no real key.
+namespace cleanup
+
+priv const SECRET: str = "sk-test-0123456789"
+priv const DICTATED: str = "halo koma apa kabar tanda tanya"
+
+@derive(Copy)
+priv enum Provider { Anthropic, OpenAi }
+
+priv enum Answer {
+    Http { status: str, body: str }
+    /// Reads the request and never answers.
+    Silent
+    /// Closes the connection in the middle of the body.
+    Cut
+}
+
+priv layer Gate.Open: ports.NetGate {
+    fn check(_what: str, _url: str) fails { ports.Failure } {}
+}
+
+priv layer Gate.Offline: ports.NetGate {
+    fn check(what: str, url: str) fails { ports.Failure } {
+        assert what == "text cleanup" && url.starts_with("https://api.test/")
+        fail ports.Failure { kind: .Offline, message: "Offline is on" }
+    }
+}
+
+priv layer Local = { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, Gate.Open }
+
+priv struct Seen { cleaned: Cleaned, request: str }
+
+priv fn endpoint(base_url: str) -> Endpoint {
+    Endpoint { base_url: base_url.clone(), model: "test-model", key: Key.new(SECRET.clone()), timeout_ms: 400 }
+}
+
+/// Reads one request: the head and as many bytes as its Content-Length says.
+priv fn read_request(peer: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    while true {
+        let text = std.text.from_utf8_lossy(got.view_of())
+        let head = text.find("\r\n\r\n") ?? 0
+        if head > 0 {
+            let lower = std.text.lower(text[0..head])
+            let at = (lower.find("content-length: ") ?? 0) + 16
+            let end = lower.find_from("\r\n", at) ?? lower.len()
+            if got.len() >= head + 4 + (std.num.parse_u64(lower[at..end].trim()) ?? 0) { return text }
+        }
+        if std.sys.Net.recv(peer, mut got)? == 0 { return text }
+    }
+    ""
+}
+
+priv fn serve(listener: std.os.Fd, answer: Answer) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let request = read_request(peer)?
+    match answer {
+        .Http { status, body } => {
+            std.sys.Net.send(peer, "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+        }
+        .Cut => std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{\"content\": [")?
+        .Silent => {
+            // Until the client gives up and closes.
+            let rest = std.bytes.Bytes.new()
+            while (std.sys.Net.recv(peer, mut rest) ?? 0) > 0u64 {}
+        }
+    }
+    request
+}
+
+priv fn ask(provider: Provider, move to: Endpoint) -> Cleaned
+    needs { http.Client, ports.NetGate } {
+    match provider {
+        .Anthropic => provide { TextModel.Anthropic(move to) } { clean_with_model(DICTATED, Options {}) }
+        .OpenAi => provide { TextModel.OpenAiCompatible(move to) } { clean_with_model(DICTATED, Options {}) }
+    }
+}
+
+/// Cleans `DICTATED` with a provider whose server gives `answer`.
+priv fn exchange(provider: Provider, answer: Answer) -> Seen
+    needs { std.sys.Net, std.tasks.Tasks, http.Client, ports.NetGate } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let path = if provider is .OpenAi { "/v1/" } else { "" }
+    scope {
+        let server = fork { serve(listener, answer) ?? "" }
+        let cleaned = ask(provider, endpoint("http://127.0.0.1:$port$path"))
+        Seen { cleaned, request: std.tasks.Task.join_ok(move server) }
+    }
+}
+
+priv fn ok(body: str) -> Answer { .Http { status: "200 OK", body: body.clone() } }
+
+test "Anthropic: the request and the answer" {
+    provide { Local, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(client_config()) } {
+        let seen = exchange(.Anthropic, ok(r#"{"id":"m","type":"message","role":"assistant","content":[{"type":"thinking","thinking":"","signature":"x"},{"type":"text","text":"Halo, apa kabarnya?"}],"stop_reason":"end_turn","usage":{"output_tokens":9}}"#))?
+        assert seen.cleaned == Cleaned { text: "Halo, apa kabarnya?", by: .Model }
+        let request = std.text.lower(seen.request)
+        assert request.starts_with("post /v1/messages http/1.1\r\n")
+        assert request.contains("\r\nx-api-key: $SECRET\r\n")
+        assert request.contains("\r\nanthropic-version: 2026-10-21\r\n")
+        assert request.contains("\r\ncontent-type: application/json\r\n")
+        assert request.contains(r#""model":"test-model","max_tokens":16000,"system":"you clean up"#)
+        assert request.contains(r#""messages":[{"role":"user","content":"<dictation>\nhalo, apa kabar?\n</dictation>"}]"#)
+        assert request.ends_with(r#""output_config":{"effort":"low"}}"#)
+    }
+}
+
+test "OpenAI-compatible: the request and the answer" {
+    provide { Local, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(client_config()) } {
+        let seen = exchange(.OpenAi, ok(r#"{"id":"c","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Halo, apa kabarnya?","refusal":null},"finish_reason":"stop"}]}"#))?
+        assert seen.cleaned == Cleaned { text: "Halo, apa kabarnya?", by: .Model }
+        let request = std.text.lower(seen.request)
+        assert request.starts_with("post /v1/chat/completions http/1.1\r\n")
+        assert request.contains("\r\nauthorization: bearer $SECRET\r\n")
+        assert request.contains(r#"{"model":"test-model","messages":[{"role":"system","content":"you clean up"#)
+        assert request.ends_with(r#""stream":false}"#)
+    }
+}
+
+test "every failure falls back to the rules, and names the host only" {
+    provide { Local, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(client_config()) } {
+        let refusal = r#"{"content":[{"type":"text","text":"Halo, apa kabar?"}],"stop_reason":"refusal"}"#
+        let cut_short = r#"{"choices":[{"message":{"content":"Halo, apa kabar?"},"finish_reason":"length"}]}"#
+        let cases: Vec<(Provider, Answer, ports.FailureKind, str)> = [
+            (.Anthropic, .Http { status: "401 Unauthorized", body: SECRET }, .Permission, "127.0.0.1 refused the key (401)"),
+            (.OpenAi, .Http { status: "429 Too Many Requests", body: "{}" }, .Model, "127.0.0.1 has had too many requests (429)"),
+            (.Anthropic, .Http { status: "500 Internal Server Error", body: "" }, .Model, "127.0.0.1 answered with an error (500)"),
+            (.OpenAi, .Http { status: "302 Found", body: "" }, .Model, "127.0.0.1 answered with an error (302)"),
+            (.Anthropic, ok("{\"content\": ["), .Model, "127.0.0.1 sent an answer that cannot be read"),
+            (.OpenAi, ok("{\"choices\": []}"), .Model, "127.0.0.1 sent an answer that cannot be read"),
+            (.Anthropic, ok(refusal), .Model, "The model on 127.0.0.1 did not finish its answer"),
+            (.OpenAi, ok(cut_short), .Model, "The model on 127.0.0.1 did not finish its answer"),
+            (.Anthropic, .Cut, .Model, "The request to 127.0.0.1 failed"),
+            (.OpenAi, .Silent, .Timeout, "127.0.0.1 did not answer in time"),
+        ]
+        for (provider, answer, kind, message) in cases {
+            let started = std.sys.Clock.now()
+            let got = exchange(provider, answer)?.cleaned
+            std.test.assert_eq(message, got, Cleaned {
+                text: "Halo, apa kabar?",
+                by: .Fallback { reason: ports.Failure { kind, message: message.clone() } },
+            })
+            assert std.sys.Clock.now() - started < 2_000_000_000
+        }
+        // Nobody listens on port 1.
+        let nobody = ask(.OpenAi, endpoint("http://127.0.0.1:1/v1"))
+        assert nobody.by == .Fallback { reason: ports.Failure { kind: .Offline, message: "Could not reach 127.0.0.1" } }
+    }
+}
+
+test "with Offline on, nothing is sent" {
+    provide { Gate.Offline, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for provider in [Provider.Anthropic, Provider.OpenAi] {
+            let got = ask(provider, endpoint("https://api.test"))
+            assert got.text == "Halo, apa kabar?"
+            assert got.by is .Fallback { reason } && reason.kind == .Offline
+        }
+        assert http.ClientStubCtrl.requests().len() == 0
+    }
+}
+
+test "the text and the key leave this machine encrypted only" {
+    for base in ["https://api.test/v1/", "http://localhost:11434/v1", "http://127.0.0.1:8080", "http://[::1]:8080/v1", "https://192.168.1.5/v1"] {
+        assert (try address_of(endpoint(base), "/x")).is_ok()
+    }
+    assert address_of(endpoint("https://api.test/v1/"), "/x")?.url == "https://api.test/v1/x"
+    for base in [
+        "http://api.test/v1", "http://192.168.1.5:11434/v1", "http://127.0.0.1.evil.test/v1", "http://localhost.evil.test",
+        "ftp://localhost", "api.test/v1", "", "https://user:$SECRET@api.test", "https://api.test/v1?key=$SECRET", "https://api.test/#x",
+    ] {
+        let failure = (try address_of(endpoint(base), "/x")).err()
+        assert failure is .Some(f) && f.kind == .Unsupported && !f.message.contains(SECRET)
+    }
+    assert !"${endpoint("https://api.test")}".contains(SECRET)
+}
+
+test "models that do not know the effort setting are not sent it" {
+    assert !anthropic_body("claude-haiku-4-5", "a", "b").contains("output_config")
+    assert anthropic_body("claude-haiku-5-5", "a", "b").contains("output_config")
+}
+
+test "a timeout of 0 is the default, not no limit" {
+    assert limit_ms(Endpoint { timeout_ms: 0, ..endpoint("https://api.test") }) == 2000
+    assert limit_ms(endpoint("https://api.test")) == 400
+}

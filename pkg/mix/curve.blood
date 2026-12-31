@@ -1,0 +1,79 @@
+/// Gain curves. Every value is a function of an integer sample position, never accumulated, so
+/// the curves are sample-accurate and do not depend on block sizes.
+namespace mix
+
+/// Smooth 0 to 1 ramp with zero slope at both ends, so fades start and end without a kink.
+priv fn smooth(t: f32) -> f32 {
+    let x = std.f32.clamp(t, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// A linear gain at a sample position.
+@derive(Copy, Eq, Show)
+pub struct GainPoint { pub pos: u64, pub gain: f32 }
+
+/// Piecewise linear gain: constant before the first point and after the last, a straight line
+/// between points. No points means unity gain.
+@derive(Eq, Show)
+pub struct Automation { priv points: Vec<GainPoint> = [] }
+
+/// Sorts `points` by position. Two points at the same position make a step at that sample.
+pub fn Automation.new(move points: Vec<GainPoint>) -> Automation {
+    points.sort_by_key { p => p.pos }
+    Automation { points }
+}
+
+pub fn Automation.value_at(a: Automation, pos: u64) -> f32 {
+    let points: [GainPoint] = a.points.view_of()
+    let next = std.slice.partition_point(points) { p => p.pos <= pos }
+    if points.len() == 0 { return 1.0 }
+    if next == 0 { return points[0].gain }
+    let p = points[next - 1]
+    if next == points.len() { return p.gain }
+    let n = points[next]
+    let t = (pos - p.pos).to_f64() / (n.pos - p.pos).to_f64()
+    p.gain + (n.gain - p.gain) * t.to_f32()
+}
+
+pub fn Automation.is_finite(a: Automation) -> bool {
+    for p in a.points { if !std.f32.is_finite(p.gain) { return false } }
+    true
+}
+
+/// A half-open stretch of samples.
+@derive(Copy, Eq, Ord, Show)
+pub struct Span { pub start: u64, pub end: u64 }
+
+/// Lowers the music bus under the voice bus. It follows the voice spans of the timeline, not the
+/// rendered signal, so the duck is a pure function of the position and the music can start to
+/// fall `attack` samples before the voice begins.
+pub struct Ducker {
+    /// Sorted and not overlapping, see `Timeline.voice_spans`.
+    pub spans: Vec<Span>
+    /// Linear gain of the music while the voice speaks (0.25 is -12 dB).
+    pub floor: f32
+    pub attack: u64
+    pub release: u64
+}
+
+/// Linear gain of the music at `pos`: fully down from the first voice sample to the last.
+pub fn Ducker.gain_at(d: Ducker, pos: u64) -> f32 {
+    let spans: [Span] = d.spans.view_of()
+    let next = std.slice.partition_point(spans) { s => s.end <= pos }
+    let amount: f32 = 0.0
+    if next < spans.len() {
+        let start = spans[next].start
+        if pos >= start {
+            amount = 1.0
+        } else if start - pos < d.attack {
+            amount = smooth(1.0 - (start - pos).to_f32() / d.attack.to_f32())
+        }
+    }
+    if next > 0 {
+        let since = pos - spans[next - 1].end
+        if since < d.release {
+            amount = std.f32.max(amount, smooth(1.0 - since.to_f32() / d.release.to_f32()))
+        }
+    }
+    1.0 - (1.0 - d.floor) * amount
+}

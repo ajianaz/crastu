@@ -1,0 +1,108 @@
+namespace store
+
+priv fn say(text: str, app: str) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    history_add(NewDictation { text: text.clone(), app_id: .Some(app.clone()), duration_ms: 1200 })?
+}
+
+/// The ids a search finds, newest first.
+priv fn find(search: str) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    [d.id for d in history_list(HistoryFilter { search: search.clone() })?]
+}
+
+test "a dictation comes back as it was stored" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = migrate(history_schema())?
+        let id = history_add(NewDictation {
+            text: "dana darurat minimal enam bulan",
+            app_id: .Some("com.apple.Notes"), app_name: .Some("Notes"), language: .Some("id"), duration_ms: 2400,
+        })?
+        let bare = history_add(NewDictation { text: "", duration_ms: 0 })?
+        let all = history_list(.{})?
+        assert all.len() == 2
+        assert all[0].id == bare && all[0].app_id == .None && all[0].language == .None
+        assert all[1] == Dictation {
+            id, text: "dana darurat minimal enam bulan",
+            app_id: .Some("com.apple.Notes"), app_name: .Some("Notes"), language: .Some("id"),
+            duration_ms: 2400, created_ms: std.sys.Clock.wall().ns / 1000000,
+        }
+    }
+}
+
+test "search matches every word by its start, in any case and without accents" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = migrate(history_schema())?
+        let a = say("Dana darurat minimal enam bulan", "notes")?
+        let b = say("Emas bukan dana investasi, kata André", "mail")?
+        assert find("dana")? == [b, a]
+        assert find("  DAR dana ")? == [a]
+        assert find("andre")? == [b]
+        assert find("dana perak")? == []
+        assert find("")? == [b, a]
+    }
+}
+
+test "characters with a meaning in the query language are plain text" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = migrate(history_schema())?
+        let a = say("it's 50% off, say \"yes\" or no; text:me (now)", "mail")?
+        for search in ["it's", "\"yes\"", "\"", "say \"ye", "text:me", "(now)", "50%", "a* OR b", "NOT x", "- yes", "^it", "no;"] {
+            let found = find(search)?
+            assert found.is_empty() || found == [a]
+        }
+        for search in ["it's", "\"yes\"", "say \"ye", "text:me", "(now)", "50%", "- yes"] { assert find(search)? == [a] }
+        for search in ["\"", "%%", "?!"] { assert find(search)? == [] }
+    }
+}
+
+test "the list filters by app and pages by id" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = migrate(history_schema())?
+        let ids: Vec<i64> = []
+        for i in 0..5 { ids.push(say("note $i", if i % 2 == 0 { "notes" } else { "mail" })?) }
+        let page = history_list(HistoryFilter { limit: 2 })?
+        assert page.len() == 2 && page[1].id == ids[3]
+        let next = history_list(HistoryFilter { limit: 2, before: .Some(ids[3]) })?
+        assert next.len() == 2 && next[0].id == ids[2]
+        assert history_list(HistoryFilter { app_id: .Some("mail"), search: "note" })?.len() == 2
+    }
+}
+
+test "a deleted dictation is gone from the list and the search, and its id is not used again" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = migrate(history_schema())?
+        let a = say("rahasia pertama", "notes")?
+        let b = say("rahasia kedua", "notes")?
+        assert history_delete(b)?
+        assert !history_delete(b)?
+        assert find("rahasia")? == [a]
+        assert say("rahasia ketiga", "notes")? > b
+    }
+}
+
+test "clearing leaves no text in the files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-history")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = database_file(tmp.path())?
+        provide { sql.sqlite.Open(path, .{}) } {
+            let _ = migrate(history_schema())?
+            for i in 0..50 { let _ = say("zanzibar$i kilimanjaro", "notes")? }
+            assert history_clear()? == 50
+            assert find("zanzibar")? == []
+            let _ = say("after", "notes")?
+            assert find("after")?.len() == 1
+        }
+        for entry in std.sys.Fs.list(tmp.path())? {
+            let bytes = std.sys.Fs.read(tmp.join(entry.name)?)?
+            for word in ["zanzibar", "kilimanjaro"] { assert !holds(bytes, word) }
+        }
+    }
+}
+
+priv fn holds(bytes: [u8], word: str) -> bool {
+    let want = std.bytes.of_str(word)
+    for i in 0..bytes.len() {
+        if i + want.len() <= bytes.len() && bytes[i..i + want.len()] == want.view_of() { return true }
+    }
+    false
+}

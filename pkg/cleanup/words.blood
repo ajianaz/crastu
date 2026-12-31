@@ -1,0 +1,139 @@
+/// Text as words with the punctuation around them, so that rules look at words and spacing comes
+/// out normalised: one space between words, line breaks kept.
+namespace cleanup
+
+/// `lead` and `trail` are the marks around `core`. A token of marks only has an empty `core`.
+priv struct Word {
+    /// Line breaks before the word. With 0 a space separates it from the previous word.
+    breaks: u64
+    lead: str
+    core: str
+    /// `core` in lower case, which is what rules compare.
+    low: str
+    trail: str
+    /// The spelling is the user's own: capitalisation leaves it alone.
+    fixed: bool = false
+}
+
+/// `tail` counts the line breaks after the last word.
+priv struct Words { items: Vec<Word>, tail: u64 }
+
+priv const OPENING: [str; 7] = ["(", "[", "{", "\"", "'", "“", "‘"]
+priv const CLOSING: [str; 14] = [",", ".", "!", "?", ";", ":", ")", "]", "}", "\"", "'", "”", "’", "…"]
+
+priv fn split_words(s: str) -> Words {
+    let items: Vec<Word> = []
+    let breaks: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let b = s.byte(at)
+        if b == '\n' { breaks += 1 }
+        if is_gap(b) {
+            at += 1
+        } else {
+            let end = at
+            while end < s.len() && !is_gap(s.byte(end)) { end += 1 }
+            items.push(split_marks(s[at..end], breaks))
+            breaks = 0
+            at = end
+        }
+    }
+    Words { items, tail: breaks }
+}
+
+priv fn is_gap(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+priv fn split_marks(token: str, breaks: u64) -> Word {
+    let from: u64 = 0
+    while mark_at_start(token[from..token.len()], OPENING) is .Some(n) { from += n }
+    let to = token.len()
+    while mark_at_end(token[from..to], CLOSING) is .Some(n) { to -= n }
+    let core = token[from..to].clone()
+    Word {
+        breaks,
+        lead: token[0..from].clone(),
+        low: std.text.lower(core),
+        core,
+        trail: token[to..token.len()].clone(),
+    }
+}
+
+priv fn mark_at_start(s: str, marks: [str]) -> Option<u64> {
+    for m in marks {
+        if s.starts_with(m) { return .Some(m.len()) }
+    }
+    .None
+}
+
+priv fn mark_at_end(s: str, marks: [str]) -> Option<u64> {
+    for m in marks {
+        if s.ends_with(m) { return .Some(m.len()) }
+    }
+    .None
+}
+
+priv fn join_words(words: Words) -> str {
+    let out = ""
+    for i in 0..words.items.len() {
+        let w = words.items[i]
+        if w.breaks > 0 {
+            push_breaks(mut out, w.breaks)
+        } else if i > 0 {
+            out.push(" ")
+        }
+        out.push(w.lead)
+        out.push(w.core)
+        out.push(w.trail)
+    }
+    push_breaks(mut out, words.tail)
+    out
+}
+
+priv fn push_breaks(mut out: str, n: u64) {
+    for _ in 0..n { out.push("\n") }
+}
+
+/// Whether the words from `at` read `phrase` (lower case), on one line and with no mark inside.
+priv fn phrase_at(words: Words, at: u64, phrase: [str]) -> bool {
+    if at + phrase.len > words.items.len() { return false }
+    for k in 0..phrase.len {
+        let w = words.items[at + k]
+        if w.low != phrase[k] { return false }
+        if k > 0 && (w.breaks > 0 || w.lead != "") { return false }
+        if k + 1 < phrase.len && w.trail != "" { return false }
+    }
+    true
+}
+
+/// Removes `count` words from `at`. Line breaks before them go to what follows.
+priv fn remove_words(mut words: Words, at: u64, count: u64) {
+    let breaks: u64 = 0
+    for _ in 0..count {
+        breaks += words.items[at].breaks
+        let _ = words.items.remove(at) ?? return
+    }
+    if at < words.items.len() { words.items[at].breaks += breaks } else { words.tail += breaks }
+}
+
+/// Joins a comma, question mark, exclamation mark or semicolon that stands alone to the word
+/// before it. A full stop is left alone, because `git add .` means it.
+priv fn attach_loose_marks(mut words: Words) {
+    let i: u64 = 1
+    while i < words.items.len() {
+        let w = words.items[i]
+        let mark = w.trail.clone()
+        let loose = w.breaks == 0 && w.core == "" && w.lead == "" && one_of(mark, [",", "?", "!", ";"])
+        if loose && words.items[i - 1].core != "" && words.items[i - 1].trail == "" {
+            words.items[i - 1].trail = mark
+            remove_words(mut words, i, 1)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Turns line breaks into spaces.
+priv fn keep_one_line(mut words: Words) {
+    for i in 0..words.items.len() { words.items[i].breaks = 0 }
+    words.tail = 0
+}

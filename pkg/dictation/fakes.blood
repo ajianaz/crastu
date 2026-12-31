@@ -1,0 +1,177 @@
+/// Scripted stand-ins for the `ports` services, for tests and for the app's `--demo`.
+namespace dictation.fakes
+
+@derive(Eq, Show)
+pub struct Inserted { pub text: str, pub into: str }
+
+/// Changes what the fakes answer, and reads back what they were asked to do.
+pub service Control {
+    /// Runs `change` on the shared world; the fakes below use it too.
+    fn apply(change: Change) -> Result<u64, ports.Failure>;
+    fn next_key() -> Option<ports.HotkeyEvent>;
+    fn focus() -> Option<ports.FocusTarget>;
+    fn seen() -> Seen;
+    fn inserted() -> Vec<Inserted>;
+}
+
+pub enum Change {
+    Key { event: ports.HotkeyEvent }
+    /// The microphone captures `samples` more samples while it runs, and the meter shows `level`.
+    Hear { samples: u64, level: f32 }
+    Focus { app: Option<ports.FocusTarget> }
+    BreakKey { reason: Option<ports.Failure> }
+    BreakMic { reason: Option<ports.Failure> }
+    BreakInsert { reason: Option<ports.Failure> }
+    DropSamples { count: u64 }
+    /// The next insertion takes a while: `event` happens meanwhile and `app` is in front after it.
+    DuringInsert { event: ports.HotkeyEvent, app: Option<ports.FocusTarget> }
+    // What the services do.
+    StartKey
+    StopKey
+    StartMic
+    StopMic
+    TakeSamples
+    Insert { text: str, into: str }
+}
+
+/// A look at the world without changing it.
+@derive(Copy, Eq, Show)
+pub struct Seen {
+    pub key_running: bool = false
+    pub key_starts: u64 = 0
+    pub mic_running: bool = false
+    pub mic_starts: u64 = 0
+    pub level: f32 = 0.0
+    pub dropped: u64 = 0
+}
+
+priv struct World {
+    seen: Seen
+    queued: u64
+    events: Vec<ports.HotkeyEvent>
+    app: Option<ports.FocusTarget>
+    key_failure: Option<ports.Failure>
+    mic_failure: Option<ports.Failure>
+    insert_failure: Option<ports.Failure>
+    inserted: Vec<Inserted>
+    meanwhile: Option<(ports.HotkeyEvent, Option<ports.FocusTarget>)>
+}
+
+pub fn notes_app() -> ports.FocusTarget {
+    ports.FocusTarget { pid: 42, bundle_id: "com.example.notes", name: "Notes" }
+}
+
+priv fn new_world() -> std.sync.Mutex<World> {
+    std.sync.Mutex.new(World {
+        seen: Seen {}
+        queued: 0
+        events: []
+        app: .Some(notes_app())
+        key_failure: .None
+        mic_failure: .None
+        insert_failure: .None
+        inserted: []
+        meanwhile: .None
+    })
+}
+
+/// Answers with a number of samples for `TakeSamples` and 0 otherwise.
+priv fn World.apply(mut w: World, change: Change) -> Result<u64, ports.Failure> {
+    match change {
+        .Key { event } => w.events.push(event)
+        .Hear { samples, level } => {
+            if w.seen.mic_running { w.queued += samples }
+            w.seen.level = level
+        }
+        .Focus { app } => w.app = app.clone()
+        .BreakKey { reason } => w.key_failure = reason.clone()
+        .BreakMic { reason } => w.mic_failure = reason.clone()
+        .BreakInsert { reason } => w.insert_failure = reason.clone()
+        .DropSamples { count } => w.seen.dropped += count
+        .DuringInsert { event, app } => w.meanwhile = .Some((event, app.clone()))
+        .StartKey => {
+            w.seen.key_starts += 1
+            if w.key_failure is .Some(f) { return .Err(f.clone()) }
+            w.seen.key_running = true
+        }
+        .StopKey => w.seen.key_running = false
+        .StartMic => {
+            w.seen.mic_starts += 1
+            w.seen.dropped = 0
+            if w.mic_failure is .Some(f) { return .Err(f.clone()) }
+            w.seen.mic_running = true
+        }
+        .StopMic => w.seen.mic_running = false
+        .TakeSamples => {
+            let n = w.queued
+            w.queued = 0
+            return .Ok(n)
+        }
+        .Insert { text, into } => {
+            let meanwhile = std.mem.replace(mut w.meanwhile, .None)
+            if move meanwhile is .Some((event, app)) {
+                w.events.push(event)
+                w.app = move app
+            }
+            if w.insert_failure is .Some(f) { return .Err(f.clone()) }
+            w.inserted.push(Inserted { text: text.clone(), into: into.clone() })
+        }
+    }
+    .Ok(0)
+}
+
+pub layer FakeWorld: Control {
+    let world: std.sync.Mutex<World> = new_world()
+    fn apply(change: Change) -> Result<u64, ports.Failure> { world.with({ (mut w: World) -> Result<u64, ports.Failure> => w.apply(change) }) }
+    fn next_key() -> Option<ports.HotkeyEvent> {
+        world.with({ (mut w: World) -> Option<ports.HotkeyEvent> =>
+            if w.events.is_empty() { .None } else { .Some(w.events.remove(0) ?? return .None) }
+        })
+    }
+    fn focus() -> Option<ports.FocusTarget> { world.with({ (mut w: World) -> Option<ports.FocusTarget> => w.app.clone() }) }
+    fn seen() -> Seen { world.with({ (mut w: World) -> Seen => w.seen }) }
+    fn inserted() -> Vec<Inserted> { world.with({ (mut w: World) -> Vec<Inserted> => w.inserted.clone() }) }
+}
+
+pub layer FakeHotkey: ports.Hotkey needs { Control } {
+    fn start(_key: ports.HotkeyKey) fails { ports.Failure } { let _ = Control.apply(.StartKey)? }
+    fn poll() -> Option<ports.HotkeyEvent> { Control.next_key() }
+    fn stop() { let _ = Control.apply(.StopKey) }
+}
+
+pub layer FakeMic: ports.Mic needs { Control } {
+    fn start() fails { ports.Failure } { let _ = Control.apply(.StartMic)? }
+    fn drain(mut out: Vec<f32>) -> u64 {
+        let n = match Control.apply(.TakeSamples) { .Ok(taken) => taken, .Err(_) => 0 }
+        for _ in 0..n { out.push(0.1) }
+        n
+    }
+    fn level() -> f32 { Control.seen().level }
+    fn dropped() -> u64 { Control.seen().dropped }
+    fn stop() { let _ = Control.apply(.StopMic) }
+}
+
+pub layer FakeInserter: ports.Inserter needs { Control } {
+    fn focused() -> Option<ports.FocusTarget> { Control.focus() }
+    fn insert(text: str, target: ports.FocusTarget) -> ports.InsertReport fails { ports.Failure } {
+        let _ = Control.apply(.Insert { text: text.clone(), into: target.name.clone() })?
+        ports.InsertReport { how: .Paste, clipboard_restored: true, took_ms: 1 }
+    }
+}
+
+/// Hotkey, microphone and insertion over one shared world, with Notes in focus.
+pub layer Fakes = { FakeWorld, FakeHotkey, FakeMic, FakeInserter }
+
+pub fn transcript(text: str) -> ports.Transcript {
+    ports.Transcript { text: text.clone(), language: .Some("en"), took_ms: 1 }
+}
+
+/// Answers each call with the next line of `script`; past its end the transcript is empty.
+pub layer FakeTranscriber(move script: Vec<Result<ports.Transcript, ports.Failure>>, move warm_up_failure: Option<ports.Failure>): ports.Transcriber {
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn warm_up() fails { ports.Failure } { if warm_up_failure is .Some(f) { fail f.clone() } }
+    fn transcribe(_samples: [f32], _options: ports.SpeechOptions) -> ports.Transcript fails { ports.Failure } {
+        let i = next.fetch_add(1, .Relaxed)
+        if i < script.len() { script[i].clone()? } else { transcript("") }
+    }
+}

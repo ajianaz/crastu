@@ -1,0 +1,205 @@
+/// The deny paths of the host, against the SQLite store in memory.
+namespace agents
+
+test "reads run without asking and are logged" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, SqlStore, NoJobs, CoreTools, Online, ClipTools,
+        DenyAsk, NoRefusals,
+    } {
+        let host = Host.new()?
+        assert std.json.encode(host.call(unpaired("claude-code"), "project_list", no_args())?) == "[]"
+        let log = AgentStore.recent_activity(10)?
+        assert log.len() == 1
+        assert log[0].activity == Activity {
+            agent: "claude-code", paired: false, tool: "project_list", risk: "read", decision: "auto", outcome: "ok",
+        }
+    }
+}
+
+test "Ask is the answer of the approver" {
+    provide { std.sys.Clock.Live, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools, NoRefusals } {
+        let host = Host.new()?
+        provide { Says(true) } {
+            assert host.call(unpaired("tole"), "clip_reject", no_args())? == json_str("rejected")
+            assert AgentStore.recent_activity(1)?[0].activity.decision == "approved"
+        }
+        provide { DenyAsk } {
+            let refused = try host.call(unpaired("tole"), "clip_reject", no_args())
+            assert refused == .Err(.NotApproved { tool: "clip_reject", risk: .Change })
+            let last = AgentStore.recent_activity(1)?
+            assert last[0].activity.decision == "not approved" && last[0].activity.outcome == "blocked"
+        }
+    }
+}
+
+test "unknown tools and methods are refused whatever the policy says" {
+    provide { std.sys.Clock.Live, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools, Says(true), NoRefusals } {
+        let host = Host.new()?
+        set_policy_default(.Change, .Auto)?
+        set_policy_default(.Delete, .Auto)?
+        assert (try host.call(paired("x"), "nope", no_args())) == .Err(.UnknownTool { name: "nope" })
+        assert (try host.call(paired("x"), "", no_args())) is .Err(.UnknownTool { .. })
+        assert (try host.call(paired("x"), "Clip_Reject", no_args())) is .Err(.UnknownTool { .. })
+        assert (try host.answer("1", "bogus", .Null)) is .Err(_)
+        assert (try host.answer("1", "tools.call.x", .Null)) is .Err(_)
+        let names = host.tools().map { t => t.name.clone() }
+        assert names == ["asset_delete", "clip_reject", "fetch_page", "job_cancel", "job_status", "project_list"]
+        assert std.json.encode(host.answer("1.2.3", PING, .Null)?) == r#"{"version":"1.2.3"}"#
+    }
+}
+
+test "the stored policy decides per agent and acts on the next call" {
+    provide { std.sys.Clock.Live, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools, DenyAsk, NoRefusals } {
+        let host = Host.new()?
+        assert (try host.call(paired("tole"), "clip_reject", no_args())).is_err()
+        set_policy_default(.Change, .Auto)?
+        assert (try host.call(paired("tole"), "clip_reject", no_args())).is_ok()
+        set_policy_override("tole", .Delete, .Some(.Deny))?
+        set_policy_override("claude-code", .Delete, .Some(.Auto))?
+        assert (try host.call(paired("tole"), "asset_delete", no_args()))
+            == .Err(.Denied { tool: "asset_delete", risk: .Delete })
+        assert AgentStore.recent_activity(1)?[0].activity.decision == "deny"
+        assert (try host.call(paired("claude-code"), "asset_delete", no_args())).is_ok()
+        assert (try host.call(paired("other"), "asset_delete", no_args())) is .Err(.NotApproved { .. })
+    }
+}
+
+test "an unpaired caller that claims a paired name gets the default" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools, DenyAsk,
+        NoRefusals,
+    } {
+        let host = Host.new()?
+        let token = pair_agent("tole")?.into_inner()
+        let other = pair_agent("other")?.into_inner()
+        set_policy_override("tole", .Change, .Some(.Auto))?
+        assert says(ask_host(host, "tole", .None, "clip_reject"), "needs approval")
+        // The token decides, not the declared name.
+        assert ask_host(host, "tole", .Some(token.clone()), "clip_reject") == .Ok("\"rejected\"")
+        assert ask_host(host, "someone-else", .Some(token.clone()), "clip_reject") == .Ok("\"rejected\"")
+        assert says(ask_host(host, "tole", .Some(other.clone()), "clip_reject"), "needs approval")
+        set_policy_override("tole", .Delete, .Some(.Deny))?
+        assert says(ask_host(host, "tole", .None, "asset_delete"), "denied")
+        assert says(ask_host(host, "x", .Some(token.clone()), "asset_delete"), "denied")
+    }
+}
+
+test "a token that does not hold is refused and never treated as unpaired" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, SqlStore, NoJobs, CoreTools, Online, ClipTools,
+        Says(true), NoRefusals,
+    } {
+        // Reads are free and Ask is approved here, so a fallback to unpaired would succeed.
+        let host = Host.new()?
+        let token = pair_agent("tole")?.into_inner()
+        for tool in ["project_list", "clip_reject", "asset_delete"] {
+            assert says(ask_host(host, "tole", .Some("crastu_wrong"), tool), "not valid")
+            assert says(ask_host(host, "tole", .Some(""), tool), "not valid")
+        }
+        let last = AgentStore.recent_activity(1)?
+        assert last[0].activity == Activity {
+            agent: "tole", paired: false, tool: "asset_delete", risk: "-", decision: "bad token", outcome: "blocked",
+        }
+        let rotated = rotate_token("tole")?.into_inner()
+        assert says(ask_host(host, "tole", .Some(token.clone()), "project_list"), "not valid")
+        assert ask_host(host, "tole", .Some(rotated.clone()), "project_list").is_ok()
+        revoke_agent("tole")?
+        assert says(ask_host(host, "tole", .Some(rotated.clone()), "project_list"), "revoked")
+        // A store that cannot be read refuses the token too.
+        sql.exec_script("DROP TABLE agents")?
+        assert says(ask_host(host, "tole", .Some(rotated.clone()), "project_list"), "database")
+        // No token holds nowhere in the log.
+        for e in AgentStore.recent_activity(100)? { assert !"$e".contains("crastu_") }
+    }
+}
+
+test "a policy that cannot be read lets reads through and nothing else" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, SqlStore, NoJobs, CoreTools, Online, ClipTools,
+        Says(true), NoRefusals,
+    } {
+        let host = Host.new()?
+        set_policy_default(.Change, .Auto)?
+        set_policy_default(.Delete, .Auto)?
+        // The damaged row is where a Deny or an Ask was meant to be; skipping it would leave Auto.
+        AgentStore.put_policy_row(row("tole", "delete", "maybe"))?
+        for caller in [paired("tole"), paired("other"), unpaired("x")] {
+            assert (try host.call(caller, "project_list", no_args())).is_ok()
+            assert (try host.call(caller, "clip_reject", no_args())) is .Err(.Denied { .. })
+            assert (try host.call(caller, "asset_delete", no_args())) is .Err(.Denied { .. })
+        }
+        sql.exec_script("DROP TABLE agent_policy")?
+        assert (try host.call(paired("tole"), "project_list", no_args())).is_ok()
+        assert (try host.call(paired("tole"), "clip_reject", no_args())) is .Err(.Denied { .. })
+    }
+}
+
+test "bad parameters name the field and never repeat a value" {
+    provide { std.sys.Clock.Live, MemoryStore([]), NoJobs, CoreTools, Says(true), NoRefusals } {
+        let host = Host.new()?
+        for bad in [
+            r#"{"agent":"a","token":{"crastu_secret":1},"name":"project_list"}"#,
+            r#"{"agent":"a","token":["crastu_secret"],"name":"project_list"}"#,
+            r#"{"agent":"a","name":["crastu_secret"]}"#,
+            r#"{"name":"project_list"}"#,
+            r#"{"agent":"a"}"#,
+            r#""crastu_secret""#,
+            "null",
+        ] {
+            match try host.answer("1", TOOLS_CALL, json_of(bad)) {
+                .Ok(_) => { assert false }
+                .Err(e) => { assert e.message.starts_with("bad params: ") && !e.message.contains("secret") }
+            }
+        }
+        assert AgentStore.recent_activity(10)?.is_empty()
+    }
+}
+
+test "a refused request of a tool is logged with its name and host only" {
+    provide {
+        std.sys.Clock.Live, MemoryStore([]), NoJobs, CoreTools, Offline, RefusalLog, ClipTools, Says(true),
+    } {
+        let host = Host.new()?
+        assert (try host.call(paired("claude-code"), "fetch_page", no_args()))
+            == .Err(.Tool { message: "Offline: page fetch refused" })
+        let log = AgentStore.recent_activity(10)?
+        assert log.len() == 2
+        assert log[1].activity == Activity {
+            agent: "claude-code", paired: true, tool: "fetch_page", risk: "read",
+            decision: "refused: page fetch from example.org", outcome: "blocked",
+        }
+        assert log[0].activity.decision == "auto" && log[0].activity.outcome == "error"
+        for leaked in ["secret", "token", "abc123", "pw", "8443", "frag", "https"] {
+            assert !"${log[0]} ${log[1]}".contains(leaked)
+        }
+        assert Refusals.drain().is_empty()
+
+        let _ = try ports.NetGate.check("update check", "https://updates.example/v1")
+        let _ = try ports.NetGate.check("odd", "not a url")
+        assert record_refusals() == 2
+        assert record_refusals() == 0
+        let app = AgentStore.recent_activity(2)?
+        assert app[1].activity.agent == "crastu" && app[1].activity.tool == "network"
+        assert app[1].activity.decision == "refused: update check from updates.example"
+        assert app[0].activity.decision == "refused: odd from an unknown host"
+    }
+}
+
+test "nothing extra is logged while online, and the refusal list is bounded" {
+    provide { std.sys.Clock.Live, MemoryStore([]), NoJobs, CoreTools, Online, RefusalLog, ClipTools, DenyAsk } {
+        let host = Host.new()?
+        assert host.call(unpaired("x"), "fetch_page", no_args())? == json_str("fetched")
+        assert AgentStore.recent_activity(10)?.len() == 1
+    }
+    provide { Offline, RefusalLog } {
+        for i in 0..130 { let _ = try ports.NetGate.check("n$i", "https://a.example/") }
+        let kept = Refusals.drain()
+        assert kept.len() == 100 && kept[0].what == "n30"
+    }
+}
+
+test "two features with the same tool do not start" {
+    provide { std.sys.Clock.Live, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools } {
+        provide { ClipTools } { assert (try Host.new()) is .Err(_) }
+    }
+}

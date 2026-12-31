@@ -1,0 +1,42 @@
+namespace logs
+
+priv fn root(os: std.os.Os, vars: [(str, str)]) -> Result<str, ports.Failure> {
+    provide { std.sys.Env.Test } {
+        for (name, value) in vars { std.sys.Env.Test.set(name, value) }
+        try log_root(os)
+    }
+}
+
+test "the log root follows the system and the override" {
+    assert root(.MacOs, [("HOME", "/Users/a")])? == "/Users/a/Library/Logs/Crastu"
+    assert root(.Linux, [("HOME", "/home/a")])? == "/home/a/.local/state/crastu/logs"
+    assert root(.Linux, [("HOME", "/home/a"), ("XDG_STATE_HOME", "/s")])? == "/s/crastu/logs"
+    assert root(.MacOs, [("HOME", "/Users/a"), ("CRASTU_LOG_DIR", "/l")])? == "/l"
+    // Empty counts as unset.
+    assert root(.MacOs, [("HOME", ""), ("CRASTU_LOG_DIR", "")]).is_err()
+}
+
+test "the home folder is written as a tilde in every form" {
+    let home = "/Users/José Smith"
+    assert hide_home("/Users/José Smith/x", home) == "~/x"
+    // Only ASCII letters are case-folded.
+    assert hide_home("/USERS/JOSé SMITH/x", home) == "~/x"
+    assert hide_home("\\/Users\\/José Smith\\/x", home) == "~\\/x"
+    assert hide_home("file:///Users/José%20Smith/x", home) == "file://~/x"
+    assert hide_home("%2FUsers%2FJosé%20Smith%2Fx", home) == "~%2Fx"
+    assert hide_home("file:///Users/jos%C3%A9%20smith/x", home) == "file://~/x"
+    assert hide_home("%2FUsers%2FJos%c3%a9%20Smith%2Fx", home) == "~%2Fx"
+    assert hide_home("a /Users/al/x b /Users/al", "/Users/al/") == "a ~/x b ~"
+}
+
+test "another folder that starts like the home stays" {
+    for text in ["/Users/alicebob/x", "/Users/alice-2/x", "/Users/aliceé/x", "/users"] {
+        assert hide_home(text, "/Users/alice") == text
+    }
+    for home in ["", "/", "//"] { assert hide_home("/Users/alice/x", home) == "/Users/alice/x" }
+}
+
+test "a path at the cut is hidden before the cut" {
+    let text = safe_text("${repeated("x", 290)}/Users/alice/secret.wav and more", "/Users/alice", 300)
+    assert !text.contains("/Users") && !text.contains("alice")
+}

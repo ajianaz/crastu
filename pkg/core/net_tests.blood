@@ -1,0 +1,74 @@
+namespace core
+
+test "a host comes out without anything around it" {
+    for (url, host) in [
+        ("https://huggingface.co/a/b.bin", "huggingface.co"),
+        ("https://user:pw@host.example:8443/p?q=1", "host.example"),
+        ("https://u:p@w@host.example/x", "host.example"),
+        ("https://[::1]/x", "[::1]"),
+        ("https://[2001:db8::1]:8080/x", "[2001:db8::1]"),
+        ("HTTPS://Example.COM", "example.com"),
+        ("example.com/path?x=http://evil.test/", "example.com"),
+        ("example.com:9000", "example.com"),
+        ("host.example?token=abc", "host.example"),
+        ("host.example#frag", "host.example"),
+        ("  https://padded.example/  ", "padded.example"),
+    ] {
+        assert host_of(url) == host
+    }
+    for url in ["", "https://", "https:///path", "https://[::1/x", "https://bad host/x", "https://héllo/x"] {
+        assert host_of(url) == "an unknown host"
+    }
+}
+
+priv fn refused(what: str, url: str) -> bool needs { ports.NetGate } {
+    (try ports.NetGate.check(what, url)) is .Err(_)
+}
+
+test "the message names the request and the host, not credentials or the query" {
+    provide { NetGate(true) } {
+        let got = try ports.NetGate.check("model download whisper-small", "https://user:secret@huggingface.co/x?token=abc")
+        assert got == .Err(ports.Failure {
+            kind: .Offline,
+            message: "Offline: model download whisper-small from huggingface.co refused",
+        })
+    }
+}
+
+test "online lets everything through and records nothing" {
+    provide { NetGate(false) } {
+        ports.NetGate.check("x", "https://a.example/")?
+        assert NetSwitch.take_refusals().is_empty()
+    }
+}
+
+test "the switch works both ways" {
+    provide { NetGate(false) } {
+        NetSwitch.set_offline(true)
+        assert NetSwitch.is_offline()
+        assert refused("update check", "https://a.example/")
+        NetSwitch.set_offline(false)
+        assert !refused("update check", "https://a.example/")
+        assert NetSwitch.take_refusals().len() == 1
+    }
+}
+
+test "refusals are numbered, bounded and taken once" {
+    provide { NetGate(true) } {
+        for i in 0..MAX_REFUSALS + 5 { assert refused("request $i", "https://a.example/") }
+        let kept = NetSwitch.take_refusals()
+        assert kept.len() == MAX_REFUSALS
+        assert kept[0] == Refusal { seq: 6, what: "request 5", host: "a.example" }
+        assert kept[MAX_REFUSALS - 1].seq == MAX_REFUSALS + 5
+        assert NetSwitch.take_refusals().is_empty()
+        assert refused("again", "https://b.example/")
+        assert NetSwitch.take_refusals() == [Refusal { seq: MAX_REFUSALS + 6, what: "again", host: "b.example" }]
+    }
+}
+
+test "tasks share one switch" {
+    provide { std.tasks.PoolTasks, NetGate(true) } {
+        std.tasks.for_n_unordered(8, 4) { i => let _ = refused("task $i", "https://a.example/") }
+        assert NetSwitch.take_refusals().len() == 8
+    }
+}

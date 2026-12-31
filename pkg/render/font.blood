@@ -1,0 +1,80 @@
+/// A font from bytes: measures text for the layout and gives the rasteriser its outlines. Fonts are
+/// never looked up on the system, so every machine lays text out the same way.
+///
+/// Text runs left to right, one glyph per character, with pair kerning. That is right for
+/// Indonesian, English and other languages with precomposed letters. Arabic, Hindi and Thai need
+/// shaping, and emoji need colour glyphs; neither is here.
+namespace render
+
+@derive(Copy, Eq, Show)
+pub enum FontError { Unreadable, NoOutlines }
+
+pub struct Font {
+    priv store: text.font.Store
+    priv face: text.font.FaceId
+    priv kerning: Kerning
+    priv units: f64
+    priv ascent: f64
+    priv descent: f64
+    priv line_gap: f64
+    priv id: str
+}
+
+priv const GPOS: text.font.Tag = text.font.Tag.from_bytes(b"GPOS")
+
+/// Reads a TrueType font.
+pub fn Font.from_bytes(move bytes: Vec<u8>) -> Font fails { FontError } {
+    let id = "pair-kerning-2:${std.enc.hex_str(std.crypto.sha256(bytes))}"
+    let store = text.font.Store.new()
+    let face_id = store.insert(move bytes, 0) catch { _ => { fail FontError.Unreadable } }
+    let .Some(face) = store.face(face_id) else { fail FontError.Unreadable }
+    if !(face.outline_format() is .TrueType) { fail FontError.NoOutlines }
+    let m = face.metrics()
+    let kerning = read_kerning(face.table_bytes(GPOS) ?? [])
+    Font {
+        store, face: face_id, kerning, id,
+        units: m.units_per_em.to_f64(), ascent: m.ascent.to_f64(), descent: m.descent.to_f64(),
+        line_gap: m.line_gap.to_f64(),
+    }
+}
+
+/// A glyph and where it starts on the line, in font units.
+@derive(Copy)
+priv struct Placed { glyph: text.font.GlyphId, x: i64 }
+
+/// Lays `line` out and returns its width in font units. A character the font does not
+/// have becomes its "missing" box.
+priv fn place_glyphs(f: Font, line: str, mut out: Vec<Placed>) -> i64 {
+    out.clear()
+    let .Some(face) = f.store.face(f.face) else { return 0 }
+    let gpos = face.table_bytes(GPOS) ?? []
+    let x: i64 = 0
+    let last: Option<text.font.GlyphId> = .None
+    for c in line.chars() {
+        if is_invisible(c) { continue }
+        let glyph = face.glyph_id(if c < 32 { 32 } else { c }) ?? text.font.GlyphId.NOTDEF
+        if last is .Some(l) { x += pair_kerning(f.kerning, gpos, l.to_u32().to_u64(), glyph.to_u32().to_u64()) }
+        out.push(Placed { glyph, x })
+        x += face.advance_width(glyph).to_i64()
+        last = .Some(glyph)
+    }
+    x
+}
+
+/// Characters that steer text and never show: soft hyphens, joiners, direction marks, variation
+/// selectors. The other control characters, tab among them, take the place of a space.
+priv fn is_invisible(c: u32) -> bool {
+    c == 0xAD || (c >= 0x7F && c <= 0x9F) || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E)
+        || (c >= 0x2060 && c <= 0x206F) || (c >= 0xFE00 && c <= 0xFE0F) || c == 0xFEFF
+}
+
+impl TextLayout for Font {
+    fn cache_id(f: Font) -> str { f.id.clone() }
+    fn width(f: Font, text: str, font_size: f64) -> f64 {
+        let placed: Vec<Placed> = []
+        place_glyphs(f, text, mut placed).to_f64() * font_size / f.units
+    }
+    fn line_height(f: Font, font_size: f64) -> f64 {
+        (f.ascent - f.descent + f.line_gap) * font_size / f.units
+    }
+}

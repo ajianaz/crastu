@@ -1,0 +1,140 @@
+namespace mac_audio
+
+fn tone(hz: f64, rate: u32, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let turn = hz * i.to_f64() / rate.to_f64()
+        out.push((0.5 * std.f64.sin(2.0 * std.f64.PI * turn)).to_f32())
+    }
+    out
+}
+
+/// Feeds `input` in chunks whose sizes walk through `sizes`.
+fn convert(input: [f32], rate: u32, sizes: [u64]) -> Vec<f32> {
+    let feed = Feed.new()
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    let turn: u64 = 0
+    while at < input.len() {
+        let count = std.num.min(sizes[turn % sizes.len()], input.len() - at)
+        for i in 0..count { feed.chunk[i] = input[at + i] }
+        feed.accept(count, rate, mut out)
+        at += count
+        turn += 1
+    }
+    feed.finish(mut out)
+    out
+}
+
+test "uneven chunks convert to the same samples as one piece" {
+    for rate in [48000u32, 44100u32, 24000u32, 8000u32] {
+        let input = tone(440.0, rate, 4000)
+        let whole = convert(input, rate, [4096])
+        assert whole == convert(input, rate, [1, 7, 512, 441, 1000, 3])
+        let want = audio.resampled_frames(4000, rate, ports.SPEECH_RATE)
+        assert whole.len() + 1 >= want && whole.len() <= want + 1
+    }
+}
+
+test "a tone keeps its pitch, loudness and timing at 16 kHz" {
+    let out = convert(tone(440.0, 48000, 12000), 48000, [512])
+    let want = tone(440.0, ports.SPEECH_RATE, 4000)
+    // The filter has no whole neighbourhood at the edges.
+    for i in 200..3800 { assert (out[i] - want[i]).abs() < 0.01f32 }
+}
+
+test "what speech cannot hold is filtered out instead of folding back" {
+    let out = convert(tone(12000.0, 48000, 12000), 48000, [512])
+    for i in 200..3800 { assert out[i].abs() < 0.01f32 }
+}
+
+test "a device at 16 kHz passes through unchanged" {
+    let input = tone(440.0, 16000, 5000)
+    assert convert(input, 16000, [333]) == input
+}
+
+test "a second device's rate continues the same recording" {
+    let feed = Feed.new()
+    let out: Vec<f32> = []
+    for (rate, count) in [(48000u32, 3000u64), (16000u32, 1000u64)] {
+        let input = tone(200.0, rate, count)
+        for i in 0..count { feed.chunk[i] = input[i] }
+        feed.accept(count, rate, mut out)
+    }
+    feed.finish(mut out)
+    assert out.len() == 2000
+    assert out.view_of()[1000..2000] == tone(200.0, 16000, 1000).view_of()
+    let end = out.len()
+    feed.finish(mut out)
+    assert out.len() == end
+}
+
+test "every start result has its failure" {
+    assert start_failure(STARTED, 0).is_none()
+    assert start_failure(ALREADY_RUNNING, 0).is_none()
+    let kinds: Vec<ports.FailureKind> = [.Permission, .Permission, .Device, .Device, .Timeout, .Unsupported, .Internal]
+    for i in 0..kinds.len() {
+        let assert .Some(failure) = start_failure((i + 2).to_i32(), -10851)
+        assert failure.kind == kinds[i]
+    }
+    let assert .Some(device) = start_failure(5, -10851)
+    assert device.message.contains("-10851")
+}
+
+fn start_kind() -> Option<ports.FailureKind> needs { ports.Mic } {
+    try { ports.Mic.start()?; .None } catch { ports.Failure { kind, .. } => .Some(kind) }
+}
+
+@target(os: "linux")
+test "a system without a microphone says so and stays safe to call" {
+    provide { Live } {
+        let out: Vec<f32> = [0.5f32]
+        ports.Mic.stop()
+        assert start_kind() == .Some(.Unsupported)
+        assert start_kind() == .Some(.Unsupported)
+        assert ports.Mic.drain(mut out) == 0
+        assert out == [0.5f32]
+        assert ports.Mic.level() == 0.0f32
+        assert ports.Mic.dropped() == 0
+        ports.Mic.stop()
+        ports.Mic.stop()
+    }
+}
+
+@target(os: "macos") @timeout(ms: 60000)
+test "start ends in time and never asks" {
+    provide { Live, std.sys.Clock.Live } {
+        ports.Mic.stop()
+        for _ in 0..2 {
+            let began = std.sys.Clock.now()
+            let kind = start_kind()
+            assert std.sys.Clock.now() - began < 8_000_000_000
+            // A loaded machine can run into the time limit of `start`.
+            assert kind is .None | .Some(.Permission) | .Some(.Device) | .Some(.Timeout)
+        }
+        let level = ports.Mic.level()
+        assert level >= 0.0f32 && level <= 1.0f32
+        ports.Mic.stop()
+        ports.Mic.stop()
+        let out: Vec<f32> = []
+        let count = ports.Mic.drain(mut out)
+        assert out.len() == count
+        assert ports.Mic.drain(mut out) == 0
+        assert ports.Mic.level() == 0.0f32
+    }
+}
+
+@target(os: "macos") @timeout(ms: 120000)
+test "creating and destroying many microphones is safe" {
+    provide { MicSys } {
+        for i in 0..30 {
+            let assert .Some(mic) = MicSys.create()
+            if i % 3 == 0 {
+                let os_status: i32 = 0
+                let _ = MicSys.start(mic, mut os_status)
+            }
+            if i % 2 == 0 { MicSys.stop(mic) }
+            MicSys.destroy(mic)
+        }
+    }
+}

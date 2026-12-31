@@ -1,0 +1,66 @@
+/// Resident memory of this process: `task_info` on macOS, `/proc/self/status` on Linux.
+namespace logs
+
+pub service Memory {
+    /// The pages in RAM now, in bytes, or `.None` where it cannot be read. On macOS this is not the
+    /// "memory" of Activity Monitor, which also counts compressed pages.
+    fn resident_bytes() -> Option<u64>;
+}
+
+/// `mach_task_basic_info` from `mach/task_info.h`.
+@repr(C)
+@derive(Copy)
+priv struct TaskBasicInfo {
+    virtual_size: u64 = 0,
+    resident_size: u64 = 0,
+    resident_size_max: u64 = 0,
+    user_seconds: i32 = 0,
+    user_micros: i32 = 0,
+    system_seconds: i32 = 0,
+    system_micros: i32 = 0,
+    policy: i32 = 0,
+    suspend_count: i32 = 0,
+}
+
+priv const MACH_TASK_BASIC_INFO: u32 = 20
+/// The struct's size in 32-bit words.
+priv const TASK_BASIC_INFO_WORDS: u32 = 12
+
+@target(os: "macos")
+pub extern service MachSys {
+    fn mach_task_self() -> u32 = "mach_task_self";
+    fn task_info(task: u32, flavor: u32, mut info: TaskBasicInfo, mut words: u32) -> i32 = "task_info";
+}
+
+/// This process's own memory. Provide `std.sys.Fs` with it.
+pub layer Memory.Live = { MachSys, ProcessMemory }
+
+priv layer ProcessMemory: Memory needs { std.sys.Fs, MachSys } {
+    fn resident_bytes() -> Option<u64> {
+        match std.os.target() {
+            .MacOs => {
+                let info = TaskBasicInfo {}
+                let words = TASK_BASIC_INFO_WORDS
+                let status = MachSys.task_info(MachSys.mach_task_self(), MACH_TASK_BASIC_INFO, mut info, mut words)
+                if status == 0 { .Some(info.resident_size) } else { .None }
+            },
+            .Linux => {
+                let text = std.sys.Fs.read_text("/proc/self/status") catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+                parse_vm_rss(text)
+            },
+            .Windows | .Wasm => .None,
+        }
+    }
+}
+
+/// The `VmRSS` line of a `/proc/<pid>/status` text, in bytes.
+priv fn parse_vm_rss(status: str) -> Option<u64> {
+    for line in status.lines() {
+        if !line.starts_with("VmRSS:") { continue }
+        let amount = line[6..].trim()
+        if !amount.ends_with("kB") { return .None }
+        let kb: Option<u64> = (try std.num.parse_u64(amount[0..amount.len() - 2].trim())).ok()
+        return if kb is .Some(n) && n <= std.u64.MAX / 1024 { .Some(n * 1024) } else { .None }
+    }
+    .None
+}

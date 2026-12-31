@@ -1,0 +1,222 @@
+/// Token shapes, PEM keys, limits and names. Fixtures are assembled from parts, so that secret
+/// scanners do not flag them.
+namespace logs
+
+priv fn hides(secret: str) needs { std.test.Asserts } {
+    std.test.assert_eq(secret, redact("see $secret end"), "see [redacted] end")
+}
+
+priv fn turns(input: str, want: str) needs { std.test.Asserts } {
+    std.test.assert_eq(input, redact(input), want)
+}
+
+priv fn repeated(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+/// A PEM block with `sep` between its lines.
+priv fn pem(kind: str, sep: str) -> str {
+    let label = "${kind}PRIVATE KEY"
+    let begin = "-----BEGIN "
+    "${begin}${label}-----${sep}MIIEow${sep}AbCd${sep}-----END ${label}-----"
+}
+
+test "redact: known token shapes are masked" {
+    for (head, tail) in [
+        ("sk-", "abcdefghij1234567890"),
+        ("sk-", "ant-api03-AbCdEf_123456"),
+        ("hf_", "abcdefghijklmnopqrstuvwxyz012345"),
+        ("gh", "p_abcdefghijklmnopqrstuvwxyz0123456789"),
+        ("github_", "pat_11ABCDEFG0abcdefghijklmnop"),
+        ("xo", "xb-123456789012-abcdefghij"),
+        ("AK", "IAIOSFODNN7EXAMPLE"),
+        ("ey", "JhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N"),
+        ("crastu_", "0123456789abcdef0123456789abcdef"),
+        ("sk_", "live_abcdefghij1234567890"),
+        ("rk_", "test_abcdefghij1234567890"),
+        ("AI", "zaSyA1234567890abcdefghijklmnopqrstuv"),
+        ("gl", "pat-abcdefghij1234567890"),
+        ("ya", "29.a0AfH6SMBabcdefghijklmnopqrstu"),
+        ("np", "m_abcdefghijklmnopqrstuvwxyz0123456789"),
+        ("xa", "pp-1-A012345-12345678-abcdef0123456789"),
+        ("wh", "sec_abcdefghijklmnopqrstuvwxyz"),
+        ("gs", "k_abcdefghijklmnopqrstuvwx"),
+        ("xa", "i-abcdefghijklmnopqrstuvwx"),
+        ("sk", "_0123456789abcdef0123456789abcdef"),
+        ("GOCSPX", "-abcdefghijklmnopqrstuvwxyz12"),
+    ] { hides("$head$tail") }
+    hides("S${"G"}.${repeated("a", 22)}.${repeated("b", 43)}")
+    hides("123456789:${repeated("A", 35)}")
+    hides("do${"p_v1_"}${repeated("a", 40)}")
+    hides("sh${"pat_"}${repeated("b", 32)}")
+    hides("py${"pi-"}${repeated("C", 40)}")
+    let hook = "slack.com/services/T00000000/B00000000/abcdefghijklmnopqrstuvwx"
+    turns("post https://hooks.$hook now", "post https://[redacted] now")
+}
+
+test "redact: a scheme takes its credential" {
+    turns("got Bearer abcdefgh.ijkl-mnop end", "got [redacted] end")
+    turns("Bearer\tabcdefghij end", "[redacted] end")
+    turns("Bearer  abcdefghij end", "[redacted] end")
+    turns("bearer ABCDEFGHIJ end", "[redacted] end")
+    turns("got Basic dXNlcjpwYXNzd29yZA== end", "got [redacted] end")
+}
+
+test "redact: more ways to join a name and its value" {
+    turns("GET /r?u=%2Fcb%3Ftoken%3Dabc123 ok", "GET /r?u=%2Fcb%3Ftoken%3D[redacted] ok")
+    turns("token => abc123, n => 1", "token => [redacted], n => 1")
+    turns("password := hunter2", "password := [redacted]")
+    turns("token == abc123 ok", "token == [redacted] ok")
+}
+
+test "redact: nothing of an unquoted value with quotes inside is left" {
+    turns(r#"password: Some("hunter2")"#, "password: [redacted]")
+    turns(r#"secret=Wrapped("hunter2")"#, "secret=[redacted]")
+    turns("token=abc\"hunter2\"def", "token=[redacted]")
+}
+
+test "redact: long input is cut at whitespace and marked" {
+    let r = redact(repeated("word ", 65536))
+    assert r.len() <= MAX_REDACT_INPUT + TRUNCATED.len()
+    assert r.len() > MAX_REDACT_INPUT - 10
+    assert r.ends_with(" word [truncated]")
+    // No whitespace to cut at: nothing is kept, also in the middle of wide characters.
+    turns(repeated("x", 262144), TRUNCATED)
+    turns(repeated("日", 65536), TRUNCATED)
+}
+
+test "redact: a secret across the cut is dropped whole" {
+    for secret in ["np${"m_"}${repeated("a", 36)}", "Bear${"er "}${repeated("b", 30)}", "password=\"${repeated("c", 30)}"] {
+        let r = redact("${repeated("x ", (MAX_REDACT_INPUT - 10) / 2)}$secret tail tail")
+        assert r.ends_with(" [truncated]")
+        assert !r.contains("aaaaa") && !r.contains("bbbbb") && !r.contains("ccccc")
+    }
+}
+
+test "redact: a JWT with a long header is masked whole" {
+    let jwt = "eyJ${repeated("h", 150)}.${repeated("p", 80)}.${repeated("s", 60)}"
+    turns("auth $jwt end", "auth [redacted] end")
+    turns("$jwt $jwt", "[redacted] [redacted]")
+    let no_dots = "eyJ${repeated("a", 100)}"
+    turns(no_dots, no_dots)
+    let one_dot = "eyJ${repeated("a", 50)}.${repeated("b", 50)}"
+    turns(one_dot, one_dot)
+}
+
+test "redact: PEM private keys are masked whole" {
+    for kind in ["", "RSA ", "EC ", "OPENSSH ", "ENCRYPTED ", "PGP "] {
+        turns("key:\n${pem(kind, "\n")}\nafter", "key:\n[redacted private key]\nafter")
+        // With a literal backslash-n between the lines, as in a JSON string.
+        turns("x ${pem(kind, "\\n")} y", "x [redacted private key] y")
+    }
+    // The END is missing: everything after the header goes.
+    let whole = pem("RSA ", "\n")
+    let cut = whole.find("-----END")?
+    turns("a ${whole[0..cut]}", "a [redacted private key]")
+    // Public material is left alone.
+    let cert = "-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----"
+    turns(cert, cert)
+}
+
+test "redact: a PEM key as a value goes whole" {
+    let multi = pem("RSA ", "\n")
+    let literal = pem("", "\\n")
+    turns("private_key: $multi\nnext: 1", "private_key: [redacted private key]\nnext: 1")
+    turns("KEY=\"$literal\" ok", "KEY=\"[redacted private key]\" ok")
+    turns("KEY=\"$multi\" ok", "KEY=\"[redacted private key]\" ok")
+    turns("{\"private_key\":\"$literal\"}", "{\"private_key\":\"[redacted private key]\"}")
+    turns("tool -p $multi go", "tool -p [redacted private key] go")
+    turns("tool --password $multi go", "tool --password [redacted private key] go")
+}
+
+test "redact: long names are judged by their last words" {
+    let prefix = "very_long_service_account_name_for_the_billing_integration_client_"
+    assert prefix.len() > DECIDE
+    for tail in ["secret_value", "secret", "password", "api_key", "access_token"] {
+        turns("$prefix$tail: x", "$prefix$tail: [redacted]")
+        turns("$prefix$tail=x", "$prefix$tail=[redacted]")
+    }
+    for n in [33u64, 100] {
+        let name = "${repeated("ab_", n)}_client_secret"
+        turns("$name: v", "$name: [redacted]")
+    }
+    let camel = "${repeated("service", 20)}AccessToken"
+    turns("$camel=v", "$camel=[redacted]")
+    let plain = "${repeated("ab_", 40)}_name: v"
+    turns(plain, plain)
+}
+
+test "redact: names split at every boundary" {
+    assert split_words("accessToken") == ["access", "token"]
+    assert split_words("APIKey") == ["api", "key"]
+    assert split_words("X-Amz-Signature") == ["x", "amz", "signature"]
+    assert split_words("secret_key_base") == ["secret", "key", "base"]
+    assert split_words("a.b-c_d") == ["a", "b", "c", "d"]
+}
+
+test "redact: odd input does not trap" {
+    for s in ["://", "://@", "key=", "é://é@é", "sk-é", "Bearer é", "token=é日本", "-p", "-u", "--user", "token:\r", "\\", "token=\\", "token=[", "eyJ"] {
+        assert !redact(s).is_empty()
+    }
+}
+
+/// Any mix of the pieces the scanner reacts to must neither trap nor come out as broken text, and
+/// the token in the middle must never survive.
+test "redact: random mixes neither trap nor leak a token" (seed: u64, mut t: std.Tape) {
+    let pieces = [
+        "token", "=", ":", "\"", "'", "\\", "[", "]", "(", ")", "{", "}", " ", "\n", "\r", "-p", "--password",
+        "mysql", "://", "@", "é", "日", "eyJ", ".", "-----BEGIN ", "PRIVATE KEY", "-----", "-----END ", "Bearer ",
+        "max_tokens", "5", ",", "&", "Authorization", "-u ", "x",
+    ]
+    let key = "sk-${"abcdefghij1234567890"}"
+    let text = ""
+    for _ in 0..t.pick(30) { text.push(pieces[t.pick(pieces.len())]) }
+    text.push(" $key ")
+    for _ in 0..t.pick(30) { text.push(pieces[t.pick(pieces.len())]) }
+    assert !redact(text).contains(key)
+}
+
+/// Every shape that scans ahead, repeated to a size where quadratic work would take minutes. The
+/// input limit would hide the problem, so this goes below it.
+@timeout(ms: 60000)
+test "redact: work is linear for every shape" {
+    for shape in [
+        "eyJ-", "eyJ.", "sk-", "sk-sk-", "hf_", "AKIA", "crastu_", "Bearer ", "basic ", "token=", "token=\"",
+        "password: ", "Authorization: ", "://", "://a@", "key='", "a\\", "\"", "eyJ.a.", "token\n", "accessToken",
+        "Set-Cookie: ", "aB", "--password ", "mysql -p ", "-p ", "\\\"", "-----BEG${"IN PRIVATE KEY-----"}",
+        "-----BEGIN CERTIFICATE-----", "SG.", "hooks.slack.com/services/", "12345678:", "a_secret_", "token: ",
+        "tokens: ", "password=a ", "Basic ", "token: Some(\"", "token: Some(", "-u ", "--user=a:", "key=\"-----BEG",
+        "token: [", "token=[[", "token=(((", "-H 'Authorization: ", "pass=", "session_id=",
+    ] {
+        let r = redact_all(repeated(shape, 262144 / shape.len()))
+        assert !r.is_empty()
+    }
+}
+
+test "names: only plain names pass" {
+    for good in ["transcribe", "project_list", "mcp:tools-list"] { assert plain_name(good) == good }
+    for bad in [
+        "has space", "", ".", "..", "../x", ".hidden", "a.b", "a/b", "a\\b", "/tmp/x", "sk-abcdefghij1234567890",
+        repeated("a", 65),
+    ] {
+        assert plain_name(bad) == "invalid-name"
+        assert !is_plain_name(bad)
+    }
+}
+
+test "clean: long text is cut by characters" {
+    assert clean("abcdef", 3) == "abc…"
+    assert clean("abc", 3) == "abc"
+    assert clean("日本語", 3) == "日本語"
+    assert clean("日本語x", 3) == "日本語…"
+}
+
+test "fields: a secret key masks its value whatever it is" {
+    assert redact_value("password", "hunter2") == "[redacted]"
+    assert redact_value("apiKey", "x") == "[redacted]"
+    assert redact_value("max_tokens", "100") == "100"
+    assert redact_value("schlüssel_token", "x") == "[redacted]"
+    assert redact_value("file", "a Bearer abcdefghij") == "a [redacted]"
+}

@@ -1,0 +1,52 @@
+namespace agents
+
+test "bad and repeated tool names are all reported" {
+    let problems = try {
+        let _ = checked_specs([
+            spec("clip_reject", "", .Change, NO_ARGS),
+            spec("Clip", "", .Read, NO_ARGS),
+            spec("clip_reject", "", .Read, NO_ARGS),
+            spec("1st", "", .Read, NO_ARGS),
+            spec("", "", .Read, NO_ARGS),
+        ])?
+        Vec.new<str>()
+    } catch { RegistryError { problems } => problems }
+    assert problems.len() == 4
+    assert problems.contains("duplicate tool \"clip_reject\"")
+    assert problems.contains("tool name \"Clip\" must be snake_case")
+}
+
+priv const RUNNING: str = "0193a7e2-0000-7000-8000-000000000001"
+priv const MISSING: str = "0193a7e2-0000-7000-8000-000000000002"
+
+priv layer OneJob: Jobs {
+    fn status(job: std.Uuid) -> Option<JobState> {
+        if job.text() == RUNNING { .Some(.Running { progress: 0.5, message: "half" }) } else { .None }
+    }
+    fn cancel(job: std.Uuid) -> bool { job.text() == RUNNING }
+}
+
+priv fn job_call(name: str, args: str) -> str needs { Toolbox } {
+    match try Toolbox.call(name, json_of(args)) { .Ok(v) => std.json.encode(v), .Err(e) => e.text() }
+}
+
+test "the core tools list projects and reach jobs" {
+    let project = Project { id: "p1", name: "Money Talk #12", created_at: "2026-11-12T10:00:00.000Z" }
+    provide { std.sys.Clock.Live, MemoryStore([project]), OneJob, CoreTools } {
+        assert job_call("project_list", "{}") == r#"[{"id":"p1","name":"Money Talk #12","created_at":"2026-11-12T10:00:00.000Z"}]"#
+        assert job_call("job_status", "{\"job\":\"$RUNNING\"}") == r#"{"state":"running","progress":0.5,"message":"half"}"#
+        assert job_call("job_cancel", "{\"job\":\"$RUNNING\"}") == r#"{"cancelled":true}"#
+        assert job_call("job_cancel", "{\"job\":\"$MISSING\"}") == r#"{"cancelled":false}"#
+        assert job_call("job_status", "{\"job\":\"$MISSING\"}") == "there is no such job"
+        assert job_call("nope", "{}") == "unknown tool: nope"
+    }
+}
+
+test "an argument that is wrong is not repeated in the error" {
+    provide { std.sys.Clock.Live, MemoryStore([]), NoJobs, CoreTools } {
+        assert job_call("job_status", r#"{"job":"my secret"}"#) == "invalid arguments: `job` is not a valid id"
+        assert job_call("job_status", r#"{"job":5}"#) == "invalid arguments: `job` (string id) is required"
+        assert job_call("job_cancel", "[]") == "invalid arguments: `job` (string id) is required"
+        assert job_call("job_cancel", "null") == "invalid arguments: `job` (string id) is required"
+    }
+}

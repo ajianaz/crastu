@@ -1,0 +1,136 @@
+/// The user's spellings. An entry matches whatever its case. A single word is also repaired when
+/// it is clearly a misheard entry: split in two ("git hub"), or one letter off in a long word.
+namespace cleanup
+
+/// Shorter words are too often another word: "nation" and "Notion", "docked" and "Docker".
+priv const NEAR_MIN_LEN: u64 = 8
+/// Halves of a split word are at least this long: "git hub", but not "to do" for "ToDo".
+priv const HALF_MIN_LEN: u64 = 3
+
+priv struct Term {
+    /// The entry's words as the user writes them, and in lower case.
+    spelling: Vec<str>
+    low: Vec<str>
+    /// Capitals inside a word (GitHub, TypeScript) say that it is made of two words.
+    joined: bool
+}
+
+/// The vocabulary, prepared once per text. `names` holds whole entries in lower case.
+priv struct Terms { items: Vec<Term>, names: Set<str> }
+
+priv fn terms_of(vocabulary: [str]) -> Terms {
+    let items: Vec<Term> = []
+    let names = Set.new<str>()
+    for entry in vocabulary {
+        let words = split_words(entry).items
+        if words.len() == 0 { continue }
+        let joined = words.len() == 1 && has_inner_capital(words[0].core)
+        items.push(Term { spelling: [w.core.clone() for w in words], low: [w.low.clone() for w in words], joined })
+        names.insert(std.text.lower(entry.trim()))
+    }
+    Terms { items, names }
+}
+
+/// Whether `name`, in lower case, is an entry.
+priv fn is_term(terms: Terms, name: str) -> bool { terms.names.contains(name) }
+
+priv fn spell_vocabulary(mut words: Words, terms: Terms) {
+    if terms.items.len() == 0 { return }
+    let i: u64 = 0
+    while i < words.items.len() {
+        repair_word(mut words, i, terms)
+        i += 1
+    }
+    i = 0
+    while i < words.items.len() {
+        i += spell_entry(mut words, i, terms)
+    }
+}
+
+/// Writes the longest entry that starts at `at` in the user's spelling; returns how many words to
+/// step over.
+priv fn spell_entry(mut words: Words, at: u64, terms: Terms) -> u64 {
+    let best: Option<u64> = .None
+    let count: u64 = 0
+    for t in 0..terms.items.len() {
+        if terms.items[t].low.len() > count && entry_at(words, at, terms.items[t].low) {
+            best = .Some(t)
+            count = terms.items[t].low.len()
+        }
+    }
+    let .Some(t) = best else { return 1 }
+    for k in 0..count {
+        let w = words.items[at + k].core.clone()
+        // Keep an English possessive: "crastu's".
+        words.items[at + k].core = "${terms.items[t].spelling[k]}${w[stem_len(w)..w.len()]}"
+        words.items[at + k].fixed = true
+    }
+    count
+}
+
+/// `phrase_at`, where the last word may carry an English possessive.
+priv fn entry_at(words: Words, at: u64, phrase: [str]) -> bool {
+    if phrase_at(words, at, phrase) { return true }
+    let last = at + phrase.len - 1
+    if last >= words.items.len() { return false }
+    let w = words.items[last]
+    let stem = stem_len(w.low)
+    if stem == w.low.len() || w.low[0..stem] != phrase[phrase.len - 1] { return false }
+    if phrase.len == 1 { return true }
+    w.breaks == 0 && w.lead == "" && words.items[last - 1].trail == "" && phrase_at(words, at, phrase[0..phrase.len - 1])
+}
+
+/// The length of `core` without a possessive `'s`.
+priv fn stem_len(core: str) -> u64 {
+    if core.ends_with("'s") {
+        core.len() - 2
+    } else if core.ends_with("’s") {
+        core.len() - "’s".len()
+    } else {
+        core.len()
+    }
+}
+
+priv fn repair_word(mut words: Words, at: u64, terms: Terms) {
+    let word = words.items[at].low.clone()
+    if word == "" || is_term(terms, word) { return }
+    for t in terms.items {
+        if t.low.len() != 1 { continue }
+        if is_near(word, t.low[0]) {
+            words.items[at].core = t.spelling[0].clone()
+            words.items[at].low = t.low[0].clone()
+            return
+        }
+        if t.joined && is_split(words, at, t.low[0]) {
+            words.items[at + 1].core = t.spelling[0].clone()
+            words.items[at + 1].low = t.low[0].clone()
+            words.items[at + 1].lead = words.items[at].lead.clone()
+            remove_words(mut words, at, 1)
+            return
+        }
+    }
+}
+
+/// Whether the word at `at` and the one after it are the two halves of `target`.
+priv fn is_split(words: Words, at: u64, target: str) -> bool {
+    if at + 1 >= words.items.len() || !target.starts_with(words.items[at].low) { return false }
+    let next = words.items[at + 1]
+    let half = words.items[at].low.len()
+    half >= HALF_MIN_LEN && next.low.len() >= HALF_MIN_LEN && half + next.low.len() == target.len()
+        && target.ends_with(next.low) && next.breaks == 0 && next.lead == "" && words.items[at].trail == ""
+}
+
+/// One edit apart, in a long word, with the same first and last letter: a different ending is
+/// usually another form of the word.
+priv fn is_near(word: str, target: str) -> bool {
+    if word.len() < NEAR_MIN_LEN || target.len() < NEAR_MIN_LEN { return false }
+    if word.byte(0) != target.byte(0) || word.byte(word.len() - 1) != target.byte(target.len() - 1) { return false }
+    is_plain(word) && std.text.damerau_levenshtein(word, target, 1) is .Some(_)
+}
+
+priv fn has_inner_capital(entry: str) -> bool {
+    for i in 1..entry.len() {
+        if std.text.is_ascii_upper(entry.byte(i)) { return true }
+    }
+    false
+}

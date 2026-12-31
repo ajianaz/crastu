@@ -1,0 +1,55 @@
+namespace models
+
+/// Messages name models, files and hosts, never a folder or a full URL, so they are safe to show and
+/// to log.
+@derive(Eq)
+pub enum Error {
+    /// The catalogue is not JSON of the expected shape.
+    Unreadable { problem: str }
+    /// An entry breaks a rule of the catalogue.
+    Invalid { id: str, problem: str }
+    /// `ports.NetGate` refused the request; no connection was opened.
+    Refused { reason: ports.Failure }
+    NotInstalled { name: str }
+    /// Another download or removal of this model is running, here or in another process.
+    Busy { id: str }
+    Cancelled
+    /// The transfer failed. What arrived is kept, and the next download goes on from there.
+    Network { host: str, problem: str, timed_out: bool }
+    /// The server answered with something unusable.
+    Server { host: str, problem: str }
+    /// Too few bytes (kept for the next download) or too many (deleted).
+    Size { file: str, expected: u64, actual: u64 }
+    /// The file is not the pinned one; it was deleted.
+    Checksum { file: str, expected: str, actual: str }
+    Disk { error: std.sys.IoError }
+}
+
+impl Show for Error {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .Unreadable { problem } => "the model catalogue cannot be read: $problem"
+            .Invalid { id, problem } => "model $id: $problem"
+            .Refused { reason } => reason.message.clone()
+            .NotInstalled { name } => "$name is not installed; download it once with Offline turned off"
+            .Busy { id } => "$id is already being downloaded or removed"
+            .Cancelled => "the download was cancelled"
+            .Network { host, problem, .. } => "the download from $host stopped: $problem"
+            .Server { host, problem } => "$host answered with something unusable: $problem"
+            .Size { file, expected, actual } => "$file: expected $expected bytes, got $actual"
+            .Checksum { file, expected, actual } => "$file: checksum mismatch (expected $expected, got $actual)"
+            .Disk { error } => "the model folder cannot be used: ${error.kind.message()}"
+        })
+    }
+}
+
+/// The same failure in the terms the rest of Crastu shares.
+pub fn Error.failure(e: Error) -> ports.Failure {
+    let kind: ports.FailureKind = match e {
+        .Refused { reason } => reason.kind
+        .Network { timed_out: true, .. } => .Timeout
+        .NotInstalled | .Size | .Checksum => .Model
+        _ => .Internal
+    }
+    ports.Failure { kind, message: "$e" }
+}

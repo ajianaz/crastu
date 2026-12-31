@@ -1,0 +1,118 @@
+/// Verified, resumable downloads. A file gets its final name only after its size and SHA-256 matched;
+/// until then it is `<name>.part`.
+namespace models
+
+priv const CHUNK: u64 = 65_536
+
+/// Bytes of the whole model on disk so far.
+@derive(Copy, Eq, Show)
+pub struct Progress { pub done: u64, pub total: u64 }
+
+/// What a progress callback wants next. `Stop` ends the download with `Error.Cancelled`.
+@derive(Copy, Eq, Show)
+pub enum Step { Continue, Stop }
+
+/// Downloads `m` into its folder under `dir` and returns that folder. Files that are already complete
+/// and correct are not fetched again.
+///
+/// A connection that ends early or a `Stop` keeps the part, and the next call resumes it. A wrong
+/// checksum or too many bytes deletes it. When a resumed part does not match (it came from an older
+/// file), that file starts over once before the error is returned. `on_progress` runs after every
+/// chunk; `done` goes back when a file starts over.
+///
+/// An operating-system lock keeps two downloads of one model apart. The system releases it when the
+/// process ends for any reason; its empty file, `<dir>/.<id>.lock`, stays.
+pub fn download(m: Model, dir: str, on_progress: |Progress| -> Step) -> str
+    needs { std.sys.Fs, http.Client, ports.NetGate } fails { Error } {
+    let folder = m.folder(dir)
+    let total = m.size_bytes()
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        let .Some(lock) = std.sys.Fs.try_lock_path(folder)? else { fail Error.Busy { id: m.id.clone() } }
+        defer lock.release()
+        let before: u64 = 0
+        for f in m.files {
+            download_file("model download ${m.id}", f, folder) { done =>
+                on_progress(Progress { done: before + done, total })
+            }?
+            before += f.size_bytes
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail Error.Disk { error: std.sys.io(kind, path) }
+        _ => ?
+    }
+    folder
+}
+
+priv fn download_file(what: str, f: ModelFile, folder: str, report: |u64| -> Step)
+    needs { std.sys.Fs, http.Client, ports.NetGate } fails { Error, std.sys.IoError } {
+    let target = std.path.join(folder, f.name)
+    if file_len(target)? == .Some(f.size_bytes) && sha256_file(target)? == f.sha256 {
+        let _ = report(f.size_bytes)
+        return
+    }
+    let part = "$target.part"
+    let resumed = (file_len(part)? ?? 0) > 0
+    try { fill_part(what, f, part, report)? } catch {
+        Error.Checksum { .. } if resumed => fill_part(what, f, part, report)?
+        _ => ?
+    }
+    std.sys.Fs.rename(part, target)?
+}
+
+/// One pass over the part file. On return it is complete and its SHA-256 matched.
+priv fn fill_part(what: str, f: ModelFile, part: str, report: |u64| -> Step)
+    needs { std.sys.Fs, http.Client, ports.NetGate } fails { Error, std.sys.IoError } {
+    let have = file_len(part)? ?? 0
+    if have > f.size_bytes {
+        // Longer than the real file, so it cannot be a prefix of it.
+        std.sys.Fs.remove(part)?
+        have = 0
+    }
+    let actual = if have == f.size_bytes { sha256_file(part)? } else { fetch_rest(what, f, part, have, report)? }
+    if actual != f.sha256 {
+        std.sys.Fs.remove(part)?
+        fail Error.Checksum { file: f.name.clone(), expected: f.sha256.clone(), actual }
+    }
+    let _ = report(f.size_bytes)
+}
+
+/// Fetches what is missing after the first `have` bytes and returns the SHA-256 of the whole part.
+priv fn fetch_rest(what: str, f: ModelFile, part: str, have: u64, report: |u64| -> Step) -> str
+    needs { std.sys.Fs, http.Client, ports.NetGate } fails { Error, std.sys.IoError } {
+    let (range, body) = open_range(what, f.url, have)?
+    defer http.Client.close_body_quiet(move body)
+    if range.total is .Some(total) && total != f.size_bytes { fail wrong_size(f, total) }
+    if range.start != 0 && range.start != have {
+        fail Error.Server { host: host_of(f.url), problem: "asked for byte $have, the body starts at ${range.start}" }
+    }
+    let fd = std.sys.Fs.open(part, .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, range.start)?
+    let hash = std.crypto.Sha256.new()
+    hash_prefix(fd, range.start, mut hash)?
+    let at = range.start
+    loop {
+        if report(at) is .Stop { fail Error.Cancelled }
+        // One byte more than expected, so that a longer body is noticed.
+        let ask = std.num.min(CHUNK, f.size_bytes - at + 1)
+        let chunk = http.Client.read_body(mut body, ask) catch { e => fail body_error(host_of(f.url), e) }
+        if at + chunk.data.len() > f.size_bytes {
+            std.sys.Fs.remove(part)?
+            fail wrong_size(f, at + chunk.data.len())
+        }
+        std.sys.Fs.write_at(fd, at, chunk.data)?
+        hash.update(chunk.data)
+        at += chunk.data.len()
+        if chunk.done { break }
+    }
+    if at < f.size_bytes { fail wrong_size(f, at) }
+    std.sys.Fs.sync(fd, .Stable)?
+    std.enc.hex_str(hash.finish())
+}
+
+priv fn host_of(url: str) -> str { (try http.parse_url(url)).ok().map({ move u => u.host }).unwrap_or("the server") }
+
+priv fn wrong_size(f: ModelFile, actual: u64) -> Error {
+    Error.Size { file: f.name.clone(), expected: f.size_bytes, actual }
+}

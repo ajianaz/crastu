@@ -1,0 +1,36 @@
+/// Loudness, measured by the `audio` package, and the gain to a target.
+namespace mix
+
+/// What social media platforms normalise to, about.
+pub const SOCIAL_TARGET_LUFS: f64 = -14.0
+/// EBU R 128.
+pub const BROADCAST_TARGET_LUFS: f64 = -23.0
+
+/// Integrated loudness after ITU-R BS.1770-4 of interleaved samples (mono or stereo), or `.None`
+/// when no full 400 ms block is above the -70 LUFS gate. `audio` measures; this adds what it does
+/// differently: a clip under 400 ms has no loudness, a mono signal counts once instead of twice,
+/// and a sample that is not a finite number counts as silence instead of spoiling the result.
+pub fn measure_lufs(samples: [f32], rate: u32, channels: u64) -> Option<f64> {
+    let frames = if channels == 1 { samples.len() } else { samples.len() / 2 }
+    if frames < std.num.max(rate / 10, 1).to_u64() * 4 { return .None }
+    let lufs = if channels == 1 || !all_finite(samples) {
+        let clean: Vec<f32> = Vec.with_capacity(frames * 2)
+        for s in samples {
+            clean.push(finite_or_zero(s))
+            if channels == 1 { clean.push(0.0) }
+        }
+        audio.measure_lufs(clean, rate).integrated_lufs
+    } else {
+        audio.measure_lufs(samples, rate).integrated_lufs
+    }
+    // `audio` reports -120 for "nothing above the gate".
+    if lufs > -70.0 { .Some(lufs.to_f64()) } else { .None }
+}
+
+priv fn all_finite(samples: [f32]) -> bool {
+    for s in samples { if !std.f32.is_finite(s) { return false } }
+    true
+}
+
+/// Linear gain that moves `measured` LUFS to `target` LUFS, as long as the limiter stays idle.
+pub fn gain_to_target(measured: f64, target: f64) -> f32 { db_to_gain(target - measured) }

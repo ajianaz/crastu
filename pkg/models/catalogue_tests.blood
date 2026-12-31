@@ -1,0 +1,61 @@
+namespace models
+
+priv fn refused(m: Model) -> bool { (try Catalogue.new([m.clone()])) is .Err }
+
+test "the shipped catalogue loads, and every model allows commercial use" {
+    let c = Catalogue.builtin()?
+    for id in ["whisper-small", "whisper-large-v3-turbo", "silero-vad", "yunet"] {
+        assert c.get(id) is .Some(m) && m.commercial != .Denied
+    }
+    assert c.all().len() == 4
+    assert c.get("supertonic-3") is .None
+}
+
+test "denied, unlicensed and unpinned models are refused" {
+    let good = model(b"weights")
+    assert !refused(good)
+    assert refused(Model { commercial: .Denied, ..good.clone() })
+    assert refused(Model { commercial: .Conditional { note: " " }, ..good.clone() })
+    assert !refused(Model { commercial: .Conditional { note: "OpenRAIL-M" }, ..good.clone() })
+    assert refused(Model { licence: " ", ..good.clone() })
+    assert refused(Model { licence_url: "http://example.org", ..good.clone() })
+    assert refused(Model { files: [], ..good.clone() })
+    let f = good.files[0].clone()
+    assert refused(Model { files: [ModelFile { sha256: "ABC", ..f.clone() }], ..good.clone() })
+    assert refused(Model { files: [ModelFile { sha256: f.sha256.replace("a", "A").replace("b", "B"), ..f.clone() }], ..good.clone() })
+    assert refused(Model { files: [ModelFile { url: "http://example.org/a", ..f.clone() }], ..good.clone() })
+    assert refused(Model { files: [ModelFile { size_bytes: 0, ..f.clone() }], ..good.clone() })
+}
+
+test "ids and file names cannot collide, whatever their case" {
+    let a = model(b"weights")
+    assert (try Catalogue.new([a.clone(), a.clone()])) is .Err
+    assert (try Catalogue.new([a.clone(), Model { id: "TINY", ..a.clone() }])) is .Err
+    assert (try Catalogue.new([a.clone(), Model { id: "other", ..a.clone() }])) is .Ok
+    assert refused(Model { files: [file("a.bin", b"1"), file("A.BIN", b"2")], ..a.clone() })
+}
+
+test "a denied entry in JSON does not load" {
+    let json = r#"[{"id":"m","name":"M","task":"embedding","licence":"X","licence_url":"https://e.org/l",
+        "commercial":{"status":"denied"},"files":[],"attribution":null,"note":null}]"#
+    assert (try Catalogue.from_json(json)) is .Err(.Invalid)
+    assert (try Catalogue.from_json("[{}]")) is .Err(.Unreadable)
+}
+
+test "plain names pass" {
+    for ok in ["silero_vad.onnx", "whisper-large-v3-turbo", "a", "console.onnx", "com10.bin", "lpt.bin"] {
+        assert name_problem(ok) is .None
+    }
+}
+
+test "names that leave the folder or that a system refuses are refused, for ids and files" {
+    let good = model(b"weights")
+    for bad in [
+        "", ".", "..", "../x", "a/b", "a\\b", "C:foo", "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b", "a\0b", "a\nb",
+        "name.", "name ", "m.part", "m.PART", "m.lock", "m.LOCK", "CON", "Nul.txt", "aux.onnx", "PRN", "COM1",
+        "com9.bin", "LPT3", "lpt1.tar.gz", "con .txt",
+    ] {
+        assert refused(Model { id: bad.clone(), ..good.clone() })
+        assert refused(Model { files: [ModelFile { name: bad.clone(), ..good.files[0].clone() }], ..good.clone() })
+    }
+}

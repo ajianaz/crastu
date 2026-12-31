@@ -1,0 +1,69 @@
+namespace agents
+
+test "tokens are random and have a prefix, and names are checked" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, MemoryStore([]) } {
+        let a = pair_agent("tole")?.into_inner()
+        let b = pair_agent("other")?.into_inner()
+        assert a != b
+        assert a.starts_with("crastu_") && a.len() == "crastu_".len() + 64
+        for i in "crastu_".len()..a.len() { assert std.enc.hex_nibble(a.byte(i)) is .Some(_) }
+        let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        assert long.len() == 64 && valid_agent_name(long) && valid_agent_name("a-b_c.9")
+        for bad in ["", "Tole", "a b", "a/b", "é", "${long}a"] {
+            assert (try pair_agent(bad)) is .Err(.InvalidName)
+        }
+        assert (try pair_agent("tole")) is .Err(.Exists { .. })
+    }
+}
+
+test "a token resolves to its agent until it is rotated or revoked" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, MemoryStore([]) } {
+        let old = pair_agent("tole")?
+        let other = pair_agent("other")?
+        assert resolve_token(old)? == "tole"
+        assert resolve_token(other)? == "other"
+        let new = rotate_token("tole")?
+        assert (try resolve_token(old)) is .Err(.InvalidToken)
+        assert resolve_token(new)? == "tole"
+        revoke_agent("tole")?
+        assert (try resolve_token(new)) is .Err(.RevokedToken)
+        assert (try rotate_token("tole")) is .Err(.RevokedAgent { .. })
+        assert (try pair_agent("tole")) is .Err(.Exists { .. })
+        assert (try revoke_agent("nobody")) is .Err(.NotFound { .. })
+        assert (try rotate_token("nobody")) is .Err(.NotFound { .. })
+        let listed = list_agents()?
+        assert listed.len() == 2 && listed[0].revoked && !listed[1].revoked
+        for wrong in ["", "crastu_", "crastu_wrong", "tole"] {
+            assert (try resolve_token(std.Redacted.new(wrong.clone()))) is .Err(.InvalidToken)
+        }
+    }
+}
+
+test "the hash of a token does not work as a token" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, MemoryStore([]) } {
+        let token = pair_agent("tole")?
+        assert (try resolve_token(std.Redacted.new(hash_token(token)))) is .Err(.InvalidToken)
+    }
+}
+
+test "a token hash is the SHA-256 of the text, as in the Rust version" {
+    assert hash_token(std.Redacted.new("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "a token does not print" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, MemoryStore([]) } {
+        let token = pair_agent("tole")?
+        assert "$token" == "<REDACTED>"
+    }
+}
+
+priv layer ShortRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { [1, 2, 3] }
+}
+
+test "a random source that answers short makes no token" {
+    provide { std.sys.Clock.Live, ShortRandom, MemoryStore([]) } {
+        assert (try pair_agent("tole")) is .Err(.Random)
+        assert list_agents()?.is_empty()
+    }
+}

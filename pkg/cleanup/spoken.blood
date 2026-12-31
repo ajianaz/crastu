@@ -1,0 +1,193 @@
+/// Turns spoken punctuation into marks: "halo koma apa kabar tanda tanya" into "halo, apa kabar?".
+///
+/// The same words are also ordinary nouns, so a mark counts only when nothing around it says noun.
+/// Words that are nouns more often than not ("period", "titik", "koma", "colon") also need
+/// evidence that the speaker is dictating marks: another, different spoken mark in the same text.
+namespace cleanup
+
+priv enum Effect { Mark { text: str }, Breaks { count: u64 } }
+
+priv struct Command {
+    phrase: Vec<str>
+    effect: Effect
+    /// A noun more often than a command.
+    weak: bool = false
+    /// Words that make it a noun when they come right before or after.
+    before: Vec<str> = []
+    after: Vec<str> = []
+}
+
+/// A command found in the text: `phrase` words from `at`.
+@derive(Copy)
+priv struct Found { at: u64, command: u64 }
+
+/// Before one of these any command is a noun: "a comma", "no comma", "the word comma", "di baris baru".
+priv const NOUN_BEFORE: [str; 62] = [
+    "a", "an", "the", "this", "that", "these", "my", "your", "our", "its", "their", "every", "each", "any",
+    "some", "no", "one", "another", "which", "first", "second", "last", "next", "with", "without", "of", "or", "per",
+    "word", "missing", "extra", "trailing", "leading", "use", "add", "put", "insert", "type", "remove", "delete", "need",
+    "sebuah", "satu", "suatu", "setiap", "tiap", "kata", "tanda", "di", "ke", "dari", "pada", "dengan", "tanpa",
+    "atau", "buat", "tambah", "tambahkan", "pakai", "hapus", "ketik", "ada",
+]
+
+/// After one of these any command is a noun: "comma handling", "new line is", "koma adalah".
+priv const NOUN_AFTER: [str; 33] = [
+    "is", "was", "are", "were", "has", "of", "or", "after", "before", "between", "here", "goes", "should",
+    "handling", "support", "character", "characters", "key", "symbol", "sign", "separated", "delimited", "separator",
+    "delimiter", "splice", "splices",
+    "adalah", "atau", "setelah", "sebelum", "antara", "harus", "yang",
+]
+
+/// Longer phrases come first, so that "titik koma" is not read as "titik".
+priv fn commands() -> Vec<Command> {
+    [
+        mark(["question", "mark"], "?", ["big"], ["over"]),
+        mark(["exclamation", "mark"], "!", [], []),
+        mark(["exclamation", "point"], "!", [], []),
+        mark(["full", "stop"], ".", ["complete"], []),
+        mark(["semicolon"], ";", [], []),
+        mark(["comma"], ",", ["oxford", "serial"], ["in"]),
+        breaks(["new", "line"], 1, [
+            "whole", "for", "in", "to", "from", "starts", "start", "begins", "ends", "break", "item", "items",
+        ]),
+        breaks(["new", "paragraph"], 2, ["for", "in", "starts", "start", "begins"]),
+        mark(["tanda", "tanya"], "?", ["jadi", "menjadi", "masih", "banyak"], ["besar"]),
+        mark(["tanda", "seru"], "!", [], ["besar"]),
+        mark(["titik", "koma"], ";", [], []),
+        breaks(["baris", "baru"], 1, ["dimulai", "untuk", "di"]),
+        breaks(["paragraf", "baru"], 2, ["dimulai", "untuk", "di"]),
+        Command { phrase: ["newline"], effect: .Breaks { count: 1 }, weak: true },
+        weak(["period"], ".", [
+            "trial", "time", "grace", "notice", "billing", "reporting", "holiday", "same", "short", "long",
+            "transition", "warranty", "payment", "third",
+        ], ["piece", "drama"]),
+        weak(["colon"], ":", [], ["cancer"]),
+        weak(["titik", "dua"], ":", [], []),
+        weak(["titik"], ".", ["sampai", "hingga", "beberapa", "antar"], [
+            "temu", "balik", "awal", "akhir", "terang", "nol", "api", "kumpul", "jenuh", "lemah", "puncak",
+            "henti", "tengah", "ini", "itu", "tersebut",
+            // Web addresses.
+            "com", "co", "id", "net", "org", "io", "go", "ac", "sch", "my", "dev", "app", "ai",
+        ]),
+        weak(["koma"], ",", [
+            "dalam", "sempat", "masih", "keadaan", "mengalami", "pasien", "dia", "ia", "sedang", "lagi", "sudah",
+        ], ["selama", "sejak"]),
+    ]
+}
+
+priv fn mark(move phrase: Vec<str>, move text: str, move before: Vec<str>, move after: Vec<str>) -> Command {
+    Command { phrase, effect: .Mark { text }, before, after }
+}
+
+priv fn weak(move phrase: Vec<str>, move text: str, move before: Vec<str>, move after: Vec<str>) -> Command {
+    Command { phrase, effect: .Mark { text }, weak: true, before, after }
+}
+
+priv fn breaks(move phrase: Vec<str>, count: u64, move after: Vec<str>) -> Command {
+    Command { phrase, effect: .Breaks { count }, after }
+}
+
+priv fn apply_spoken_marks(mut words: Words, terms: Terms) {
+    let table = commands()
+    let found: Vec<Found> = []
+    let i: u64 = 0
+    while i < words.items.len() {
+        if command_at(words, i, table) is .Some(c) {
+            if is_command(words, i, table[c], table, terms) { found.push(Found { at: i, command: c }) }
+            i += table[c].phrase.len()
+        } else {
+            i += 1
+        }
+    }
+    let accepted = [f for f in found if !table[f.command].weak || has_evidence(f, found)]
+    // From the end, so that earlier positions stay right.
+    for k in 0..accepted.len() {
+        let f = accepted[accepted.len() - 1 - k]
+        apply_command(mut words, f.at, table[f.command])
+    }
+}
+
+priv fn command_at(words: Words, at: u64, table: [Command]) -> Option<u64> {
+    if words.items[at].lead != "" { return .None }
+    for c in 0..table.len {
+        if phrase_at(words, at, table[c].phrase) { return .Some(c) }
+    }
+    .None
+}
+
+/// Whether the phrase at `at` can be a command where it stands, evidence aside.
+priv fn is_command(words: Words, at: u64, c: Command, table: [Command], terms: Terms) -> bool {
+    if is_term(terms, std.text.join(c.phrase, " ")) { return false }
+    let next = at + c.phrase.len()
+    let own = words.items[next - 1].trail
+    let before = if at > 0 { words.items[at - 1].low.clone() } else { "" }
+    let after = if next < words.items.len() { words.items[next].low.clone() } else { "" }
+    if before != "" && (one_of(before, NOUN_BEFORE) || one_of(before, c.before)) { return false }
+    if after != "" && own == "" && (one_of(after, NOUN_AFTER) || one_of(after, c.after)) { return false }
+    match c.effect {
+        .Breaks { .. } => own == "" || own == "," || own == ".",
+        .Mark { text } => {
+            // A mark needs a word on its line to stand after.
+            if before == "" || words.items[at].breaks > 0 { return false }
+            // The recogniser may already have written the mark, or closed the sentence with a stop.
+            if own != "" && own != text && !(own == "." && text != "," && text != ";" && text != ":") { return false }
+            // "3 koma 5" is a number.
+            if is_number(before) && is_number(after) { return false }
+            // Two marks in a row, or a mark on a new line: one of them is probably a noun.
+            !touches_command(words, at, next, table)
+        }
+    }
+}
+
+priv fn touches_command(words: Words, at: u64, next: u64, table: [Command]) -> bool {
+    if next < words.items.len() && command_at(words, next, table) is .Some(c) && table[c].effect is .Mark { .. } {
+        return true
+    }
+    for c in table {
+        let n = c.phrase.len()
+        // "trial period question mark": the weak one is the noun, so the mark counts.
+        if !c.weak && n <= at && phrase_at(words, at - n, c.phrase) { return true }
+    }
+    false
+}
+
+priv fn has_evidence(f: Found, found: [Found]) -> bool {
+    for other in found {
+        if other.command != f.command { return true }
+    }
+    false
+}
+
+priv fn apply_command(mut words: Words, at: u64, c: Command) {
+    match c.effect {
+        .Mark { text } => {
+            // The new mark replaces the one the recogniser guessed: "hello, comma".
+            let before = std.text.trim_bytes(words.items[at - 1].trail, { b => one_of_marks(b) })
+            before.push(text)
+            words.items[at - 1].trail = before
+            remove_words(mut words, at, c.phrase.len())
+        }
+        .Breaks { count } => {
+            words.items[at].breaks += count
+            remove_words(mut words, at, c.phrase.len())
+        }
+    }
+}
+
+priv fn one_of_marks(b: u8) -> bool { b == ',' || b == '.' || b == ';' || b == ':' || b == '!' || b == '?' }
+
+priv const NUMBER_WORDS: [str; 60] = [
+    "nol", "kosong", "satu", "dua", "tiga", "empat", "lima", "enam", "tujuh", "delapan", "sembilan", "sepuluh",
+    "sebelas", "belas", "puluh", "seratus", "ratus", "seribu", "ribu", "sejuta", "juta", "miliar", "milyar",
+    "semiliar", "triliun", "setriliun", "setengah",
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+    "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty",
+    "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand", "million", "billion", "trillion",
+]
+
+/// `word` is in lower case. "twenty-five" counts by its first part.
+priv fn is_number(word: str) -> bool {
+    if word == "" { return false }
+    let first = word[0..word.find("-") ?? word.len()]
+    std.text.is_ascii_digit(word.byte(0)) || one_of(first, NUMBER_WORDS)
+}

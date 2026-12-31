@@ -1,0 +1,160 @@
+/// The reference renderer with the bundled Inter SemiBold. Expected widths are HarfBuzz 14.5's for the
+/// same file.
+namespace render
+
+priv fn inter() -> Font needs { std.sys.Fs } fails { std.sys.IoError, FontError } {
+    Font.from_bytes(std.sys.Fs.read("pkg/render/fonts/Inter-SemiBold.ttf")?)?
+}
+
+/// Width in font units: Inter has 2048 to the em.
+priv fn units(f: Font, text: str) -> f64 { f.width(text, 2048.0) }
+
+test "text is as wide as HarfBuzz makes it" {
+    provide { std.sys.Host } {
+        let f = inter()?
+        assert units(f, "AVATAR") == 7982.0
+        assert units(f, "To. We, Ya") == 10340.0
+        assert units(f, "Tak perlu ragu,") == 14858.0
+        assert units(f, "kata-kata Anda") == 15168.0
+        assert units(f, "LT V. P. fj") == 8974.0
+        assert units(f, "Hello World") == 11465.0
+        assert units(f, "Yogyakarta") == 11252.0
+        assert units(f, "r. y, w.") == 6282.0
+        assert units(f, "\"Ta\" 'Vo'") == 8923.0
+        assert units(f, "é è Ž") == 4790.0
+        assert units(f, "") == 0.0
+        // Control characters take no room and leave the kerning alone; a tab is a space.
+        assert units(f, "A\u{AD}V\u{200D}A\u{FE0F}TAR") == 7982.0
+        assert units(f, "Hello\tWorld") == 11465.0
+    }
+}
+
+test "bytes that are not a font are refused, and a cut one never traps" {
+    provide { std.sys.Host } {
+        assert (try Font.from_bytes([1, 2, 3])) is .Err(FontError.Unreadable)
+        let bytes = std.sys.Fs.read("pkg/render/fonts/Inter-SemiBold.ttf")?
+        let cut = bytes[0..bytes.len() / 2].to_vec()
+        assert (try Font.from_bytes(move cut)) is .Err(FontError.Unreadable)
+    }
+}
+
+test "a broken kerning table gives numbers, not traps" (seed: u64, mut t: std.Tape) {
+    let gpos: Vec<u8> = []
+    for _ in 0u64..300 { gpos.push(t.pick(12).to_u8()) }
+    let k = read_kerning(gpos)
+    for g in 0u64..40 { assert pair_kerning(k, gpos, g, 40 - g).abs() < 1 << 40 }
+}
+
+@timeout(ms: 1000)
+test "a small table that claims huge counts is read at once" {
+    // One Latin script whose language claims 16000 features; each is `kern` and claims 27000 lookups.
+    let gpos = Vec.filled<u8>(60, 0)
+    for (at, byte) in [(5u64, 10u8), (7, 30), (9, 50), (11, 1), (17, 8), (19, 2), (24, 0x3E)] { gpos[at] = byte }
+    let latn = b"latn"
+    let kern = b"kern"
+    for i in 0u64..4 {
+        gpos[12 + i] = latn[i]
+        gpos[32 + i] = kern[i]
+    }
+    assert read_kerning(gpos).lookups.is_empty()
+}
+
+/// The page of the golden picture: a title and a caption in the middle of a karaoke word.
+priv fn caption_page() -> Composition {
+    let words: Vec<WordTiming> = [
+        WordTiming.new("Tak", 0.0, 0.3), WordTiming.new("perlu", 0.3, 0.6), WordTiming.new("ragu,", 0.6, 1.0),
+        WordTiming.new("Yogyakarta", 1.0, 1.8), WordTiming.new("menunggu", 1.8, 2.3), WordTiming.new("Anda!", 2.3, 2.8),
+    ]
+    let style = CaptionStyle {
+        font_size: 104.0, unspoken_opacity: 0.55, karaoke: .Some(Karaoke { fill: Rgba.rgb(255, 208, 40) }),
+        pop_in: .Some(PopIn { from_scale: 0.8, curve: .Spring { spring: Spring { duration: 0.35, bounce: 0.4 } } }),
+        ..CaptionStyle.new()
+    }
+    let title = LayerKind.Title {
+        text: "Perjalanan ke Jawa", font_size: 72.0, color: Rgba.rgb(255, 255, 255),
+        area: Rect.new(0.1, 0.08, 0.8, 0.1), enter: .None,
+    }
+    Composition {
+        version: COMPOSITION_VERSION, width: 1080, height: 1920, fps: 30, duration: 3.0,
+        layers: [
+            Layer.new(0.0, 3.0, .Solid { color: Rgba.rgb(24, 40, 56) }),
+            Layer.new(0.0, 3.0, title),
+            Layer.new(0.0, 3.0, .Caption { words, style }),
+        ],
+    }
+}
+
+/// The smallest box that holds every pixel of rows `top..bottom` that is not the background.
+priv fn ink(s: Surface, top: u32, bottom: u32) -> PixelBox {
+    let ground = Rgba.rgb(24, 40, 56)
+    let b = PixelBox { x0: 1 << 30, y0: 1 << 30, x1: 0, y1: 0 }
+    for y in top..bottom {
+        for x in 0..s.width {
+            if s.pixel(x, y) == ground { continue }
+            b.x0 = std.num.min(b.x0, x.to_i64())
+            b.y0 = std.num.min(b.y0, y.to_i64())
+            b.x1 = std.num.max(b.x1, x.to_i64() + 1)
+            b.y1 = std.num.max(b.y1, y.to_i64() + 1)
+        }
+    }
+    b
+}
+
+/// Set `CAPTION_PNG` to a path to get the picture:
+/// `CAPTION_PNG=frame.png blood test pkg/render -k 'golden caption frame'`
+test "the golden caption frame" {
+    provide { std.sys.Host } {
+        let f = inter()?
+        let comp = caption_page()
+        let r = Rasterizer.new()
+        r.draw(render_at(comp, 1.4, f), f)
+        let pixels = r.surface.pixels.clone()
+        if std.sys.Env.var("CAPTION_PNG") is .Some(path) {
+            std.sys.Fs.write(path, image.png_encode(image.Image { w: 1080, h: 1920, pixels: pixels.clone() })?)?
+        }
+        // The style's area is the safe area: x 108 to 972, y 1248 to 1632.
+        let box = ink(r.surface, 960, 1920)
+        assert box.x0 >= 108 && box.x1 <= 972 && box.y0 >= 1248 && box.y1 <= 1632
+        // The same after other frames, with warm buffers.
+        r.draw(render_at(comp, 2.5, f), f)
+        assert r.surface.pixels != pixels
+        r.draw(render_at(comp, 1.4, f), f)
+        assert r.surface.pixels == pixels
+        assert std.enc.hex_str(std.crypto.sha256(pixels)) == "086d668edd4807e2b4cd4de27ff8132450e6a343cd04c86581b5c7a4e6c62cc2"
+        assert frame_key(comp, 1.4, f) == "a09bf30a46c0f571695d9495db5aa99196b9ce14a71df1023346eb5bd7ef48d1"
+    }
+}
+
+test "a clip cuts text at its edge and nothing else" {
+    provide { std.sys.Host } {
+        let f = inter()?
+        let run = TextRun {
+            text: "HH", rect: Rect.new(20.0, 10.0, f.width("HH", 60.0), f.line_height(60.0)), font_size: 60.0,
+            color: Rgba.rgb(255, 255, 255), scale: 1.0, opacity: 1.0, clip: .None,
+        }
+        let whole = Rasterizer.new()
+        whole.draw(Frame { t: 0.0, width: 160, height: 100, ops: [Op.Text { run: run.clone() }] }, f)
+        let cut = Rasterizer.new()
+        run.clip = .Some(Rect.new(0.0, 0.0, 50.0, 100.0))
+        cut.draw(Frame { t: 0.0, width: 160, height: 100, ops: [Op.Text { run }] }, f)
+        for y in 0u32..100 {
+            for x in 0u32..160 {
+                assert cut.surface.pixel(x, y) == if x < 50 { whole.surface.pixel(x, y) } else { Rgba.rgb(0, 0, 0) }
+            }
+        }
+    }
+}
+
+test "text outside the frame, of no size or of impossible size is safe" {
+    provide { std.sys.Host } {
+        let f = inter()?
+        let r = Rasterizer.new()
+        for (x, size, scale) in [(-500.0f64, 60.0f64, 1.0f64), (900.0, 60.0, 1.0), (0.0, 0.0, 1.0), (0.0, 60.0, 0.0), (0.0, 60.0, std.f64.NAN), (0.0, 1.0e9, 1.0), (0.0, 60.0, -1.0)] {
+            let run = TextRun {
+                text: "Ag", rect: Rect.new(x, 0.0, 60.0, 60.0), font_size: size, color: Rgba.rgb(255, 0, 0),
+                scale, opacity: 1.0, clip: .None,
+            }
+            r.draw(Frame { t: 0.0, width: 64, height: 64, ops: [Op.Text { run }] }, f)
+        }
+    }
+}

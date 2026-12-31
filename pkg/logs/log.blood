@@ -1,0 +1,99 @@
+/// The layer that makes `std.Log` safe to write to a file, and the two events that carry names
+/// only. The files themselves are written by the first-party `log` package:
+///
+///     provide { std.Log.Null, log.File(session.events_file()), logs.Safe(logs.home_folder()) } { .. }
+///
+/// `logs.Safe` goes last, so it sees an event before any sink does.
+namespace logs
+
+priv const TARGET_CHARS: u64 = 80
+priv const TEXT_CHARS: u64 = 500
+
+/// Hides the home folder and masks secrets in everything that passes, and cuts long text. The
+/// value of a field with a secret name (`token`, `api_key`) is masked whatever it holds, a number (`otp`) too. Field
+/// names are code, not data, and pass as they are.
+pub layer Safe(move home: str): std.Log needs { std.Log } {
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let owned = safe_fields(fields, home)
+        std.Log.emit(level, safe_text(target, home, TARGET_CHARS), ctx, safe_text(msg, home, TEXT_CHARS), as_fields(owned))
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        let owned = safe_fields(fields, home)
+        std.Log.begin_span(level, safe_text(target, home, TARGET_CHARS), parent, safe_text(name, home, TEXT_CHARS), as_fields(owned))
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let owned = safe_fields(fields, home)
+        std.Log.end_span(move open, status, as_fields(owned))
+    }
+    ..
+}
+
+priv fn safe_fields(fields: [std.log.Field], home: str) -> Vec<log.OwnedField> {
+    let out = log.own_fields(fields)
+    for f in mut out {
+        let safe: Option<str> = match f.value {
+            .Str(text) => .Some(clean(redact_value(f.key, hide_home(text, home)), TEXT_CHARS)),
+            .Int(n) => if hides_value(f.key, "$n") { .Some("[redacted]") } else { .None },
+            .Uint(n) => if hides_value(f.key, "$n") { .Some("[redacted]") } else { .None },
+            .Float(n) => if hides_value(f.key, "$n") { .Some("[redacted]") } else { .None },
+            .Bool(_) => .None,
+        }
+        if move safe is .Some(text) { f.value = .Str(move text) }
+    }
+    out
+}
+
+priv fn as_fields(owned: [log.OwnedField]) -> Vec<std.log.Field> {
+    let out: Vec<std.log.Field> = Vec.with_capacity(owned.len())
+    for i in 0..owned.len() { out.push(as_field(owned[i])) }
+    out
+}
+
+priv fn as_field(f: log.OwnedField) -> std.log.Field {
+    match f.value {
+        .Str(text) => .Str(f.key, text),
+        .Int(n) => .Int(f.key, n),
+        .Uint(n) => .Uint(f.key, n),
+        .Float(n) => .Float(f.key, n),
+        .Bool(on) => .Bool(f.key, on),
+    }
+}
+
+/// Where a job is in its life.
+@derive(Copy, Eq, Show)
+pub enum JobState { Queued, Started, Finished, Failed, Cancelled }
+
+/// Records that a job changed state. Only a plain name passes as `kind`, so the event cannot carry
+/// content.
+pub fn job_event(kind: str, state: JobState, took_ms: Option<u64> = .None) needs { std.Log } {
+    let name = plain_name(kind)
+    let what = match state {
+        .Queued => "queued",
+        .Started => "started",
+        .Finished => "finished",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+    let level: std.log.Level = if state is .Failed { .Warn } else { .Info }
+    match took_ms {
+        .Some(ms) => std.Log.log(level, "job", what, [.Str("job", name), .Uint("ms", ms)]),
+        .None => std.Log.log(level, "job", what, [.Str("job", name)]),
+    }
+}
+
+/// What the approval policy decided for an agent's tool call.
+@derive(Copy, Eq, Show)
+pub enum ToolDecision { Allowed, Asked, Approved, Denied, Refused }
+
+/// Records an agent's tool call: the tool's name and the decision, never arguments or results.
+pub fn tool_event(tool: str, decision: ToolDecision) needs { std.Log } {
+    let name = plain_name(tool)
+    let what = match decision {
+        .Allowed => "allowed",
+        .Asked => "asked",
+        .Approved => "approved",
+        .Denied => "denied",
+        .Refused => "refused",
+    }
+    std.Log.log(.Info, "tool", what, [.Str("tool", name)])
+}

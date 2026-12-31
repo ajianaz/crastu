@@ -1,0 +1,59 @@
+/// `HTTPS_PROXY` for the command line. Blood's client has no proxy support, so this layer sits below
+/// it: a connection to a host becomes a CONNECT tunnel through the proxy. TLS still runs end to end
+/// above it, against the name the client asked for.
+namespace models.cli
+
+priv const CONNECT_TIMEOUT_S: i64 = 20
+priv const MAX_ANSWER: u64 = 8192
+
+/// The client resolves a name first and then dials an address, but only the proxy may resolve names.
+/// So `Tickets` answers with an address from the reserved block 240.0.0.0/4 that stands for the name,
+/// and `Tunnels` turns it back. The client must therefore allow private addresses; none is ever
+/// dialled. `hosts` holds the names asked for, in order.
+priv layer Tickets(hosts: std.sync.Shared<std.sync.Mutex<Vec<str>>>): http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let ticket = std.sync.Shared.with_mutex(hosts, { mut names =>
+            names.push(host.clone())
+            names.len() - 1
+        })
+        ["240.0.${ticket / 256 % 256}.${ticket % 256}"]
+    }
+}
+
+priv layer Tunnels(hosts: std.sync.Shared<std.sync.Mutex<Vec<str>>>, proxy: std.sys.SocketAddr): std.sys.Net needs { std.sys.Net } {
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let .V4 { ip, port } = addr else { fail std.sys.io(.Invalid, "") }
+        let ticket = (ip.addr % 65_536).to_u64()
+        let .Some(host) = std.sync.Shared.with_mutex(hosts, { names => names.get_cloned(ticket) }) else {
+            fail std.sys.io(.Invalid, "")
+        }
+        let fd = std.sys.Net.connect(proxy, .Some(std.os.Timespec { sec: CONNECT_TIMEOUT_S, nsec: 0 }))?
+        errdefer std.sys.Net.close_quiet(move fd)
+        open_tunnel(fd, "$host:$port")?
+        std.sys.Net.set_nonblocking(fd, true)?
+        .Connected { fd }
+    }
+    ..
+}
+
+priv fn open_tunnel(fd: std.os.Fd, to: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, "CONNECT $to HTTP/1.1\r\nHost: $to\r\n\r\n")?
+    let answer = std.bytes.Bytes.new()
+    // One byte at a time: what follows the blank line belongs to TLS.
+    while !answer.view_of().ends_with("\r\n\r\n") {
+        if answer.len() == MAX_ANSWER || std.sys.Net.recv_upto(fd, mut answer, 1)? == 0 {
+            fail std.sys.io(.Invalid, "the proxy")
+        }
+    }
+    let status = (answer.to_str() ?? "").split(" ")
+    if status.len() < 2 || status[1] != "200" { fail std.sys.io(.Denied, "the proxy") }
+}
+
+/// Where `HTTPS_PROXY` points. Only `http://host:port` without a password is supported.
+priv fn proxy_address(text: str) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let url = http.parse_url(text) ?? return .None
+    provide { http.DnsLookup } {
+        let found = http.HostLookup.resolve(url.host) ?? return .None
+        (try std.sys.SocketAddr.parse_ip(found[0], url.port)).ok()
+    }
+}

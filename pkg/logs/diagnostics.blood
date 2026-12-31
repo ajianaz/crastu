@@ -1,0 +1,88 @@
+/// The text behind "Copy diagnostics": a short report the user can paste into an issue. Nothing is
+/// sent anywhere; the user decides to share it.
+///
+/// It holds the version, the system, the modules, the last events of this run, and the end record and
+/// crash note of the run before. Every line read from a file is made safe again, although it was when
+/// written, and is cut; the whole report is bounded. It never names the log folder's own path.
+namespace logs
+
+priv const EVENT_LINES: u64 = 40
+/// Lines taken from the top of the previous run's files: the reason comes first.
+priv const HEADER_LINES: u64 = 12
+priv const REPORT_BYTES: u64 = 24576
+/// How much of the end of a file is read.
+priv const READ_BYTES: u64 = 65536
+priv const REPORT_CUT: str = "[report cut]\n"
+
+/// The report for this session. Never fails: what cannot be read is said to be missing.
+pub fn Session.diagnostics(s: Session) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let out = "Crastu diagnostics\n"
+    push_lines(mut out, head_lines(file_in(s, SESSION_FILE), 2 * HEADER_LINES), s.home)
+    out.push("\nlast events of this run:\n")
+    push_lines(mut out, last_events(s), s.home)
+    match s.previous() {
+        .None => out.push("\nprevious run: none found\n"),
+        .Some(run) => {
+            out.push("\nprevious run: ${run.name}, ${end_text(run.end)}\n")
+            for file in [END_FILE, CRASH_FILE] {
+                out.push("$file:\n")
+                push_lines(mut out, head_lines(std.path.join(std.path.join(s.app_dir, run.name), file), HEADER_LINES), s.home)
+            }
+        },
+    }
+    bounded(move out)
+}
+
+/// The report when there is no session (its folder could not be made).
+pub fn diagnostics_without_session(app: str, version: str, home: str) -> str {
+    "Crastu diagnostics\napp: ${plain_name(app)}\nversion: ${safe_text(version, home, 64)}\nos: ${os_name()}\nno log folder\n"
+}
+
+priv fn end_text(end: RunEnd) -> str {
+    match end {
+        .Running => "still running",
+        .Finished(outcome) => match outcome { .Ok => "ended normally", .Error => "ended with an error" },
+        .Crashed { explained: true } => "crashed",
+        .Crashed { explained: false } => "ended without a word (killed, or the power went)",
+    }
+}
+
+priv fn push_lines(mut out: str, lines: Vec<str>, home: str) {
+    if lines.is_empty() { out.push("  none\n") }
+    for line in lines { out.push("  ${safe_text(line, home, LINE_CHARS)}\n") }
+}
+
+/// The newest event lines, reaching into the rotated file when the current one is short.
+priv fn last_events(s: Session) -> Vec<str> needs { std.sys.Fs } {
+    let path = file_in(s, EVENTS_FILE)
+    let lines = tail_lines(path, EVENT_LINES)
+    if lines.len() == EVENT_LINES { return lines }
+    let older = tail_lines("$path.1", EVENT_LINES - lines.len())
+    older.append_move(move lines)
+    older
+}
+
+/// The last `n` complete lines of a file.
+priv fn tail_lines(path: str, n: u64) -> Vec<str> needs { std.sys.Fs } {
+    let end = read_end(path, READ_BYTES)
+    let lines = end.text.lines()
+    // The first line may have started before what was read.
+    let first: u64 = if end.whole { 0 } else { 1 }
+    lines.slice(std.num.min(lines.len(), std.num.max(first, std.u64.saturating_sub(lines.len(), n))), lines.len())
+}
+
+/// The first `n` lines of a small file; of a file over `READ_BYTES`, nothing.
+priv fn head_lines(path: str, n: u64) -> Vec<str> needs { std.sys.Fs } {
+    let end = read_end(path, READ_BYTES)
+    if !end.whole { return [] }
+    let lines = end.text.lines()
+    lines.slice(0, std.num.min(lines.len(), n))
+}
+
+/// `text` cut to `REPORT_BYTES` at a line end, with a marker.
+priv fn bounded(move text: str) -> str {
+    if text.len() <= REPORT_BYTES { return text }
+    let cut = std.num.min(REPORT_BYTES - REPORT_CUT.len(), text.len())
+    while cut > 0 && text.byte(cut - 1) != '\n' { cut -= 1 }
+    "${text[0..cut]}$REPORT_CUT"
+}
