@@ -16,35 +16,42 @@ const MIN_TAIL: u64 = 16000
 /// Shorter audio than 100 ms holds no word.
 const MIN_SPEECH: u64 = 1600
 
-/// Whisper makes up sentences for a piece without a voice, so such a piece is left out. A voice is
-/// sound for this many windows in a row, which one key click is not.
-const VOICE_WINDOWS: u64 = 2
+/// Whisper makes up sentences for a piece without a voice, but a word that is lost is worse. So a piece
+/// is left out only when it is surely not speech: too quiet as a whole, or level from end to end.
+/// Under -70 dBFS (RMS) it is too quiet: a muted microphone or its own hiss.
+const QUIET: f64 = 0.000316
 
-/// From -40 dBFS (RMS) on, any sound counts, also one that never pauses. Noise that loud passes too.
+/// From -40 dBFS (RMS) on, a sound counts also when it never changes. Noise that loud passes too.
 const LOUD: f64 = 0.01
 
-/// Under -66 dBFS (RMS) nothing counts: a muted microphone or its own hiss.
-const HISS: f64 = 0.0005
+/// Speech rises and falls: some 100 ms of it are 3 dB louder than the quietest 100 ms. The steady noise
+/// of a room is not, once it lasts this long.
+const RISES: f64 = 1.4
+const TELLING: u64 = 10
 
-/// Between the two a sound has to stand out 10 dB above the quietest tenth of its piece: speech
-/// rises and falls, the noise of a room stays level.
-const STANDS_OUT: f64 = 3.16
+/// Under -100 dBFS there is no sound at all, as while a microphone starts.
+const NOTHING: f64 = 0.00001
+
+/// A click has nine tenths of its energy within 30 ms.
+const CLICK_STEP: u64 = 160
+const CLICK_SHARE: f64 = 0.9
 
 /// Samples `start..end`.
 @derive(Copy, Eq, Show)
 pub struct Piece { pub start: u64, pub end: u64 }
 
 /// The pieces of `samples` worth transcribing, in order. A cut falls in the quietest 100 ms of the
-/// 8 seconds before the limit. Pieces that are silent or too short are left out.
-pub fn split_speech(samples: [f32]) -> Vec<Piece> {
+/// 8 seconds before the limit. Pieces that are too short are left out, and unless `everything` is
+/// wanted those that are surely not speech.
+pub fn split_speech(samples: [f32], everything: bool = false) -> Vec<Piece> {
     let pieces: Vec<Piece> = []
     let start: u64 = 0
     while samples.len() - start > MAX_PIECE {
         let cut = quietest_point(samples, start + MAX_PIECE - SEARCH, std.num.min(start + MAX_PIECE, samples.len() - MIN_TAIL))
-        push_audible(mut pieces, samples, Piece { start, end: cut })
+        push_audible(mut pieces, samples, Piece { start, end: cut }, everything)
         start = cut
     }
-    push_audible(mut pieces, samples, Piece { start, end: samples.len() })
+    push_audible(mut pieces, samples, Piece { start, end: samples.len() }, everything)
     pieces
 }
 
@@ -64,9 +71,9 @@ priv fn quietest_point(samples: [f32], from: u64, to: u64) -> u64 {
     best
 }
 
-priv fn push_audible(mut pieces: Vec<Piece>, samples: [f32], piece: Piece) {
+priv fn push_audible(mut pieces: Vec<Piece>, samples: [f32], piece: Piece, everything: bool) {
     if piece.end - piece.start < MIN_SPEECH { return }
-    if has_voice(samples[piece.start..piece.end]) { pieces.push(piece) }
+    if everything || has_voice(samples[piece.start..piece.end]) { pieces.push(piece) }
 }
 
 /// The mean of the squares.
@@ -76,17 +83,32 @@ priv fn power(samples: [f32]) -> f64 {
     sum / samples.len().to_f64()
 }
 
-/// Whether somebody may be speaking. In doubt yes: a word that is lost is worse than one made up.
+/// Whether somebody may be speaking. In doubt yes.
 priv fn has_voice(samples: [f32]) -> bool {
     let count = samples.len() / WINDOW
     let levels: Vec<f64> = [std.f64.sqrt(power(samples[i * WINDOW..(i + 1) * WINDOW])) for i in 0..count]
-    let sorted = levels.clone()
-    sorted.sort()
-    let floor = sorted[count / 10]
-    let row: u64 = 0
-    for level in levels {
-        row = if level >= LOUD || (level >= HISS && level >= floor * STANDS_OUT) { row + 1 } else { 0 }
-        if row >= std.num.min(VOICE_WINDOWS, count) { return true }
+    if !levels.any({ l => l >= QUIET }) { return false }
+    if count < TELLING { return true }
+    // The silence before the first sound says nothing about the room, nor does the window it ends in.
+    let first: u64 = 0
+    while first < count && levels[first] < NOTHING { first += 1 }
+    if first > 0 { first += 1 }
+    let quietest: f64 = std.f64.INFINITY
+    for i in first..count { quietest = std.f64.min(quietest, levels[i]) }
+    for i in first..count {
+        let stands_out = levels[i] >= LOUD || levels[i] >= quietest * RISES
+        if stands_out && !is_click(samples[i * WINDOW..(i + 1) * WINDOW]) { return true }
+    }
+    false
+}
+
+/// Whether nearly all of the sound in one window is within three steps.
+priv fn is_click(window: [f32]) -> bool {
+    let steps: Vec<f64> = [power(window[i * CLICK_STEP..(i + 1) * CLICK_STEP]) for i in 0..WINDOW / CLICK_STEP]
+    let sum: f64 = 0.0
+    for s in steps { sum += s }
+    for i in 2..steps.len() {
+        if steps[i - 2] + steps[i - 1] + steps[i] >= sum * CLICK_SHARE { return true }
     }
     false
 }

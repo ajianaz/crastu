@@ -38,7 +38,7 @@ fn speech_in(room: f32, rms: f32) -> Vec<f32> {
 
 test "a room without a voice has no pieces, however long it lasts" {
     for rms in [0.0002f32, 0.0006, 0.0018, 0.005] {
-        for len in [8000u64, 48000, 1000000] { assert split_speech(noise(len, rms, 7)).is_empty() }
+        for len in [16000u64, 48000, 1000000] { assert split_speech(noise(len, rms, 7)).is_empty() }
     }
 }
 
@@ -49,6 +49,38 @@ test "quiet speech passes in a quiet room" {
     }
     // Loud and without a pause, over a loud room.
     assert split_speech(noise(32000, 0.02, 5)).len() == 1
+}
+
+/// A voice that fills the hold: syllables of 180 ms that run into each other, 6 dB apart.
+fn close_speech(len: u64, rms: f32, room: f32) -> Vec<f32> {
+    let samples = noise(len, room, 3)
+    for i in 0..len {
+        let loud: f32 = if (i / 2880) % 2 == 0 { rms } else { rms * 0.5 }
+        samples[i] = samples[i] + loud * 1.414 * std.f32.sin(i.to_f32() * 0.0785)
+    }
+    samples
+}
+
+test "speech that fills the hold passes, also a short word and also far away" {
+    // From -30 to -60 dBFS; a peak of -45 dBFS is about -57.
+    for (rms, room) in [(0.0316f32, 0.0018f32), (0.01, 0.001), (0.0032, 0.0006), (0.0014, 0.0003), (0.001, 0.0)] {
+        for len in [4000u64, 8000, 16000, 32000, 112000, 272000] {
+            assert split_speech(close_speech(len, rms, room)).len() == 1
+        }
+    }
+}
+
+test "the silence while the microphone starts does not make the room a voice" {
+    let samples: Vec<f32> = Vec.filled(4000, 0.0f32)
+    samples.append_copy(noise(44000, 0.0006, 7))
+    assert split_speech(samples).is_empty()
+    samples.append_copy(close_speech(8000, 0.003, 0.0006))
+    assert split_speech(samples).len() == 1
+}
+
+test "asked for everything, only what is too short is left out" {
+    assert split_speech(noise(48000, 0.0002, 7), true) == [Piece { start: 0, end: 48000 }]
+    assert split_speech(Vec.filled(1599, 0.5f32), true).is_empty()
 }
 
 test "a click is not a voice" {

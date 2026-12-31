@@ -1,5 +1,5 @@
 /// Speech to text with Whisper, through the sherpa-onnx C API. The app provides
-/// `sherpa.Stt` (the C shim) and `sherpa.Whisper(config)` and asks for `ports.Transcriber`.
+/// `sherpa.Stt` (the C shim) and `sherpa.Whisper(config, everything)` and asks for `ports.Transcriber`.
 namespace sherpa
 
 /// Where the model runs. Core ML works on macOS only; elsewhere sherpa-onnx falls back to the CPU.
@@ -41,14 +41,15 @@ pub shareable extern service Stt {
 }
 
 /// Loads the model on `warm_up` or on the first transcription, keeps it, and frees it with the
-/// layer. Audio without speech gives an empty transcript and never reaches the model.
-pub layer Whisper(config: WhisperConfig): ports.Transcriber needs { Stt } {
+/// layer. Audio without speech gives an empty transcript and never reaches the model, except while
+/// `everything` is set: then no sound is taken for silence.
+pub layer Whisper(config: WhisperConfig, everything: std.sync.Atomic<bool>): ports.Transcriber needs { Stt } {
     let h: u64 = open(config)
     defer release(h)
 
     fn warm_up() fails { ports.Failure } { load(h)? }
     fn transcribe(samples: [f32], options: ports.SpeechOptions) -> ports.Transcript fails { ports.Failure } {
-        provide { Handle(h) } { transcribe_pieces(samples, options)? }
+        provide { Handle(h) } { transcribe_pieces(samples, options, everything.load(.Acquire))? }
     }
 }
 
@@ -107,9 +108,9 @@ priv fn load(h: u64) needs { Stt } fails { ports.Failure } {
     if load_failure(Stt.load(h)) is .Some(failure) { fail failure }
 }
 
-priv fn transcribe_pieces(samples: [f32], options: ports.SpeechOptions) -> ports.Transcript needs { Model } fails { ports.Failure } {
+priv fn transcribe_pieces(samples: [f32], options: ports.SpeechOptions, everything: bool = false) -> ports.Transcript needs { Model } fails { ports.Failure } {
     let began = std.perf.now_ns()
-    let pieces = split_speech(samples)
+    let pieces = split_speech(samples, everything)
     let text = ""
     // Set by the caller or by the first piece with words, so one recording stays in one language.
     let language = match options.language { .Some(tag) => whisper_language(tag), .None => "" }
