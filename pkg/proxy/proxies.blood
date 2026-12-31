@@ -50,6 +50,9 @@ pub shareable service Proxies {
     priv fn unclaim(key: str);
     /// A new file has the place of `key`.
     priv fn renewed(key: str);
+    /// Remembers that no good copy can be made of this very file, until `clear`.
+    priv fn refuse(source: Source);
+    priv fn is_refused(source: Source) -> bool;
     /// Whether the proxy of `source` is there and good.
     priv fn has(source: Source) -> bool;
     /// Makes sure that `more` bytes fit into the folder and on the disk, removing the proxies that
@@ -79,10 +82,14 @@ pub layer Proxies.Folder(folder: OwnedFolder, settings: Settings): Proxies
     fn place_for(source: Source, purpose: Purpose) -> Place { place(shelf, dir, source, purpose) }
     fn let_go(hold: u64) {
         let now = std.sys.Clock.wall()
-        shelf.with { mut s => if s.holds.remove(hold) is .Some(key) { s.let_go(dir, key, now) } }
+        shelf.with { mut s => if s.holds.remove(hold) is .Some(held) { s.let_go(dir, held.key, now) } }
     }
     fn reject(hold: u64) {
-        shelf.with { mut s => if s.holds.remove(hold) is .Some(key) { s.reject(dir, key) } }
+        let now = std.sys.Clock.wall()
+        shelf.with { mut s =>
+            let .Some(held) = s.holds.remove(hold) else { return }
+            if held.old { s.let_go(dir, held.key, now) } else { s.reject(dir, held.key) }
+        }
     }
     fn usage() -> Usage {
         let all = files_in(dir)
@@ -97,6 +104,13 @@ pub layer Proxies.Folder(folder: OwnedFolder, settings: Settings): Proxies
     fn claim(key: str) -> bool { shelf.with { mut s => s.making.insert(key.clone()) } }
     fn unclaim(key: str) { shelf.with { mut s => let _ = s.making.remove(key) } }
     fn renewed(key: str) { shelf.with { mut s => s.renew(key) } }
+    fn refuse(source: Source) {
+        std.sys.Fs.write(refusal(dir, source), std.bytes.of_str(std.json.encode(source.stamp))) ?? ()
+    }
+    fn is_refused(source: Source) -> bool {
+        let text = std.sys.Fs.read_text(refusal(dir, source)) ?? return false
+        (std.json.decode<Stamp>(text) ?? return false) == source.stamp
+    }
     fn has(source: Source) -> bool {
         let p = place(shelf, dir, source, .Preview)
         shelf.with { mut s => let _ = s.holds.remove(p.hold) }
@@ -113,11 +127,14 @@ pub layer Proxies.Off: Proxies {
     fn reject(_hold: u64) {}
     fn usage() -> Usage { Usage { files: 0, bytes: 0 } }
     fn clear() -> u64 { 0 }
-    fn settings() -> Settings { Settings { above: std.u32.MAX } }
+    fn settings() -> Settings { Settings {} }
     fn change(_settings: Settings) {}
     fn claim(_key: str) -> bool { true }
     fn unclaim(_key: str) {}
     fn renewed(_key: str) {}
+    fn refuse(_source: Source) {}
+    /// So `request` never queues a job.
+    fn is_refused(_source: Source) -> bool { true }
     fn has(_source: Source) -> bool { false }
     fn make_room(_more: u64) -> bool { false }
     fn paths(_key: str) -> (str, str) { ("", "") }
@@ -125,8 +142,8 @@ pub layer Proxies.Off: Proxies {
 
 priv struct Shelf {
     settings: Settings
-    /// The keys (from `key_of`) of the open proxies, by hold.
-    holds: Map<u64, str> = Map.new()
+    /// The open proxies.
+    holds: Map<u64, Held> = Map.new()
     last_hold: u64 = 0
     /// Rejected while somebody else still had them open: not given out, and removed with the last hold.
     broken: Set<str> = Set.new()
@@ -134,6 +151,10 @@ priv struct Shelf {
     /// Proxies whose header was read, with the file as it was then.
     checked: Map<str, Seen> = Map.new()
 }
+
+/// `key` is a name from `key_of`. `old` when another file has its place since: the reader may open the
+/// path again, so the new file stays too, but what the reader says about it means the old one.
+priv struct Held { key: str, old: bool = false }
 
 @derive(Copy, Eq)
 priv struct Seen { bytes: u64, modified: std.time.Timestamp }
@@ -144,7 +165,7 @@ priv fn open_shelf(dir: str, settings: Settings) -> std.sync.Mutex<Shelf> needs 
     // The free space is asked for by folder, so it has to be there from the start.
     std.sys.Fs.make_dir_all(dir) ?? ()
     for f in files_in(dir) {
-        if !(f.state is .Done) { let _ = remove_file(dir, f.name) }
+        if f.state is .Partial | .Stale { let _ = remove_file(dir, f.name) }
     }
     std.sync.Mutex.new(Shelf { settings })
 }
@@ -167,7 +188,7 @@ priv fn place(shelf: std.sync.Mutex<Shelf>, dir: str, source: Source, purpose: P
         }
         shelf.with { mut s =>
             if found is .Good { return s.touch(dir, key, seen, now) }
-            if s.holds.remove(hold) is .Some(key) && found is .Bad { s.reject(dir, key) }
+            if s.holds.remove(hold) is .Some(held) && found is .Bad && !held.old { s.reject(dir, held.key) }
         }
         if !(found is .Good) { return original }
     }
@@ -185,7 +206,7 @@ priv fn Shelf.take(mut s: Shelf, dir: str, key: str, now: std.time.Timestamp) ->
     let known = s.checked.lookup(key) == .Some(seen)
     if known { s.touch(dir, key, seen, now) }
     s.last_hold += 1
-    s.holds.insert(s.last_hold, key.clone())
+    s.holds.insert(s.last_hold, Held { key: key.clone() })
     .Some((s.last_hold, seen, known))
 }
 
@@ -212,13 +233,10 @@ priv fn Shelf.reject(mut s: Shelf, dir: str, key: str) needs { std.sys.Fs } {
     }
 }
 
-/// A new file has the place of `key`. Holds on the one before say nothing about it, so they end.
 priv fn Shelf.renew(mut s: Shelf, key: str) {
     let _ = s.checked.remove(key)
     let _ = s.broken.remove(key)
-    for (hold, held) in s.holds.entries() {
-        if held == key { let _ = s.holds.remove(hold) }
-    }
+    for hold in s.holds.keys() { let _ = s.holds.modify(hold) { mut held => if held.key == key { held.old = true } } }
 }
 
 /// Whether the file is gone.
@@ -227,7 +245,7 @@ priv fn Shelf.drop_file(mut s: Shelf, dir: str, key: str) -> bool needs { std.sy
     remove_file(dir, "$key$DONE")
 }
 
-priv fn Shelf.is_held(s: Shelf, key: str) -> bool { s.holds.values_view().any({ held => held == key }) }
+priv fn Shelf.is_held(s: Shelf, key: str) -> bool { s.holds.values_view().any({ held => held.key == key }) }
 
 priv fn Shelf.is_busy(s: Shelf, f: File) -> bool {
     let key: str = f.name[0..64].clone()
@@ -297,6 +315,8 @@ pub fn stamp_of(path: str) -> Option<Stamp> needs { std.sys.Fs } {
     let stat = std.sys.Fs.stat(real) ?? return .None
     .Some(Stamp { bytes: stat.len, modified_ns: stat.modified.ns })
 }
+
+priv fn refusal(dir: str, source: Source) -> str { std.path.join(dir, "${key_of(source.fingerprint)}$REFUSED") }
 
 /// Whether it worked. A file that stays is found again by the next call.
 priv fn remove_file(dir: str, name: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.remove(std.path.join(dir, name))) is .Ok }

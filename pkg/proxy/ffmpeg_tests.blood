@@ -8,12 +8,21 @@ priv layer FfmpegMedia: ports.Media needs { std.sys.Process } {
 
     fn probe(path: str) -> ports.MediaInfo fails { ports.Failure } { ffprobe(path)? }
     fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } {
+        if want.format is .Luma {
+            return add(jobs, ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0", path.clone(), "${want.start_us}"])
+        }
         let at = "${want.start_us / 1000}ms"
         add(jobs, ["ffmpeg", "-v", "error", "-ss", at, "-i", path.clone(), "-frames:v", "1", "-an",
             "-vf", "scale=${want.width}:-2", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
     }
     fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
-        pixels = run(command(jobs, reader))?
+        let argv = command(jobs, reader)
+        // `measure_seeks` times only the picture; the times of the frames cost another program.
+        if argv[0] == "ffprobe" {
+            let at = frame_at(argv, std.num.parse_u64(argv[argv.len() - 1]) ?? 0)?
+            return at.map({ move at_us => ports.FrameInfo { at_us, width: 0, height: 0 } })
+        }
+        pixels = run(argv)?
         if pixels.is_empty() { .None } else { .Some(ports.FrameInfo { at_us: 0, width: 0, height: 0 }) }
     }
     fn open_copy(source: str, target: str, max_height: u32) -> u64 fails { ports.Failure } {
@@ -51,6 +60,21 @@ priv fn run(argv: Vec<str>) -> Vec<u8> needs { std.sys.Process } fails { ports.F
     let out = std.sys.run_capture_batch([cmd], 1) catch { _ => fail unsupported() }
     if out.len() != 1 || !(out[0].status is .Code { code: 0 }) { fail unsupported() }
     out[0].stdout.view_of().to_vec()
+}
+
+/// The time of the frame shown at `start_us`: the last one that is not later, else the first. The
+/// last word of `argv` is that time and not for the program.
+priv fn frame_at(argv: Vec<str>, start_us: u64) -> Option<u64> needs { std.sys.Process } fails { ports.Failure } {
+    let text = std.text.from_utf8(run(argv.slice(0, argv.len() - 1))?) catch { _ => fail unsupported() }
+    let times: Vec<u64> = []
+    for line in text.lines() {
+        let secs = std.num.parse_f64(line.replace(",", "").trim()) ?? continue
+        times.push(std.f64.round(secs * 1_000_000.0).to_u64())
+    }
+    times.sort()
+    let shown = times.filter({ t => t <= start_us })
+    if !shown.is_empty() { return .Some(shown[shown.len() - 1]) }
+    if times.is_empty() { .None } else { .Some(times[0]) }
 }
 
 priv fn ffprobe(path: str) -> ports.MediaInfo needs { std.sys.Process } fails { ports.Failure } {
@@ -150,5 +174,35 @@ test "seek latency, with and without the proxy" {
         std.sys.Stdio.eprintln("source: $source")
         std.sys.Stdio.eprintln("proxy:  $copy")
         std.sys.Stdio.eprintln("bytes:  ${std.sys.Fs.stat(path)?.len} source, ${std.sys.Fs.stat(proxy)?.len} proxy, ${copy_bytes(info)} estimated")
+    }
+}
+
+/// Every row is the end of an `ffmpeg` command for two seconds of picture with a file name.
+test "copies of files that round times differently, start late or stand still are accepted" {
+    provide { std.sys.Host, FfmpegMedia } {
+        if !has_ffmpeg() { return }
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let kinds: Vec<(str, str, str)> = [
+            ("30000/1001", "null", "ntsc.mkv"), ("30", "null", "even.mkv"), ("60", "null", "fast.flv"), ("24", "null", "film.mp4"),
+            ("30", "setpts=PTS+0.4/TB", "late.mkv"), ("30", "select='eq(n,0)+eq(n,59)'", "still.mkv"),
+        ]
+        for (rate, filter, name) in kinds {
+            let path = tmp.join(name)?
+            let _ = run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=$rate:d=2", "-vf", filter.clone(), "-fps_mode", "vfr",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", path.clone()])?
+            let source = Source { path: path.clone(), fingerprint: name.clone(), info: ports.Media.probe(path)?, stamp: stamp_of(path) ?? fail unsupported() }
+            let .Some(video) = source.info.video else { assert false; return }
+            let copy = tmp.join("$name.copy.mov")?
+            let id = ports.Media.open_copy(path, copy, 180)?
+            assert ports.Media.copy_step(id)? is .None
+            std.test.assert_eq(name, has_same_times(source, video, copy)?, true)
+            // The same pictures a tenth of a second late are found out, except where the encoder filled
+            // the gap at the start with frames: three frames later there is a frame again.
+            if name == "late.mkv" { continue }
+            let late = tmp.join("$name.late.mov")?
+            let _ = run(["ffmpeg", "-v", "error", "-itsoffset", "0.1", "-i", copy.clone(), "-c", "copy", "-avoid_negative_ts", "disabled", "-use_editlist", "1", late.clone()])?
+            std.test.assert_eq("late $name", has_same_times(source, video, late)?, false)
+        }
     }
 }

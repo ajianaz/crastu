@@ -4,6 +4,7 @@ Phone and camera files are long-GOP: a seek decodes from the last keyframe, so s
 
 - A `Source` holds what `stamp_of(path)` gave before the content was read for the fingerprint. When the file changed since then, no proxy is made or shown for it.
 - `request(source)` queues the copy when `source` needs one. `make(job)` is the work for the app's `jobs.Worker`, for jobs of kind `KIND`.
+- A film whose copy comes out wrong is remembered in the folder and not copied again, until it changes or `clear` is called.
 - `Proxies.place_for(source, purpose)` gives the file to read: the proxy for `.Preview` and `.Scrub` once it is complete, the original for `.Export` always. Give the `hold` back with `let_go`, or with `reject` when the proxy turned out to be broken.
 - `Proxies.usage`, `clear`, `settings` and `change` are for Settings, Storage. The app stores the `Settings` value.
 - The app provides `Disk.Df`, a `ports.Media` and `Proxies.Folder(owned_folder(owner, dir), settings)`; `owner` is the `jobs.Owner` of the data folder. A process without it provides `Proxies.Off`.

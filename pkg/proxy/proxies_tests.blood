@@ -162,7 +162,11 @@ test "a passing error keeps the proxy" {
             Bench.set_fault(.Passing)
             assert !Proxies.place_for(source, .Scrub).is_proxy()
             Bench.set_fault(.Sound)
-            assert Proxies.place_for(source, .Scrub).is_proxy()
+            let place = Proxies.place_for(source, .Scrub)
+            assert place.is_proxy()
+            Proxies.let_go(place.hold)
+            // The try that failed holds nothing.
+            assert Proxies.clear() == 1000
         }
     }
 }
@@ -231,5 +235,39 @@ test "a process that does not own the jobs reads every file itself" {
         let source = film(tmp.path(), "beach")?
         assert Proxies.place_for(source, .Scrub) == Place { path: source.path.clone(), hold: 0 }
         assert request(source)? is .None
+    }
+}
+
+test "closing a proxy counts as using it" {
+    provide { std.sys.Host, BenchLive, SkipClock, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { Proxies.Folder(owned_folder(owner, folder), Settings { folder_bytes: 2000 }) } {
+            let other = film(tmp.path(), "city")?
+            for f in [source.clone(), other.clone()] { put_proxy(folder, f, 1000, 1)? }
+            let first = Proxies.place_for(source, .Scrub)
+            Bench.skip(1_000_000_000)
+            Proxies.let_go(Proxies.place_for(other, .Scrub).hold)
+            Bench.skip(1_000_000_000)
+            Proxies.let_go(first.hold)
+            assert Proxies.make_room(1000)
+            assert Proxies.has(source) && !Proxies.has(other)
+        }
+    }
+}
+
+test "the stamp of a link is that of the file behind it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let real = film(tmp.path(), "beach")?
+        let link = tmp.join("link.mov")?
+        let _ = std.sys.Process.run(std.sys.argv_command(["ln", "-s", real.path.clone(), link.clone()]))?
+        assert stamp_of(link) == .Some(real.stamp)
+        assert stamp_of(tmp.join("nothing.mov")?) is .None
     }
 }
