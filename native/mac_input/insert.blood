@@ -4,8 +4,15 @@ namespace mac_input
 
 /// UTF-16 units one keyboard event can carry.
 pub const CHUNK_UNITS: u64 = 20
-/// The slowest paste measured was read after 83 ms.
+/// The slowest paste measured was read after 83 ms. After this the target is asked if it is busy.
 pub const READ_TIMEOUT_MS: u64 = 1000
+/// How long a target that does not answer keeps its promise.
+pub const SLOW_LIMIT_MS: u64 = 5000
+/// An app that answers may still have the paste queued: time to read it before it counts as ignored.
+pub const ANSWER_GRACE_MS: u64 = 250
+priv const ASK_AGAIN_MS: u64 = 50
+/// A clipboard manager can read first, so the clipboard stays ours this long after Cmd+V.
+pub const RESTORE_AFTER_MS: u64 = 250
 /// After the first read, time for the target to ask for other representations.
 pub const SETTLE_MS: u32 = 50
 pub const FOCUS_TIMEOUT_MS: u64 = 500
@@ -23,6 +30,19 @@ pub enum Promise {
     Broken
 }
 
+@derive(Copy, Eq, Show)
+pub enum Restore {
+    Back
+    /// Somebody else wrote to the clipboard, and theirs was kept.
+    Changed
+    /// The system refused. The saved clipboard is still there for another try.
+    Failed
+}
+
+/// What became of a Cmd+V.
+@derive(Copy, Eq, Show)
+priv enum Reading { Read, Ignored, Slow }
+
 /// The system calls the flow is made of.
 pub service TextHost {
     fn now_ms() -> u64;
@@ -33,14 +53,16 @@ pub service TextHost {
     fn can_post() -> bool;
     fn front() -> Option<ports.FocusTarget>;
     fn activate(pid: i32) -> bool;
+    /// Whether the app answers right now; false also when that cannot be told.
+    fn responsive(pid: i32) -> bool;
     fn post_paste() -> bool;
     fn post_text(units: [u16]) -> bool;
     /// Saves the clipboard and promises `text` on it. Unless `.Untouched`, `restore` must follow.
     fn promise(text: str) -> Promise;
     /// How often the promise was asked for.
     fn reads() -> u32;
-    /// Puts the saved clipboard back, unless somebody else wrote to it since. True when it is back.
-    fn restore() -> bool;
+    /// Puts the saved clipboard back, unless somebody else wrote to it since.
+    fn restore() -> Restore;
 }
 
 /// Where the chunk that starts at `from` ends: at most `CHUNK_UNITS` on, never inside a surrogate pair.
@@ -62,7 +84,7 @@ pub fn insert_text(text: str, target: ports.FocusTarget) -> ports.InsertReport n
         bring_back(target)?
         // The app that came to the front may be the one with the password field.
         refuse_secure()?
-        let (pasted, clean) = paste(text)
+        let (pasted, clean) = paste(text, target)?
         restored = clean
         if !pasted {
             how = .Type
@@ -102,31 +124,68 @@ priv fn bring_back(target: ports.FocusTarget) needs { TextHost } fails { ports.F
     TextHost.spin(FOCUS_SETTLE_MS)
 }
 
-/// Whether the target took the text, and whether the user's clipboard is as it should be.
-priv fn paste(text: str) -> (bool, bool) needs { TextHost } {
+/// Whether the target took the text, and whether the user's clipboard is as it should be. On a
+/// failure the clipboard has been put back.
+priv fn paste(text: str, target: ports.FocusTarget) -> (bool, bool) needs { TextHost } fails { ports.Failure } {
     match TextHost.promise(text) {
-        .Untouched => (false, true),
-        .Broken => (false, TextHost.restore()),
-        .Written => {
-            let pasted = TextHost.post_paste() && wait_for_read()
-            if pasted { TextHost.spin(SETTLE_MS) }
-            (pasted, TextHost.restore())
-        },
+        .Untouched => return (false, true),
+        .Broken => return (false, put_back()),
+        .Written => (),
     }
+    // Reading the old clipboard can take long, and the user may have moved on since.
+    TextHost.spin(STEP_MS)
+    if !is_front(target.pid) || TextHost.secure() {
+        let _ = put_back()
+        refuse_secure()?
+        fail ports.Failure { kind: .Internal, message: "Focus moved to another app, so no text was inserted" }
+    }
+    let posted = TextHost.now_ms()
+    if !TextHost.post_paste() { return (false, put_back()) }
+    let reading = wait_for_read(target.pid, posted)
+    if reading is .Read {
+        TextHost.spin(SETTLE_MS)
+        while TextHost.now_ms() < posted + RESTORE_AFTER_MS { TextHost.spin(STEP_MS) }
+    }
+    let restored = put_back()
+    if reading is .Slow {
+        // Typing now could put the text in twice once the app catches up.
+        fail ports.Failure { kind: .Timeout, message: "The app is not responding, so no text was inserted" }
+    }
+    (reading is .Read, restored)
 }
 
-priv fn wait_for_read() -> bool needs { TextHost } {
-    let deadline = TextHost.now_ms() + READ_TIMEOUT_MS
+priv fn put_back() -> bool needs { TextHost } {
+    let first = TextHost.restore()
+    let last = if first is .Failed { TextHost.restore() } else { first }
+    last is .Back
+}
+
+/// Tells an app that ignored the paste from one too busy to get to it. Ignored takes two answers
+/// with time for the paste in between, because an app can answer before it handles its keys.
+priv fn wait_for_read(pid: i32, posted: u64) -> Reading needs { TextHost } {
+    let answered = false
+    let ask_at = posted + READ_TIMEOUT_MS
     while TextHost.reads() == 0 {
-        if TextHost.now_ms() >= deadline { return false }
-        TextHost.spin(STEP_MS)
+        if TextHost.now_ms() >= posted + SLOW_LIMIT_MS { return .Slow }
+        if TextHost.now_ms() >= ask_at {
+            let answers = TextHost.responsive(pid)
+            // A request that came in while asking is delivered here.
+            TextHost.spin(STEP_MS)
+            if answers && answered { return if TextHost.reads() == 0 { .Ignored } else { .Read } }
+            answered = answers
+            ask_at = TextHost.now_ms() + (if answers { ANSWER_GRACE_MS } else { ASK_AGAIN_MS })
+        } else {
+            TextHost.spin(STEP_MS)
+        }
     }
-    true
+    .Read
 }
 
 priv fn type_out(text: str, target: ports.FocusTarget) needs { TextHost } fails { ports.Failure } {
     let units = std.utf16.utf8_to_utf16(text)
     let from: u64 = 0
+    // So that the first look at the focus is a current one.
+    TextHost.spin(STEP_MS)
     while from < units.len() {
         // Never type into an app the user did not dictate to, or into a password field.
         if !is_front(target.pid) {

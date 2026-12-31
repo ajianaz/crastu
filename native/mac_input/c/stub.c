@@ -34,6 +34,11 @@ int32_t crastu_input_activate(int32_t pid) {
     return CRASTU_INPUT_UNSUPPORTED;
 }
 
+int32_t crastu_input_responsive(int32_t pid) {
+    (void)pid;
+    return 0;
+}
+
 int32_t crastu_input_post_paste(void) { return CRASTU_INPUT_UNSUPPORTED; }
 
 int32_t crastu_input_post_text(const uint16_t *units, size_t len) {

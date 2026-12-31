@@ -88,6 +88,18 @@ int32_t crastu_input_activate(int32_t pid) {
     }
 }
 
+int32_t crastu_input_responsive(int32_t pid) {
+    AXUIElementRef element = AXUIElementCreateApplication(pid);
+    if (element == NULL) return 0;
+    AXUIElementSetMessagingTimeout(element, 0.1f);
+    CFTypeRef value = NULL;
+    AXError error = AXUIElementCopyAttributeValue(element, kAXFocusedUIElementAttribute, &value);
+    if (value != NULL) CFRelease(value);
+    CFRelease(element);
+    /* Only what the app itself can have said counts; a timeout is kAXErrorCannotComplete. */
+    return error == kAXErrorSuccess || error == kAXErrorNoValue || error == kAXErrorAttributeUnsupported ? 1 : 0;
+}
+
 /* Makes both halves of a key press before posting either, so a failure cannot leave a key down.
  * The flags are set in full: a modifier the user still holds must not change the press. */
 static int32_t post_press(CGKeyCode code, CGEventFlags flags, const uint16_t *units, size_t len) {
@@ -178,8 +190,7 @@ void crastu_input_clip_close(uint64_t handle) {
 }
 
 /* Copies of every item with every type, or nil when any of it cannot be read. */
-static NSArray<NSPasteboardItem *> *_Nullable copy_items(NSPasteboard *board) {
-    NSArray<NSPasteboardItem *> *items = board.pasteboardItems;
+static NSArray<NSPasteboardItem *> *_Nullable copy_items(NSArray<NSPasteboardItem *> *_Nullable items) {
     if (items == nil) return nil;
     NSMutableArray<NSPasteboardItem *> *copies = [NSMutableArray arrayWithCapacity:items.count];
     for (NSPasteboardItem *item in items) {
@@ -196,13 +207,15 @@ static NSArray<NSPasteboardItem *> *_Nullable copy_items(NSPasteboard *board) {
 int32_t crastu_input_clip_promise(uint64_t handle, const uint8_t *text, size_t len) {
     @autoreleasepool {
         CrastuInputClip *clip = clip_of(handle);
+        /* An earlier restore failed: the user's clipboard comes first. */
+        if (clip.saved != nil) crastu_input_clip_restore(handle);
         if (clip == nil || clip.saved != nil || text == NULL || len == 0 || len > kMaxTextBytes) {
             return CRASTU_INPUT_UNTOUCHED;
         }
         NSString *string = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
         if (string == nil) return CRASTU_INPUT_UNTOUCHED;
         NSInteger before = clip.board.changeCount;
-        NSArray<NSPasteboardItem *> *saved = copy_items(clip.board);
+        NSArray<NSPasteboardItem *> *saved = copy_items(clip.board.pasteboardItems);
         if (saved == nil || clip.board.changeCount != before) return CRASTU_INPUT_UNTOUCHED;
 
         CrastuInputProvider *provider = [[CrastuInputProvider alloc] init];
@@ -235,16 +248,23 @@ int32_t crastu_input_clip_restore(uint64_t handle) {
         CrastuInputClip *clip = clip_of(handle);
         NSArray<NSPasteboardItem *> *saved = clip.saved;
         if (saved == nil) return CRASTU_INPUT_FAILED;
-        int32_t result = CRASTU_INPUT_OK;
         if (clip.board.changeCount != clip.ours) {
-            result = CRASTU_INPUT_CHANGED;
-        } else {
-            [clip.board clearContents];
-            if (saved.count > 0 && ![clip.board writeObjects:saved]) result = CRASTU_INPUT_FAILED;
+            clip.saved = nil;
+            clip.provider = nil;
+            return CRASTU_INPUT_CHANGED;
+        }
+        /* An item can be written only once, so copies go out and the saved ones stay for a retry. */
+        NSArray<NSPasteboardItem *> *copies = copy_items(saved);
+        if (copies == nil) return CRASTU_INPUT_FAILED;
+        clip.ours = [clip.board clearContents];
+        BOOL wrote = copies.count == 0 || [clip.board writeObjects:copies];
+        clip.provider = nil;
+        if (!wrote) {
+            clip.ours = clip.board.changeCount;
+            return CRASTU_INPUT_FAILED;
         }
         clip.saved = nil;
-        clip.provider = nil;
-        return result;
+        return CRASTU_INPUT_OK;
     }
 }
 

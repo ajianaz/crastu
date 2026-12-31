@@ -49,6 +49,10 @@ void crastu_input_core_free(uint64_t core);
 void crastu_input_core_feed(uint64_t core, uint32_t type, int64_t keycode, uint64_t flags, uint64_t at_ms);
 /* The tap was off for a while: `down` is the key's real state now. */
 void crastu_input_core_resync(uint64_t core, uint32_t down, uint64_t at_ms);
+uint32_t crastu_input_core_held(uint64_t core);
+/* One reading of the key's real state during a hold. Two "up" readings in a row end the hold: the
+ * tap can miss a key-up without being disabled (secure input, screen lock). */
+void crastu_input_core_observe(uint64_t core, uint32_t down, uint64_t at_ms);
 /* Takes the oldest edge, or returns CRASTU_INPUT_EDGE_NONE. Never waits for an event. */
 uint32_t crastu_input_core_next(uint64_t core, uint64_t *at_ms);
 int64_t crastu_input_core_keycode(uint64_t core);
@@ -69,6 +73,8 @@ int32_t crastu_input_can_post(void);
 int32_t crastu_input_frontmost(int32_t *pid, uint8_t *bundle, size_t bundle_cap, uint64_t *bundle_len,
                                uint8_t *name, size_t name_cap, uint64_t *name_len);
 int32_t crastu_input_activate(int32_t pid);
+/* Whether the app's main thread answers right now. Waits at most a tenth of a second. */
+int32_t crastu_input_responsive(int32_t pid);
 int32_t crastu_input_post_paste(void);
 int32_t crastu_input_post_text(const uint16_t *units, size_t len);
 /* scratch != 0 opens a private pasteboard for tests instead of the user's clipboard. */
@@ -78,6 +84,7 @@ void crastu_input_clip_close(uint64_t clip);
 /* Saves the clipboard, then promises `text` on it. */
 int32_t crastu_input_clip_promise(uint64_t clip, const uint8_t *text, size_t len);
 uint32_t crastu_input_clip_reads(uint64_t clip);
+/* On CRASTU_INPUT_FAILED the saved clipboard is kept, so calling again tries again. */
 int32_t crastu_input_clip_restore(uint64_t clip);
 /* Test probe; refuses the user's clipboard. */
 int32_t crastu_input_probe_fill(uint64_t clip);
