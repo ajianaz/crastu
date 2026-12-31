@@ -1,0 +1,108 @@
+/// Media time in whole microseconds, frame rates and the `hh:mm:ss.ff` timecode.
+namespace core
+
+/// A point or span on a timeline. Negative values are offsets.
+@derive(Copy, Eq, std.Ord, Show)
+pub struct Time { pub micros: i64 }
+
+pub fn Time.from_millis(ms: i64) -> Time { Time { micros: ms * 1000 } }
+
+pub fn Time.from_secs(secs: f64) -> Time { Time { micros: std.f64.round(secs * 1000000.0).to_i64() } }
+
+pub fn Time.secs(t: Time) -> f64 { t.micros.to_f64() / 1000000.0 }
+
+pub fn Time.plus(a: Time, b: Time) -> Time { Time { micros: a.micros + b.micros } }
+
+pub fn Time.minus(a: Time, b: Time) -> Time { Time { micros: a.micros - b.micros } }
+
+/// A count or a rate that is never zero.
+pub type Positive = u32 where self > 0
+
+/// A video frame rate as a fraction, for example 30000/1001.
+@derive(Copy, Eq, Show)
+pub struct FrameRate { pub num: Positive, pub den: Positive }
+
+/// Whole frames per second, as the frame field of a timecode counts them (29.97 shows as 30).
+pub fn FrameRate.nominal(r: FrameRate) -> u64 {
+    (r.num.to_u64() + r.den.to_u64() / 2) / r.den.to_u64()
+}
+
+priv fn micros_per_frame(r: FrameRate) -> f64 { 1000000.0 * r.den.to_f64() / r.num.to_f64() }
+
+/// Times are whole microseconds, so a frame boundary can land a hair below the integer; the
+/// tolerance absorbs that.
+priv fn frame_of(r: FrameRate, micros: f64) -> i64 {
+    std.f64.floor(micros / micros_per_frame(r) + 0.001).to_i64()
+}
+
+/// The index of the frame that contains `t`.
+pub fn Time.frame(t: Time, rate: FrameRate) -> i64 { frame_of(rate, t.micros.to_f64()) }
+
+priv const SECOND: u64 = 1000000
+
+priv fn push_padded(mut s: str, n: u64, width: u64) {
+    let digits = "$n"
+    for _ in digits.len()..std.num.max(width, digits.len()) { s.push("0") }
+    s.push(digits)
+}
+
+/// `hh:mm:ss.ff`, the timecode the interface shows. Drop-frame rates are not renumbered.
+pub fn Time.timecode(t: Time, rate: FrameRate) -> str {
+    let us = std.i64.unsigned_abs(t.micros)
+    let secs = us / SECOND
+    let last = std.num.max(rate.nominal(), 1) - 1
+    let frame = std.num.min(frame_of(rate, (us % SECOND).to_f64()).to_u64(), last)
+    let out = if t.micros < 0 { "-" } else { "" }
+    push_padded(mut out, secs / 3600, 2)
+    out.push(":")
+    push_padded(mut out, secs / 60 % 60, 2)
+    out.push(":")
+    push_padded(mut out, secs % 60, 2)
+    out.push(".")
+    push_padded(mut out, frame, 2)
+    out
+}
+
+/// `mm:ss.mmm`, for logs and tooltips.
+pub fn Time.label(t: Time) -> str {
+    let ms = std.i64.unsigned_abs(t.micros) / 1000
+    let out = if t.micros < 0 { "-" } else { "" }
+    push_padded(mut out, ms / 60000, 2)
+    out.push(":")
+    push_padded(mut out, ms / 1000 % 60, 2)
+    out.push(".")
+    push_padded(mut out, ms % 1000, 3)
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum TimecodeError {
+    /// Not `hh:mm:ss.ff` or `mm:ss.ff`.
+    Format
+    /// The frame does not exist at this rate.
+    Frame { frame: u64, fps: u64 }
+}
+
+/// More hours than any timeline has, and few enough that the arithmetic cannot overflow.
+priv const MAX_HOURS: u64 = 999999
+
+/// Reads `hh:mm:ss.ff` or `mm:ss.ff`, with frames at `rate` and an optional leading `-`.
+pub fn Time.parse_timecode(text: str, rate: FrameRate) -> Time fails { TimecodeError } {
+    let negative = text.starts_with("-")
+    let body = if negative { text[1..text.len()].clone() } else { text.clone() }
+    let halves = body.split(".")
+    if halves.len() != 2 { fail .Format }
+    let parts = halves[0].split(":")
+    let nums: Vec<u64> = if parts.len() == 2 { [0] } else { [] }
+    for part in parts { nums.push(number(part)?) }
+    if nums.len() != 3 || nums[0] > MAX_HOURS || nums[1] >= 60 || nums[2] >= 60 { fail .Format }
+    let frame = number(halves[1])?
+    if frame >= rate.nominal() { fail .Frame { frame, fps: rate.nominal() } }
+    let whole = ((nums[0] * 3600 + nums[1] * 60 + nums[2]) * SECOND).to_f64()
+    let us = std.f64.round(whole + frame.to_f64() * micros_per_frame(rate)).to_i64()
+    Time { micros: if negative { -us } else { us } }
+}
+
+priv fn number(text: str) -> u64 fails { TimecodeError } {
+    std.num.parse_u64(text) catch { _ => fail .Format }
+}
