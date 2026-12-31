@@ -82,7 +82,7 @@ pkg/core/                ids, time, settings, store, jobs, offline gate, logs, r
 pkg/models/              catalogue, resumable download, SHA-256, licences
 pkg/agents/              MCP tools, pairing, approval policy, activity log
 pkg/speech/              Transcriber and Synthesizer services, sherpa-onnx layer
-pkg/text/                TextModel service, cleanup rules, provider layers
+pkg/cleanup/             TextModel service, cleanup rules, provider layers
 pkg/dictation/  pkg/voice/  pkg/clipper/  pkg/timeline/
 pkg/media/  pkg/render/
 pkg/design/              tokens generated from docs/design/tokens.json, shared components

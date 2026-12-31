@@ -26,7 +26,7 @@ One cloud session per lane, on its own machine. Branches start with `claude/bloo
 | Mix | `claude/blood-mix` | `pkg/mix` | mix, loudness |
 | Render | `claude/blood-render` | `pkg/render` | motion, render |
 | Shell | `claude/blood-shell` | `pkg/shell` | app, shell-model, agents-model, models-model, controls (state only; views follow) |
-| Text | `claude/blood-text` | `pkg/text` | New: cleanup rules and bring-your-own-key providers |
+| Text | `claude/blood-text` | `pkg/cleanup` | New: cleanup rules and bring-your-own-key providers |
 
 ## Flow
 
