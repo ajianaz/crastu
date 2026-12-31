@@ -46,7 +46,7 @@ bad=0
 for name in $steps; do
     if [ "$(cat "$logs/$name.result")" = ok ]; then
         # The counts show what really ran: a skipped macOS test must not look like a passed one.
-        echo "ok: $name$(grep -E '^listed=' "$logs/$name.log" | tail -1 | sed 's/^/ /')"
+        echo "ok: $name$(grep -oE 'listed=.*' "$logs/$name.log" | tail -1 | sed 's/^/ /')"
     else
         cat "$logs/$name.log"
         echo "FAILED: $name"
