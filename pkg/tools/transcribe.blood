@@ -22,27 +22,32 @@ priv const UNUSABLE: str = "the file cannot be used"
 /// The approval card shows this many characters of a value, and the person has to see the whole path.
 priv const MAX_PATH: u64 = 400
 
-/// A regular file as it was before the person was asked, and the input of the job.
+/// A regular file as it was when the person was asked, and the input of the job. It goes with its own
+/// question, as `agents.HELD`, so two questions about one path do not mix and a denied one leaves
+/// nothing behind.
 @derive(Eq, std.Json)
 priv struct Agreed { path: str, dev: u64, low: u64, high: u64 }
 
-/// How many files can wait for an answer. The oldest is dropped, and then refused.
-priv const MAX_ASKED: u64 = 64
-
-priv fn path_arg(args: std.json.Value) -> str fails { agents.ToolError } {
-    only(args, ["path"])?
-    text_arg(args, "path")? ?? fail bad("`path` is required")
+/// The path the person is asked about, and the file there. The path has no links, dots or double
+/// slashes. Without a file nothing is opened after a yes: that is so for one that leads nowhere, and
+/// for one whose real path is too long to show, which is then shown as it was given.
+priv fn look_at(given: str) -> (str, Option<Agreed>) needs { std.sys.Fs } fails { agents.ToolError } {
+    if !given.starts_with("/") || given.contains("\0") { fail bad("`path` has to be a full path, starting with /") }
+    if !can_show(given) { fail bad("`path` is too long to be shown") }
+    let real = std.sys.Fs.resolve(given) catch { std.sys.IoError { .. } => return (given.clone(), .None) }
+    if !can_show(real) { return (given.clone(), .None) }
+    let file = try {
+        let found = known(real, std.sys.Fs.lstat(real)?)
+        // A folder on the way that became a link meanwhile would lead to a file that is not shown.
+        if std.sys.Fs.resolve(real)? == real { found } else { Option<Agreed>.None }
+    } catch { std.sys.IoError { .. } => .None }
+    (real, file)
 }
 
-/// The path without links, dots and double slashes. For one that leads nowhere, or to a place that
-/// is too long to show, the path as it was given, which no file is noted for.
-priv fn resolved(given: str) -> str needs { std.sys.Fs } fails { agents.ToolError } {
-    if !given.starts_with("/") || given.contains("\0") { fail bad("`path` has to be a full path, starting with /") }
+priv fn can_show(path: str) -> bool {
     let count: u64 = 0
-    for _ in given.chars() { count += 1 }
-    if count > MAX_PATH { fail bad("`path` is too long to be shown") }
-    let real = std.sys.Fs.resolve(given) catch { std.sys.IoError { .. } => return given.clone() }
-    if real.len() > MAX_PATH { given.clone() } else { real }
+    for _ in path.chars() { count += 1 }
+    count <= MAX_PATH
 }
 
 priv fn unusable() -> ports.Failure { ports.Failure { kind: .Unsupported, message: UNUSABLE } }
@@ -52,20 +57,6 @@ priv fn known(path: str, stat: std.sys.Stat) -> Option<Agreed> {
     if !(stat.kind is .File) { return .None }
     let .Some(id) = stat.file_id() else { return .None }
     .Some(Agreed { path: path.clone(), dev: id.dev, low: id.low, high: id.high })
-}
-
-/// Notes the file for the call that follows the yes.
-priv fn remember(asked: std.sync.Mutex<Vec<Agreed>>, path: str) needs { std.sys.Fs } {
-    let found: Option<Agreed> = match try std.sys.Fs.lstat(path) { .Ok(stat) => known(path, stat), .Err(_) => .None }
-    asked.with { mut a =>
-        a.retain { f => f.path != path }
-        if found is .Some(f) { a.push(f.clone()) }
-        if a.len() > MAX_ASKED { let _ = a.try_remove(0) }
-    }
-}
-
-priv fn take(asked: std.sync.Mutex<Vec<Agreed>>, path: str) -> Option<Agreed> {
-    asked.with { mut a => match a.find_index({ f => f.path == path }) { .Some(i) => a.try_remove(i), .None => .None } }
 }
 
 /// Fails unless `f.path` is still the file that was agreed to, and may be read. A link that was put
@@ -80,12 +71,8 @@ priv fn check_same(f: Agreed) needs { std.sys.Fs } fails { ports.Failure } {
     if now != Option.Some(f.clone()) { fail unusable() }
 }
 
-priv fn new_asked() -> std.sync.Mutex<Vec<Agreed>> { std.sync.Mutex.new<Vec<Agreed>>([]) }
-
 /// Adds the tool to the tools below it. `Transcribing` has to do the work.
 pub layer TranscribeFile: agents.Toolbox needs { agents.Toolbox, jobs.Queue, std.sys.Fs } {
-    let asked: std.sync.Mutex<Vec<Agreed>> = new_asked()
-
     fn specs() -> Vec<agents.ToolSpec> {
         let all = agents.Toolbox.specs()
         all.push(agents.ToolSpec {
@@ -95,18 +82,19 @@ pub layer TranscribeFile: agents.Toolbox needs { agents.Toolbox, jobs.Queue, std
     }
     fn prepare(name: str, args: std.json.Value) -> std.json.Value fails { agents.ToolError } {
         if name != TRANSCRIBE_FILE { return agents.Toolbox.prepare(name, args)? }
-        let path = resolved(path_arg(args)?)?
-        remember(asked, path)
+        only(args, ["path"])?
+        let (path, file) = look_at(text_arg(args, "path")? ?? fail bad("`path` is required"))?
         let shown = std.json.object()
         shown.push("path", json_text(path))
+        if file is .Some(f) { shown.push(agents.HELD, value_of(std.json.encode(f))) }
         shown.finish()
     }
     fn call(name: str, args: std.json.Value) -> std.json.Value fails { agents.ToolError } {
         if name != TRANSCRIBE_FILE { return agents.Toolbox.call(name, args)? }
-        let path = path_arg(args)?
         let job = try {
             // Also refuses a path that did not go through `prepare`.
-            let file = take(asked, path) ?? fail unusable()
+            let held = args.get_view(agents.HELD) ?? fail unusable()
+            let file = std.json.decode<Agreed>(held.encode()) catch { _ => fail unusable() }
             check_same(file)?
             jobs.Queue.submit(TRANSCRIBE_JOB, .Gpu, std.json.encode(file))?
         } catch { ports.Failure { message, .. } => fail .Failed { message } }

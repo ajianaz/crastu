@@ -96,6 +96,15 @@ priv fn own_jobs_only(caller: Caller, args: std.json.Value) -> std.json.Value ne
     none.finish()
 }
 
+/// The arguments for the person, without `HELD`. `.None` when there was nothing to leave out.
+priv fn without_held(args: std.json.Value) -> Option<std.json.Value> {
+    let .Object { keys, values } = args else { return .None }
+    let shown = std.json.object()
+    let found = false
+    for i in 0..keys.len() { if keys[i] == HELD { found = true } else { shown.push(keys[i], values[i]) } }
+    if found { .Some(shown.finish()) } else { .None }
+}
+
 /// When the policy cannot be read, only reads go on: a policy that is not known is no reason to
 /// let a change or a deletion through.
 priv fn decide(caller: Caller, risk: Risk) -> Decision needs { AgentStore } {
@@ -140,6 +149,12 @@ pub fn record_refusals() -> u64 needs { AgentStore, Refusals } {
 /// Unknown tools are refused before anything else.
 pub fn Host.call(h: Host, caller: Caller, tool: str, args: std.json.Value) -> std.json.Value
     needs { Toolbox, AgentStore, Jobs, Approver, Refusals } fails { CallError } {
+    h.call_as(caller, .None, tool, args)?
+}
+
+/// `token` is what `caller` proved its name with. It has to be good after a yes as well.
+priv fn Host.call_as(h: Host, caller: Caller, token: Option<std.Redacted<str>>, tool: str, args: std.json.Value) -> std.json.Value
+    needs { Toolbox, AgentStore, Jobs, Approver, Refusals } fails { CallError } {
     let .Some((risk, asks, job_use)) = h.terms_of(tool) else { fail .UnknownTool { name: tool.clone() } }
     let decided = decide(caller, risk)
     if decided is .Auto && asks { decided = .Ask }
@@ -151,6 +166,10 @@ pub fn Host.call(h: Host, caller: Caller, tool: str, args: std.json.Value) -> st
         note(caller, tool, .Some(risk), "not paired", .Blocked)
         fail .Tool { message: "$tool is for paired agents, because only the agent that starts a job gets its result. Pair this one in Crastu: Settings, Agents" }
     }
+    if without_held(args) is .Some(_) {
+        note(caller, tool, .Some(risk), "bad arguments", .Blocked)
+        fail .Tool { message: "invalid arguments: `$HELD` is not for agents" }
+    }
     let args = Toolbox.prepare(tool, args) catch {
         e => {
             note(caller, tool, .Some(risk), "bad arguments", .Blocked)
@@ -161,12 +180,21 @@ pub fn Host.call(h: Host, caller: Caller, tool: str, args: std.json.Value) -> st
         .Auto | .Deny => "auto",
         .Ask => {
             let yes = Approver.approve(ApprovalRequest {
-                agent: caller.label(), paired: caller.is_paired(), tool: tool.clone(), risk, args: args.clone(),
+                agent: caller.label(), paired: caller.is_paired(), tool: tool.clone(), risk, args: without_held(args) ?? args.clone(),
             })
             // Nobody is left to get the result, or the call was cancelled while the dialog was open.
             if !yes || std.tasks.scope_cancelled() {
                 note(caller, tool, .Some(risk), "not approved", .Blocked)
                 fail .NotApproved { tool: tool.clone(), risk }
+            }
+            // The person may have revoked the agent while the question was open.
+            if token is .Some(t) {
+                let _ = resolve_token(t) catch {
+                    error => {
+                        note(caller, tool, .Some(risk), "bad token", .Blocked)
+                        fail .Pairing { error }
+                    }
+                }
             }
             "approved"
         }
@@ -199,7 +227,7 @@ pub fn Host.call_with_token(h: Host, p: CallParams) -> std.json.Value
             fail .Pairing { error }
         }
     }
-    h.call(.Paired { name }, p.name, p.args)?
+    h.call_as(.Paired { name }, .Some(token.clone()), p.name, p.args)?
 }
 
 /// Why a request got no result, as text for the client.

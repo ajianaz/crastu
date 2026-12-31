@@ -1,14 +1,57 @@
 namespace models.cli
 
-test "a download is refused while CRASTU_OFFLINE is on" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
+/// The names that were looked up.
+priv shareable service Asked { fn note(host: str); fn all() -> Vec<str>; }
+
+priv layer Notes: Asked {
+    let names: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn note(host: str) { names.with { mut n => n.push(host.clone()) } }
+    fn all() -> Vec<str> { names.with { mut n => n.clone() } }
+}
+
+priv layer NoNames: std.sys.Dns needs { Asked } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        Asked.note(host)
+        fail .NotFound { host: host.clone() }
+    }
+}
+
+/// Downloads the first model with these variables. Returns why not, and the names it looked up.
+priv fn told(vars: Vec<(str, str)>) -> (str, Vec<str>) needs { Machine, std.tasks.Tasks, tls.Tls } fails { models.Error, std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("cli")?
+    defer dir.close()?
+    let m = models.Catalogue.builtin()?.all()[0].clone()
+    let env = std.sys.EnvMap.from(vars)?
+    provide { std.sys.Env.Fixed(env), Notes } {
+        let why = provide { NoNames } { match try download(m, dir.path()) { .Ok(_) => "", .Err(e) => e.failure().message } }
+        (why, Asked.all())
+    }
+}
+
+test "with Offline on a download looks nothing up, not even the proxy" {
+    provide { Machine, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
+        let direct = told([("CRASTU_OFFLINE", "1")])?
+        assert direct.0.starts_with("Offline: model download ") && direct.0.ends_with(" refused") && direct.1.is_empty()
+        let proxied = told([("CRASTU_OFFLINE", "1"), ("HTTPS_PROXY", "http://proxy.example:3128")])?
+        assert proxied == ("Offline: the address of the proxy from proxy.example refused", [])
+        // With Offline off the proxy is looked up, so the lists above mean something.
+        assert told([("CRASTU_OFFLINE", "0"), ("HTTPS_PROXY", "http://proxy.example:3128")])?.1 == ["proxy.example"]
+    }
+}
+
+test "the setting of the app counts, and the environment before it" {
+    provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("cli")?
         defer dir.close()?
-        let m = models.Catalogue.builtin()?.all()[0].clone()
-        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("CRASTU_OFFLINE", "1")])?) } {
-            let .Err(e) = try download(m, dir.path()) else { assert false; return }
-            let text = e.failure().message
-            assert text.starts_with("Offline: model download ") && text.ends_with(" refused")
+        let file = std.path.join(dir.path(), store.SETTINGS_FILE)
+        for (text, env, want) in [
+            ("{}", "", false), ("{\"network.offline\":true}", "", true), ("{\"network.offline\":true}", "0", false),
+            ("{\"network.offline\":false}", "1", true), ("not json", "", true), ("not json", "0", false),
+        ] {
+            std.sys.write_text(file, text)?
+            let vars: Vec<(str, str)> = [(store.DATA_ENV.clone(), dir.path().clone()), (store.OFFLINE_ENV.clone(), env.clone())]
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from(vars)?) } { assert is_offline() == want }
         }
+        provide { std.sys.Env.Empty } { assert !is_offline() }
     }
 }

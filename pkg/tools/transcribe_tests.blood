@@ -23,7 +23,8 @@ priv layer PlainReels: Reels, ports.Media needs { std.sys.Fs } {
 
     fn probe(path: str) -> ports.MediaInfo fails { ports.Failure } {
         tape.with { mut t => t.probes += 1 }
-        let seconds = length(path)?
+        let locked = (std.sys.Fs.read_text(path) ?? "") == "locked"
+        let seconds = if locked { Option<u64>.Some(5) } else { length(path)? }
         ports.MediaInfo {
             duration_us: (seconds ?? 5) * 1_000_000, video: .None,
             audio: if seconds is .None { .None } else { .Some(ports.AudioInfo { codec: "aac", rate: 48_000, channels: 2 }) },
@@ -31,7 +32,7 @@ priv layer PlainReels: Reels, ports.Media needs { std.sys.Fs } {
     }
     fn open_audio(path: str, rate: u32, channels: u32, _start_us: u64) -> u64 fails { ports.Failure } {
         if rate != ports.SPEECH_RATE || channels != 1 { fail odd("the wrong format") }
-        let seconds = length(path)? ?? fail odd("no sound")
+        let seconds = length(path)? ?? fail ports.Failure { kind: .Permission, message: "the system does not allow it" }
         // Somebody who is quick puts `PATH.new` in the place of the file.
         let _ = try std.sys.Fs.rename("$path.new", path)
         tape.with { mut t => { t.left = seconds * 16_000; t.at = 0; t.open += 1 } }
@@ -65,7 +66,8 @@ priv fn odd(what: str) -> ports.Failure { ports.Failure { kind: .Unsupported, me
 /// The seconds of sound, `.None` for a picture.
 priv fn length(path: str) -> Option<u64> needs { std.sys.Fs } fails { ports.Failure } {
     let text = std.sys.Fs.read_text(path) catch { _ => fail ports.Failure { kind: .Permission, message: "the system does not allow it" } }
-    if text == "picture" { return .None }
+    if text == "picture" || text == "locked" { return .None }
+    if text == "forbidden" { fail ports.Failure { kind: .Permission, message: "the system does not allow it" } }
     let n = text.strip_prefix("sound ") catch { _ => fail odd("another kind of file") }
     (try std.num.parse_u64(n)).ok()
 }
@@ -91,7 +93,15 @@ priv fn at(path: str) -> std.json.Value {
 
 /// What the person is shown, or the error.
 priv fn shown(args: std.json.Value) -> str needs { agents.Toolbox } {
-    match try agents.Toolbox.prepare(TRANSCRIBE_FILE, args) { .Ok(v) => v.encode(), .Err(e) => e.text() }
+    match try agents.Toolbox.prepare(TRANSCRIBE_FILE, args) {
+        .Ok(v) => if v.get_view("path") is .Some(.Str { value }) { at(value).encode() } else { "no path" }
+        .Err(e) => e.text()
+    }
+}
+
+/// Whether something would be opened after a yes.
+priv fn holds(path: str) -> bool needs { agents.Toolbox } {
+    match try agents.Toolbox.prepare(TRANSCRIBE_FILE, at(path)) { .Ok(v) => v.get_view(agents.HELD) is .Some(_), .Err(_) => false }
 }
 
 /// The id of the job after a yes, or the error.
@@ -177,11 +187,49 @@ test "missing, forbidden, swapped and odd files all get the same answer" {
         std.sys.Fs.symlink("$home/moved.m4a", "$home/talk.m4a")?
         assert (try agents.Toolbox.call(TRANSCRIBE_FILE, again)) == .Err(.Failed { message: UNUSABLE })
         assert jobs.Queue.active().is_empty()
-        // One yes is for one job.
-        let once = agents.Toolbox.prepare(TRANSCRIBE_FILE, at("$home/moved.m4a"))?
-        let _ = agents.Toolbox.call(TRANSCRIBE_FILE, once)?
-        assert (try agents.Toolbox.call(TRANSCRIBE_FILE, once)) == .Err(.Failed { message: UNUSABLE })
-        assert jobs.Queue.active().len() == 1
+    }
+}
+
+test "two questions about one path do not mix" {
+    provide { std.sys.Host, jobs.Queue.Live, NoTools, TranscribeFile } {
+        let dir = std.r#test.TempDir.with_prefix("tr")?
+        defer dir.close()?
+        let home = std.sys.Fs.resolve(dir.path())?
+        write("$home/talk.m4a", "sound 5")?
+        let one = agents.Toolbox.prepare(TRANSCRIBE_FILE, at("$home/talk.m4a"))?
+        let two = agents.Toolbox.prepare(TRANSCRIBE_FILE, at("$home/talk.m4a"))?
+        // Both are allowed, the later one first.
+        for args in [two, one.clone()] { assert (try agents.Toolbox.call(TRANSCRIBE_FILE, args)).is_ok() }
+        // Another file is put there while the first question is open, and the agent asks again.
+        write("$home/diary.m4a", "sound 6")?
+        std.sys.Fs.rename("$home/diary.m4a", "$home/talk.m4a")?
+        let _ = agents.Toolbox.prepare(TRANSCRIBE_FILE, at("$home/talk.m4a"))?
+        assert (try agents.Toolbox.call(TRANSCRIBE_FILE, one)) == .Err(.Failed { message: UNUSABLE })
+        assert jobs.Queue.active().len() == 2
+    }
+}
+
+test "a file whose real path is too long to show is never opened" {
+    provide { std.sys.Host, jobs.Queue.Live, NoTools, TranscribeFile } {
+        let dir = std.r#test.TempDir.with_prefix("tr")?
+        defer dir.close()?
+        let home = std.sys.Fs.resolve(dir.path())?
+        let deep = home.clone()
+        for _ in 0..3 {
+            deep = "$deep/${std.text.repeat("d", 150)}"
+            std.sys.Fs.create_dir(deep)?
+        }
+        write("$deep/diary.m4a", "sound 5")?
+        std.sys.Fs.symlink(deep, "$home/music")?
+        let asked = at("$home/music/diary.m4a")
+        assert shown(asked) == asked.encode() && !holds("$home/music/diary.m4a")
+        assert send(asked) == .Err(UNUSABLE) && jobs.Queue.active().is_empty()
+        // The limit counts characters, as the window does.
+        let wide = "$home/${std.text.repeat("é", 120)}"
+        std.sys.Fs.create_dir(wide)?
+        let far = "$wide/${std.text.repeat("é", 120)}"
+        write(far, "sound 5")?
+        assert far.len() > 400 && holds(far)
     }
 }
 
@@ -206,6 +254,11 @@ test "a long file is heard in pieces that end in a quiet moment" {
             assert work("$home/short.m4a") == .Ok(r#"{"text":"80000/?","language":"en","seconds":5,"cut":false}"#)
             assert work("$home/empty.m4a") == .Ok(r#"{"text":"","language":null,"seconds":0,"cut":false}"#)
             assert work("$home/photo.mov") == .Err("the file has no sound")
+            // A system that lets us look at a file but not read it says no more than a missing file.
+            for text in ["forbidden", "locked"] {
+                write("$home/$text.m4a", text)?
+                assert work("$home/$text.m4a") == .Err(UNUSABLE)
+            }
             let .Ok(long) = work("$home/long.m4a") else { assert false; return }
             let heard = std.json.decode<FileText>(long)?
             let pieces = heard.text.split(" ")

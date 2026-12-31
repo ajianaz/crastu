@@ -50,7 +50,7 @@ One gap is left: Crastu checks before and after it opens the file that it is sti
 
 ## Offline
 
-With Offline on (Settings, Privacy, or `CRASTU_OFFLINE=1` for the app, the agent host and the model tool), Crastu opens no connection. Dictation goes on with what is on disk. Each request that would have gone out is refused by name, such as "Offline: text cleanup from api.example refused".
+With Offline on (Settings, Privacy, or `CRASTU_OFFLINE=1`, which counts before the setting), the app, the agent host and the model tool open no connection. A cleanup that is already with your language model when you turn it on may still finish, within seconds; running downloads stop. Dictation goes on with what is on disk. Each request that would have gone out is refused by name, such as "Offline: text cleanup from api.example refused".
 
 ## Development
 

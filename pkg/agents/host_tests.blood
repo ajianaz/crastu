@@ -210,6 +210,55 @@ test "a tool that reads something private asks on every call, whatever the polic
     }
 }
 
+/// Holds something back from the person, and gives the call what it got.
+priv layer Holding: Toolbox needs { Toolbox } {
+    fn prepare(name: str, args: std.json.Value) -> std.json.Value fails { ToolError } {
+        if name != "diary_read" { return Toolbox.prepare(name, args)? }
+        json_of(r#"{"page":"one","_held":{"n":7}}"#)
+    }
+    ..
+}
+
+/// Says yes to exactly one set of arguments.
+priv layer SaysTo(args: str): Approver { fn approve(request: ApprovalRequest) -> bool { request.args.encode() == args } }
+
+test "what a tool holds back reaches its call and not the person, and an agent cannot send it" {
+    provide { std.sys.Clock.Live, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools, Holding, Beside, NoRefusals, SaysTo(r#"{"page":"one"}"#) } {
+        let host = Host.new()?
+        assert host.call(paired("tole"), "diary_read", no_args())? == json_str(r#"dear {"page":"one","_held":{"n":7}}"#)
+        for tool in ["diary_read", "clip_reject", "project_list"] {
+            let sent = try host.call(paired("tole"), tool, json_of(r#"{"page":"one","_held":{"n":8}}"#))
+            assert sent == .Err(.Tool { message: "invalid arguments: `_held` is not for agents" })
+        }
+    }
+}
+
+/// The person first revokes the agent, or gives it a new token, and then says yes.
+priv layer YesAfter(rotate: bool): Approver needs { AgentStore, std.sys.Random } {
+    fn approve(_request: ApprovalRequest) -> bool {
+        let done: Result<(), PairingError> = try {
+            if rotate { let _ = rotate_token("tole")? } else { revoke_agent("tole")? }
+            .Ok(())
+        } catch { e => .Err(e) }
+        done.is_ok()
+    }
+}
+
+test "an agent that is revoked, or whose token is replaced, while the question is open gets nothing" {
+    for rotate in [false, true] {
+        provide {
+            std.sys.Clock.Live, std.sys.Random.Live, MemoryStore([]), NoJobs, CoreTools, Online, ClipTools, NoRefusals, YesAfter(rotate),
+        } {
+            let host = Host.new()?
+            let token = pair_agent("tole")?.into_inner()
+            let answer = ask_host(host, "tole", .Some(token), "diary_read")
+            assert says(answer, "token") && !says(answer, "dear")
+            let last = AgentStore.recent_activity(1)?[0].activity
+            assert last.decision == "bad token" && last.outcome == "blocked"
+        }
+    }
+}
+
 /// A deletion that asks every time.
 priv layer Burning: Toolbox needs { Toolbox } {
     fn specs() -> Vec<ToolSpec> {
