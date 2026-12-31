@@ -1,0 +1,67 @@
+/// `ports.Secrets` over the macOS Keychain.
+namespace mac_shell
+
+/// Safe from any thread.
+pub shareable extern service KeychainSys {
+    priv fn get(service: [u8], name: [u8], mut out: [u8], mut len: u64) -> i32 = "crastu_shell_secret_get"
+    priv fn set(service: [u8], name: [u8], secret: [u8]) -> i32 = "crastu_shell_secret_set"
+    priv fn delete(service: [u8], name: [u8]) -> i32 = "crastu_shell_secret_delete"
+}
+
+/// The service the app's items carry in Keychain Access.
+pub const SERVICE: str = "dev.crastu.desktop"
+
+/// Longer secrets are refused.
+pub const MAX_SECRET_BYTES: u64 = 16384
+
+// Results, see c/mac_shell.h.
+priv const OK: i32 = 0
+priv const NOT_FOUND: i32 = 1
+priv const REFUSED: i32 = 2
+priv const UNSUPPORTED: i32 = 3
+
+priv fn failure_of(code: i32) -> ports.Failure {
+    if code == REFUSED {
+        ports.Failure { kind: .Permission, message: "macOS refused access to the key in the Keychain. Allow Crastu when macOS asks, or delete $SERVICE in Keychain Access and enter the key again" }
+    } else if code == UNSUPPORTED {
+        ports.Failure { kind: .Unsupported, message: "Keeping keys needs macOS" }
+    } else {
+        ports.Failure { kind: .Internal, message: "The Keychain did not answer as expected" }
+    }
+}
+
+priv fn read(service: str, name: str) -> Option<str> needs { KeychainSys } fails { ports.Failure } {
+    let buffer = Vec.zeroed_u8(MAX_SECRET_BYTES)
+    defer buffer.zeroize()
+    let len: u64 = 0
+    let code = KeychainSys.get(service, name, mut buffer, mut len)
+    if code == NOT_FOUND { return .None }
+    if code != OK { fail failure_of(code) }
+    // `Malformed` tells where in the secret the bad byte is; the failure does not.
+    let text = std.bytes.to_str(buffer[0..len]) catch {
+        std.Malformed { .. } => fail ports.Failure { kind: .Internal, message: "The key in the Keychain is not text" }
+    }
+    .Some(text)
+}
+
+priv fn save(service: str, name: str, secret: str) needs { KeychainSys } fails { ports.Failure } {
+    if secret.len() > MAX_SECRET_BYTES { fail ports.Failure { kind: .Internal, message: "The key is too long" } }
+    let code = KeychainSys.set(service, name, secret)
+    if code != OK { fail failure_of(code) }
+}
+
+priv fn remove(service: str, name: str) needs { KeychainSys } fails { ports.Failure } {
+    let code = KeychainSys.delete(service, name)
+    if code != OK && code != NOT_FOUND { fail failure_of(code) }
+}
+
+/// One generic password per name, in the user's login keychain on this Mac, never in iCloud.
+///
+/// Every call may block on a dialog of macOS: the keychain can be locked, and a build whose
+/// signature changed has to ask again for what an earlier build saved. Call it from a background
+/// thread. A dialog the user declines is a `Permission` failure.
+pub layer Keychain: ports.Secrets needs { KeychainSys } {
+    fn get(name: str) -> Option<str> fails { ports.Failure } { read(SERVICE, name)? }
+    fn set(name: str, secret: str) fails { ports.Failure } { save(SERVICE, name, secret)? }
+    fn delete(name: str) fails { ports.Failure } { remove(SERVICE, name)? }
+}
