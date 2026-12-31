@@ -1,0 +1,175 @@
+/// When the output shim builds a new unit, played through against devices that misbehave.
+namespace mac_audio
+
+@repr(transparent) @derive(Copy)
+struct WatchHandle { priv raw: u64 }
+
+shareable extern service WatchSys {
+    fn create() -> Option<WatchHandle> = "crastu_watch_create"
+    fn destroy(watch: WatchHandle) = "crastu_watch_destroy"
+    fn building(watch: WatchHandle) = "crastu_watch_building"
+    fn built(watch: WatchHandle, now: u64, started: bool) = "crastu_watch_built"
+    fn rendered(watch: WatchHandle, now: u64) = "crastu_watch_rendered"
+    fn stalled(watch: WatchHandle, now: u64) -> bool = "crastu_watch_stalled"
+}
+
+/// A device and the parts of `out_mac.m` that act on the watch, in steps of 10 ms.
+struct Desk {
+    watch: WatchHandle
+    now: u64 = 0
+    /// Milliseconds that building blocks the control queue, and from then to the first callback.
+    builds_in: u64 = 0
+    wakes_in: u64
+    present: bool = true
+    /// The unit stops by itself at this time.
+    dies_at: u64 = 1_000_000
+    building_until: Option<u64> = .None
+    /// When the unit's callbacks begin.
+    plays_from: Option<u64> = .None
+    /// Device changes waiting for the control queue.
+    changes: u64 = 0
+    units: u64 = 0
+    sound: u64 = 0
+}
+
+const MS: u64 = 1_000_000
+
+fn new_desk(wakes_in: u64) -> Desk needs { WatchSys } {
+    let watch = WatchSys.create()
+    assert watch.is_some()
+    let d = Desk { watch: watch ?? WatchHandle { raw: 0 }, wakes_in }
+    d.build()
+    d
+}
+
+fn Desk.build(mut d: Desk) needs { WatchSys } {
+    WatchSys.building(d.watch)
+    d.plays_from = .None
+    d.building_until = .Some(d.now + d.builds_in)
+}
+
+/// `ms` pass while the app writes all the time.
+fn Desk.run(mut d: Desk, ms: u64) needs { WatchSys } {
+    for _ in 0..(ms / 10) {
+        if d.building_until is .Some(end) {
+            if d.now >= end {
+                d.building_until = .None
+                WatchSys.built(d.watch, (d.now + 1) * MS, d.present)
+                if d.present {
+                    d.units += 1
+                    d.plays_from = .Some(d.now + d.wakes_in)
+                }
+            }
+        } else if d.changes > 0 {
+            d.changes -= 1
+            d.build()
+        } else if WatchSys.stalled(d.watch, (d.now + 1) * MS) {
+            d.build()
+        }
+        if d.plays_from is .Some(from) {
+            if d.now >= from && d.now < d.dies_at {
+                WatchSys.rendered(d.watch, (d.now + 1) * MS)
+                d.sound += 10
+            }
+        }
+        d.now += 10
+    }
+}
+
+test "a unit has half a second between callbacks and five until the first" {
+    provide { WatchSys } {
+        let d = new_desk(0)
+        defer WatchSys.destroy(d.watch)
+        assert !WatchSys.stalled(d.watch, 100_000 * MS)
+        WatchSys.built(d.watch, 1000 * MS, true)
+        assert !WatchSys.stalled(d.watch, 6000 * MS)
+        assert WatchSys.stalled(d.watch, 6001 * MS)
+        WatchSys.rendered(d.watch, 2000 * MS)
+        assert !WatchSys.stalled(d.watch, 2500 * MS)
+        assert WatchSys.stalled(d.watch, 2501 * MS)
+        // Another thread's callback can be newer than the caller's time.
+        assert !WatchSys.stalled(d.watch, 1999 * MS)
+        WatchSys.building(d.watch)
+        WatchSys.built(d.watch, 3000 * MS, false)
+        assert !WatchSys.stalled(d.watch, 3500 * MS)
+        assert WatchSys.stalled(d.watch, 3501 * MS)
+    }
+}
+
+test "a callback before the building is over is not forgotten" {
+    provide { WatchSys } {
+        let d = new_desk(0)
+        defer WatchSys.destroy(d.watch)
+        WatchSys.rendered(d.watch, 990 * MS)
+        WatchSys.built(d.watch, 1000 * MS, true)
+        assert WatchSys.stalled(d.watch, 1491 * MS)
+    }
+}
+
+test "a device that wakes late is waited for, after a start and after a change" {
+    provide { WatchSys } {
+        for (builds_in, wakes_in) in [(0u64, 700u64), (700, 0), (700, 700), (0, 3000), (2000, 4000)] {
+            let d = new_desk(100)
+            defer WatchSys.destroy(d.watch)
+            d.run(1000)
+            assert d.units == 1
+            d.builds_in = builds_in
+            d.wakes_in = wakes_in
+            d.changes = 1
+            let before = d.sound
+            d.run(8000)
+            assert d.units == 2
+            assert d.sound - before >= 8000 - builds_in - wakes_in - 50
+        }
+    }
+}
+
+test "changes during a rebuild and two in a row end on one unit that plays" {
+    provide { WatchSys } {
+        let d = new_desk(100)
+        defer WatchSys.destroy(d.watch)
+        d.run(1000)
+        d.builds_in = 300
+        d.wakes_in = 700
+        d.changes = 2
+        d.run(400)
+        d.changes += 1
+        d.run(8000)
+        assert d.units == 4
+        let before = d.sound
+        d.run(5000)
+        assert d.units == 4
+        assert d.sound - before == 5000
+    }
+}
+
+test "a unit that dies is replaced within half a second, and no device is asked for until there is one" {
+    provide { WatchSys } {
+        let d = new_desk(100)
+        defer WatchSys.destroy(d.watch)
+        d.dies_at = 2000
+        d.run(2400)
+        assert d.units == 1
+        d.present = false
+        d.run(5000)
+        assert d.units == 1
+        d.present = true
+        d.dies_at = 1_000_000
+        d.wakes_in = 700
+        d.run(1300)
+        assert d.units == 2
+        let before = d.sound
+        d.run(3000)
+        assert d.units == 2
+        assert d.sound - before == 3000
+    }
+}
+
+test "a unit that never plays is tried again every five seconds" {
+    provide { WatchSys } {
+        let d = new_desk(1_000_000)
+        defer WatchSys.destroy(d.watch)
+        d.run(21_000)
+        assert d.units >= 4 && d.units <= 5
+    }
+}

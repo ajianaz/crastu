@@ -2,7 +2,7 @@
 //
 // The default output unit: it follows the user's default device by itself and converts the sample
 // rate, so the shim only has to notice when it stopped. Two things do that: a listener for the
-// default device, and `write`, which sees that the audio thread has not come by for a while.
+// default device, and `write`, which asks the watch whether the audio thread still comes by.
 // Either builds a new unit; the queue stays, so playing goes on with the frame that was next.
 //
 // Threads: every Core Audio control call runs on one private serial queue, and callers wait for it
@@ -17,12 +17,12 @@
 
 #include "out.h"
 #include "queue.h"
+#include "watch.h"
 
 static const uint32_t kMinRate = 8000, kMaxRate = 192000;
 static const int64_t kStartLimit = 5 * (int64_t)NSEC_PER_SEC;
 static const int64_t kStopLimit = 2 * (int64_t)NSEC_PER_SEC;
-static const uint64_t kSilenceLimit = 500 * NSEC_PER_MSEC; // without a callback, the unit is dead
-static const int kFadeWaits = 50;                          // of a millisecond
+static const int kFadeWaits = 50; // of a millisecond
 
 static const AudioObjectPropertyAddress kDefaultOutput = {
     kAudioHardwarePropertyDefaultOutputDevice,
@@ -54,11 +54,11 @@ static UInt32 deviceNumber(AudioObjectID device, AudioObjectPropertySelector sel
 @interface CrastuOut : NSObject {
 @public
     dispatch_queue_t control;
-    crastu_queue *frames;        // the producer side belongs to the caller of write()
-    _Atomic uint64_t lastRender; // when the audio thread last came by, or a unit was built
-    _Atomic uint32_t delay;      // from the unit to the ear, in frames at the caller's rate
-    _Atomic bool wanted;         // between a start that worked and stop
-    _Atomic bool rebuilding;
+    crastu_queue *frames;   // the producer side belongs to the caller of write()
+    crastu_watch *watch;
+    _Atomic uint32_t delay; // from the unit to the ear, in frames at the caller's rate
+    _Atomic bool wanted;    // between a start that worked and stop
+    _Atomic bool asked;     // `write` has queued a check that has not run yet
 @private // used only on `control`
     AudioUnit unit;
     uint32_t rate;
@@ -74,7 +74,7 @@ static OSStatus renderOutput(void *refCon, AudioUnitRenderActionFlags *flags, co
     (void)frames;
     // Unretained: the unit is disposed of before the object goes away.
     __unsafe_unretained CrastuOut *out = (__bridge CrastuOut *)refCon;
-    atomic_store_explicit(&out->lastRender, now(), memory_order_relaxed);
+    crastu_watch_rendered(out->watch, now());
     crastu_queue_read(out->frames, list->mBuffers[0].mData, list->mBuffers[0].mDataByteSize / sizeof(float));
     return noErr;
 }
@@ -85,7 +85,8 @@ static OSStatus renderOutput(void *refCon, AudioUnitRenderActionFlags *flags, co
     self = [super init];
     if (self == nil) return nil;
     frames = crastu_queue_create(kMaxRate);
-    if (frames == NULL) return nil;
+    watch = crastu_watch_create();
+    if (frames == NULL || watch == NULL) return nil;
     dispatch_queue_attr_t attributes = dispatch_queue_attr_make_with_autorelease_frequency(
         DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
     attributes = dispatch_queue_attr_make_with_qos_class(attributes, QOS_CLASS_USER_INITIATED, 0);
@@ -102,6 +103,7 @@ static OSStatus renderOutput(void *refCon, AudioUnitRenderActionFlags *flags, co
 
 - (void)dealloc {
     crastu_queue_destroy(frames);
+    crastu_watch_destroy(watch);
 }
 
 - (void)close {
@@ -109,8 +111,16 @@ static OSStatus renderOutput(void *refCon, AudioUnitRenderActionFlags *flags, co
     (void)AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &kDefaultOutput, control, listener);
 }
 
-// Starts a new unit on the default device; it plays what `frames` holds.
+// Replaces the unit by one on the default device; it plays what `frames` holds.
 - (int32_t)buildUnit:(OSStatus *)status {
+    [self discardUnit];
+    crastu_watch_building(watch); // after the old unit's last callback, which would count for the new one
+    int32_t result = [self startNewUnit:status];
+    crastu_watch_built(watch, now(), result == CRASTU_OUT_STARTED);
+    return result;
+}
+
+- (int32_t)startNewUnit:(OSStatus *)status {
     *status = noErr;
     AudioObjectID device = kAudioObjectUnknown;
     UInt32 size = sizeof device;
@@ -149,7 +159,6 @@ static OSStatus renderOutput(void *refCon, AudioUnitRenderActionFlags *flags, co
     if (*status == noErr) {
         [self measureDelayOf:device];
         crastu_queue_fade_in(frames); // no unit is running, so nobody else reads
-        atomic_store(&lastRender, now());
         *status = AudioOutputUnitStart(unit);
     }
     if (*status == noErr) return CRASTU_OUT_STARTED;
@@ -207,13 +216,15 @@ static OSStatus renderOutput(void *refCon, AudioUnitRenderActionFlags *flags, co
 
 // Goes on with the device that is the default now. Without one, `write` asks again later.
 - (void)rebuild {
-    if (atomic_load(&wanted)) {
-        [self discardUnit];
-        OSStatus ignored = noErr;
-        (void)[self buildUnit:&ignored];
-        atomic_store(&lastRender, now());
-    }
-    atomic_store(&rebuilding, false);
+    if (!atomic_load(&wanted)) return;
+    OSStatus ignored = noErr;
+    (void)[self buildUnit:&ignored];
+}
+
+// Asks the watch again: a device change may have brought a new unit since `write` asked.
+- (void)check {
+    atomic_store(&asked, false);
+    if (crastu_watch_stalled(watch, now())) [self rebuild];
 }
 
 @end
@@ -265,11 +276,9 @@ size_t crastu_out_write(crastu_out *handle, const float *samples, size_t count) 
     @autoreleasepool {
         CrastuOut *out = object(handle);
         if (!atomic_load(&out->wanted)) return 0;
-        uint64_t last = atomic_load_explicit(&out->lastRender, memory_order_relaxed);
-        uint64_t time = now(); // read after `last`, which another thread moves
-        if (time > last && time - last > kSilenceLimit && !atomic_exchange(&out->rebuilding, true)) {
+        if (crastu_watch_stalled(out->watch, now()) && !atomic_exchange(&out->asked, true)) {
             dispatch_async(out->control, ^{
-                [out rebuild];
+                [out check];
             });
         }
         return crastu_queue_write(out->frames, samples, count);
