@@ -81,6 +81,7 @@ priv fn serve(mut b: Book, place: Place) needs {
         follow_model(mut b)?
         follow_player(mut b)
         follow_queue(mut b)?
+        follow_proxies(mut b)
         next_export(mut b, place.exports)?
         let now = std.sys.Clock.now()
         if b.looked_at is .None || now - (b.looked_at ?? 0) >= AROUND_NS {
@@ -159,12 +160,31 @@ priv fn follow_model(mut b: Book) needs { Choices, core.NetSwitch, sql.Db } fail
     b.calibration = calibration_for(b.model)?
 }
 
-/// Says once why a clip does not play.
-priv fn follow_player(mut b: Book) needs { Board, Films } {
+/// Says once why a clip does not play. When it was the proxy that could not be read, the original
+/// takes its place and there is nothing to say.
+priv fn follow_player(mut b: Book) needs { Board, Films, proxy.Proxies } {
     let failed = Films.now().failed
     if failed == b.player_failed { return }
+    if failed is .Some(_) && b.hold != 0 {
+        proxy.Proxies.reject(b.hold)
+        b.hold = 0
+        return show_again(mut b)
+    }
     if failed is .Some(why) { Board.say(sentence(why)) }
     b.player_failed = move failed
+}
+
+/// A proxy that was made for the clip on screen is used at once.
+priv fn follow_proxies(mut b: Book) needs { Films, proxy.Proxies } {
+    let made = std.mem.take(mut b.proxied)
+    if b.hold != 0 { return }
+    let .Some(now) = b.on_screen.clone() else { return }
+    let .Some(source) = now.source else { return }
+    if !made.contains(source.fingerprint) { return }
+    // It may be one that the player could not read.
+    let place = proxy.Proxies.place_for(source, .Preview)
+    if place.is_proxy() { show_again(mut b) }
+    proxy.Proxies.let_go(place.hold)
 }
 
 priv fn keep_limit() needs { Choices, proxy.Proxies } {

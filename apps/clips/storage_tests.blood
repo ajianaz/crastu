@@ -6,10 +6,7 @@ priv fn proxied(film: str) needs { Stage, shell.Clips, shell.Storage, jobs.Queue
     Stage.set(.Limit { gb: .Some(5) })
     let clip = searched(mut p, film).sources[0].clips[0].id.clone()
     // A large film gets a proxy once it is read.
-    for _ in 0..2400 {
-        if jobs.Queue.changes(0).jobs.any({ j => j.kind == proxy.KIND && j.status.is_finished() }) { break }
-        std.sys.Clock.sleep(std.time.millis(5))
-    }
+    wait_for_copy()
     ask(mut p, .Play { clip: clip.clone(), format: .Tall, captions: .Bold })
     let _ = settle(p)
     let assert .Some(shown) = last_of(Stage.props().pieces)
@@ -57,4 +54,58 @@ test "the page never waits for the worker" {
         assert std.sys.Clock.now() - before < 2_000_000_000
         Board.close()
     }
+}
+
+priv fn wait_for_copy() needs { jobs.Queue, std.sys.Clock } {
+    for _ in 0..2400 {
+        if jobs.Queue.changes(0).jobs.any({ j => j.kind == proxy.KIND && j.status.is_finished() }) { return }
+        wait_ms(5)
+    }
+}
+
+/// Until the player was given so many pieces.
+priv fn wait_for_pieces(n: u64) -> Piece needs { Stage, std.sys.Clock } {
+    for _ in 0..2000 { if Stage.props().pieces.len() >= n { break }; wait_ms(5) }
+    let assert .Some(p) = last_of(Stage.props().pieces)
+    p
+}
+
+priv fn bad_proxy(film: str) needs { Stage, shell.Clips, jobs.Queue, std.sys.Clock } {
+    let p = Page {}
+    let clip = searched(mut p, film).sources[0].clips[0].id.clone()
+    wait_for_copy()
+    Stage.set(.BadProxies)
+    ask(mut p, .Play { clip: clip.clone(), format: .Tall, captions: .Bold })
+    let second = wait_for_pieces(2)
+    let _ = settle(p)
+    assert Stage.props().pieces[0].proxy is .Some(_) && second.proxy is .None && second.path == film
+    assert shell.Clips.playback().playing && shell.Clips.take_problem() is .None
+    // It is not tried again.
+    ask(mut p, .Play { clip: clip.clone(), format: .Wide, captions: .Bold })
+    let _ = settle(p)
+    assert Stage.props().pieces.len() == 3 && Stage.props().pieces[2].proxy is .None
+}
+
+test "a proxy that cannot be read gives way to the original without a word" {
+    provide { Machine, StageLive } { check_film("film 170 large", false, { film => .BadProxy { film: film.clone() } }, []) }
+}
+
+priv fn late_proxy(film: str) needs { Stage, shell.Clips, jobs.Queue, std.sys.Clock } {
+    let p = Page {}
+    Stage.set(.HoldCopies { on: true })
+    let clip = searched(mut p, film).sources[0].clips[0].id.clone()
+    ask(mut p, .Play { clip, format: .Tall, captions: .Bold })
+    ask(mut p, .Pause)
+    let _ = settle(p)
+    assert Stage.props().pieces.len() == 1 && Stage.props().pieces[0].proxy is .None
+    // The worker asks for the proxy when it looks around.
+    for _ in 0..2000 { if jobs.Queue.active().any({ j => j.kind == proxy.KIND }) { break }; wait_ms(5) }
+    Stage.set(.HoldCopies { on: false })
+    let next = wait_for_pieces(2)
+    wait_ms(50)
+    assert next.proxy is .Some(_) && next.format is .Tall && !shell.Clips.playback().playing
+}
+
+test "a proxy that is ready later is used for the clip on screen, which stays paused" {
+    provide { Machine, StageLive } { check_film("film 170 large", false, { film => .LateProxy { film: film.clone() } }, []) }
 }

@@ -25,6 +25,9 @@ priv struct Props {
     /// Questions to the model.
     asked: u64 = 0
     window: u64 = 1
+    /// The player cannot read them.
+    bad_proxies: bool = false
+    hold_copies: bool = false
     drawn: Vec<u64> = []
 }
 
@@ -53,6 +56,8 @@ priv enum Change {
     Limit { gb: Option<u64> }
     Asked
     Drawn { number: u64 }
+    BadProxies
+    HoldCopies { on: bool }
     Window { number: u64 }
 }
 
@@ -77,6 +82,8 @@ priv layer StageLive: Stage {
                 .Key { there } => p.key = there
                 .Limit { gb } => p.limit = gb
                 .Asked => p.asked += 1
+                .BadProxies => p.bad_proxies = true
+                .HoldCopies { on } => p.hold_copies = on
                 .Drawn { number } => p.drawn.push(number)
                 .Window { number } => p.window = number
             }
@@ -153,7 +160,7 @@ priv layer FakeMedia: ports.Media needs { Stage, std.sys.Fs, std.sys.Clock } {
         std.sys.write_text(target, "film $seconds copy") catch { _ => fail no_layer("A disk") }
         Stage.open_reel(seconds)
     }
-    fn copy_step(_copy: u64) -> Option<f32> fails { ports.Failure } { .None }
+    fn copy_step(_copy: u64) -> Option<f32> fails { ports.Failure } { if Stage.props().hold_copies { std.sys.Clock.sleep(std.time.millis(2)); .Some(0.5) } else { .None } }
 }
 
 /// Hears what the test had said, a word every 400 ms and a pause after a sentence.
@@ -209,7 +216,11 @@ priv layer FakeFilms: Films needs { Stage, jobs.Queue, std.sys.Fs, std.sys.Clock
         Stage.set(.Made { path: "judged", piece: piece.clone() })
         check.Report { findings: [check.Finding { severity: .P0, rule: .EndsInWord, start_us: 0, end_us: 1, place: .None, layer: .None, message: "It ends in a word.", fix: "Move the end." }], skipped: [] }
     }
-    fn play(clip: str, piece: Piece) { Stage.set(.Now { playing: Playing { clip: .Some(clip.clone()), playing: true }, piece: .Some(piece.clone()) }) }
+    fn play(clip: str, piece: Piece) {
+        let bad = Stage.props().bad_proxies && piece.proxy is .Some(_)
+        let failed: Option<str> = if bad { .Some("The copy cannot be read") } else { .None }
+        Stage.set(.Now { playing: Playing { clip: .Some(clip.clone()), playing: !bad, failed }, piece: .Some(piece.clone()) })
+    }
     fn pause() {
         let now = Stage.props().playing
         now.playing = false
