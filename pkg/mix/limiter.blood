@@ -1,0 +1,172 @@
+/// A look-ahead true-peak limiter for stereo that steps one frame at a time.
+///
+/// It reacts to a 4x oversampled estimate of the peak: for the gap between two samples it reads
+/// three interpolated points from a 32-tap windowed sinc. The wanted gain is the ceiling over that
+/// peak. Each sample is held under the wanted gain of every gap its taps reach, then a minimum over
+/// `look` samples and a moving average of the same length make the gain smooth without ever going
+/// above the wanted gain. So the sample peak never passes the ceiling, and the true peak passes it
+/// only by the error of the estimate: under 0.1 dB for tones up to 21 kHz. A short burst made only
+/// of content at half the sample rate can go about 2.5 dB over, which no finite estimate prevents.
+///
+/// Why not `audio.apply_true_peak_limiter` (measured with `audio` 0.1.0 of Blood 0.0.28): it keeps
+/// no state between calls, so it cannot run in a device callback, and calling it block by block
+/// moves samples by up to 0.096. Its 12-tap estimate also lets more through: 0.19 dB over the
+/// ceiling for an 18 kHz tone, where this one stays under 0.01 dB, and 3.6 dB for the burst.
+namespace mix
+
+priv const TAPS: u64 = 32
+/// Taps reach this many samples before the sample in front of the gap.
+priv const BEFORE: u64 = 15
+/// And this many after it, which is also how long a gap waits for its last tap, plus one.
+priv const AFTER: u64 = 16
+
+/// Interpolation weights for the points 1/4, 2/4 and 3/4 of the way between two samples, each
+/// normalised to unity gain at DC.
+priv fn interpolation_weights() -> [f32; 96] {
+    let out: [f32; 96] = [0.0; 96]
+    for row in 0..3 {
+        let frac = (row.to_f64() + 1.0) / 4.0
+        let w: [f64; 32] = [0.0; 32]
+        let sum: f64 = 0.0
+        for k in 0..TAPS {
+            let t = k.to_f64() - BEFORE.to_f64() - frac
+            let x = std.f64.PI * t
+            let hann = 0.5 * (1.0 + std.f64.cos(x / 16.0))
+            w[k] = std.f64.sin(x) / x * hann
+            sum = sum + w[k]
+        }
+        for k in 0..TAPS { out[row * TAPS + k] = (w[k] / sum).to_f32() }
+    }
+    out
+}
+
+/// Estimated true peak of an interleaved buffer as a linear value. The edges count as silence.
+pub fn true_peak(samples: [f32], channels: u64) -> f32 requires channels > 0 {
+    let frames = samples.len() / channels
+    let weights = interpolation_weights()
+    let peak: f32 = 0.0
+    for c in 0..channels {
+        let ring: [f32; 32] = [0.0; 32]
+        for i in 0..=(frames + BEFORE) {
+            let v: f32 = if i < frames { samples[i * channels + c] } else { 0.0 }
+            ring[i & (TAPS - 1)] = v
+            peak = std.f32.max(peak, v.abs())
+            // From here on the gap `BEFORE` samples back has all its taps.
+            if i >= BEFORE { peak = std.f32.max(peak, gap_peak(weights, ring, i + 1, TAPS - 1)) }
+        }
+    }
+    peak
+}
+
+/// Largest absolute interpolated value of the gap whose first tap is `x[from & mask]`.
+@inline
+priv fn gap_peak(weights: [f32; 96], x: [f32], from: u64, mask: u64) -> f32 {
+    let a: f32 = 0.0
+    let b: f32 = 0.0
+    let c: f32 = 0.0
+    for k in 0..TAPS {
+        let v = x[(from + k) & mask]
+        a = a + weights[k] * v
+        b = b + weights[TAPS + k] * v
+        c = c + weights[2 * TAPS + k] * v
+    }
+    std.f32.max(a.abs(), std.f32.max(b.abs(), c.abs()))
+}
+
+/// Feed one stereo frame, get the one from `latency()` frames ago.
+pub struct Limiter {
+    priv ceiling: f32
+    priv look: u64
+    /// Ring size less one; the size is a power of two.
+    priv mask: u64
+    /// Position of the next frame. It starts one ring in, so that looking back never goes below 0.
+    priv n: u64
+    priv left: Vec<f32>
+    priv right: Vec<f32>
+    /// Wanted gain of the gap in front of a sample.
+    priv wanted: Vec<f32>
+    /// Smallest wanted gain of the gaps that a sample feeds.
+    priv held: Vec<f32>
+    /// Smallest held gain of the `look` samples from here.
+    priv ahead: Vec<f32>
+    priv weights: [f32; 96]
+}
+
+/// `ceiling` is the linear peak limit (0.891 is -1 dBTP). `lookahead` is the attack in samples (48 is
+/// 1 ms at 48 kHz), kept within 16 to 1024 because a shorter attack cannot hold the true peak.
+pub fn Limiter.new(ceiling: f32, lookahead: u64) -> Limiter {
+    let look = std.num.clamp(lookahead, 16, 1024)
+    let size: u64 = 128
+    while size < 4 * look + 128 { size = size * 2 }
+    Limiter {
+        ceiling: std.f32.max(ceiling, 1.0e-6)
+        look
+        mask: size - 1
+        n: size
+        left: Vec.filled(size, 0.0)
+        right: Vec.filled(size, 0.0)
+        wanted: Vec.filled(size, 1.0)
+        held: Vec.filled(size, 1.0)
+        ahead: Vec.filled(size, 1.0)
+        weights: interpolation_weights()
+    }
+}
+
+/// Frames of delay between input and output.
+pub fn Limiter.latency(l: Limiter) -> u64 { l.look + BEFORE - 1 + AFTER }
+
+/// Forgets all history, as if new.
+pub fn Limiter.reset(mut l: Limiter) {
+    l.n = l.mask + 1
+    std.slice.fill(mut l.left, 0.0)
+    std.slice.fill(mut l.right, 0.0)
+    std.slice.fill(mut l.wanted, 1.0)
+    std.slice.fill(mut l.held, 1.0)
+    std.slice.fill(mut l.ahead, 1.0)
+}
+
+/// Pushes one frame and returns the frame of `latency()` pushes ago, silence at first. Input that
+/// is not a finite number counts as silence.
+pub fn Limiter.push(mut l: Limiter, left: f32, right: f32) -> (f32, f32) {
+    let n = l.n
+    let mask = l.mask
+    l.left[n & mask] = finite_or_zero(left)
+    l.right[n & mask] = finite_or_zero(right)
+
+    // The gap in front of `gap` has all its taps now.
+    let gap = n - BEFORE
+    let from = n + 1 - TAPS
+    let sample = std.f32.max(l.left[gap & mask].abs(), l.right[gap & mask].abs())
+    let between = std.f32.max(
+        gap_peak(l.weights, l.left, from, mask), gap_peak(l.weights, l.right, from, mask),
+    )
+    let peak = std.f32.max(sample, between)
+    l.wanted[gap & mask] = if peak > l.ceiling { l.ceiling / peak } else { 1.0 }
+
+    let held = gap - AFTER
+    l.held[held & mask] = min_of(l.wanted, held - BEFORE, TAPS, mask)
+    let ahead = held + 1 - l.look
+    l.ahead[ahead & mask] = min_of(l.held, ahead, l.look, mask)
+
+    let out = ahead
+    // Summed afresh for every sample: a running sum would carry rounding from the whole past.
+    let sum: f32 = 0.0
+    for i in (out + 1 - l.look)..=out { sum = sum + l.ahead[i & mask] }
+    let gain = sum / l.look.to_f32()
+    l.n = n + 1
+    let c = l.ceiling
+    (
+        std.f32.clamp(l.left[out & mask] * gain, -c, c),
+        std.f32.clamp(l.right[out & mask] * gain, -c, c),
+    )
+}
+
+@inline
+priv fn min_of(ring: [f32], from: u64, count: u64, mask: u64) -> f32 {
+    let min: f32 = 1.0
+    for i in from..(from + count) { min = std.f32.min(min, ring[i & mask]) }
+    min
+}
+
+@inline
+priv fn finite_or_zero(x: f32) -> f32 { if std.f32.is_finite(x) { x } else { 0.0 } }

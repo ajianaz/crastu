@@ -1,0 +1,206 @@
+/// The graph: sources, clip gain, voice and music buses, ducking, sum, master gain, limiter.
+namespace mix
+
+/// Frames rendered per internal step. `Mixer.process` accepts any block size and splits it.
+priv const CHUNK: u64 = 512
+/// The most samples one `Mixer.bounce` may hold: 93 minutes of stereo at 48 kHz.
+priv const MAX_BOUNCE: u64 = 536_870_912
+
+/// PCM held in memory at the mixer's sample rate.
+@derive(Eq, Show)
+pub struct Source {
+    /// 1 (played on both sides) or 2 (interleaved left, right).
+    pub channels: u64
+    /// A trailing partial frame is ignored, and the source is silent past its end.
+    pub samples: Vec<f32>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Config {
+    /// Rate of the sources and of the output, in Hz.
+    pub sample_rate: u32 = 48000
+    /// Linear gain before the limiter.
+    pub master_gain: f32 = 1.0
+    /// Limiter ceiling in dBTP.
+    pub ceiling_db: f64 = -1.0
+    /// Limiter attack.
+    pub lookahead_ms: f64 = 1.0
+    /// Level of the music under the voice.
+    pub duck_db: f64 = -12.0
+    /// How long before the voice the music starts to fall.
+    pub duck_attack_ms: f64 = 30.0
+    /// How long the music takes to come back after the voice.
+    pub duck_release_ms: f64 = 400.0
+}
+
+priv fn Config.samples(c: Config, ms: f64) -> u64 {
+    std.f64.round(std.f64.max(ms, 0.0) * c.sample_rate.to_f64() / 1000.0).to_u64()
+}
+
+/// Build it off the audio thread. After that `process` and `seek` neither allocate, lock nor block.
+pub struct Mixer {
+    priv sample_rate: u32
+    priv timeline: Timeline
+    priv sources: Vec<Source>
+    priv master_gain: f32
+    priv events: Vec<Event>
+    priv ducker: Ducker
+    priv limiter: Limiter
+    /// Next event to apply, and which clips play because of the ones before it.
+    priv next_event: u64 = 0
+    priv active: Vec<bool>
+    /// One chunk of each bus and of their sum, interleaved stereo.
+    priv voice: Vec<f32>
+    priv music: Vec<f32>
+    priv mixed: Vec<f32>
+    /// Timeline sample of the next output frame, and of the next frame the limiter takes.
+    priv pos: u64 = 0
+    priv feed: u64 = 0
+    priv primed: bool = false
+}
+
+/// Checks the timeline against the sources and builds the graph.
+pub fn Mixer.new(move timeline: Timeline, move sources: Vec<Source>, config: Config) -> Mixer fails { Error } {
+    if config.sample_rate == 0 { fail .SampleRate }
+    for i in 0..sources.len() {
+        if sources[i].channels != 1 && sources[i].channels != 2 { fail .Channels { source: i } }
+    }
+    for i in 0..timeline.clips.len() {
+        let c = timeline.clips[i]
+        if c.source >= sources.len() { fail .UnknownSource { clip: i, source: c.source } }
+        if !std.f32.is_finite(c.gain) { fail .Gain }
+    }
+    if !timeline.music_gain.is_finite() || !std.f32.is_finite(config.master_gain) { fail .Gain }
+    if !std.f64.is_finite(config.ceiling_db) || !std.f64.is_finite(config.duck_db) { fail .Gain }
+    let ducker = Ducker {
+        spans: timeline.voice_spans()
+        floor: db_to_gain(std.f64.min(config.duck_db, 0.0))
+        attack: config.samples(config.duck_attack_ms)
+        release: config.samples(config.duck_release_ms)
+    }
+    Mixer {
+        sample_rate: config.sample_rate
+        master_gain: config.master_gain
+        events: timeline.events()
+        ducker
+        limiter: Limiter.new(db_to_gain(config.ceiling_db), config.samples(config.lookahead_ms))
+        active: Vec.filled(timeline.clips.len(), false)
+        voice: Vec.filled(CHUNK * 2, 0.0)
+        music: Vec.filled(CHUNK * 2, 0.0)
+        mixed: Vec.filled(CHUNK * 2, 0.0)
+        timeline
+        sources
+    }
+}
+
+/// The timeline sample that the next `process` call starts at.
+pub fn Mixer.position(m: Mixer) -> u64 { m.pos }
+
+/// Moves to timeline sample `pos`. The limiter starts fresh there, so the first milliseconds can
+/// differ from continuous playback when it was working. A seek into the middle of a clip starts at
+/// full level, as a cut would.
+pub fn Mixer.seek(mut m: Mixer, pos: u64) {
+    m.pos = pos
+    m.primed = false
+}
+
+/// Fills `out` (interleaved stereo; an odd last sample is zeroed) with the next frames. Output
+/// frame `p` is timeline sample `p`: the mixer renders ahead to hide the limiter's delay.
+pub fn Mixer.process(mut m: Mixer, mut out: [f32]) {
+    if !m.primed { m.prime() }
+    let frames = out.len() / 2
+    let done: u64 = 0
+    while done < frames {
+        let n = std.num.min(frames - done, CHUNK)
+        m.render(n)
+        for k in 0..n {
+            let (l, r) = m.limiter.push(m.mixed[2 * k], m.mixed[2 * k + 1])
+            out[2 * (done + k)] = l
+            out[2 * (done + k) + 1] = r
+        }
+        done += n
+    }
+    if out.len() % 2 == 1 { out[frames * 2] = 0.0 }
+    m.pos = m.pos.saturating_add(frames)
+}
+
+/// Renders the samples `from` up to `to` as interleaved stereo: what the device would play after a
+/// seek to `from`.
+pub fn Mixer.bounce(mut m: Mixer, from: u64, to: u64) -> Vec<f32> fails { Error } {
+    let frames = to.saturating_sub(from)
+    if frames > MAX_BOUNCE / 2 { fail .TooLong { frames } }
+    let out: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    m.seek(from)
+    m.process(mut out)
+    out
+}
+
+/// Starts over at `pos` and fills the limiter's look-ahead.
+priv fn Mixer.prime(mut m: Mixer) {
+    m.next_event = 0
+    std.slice.fill(mut m.active, false)
+    m.limiter.reset()
+    m.feed = m.pos
+    let left = m.limiter.latency()
+    while left > 0 {
+        let n = std.num.min(left, CHUNK)
+        m.render(n)
+        for k in 0..n { let _ = m.limiter.push(m.mixed[2 * k], m.mixed[2 * k + 1]) }
+        left -= n
+    }
+    m.primed = true
+}
+
+/// Renders the next `frames` frames (at most one chunk) into `mixed`, cut at every event.
+priv fn Mixer.render(mut m: Mixer, frames: u64) {
+    let done: u64 = 0
+    while done < frames {
+        let pos = m.feed
+        while m.next_event < m.events.len() && m.events[m.next_event].pos <= pos {
+            let e = m.events[m.next_event]
+            m.active[e.clip] = e.kind == .Start
+            m.next_event += 1
+        }
+        let n = frames - done
+        if m.next_event < m.events.len() { n = std.num.min(n, m.events[m.next_event].pos - pos) }
+        m.render_segment(pos, done, n)
+        m.feed = pos.saturating_add(n)
+        done += n
+    }
+}
+
+/// `n` frames from timeline sample `pos` in which the set of playing clips does not change,
+/// written to `mixed` from frame `at`.
+priv fn Mixer.render_segment(mut m: Mixer, pos: u64, at: u64, n: u64) {
+    std.slice.fill(mut m.voice[0..(n * 2)], 0.0)
+    std.slice.fill(mut m.music[0..(n * 2)], 0.0)
+    for i in 0..m.timeline.clips.len() {
+        if !m.active[i] { continue }
+        let clip = m.timeline.clips[i]
+        if clip.track == .Voice {
+            add_clip(clip, m.sources[clip.source], pos, mut m.voice[0..(n * 2)])
+        } else {
+            add_clip(clip, m.sources[clip.source], pos, mut m.music[0..(n * 2)])
+        }
+    }
+    for k in 0..n {
+        let p = pos.saturating_add(k)
+        let duck = m.timeline.music_gain.value_at(p) * m.ducker.gain_at(p)
+        for c in (2 * k)..(2 * k + 2) {
+            m.mixed[2 * at + c] = (m.voice[c] + m.music[c] * duck) * m.master_gain
+        }
+    }
+}
+
+/// Adds the clip's sound from timeline sample `pos` to a stereo bus.
+priv fn add_clip(clip: Clip, source: Source, pos: u64, mut bus: [f32]) {
+    let length = source.samples.len() / source.channels
+    let first = clip.source_offset.saturating_add(pos - clip.start)
+    if first >= length { return }
+    for k in 0..std.num.min(bus.len() / 2, length - first) {
+        let g = clip.gain_at(pos.saturating_add(k))
+        let at = (first + k) * source.channels
+        bus[2 * k] += source.samples[at] * g
+        bus[2 * k + 1] += source.samples[at + source.channels - 1] * g
+    }
+}

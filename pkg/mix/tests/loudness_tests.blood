@@ -1,0 +1,60 @@
+/// `audio` in place of our own meter: the signals of the Rust tests, with the values that the Rust
+/// meter gave for them.
+namespace mix
+
+fn near(got: Option<f64>, want: f64, tolerance: f64) -> bool {
+    if got is .Some(x) { (x - want).abs() < tolerance } else { false }
+}
+
+/// Off 48 kHz the two meters scale the high-pass filter differently (0.09 LU apart at 16 kHz), so
+/// there the test takes the 0.1 LU of the Rust tests.
+test "a stereo 997 Hz sine reads its level at every rate" {
+    assert near(measure_lufs(tone(-20.0, 10, 48000), 48000, 2), -19.99998, 0.01)
+    assert near(measure_lufs(tone(-20.0, 10, 44100), 44100, 2), -19.99722, 0.01)
+    assert near(measure_lufs(tone(-20.0, 10, 24000), 24000, 2), -20.0, 0.1)
+    assert near(measure_lufs(tone(-20.0, 10, 16000), 16000, 2), -20.0, 0.1)
+}
+
+test "a mono signal counts once" {
+    assert near(measure_lufs(sine(997.0, db_to_gain(-20.0), 120000, 24000), 24000, 1), -22.98433, 0.1)
+}
+
+test "noise reads what the Rust meter read" {
+    let rng = Noise { state: 11 }
+    let noise: Vec<f32> = []
+    for _ in 0..480000 { noise.push(0.25 * rng.next()) }
+    assert near(measure_lufs(noise, 48000, 2), -10.67009, 0.01)
+}
+
+test "the relative gate drops quiet passages" {
+    let x = tone(-20.0, 6, RATE)
+    x.append_move(tone(-45.0, 6, RATE))
+    x.append_move(tone(-80.0, 6, RATE))
+    assert near(measure_lufs(x, 48000, 2), -20.10960, 0.01)
+}
+
+test "the absolute gate drops what is under -70 LUFS" {
+    let x = tone(-62.0, 10, RATE)
+    x.append_move(tone(-71.0, 10, RATE))
+    assert near(measure_lufs(x, 48000, 2), -62.05731, 0.01)
+    assert measure_lufs(tone(-75.0, 3, RATE), 48000, 2) == .None
+}
+
+test "silence and clips under 400 ms have no loudness" {
+    assert measure_lufs(flat(0.0, 192000), 48000, 2) == .None
+    assert measure_lufs([], 48000, 2) == .None
+    assert measure_lufs(flat(0.1, 2 * 19199), 48000, 2) == .None
+    assert measure_lufs(sine(997.0, 0.1, 19199, RATE), 48000, 1) == .None
+    assert measure_lufs(sine(997.0, 0.1, 19200, RATE), 48000, 1) is .Some(_)
+}
+
+test "a sample that is not a number counts as silence" {
+    let x = tone(-20.0, 3, RATE)
+    x[50001] = std.f32.NAN
+    x[90000] = std.f32.INFINITY
+    assert near(measure_lufs(x, 48000, 2), -20.0, 0.05)
+}
+
+test "gain to a target" {
+    assert (gain_to_target(-20.0, SOCIAL_TARGET_LUFS) - 1.9952623).abs() < 1.0e-6
+}
