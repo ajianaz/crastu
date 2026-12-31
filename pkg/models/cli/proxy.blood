@@ -4,6 +4,7 @@
 namespace models.cli
 
 priv const CONNECT_TIMEOUT_S: i64 = 20
+priv const ANSWER_TIMEOUT_NS: u64 = 20_000_000_000
 priv const MAX_ANSWER: u64 = 8192
 
 /// The client resolves a name first and then dials an address, but only the proxy may resolve names.
@@ -20,7 +21,8 @@ priv layer Tickets(hosts: std.sync.Shared<std.sync.Mutex<Vec<str>>>): http.HostL
     }
 }
 
-priv layer Tunnels(hosts: std.sync.Shared<std.sync.Mutex<Vec<str>>>, proxy: std.sys.SocketAddr): std.sys.Net needs { std.sys.Net } {
+priv layer Tunnels(hosts: std.sync.Shared<std.sync.Mutex<Vec<str>>>, proxy: std.sys.SocketAddr): std.sys.Net
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
         let .V4 { ip, port } = addr else { fail std.sys.io(.Invalid, "") }
         let ticket = (ip.addr % 65_536).to_u64()
@@ -29,21 +31,37 @@ priv layer Tunnels(hosts: std.sync.Shared<std.sync.Mutex<Vec<str>>>, proxy: std.
         }
         let fd = std.sys.Net.connect(proxy, .Some(std.os.Timespec { sec: CONNECT_TIMEOUT_S, nsec: 0 }))?
         errdefer std.sys.Net.close_quiet(move fd)
-        open_tunnel(fd, "$host:$port")?
-        std.sys.Net.set_nonblocking(fd, true)?
+        open_tunnel(fd, "$host:$port", ANSWER_TIMEOUT_NS)?
         .Connected { fd }
     }
     ..
 }
 
-priv fn open_tunnel(fd: std.os.Fd, to: str) needs { std.sys.Net } fails { std.sys.IoError } {
+/// Leaves `fd` non-blocking, with everything after the proxy's answer still unread.
+priv fn open_tunnel(fd: std.os.Fd, to: str, timeout_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Net.send(fd, "CONNECT $to HTTP/1.1\r\nHost: $to\r\n\r\n")?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
     let answer = std.bytes.Bytes.new()
     // One byte at a time: what follows the blank line belongs to TLS.
     while !answer.view_of().ends_with("\r\n\r\n") {
-        if answer.len() == MAX_ANSWER || std.sys.Net.recv_upto(fd, mut answer, 1)? == 0 {
-            fail std.sys.io(.Invalid, "the proxy")
+        if answer.len() == MAX_ANSWER { fail std.sys.io(.Invalid, "the proxy") }
+        let got = std.sys.Net.recv_upto(fd, mut answer, 1) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                let now = std.sys.Clock.now()
+                if now >= deadline { fail std.sys.io(.TimedOut, "the proxy") }
+                events.clear()
+                let _ = std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))?
+                continue
+            }
+            _ => ?
         }
+        if got == 0 { fail std.sys.io(.Invalid, "the proxy") }
     }
     let status = (answer.to_str() ?? "").split(" ")
     if status.len() < 2 || status[1] != "200" { fail std.sys.io(.Denied, "the proxy") }
