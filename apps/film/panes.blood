@@ -1,0 +1,188 @@
+/// What part of the source shows where: one still crop for each shot, on the people in it.
+namespace film
+
+/// A part of the source on a part of the frame, for a while. Times are seconds of the film.
+@derive(Eq, Show)
+priv struct Pane { start: f64, end: f64, crop: render.Rect, area: render.Rect }
+
+priv const FULL: render.Rect = render.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+
+/// How far down in a crop a face sits.
+priv const EYE_LINE: f64 = 0.4
+
+/// A face somewhere in a shot: its centre and size, and how much it counts.
+@derive(Copy, Eq, Show)
+priv struct Seen { x: f64, y: f64, w: f64, h: f64, weight: f64 }
+
+/// `width` and `height` are the source's.
+priv fn panes_of(order: FilmOrder, s: Stretch, width: f64, height: f64) -> Vec<Pane> {
+    let (fw, fh) = order.format.size()
+    let frame = fw.to_f64() / fh.to_f64()
+    let source = width / height
+    let part = if order.facts.picture is .Some(p) { sound_part(p) } else { FULL }
+    if order.layout is .Whole {
+        return [Pane { start: 0.0, end: s.length(), crop: part, area: whole_area(part.w / part.h * source / frame, order.format) }]
+    }
+    let panes: Vec<Pane> = []
+    let edges = shot_edges(order, s)
+    for i in 0..edges.len() - 1 {
+        let (from, to) = (edges[i], edges[i + 1])
+        let faces = faces_between(order.facts, s, from, to)
+        let new: Vec<Pane> = []
+        if order.layout is .TwoFaces && two_people(faces) is .Some(pair) {
+            // One above the other on a tall frame, else side by side.
+            let halves = if order.format is .Tall {
+                [render.Rect.new(0.0, 0.0, 1.0, 0.5), render.Rect.new(0.0, 0.5, 1.0, 0.5)]
+            } else {
+                [render.Rect.new(0.0, 0.0, 0.5, 1.0), render.Rect.new(0.5, 0.0, 0.5, 1.0)]
+            }
+            let apart = (pair.0.x - pair.1.x).abs()
+            for (one, area) in [(pair.0, halves[0]), (pair.1, halves[1])] {
+                let shape = frame * area.w / area.h / source
+                // Up to halfway to the other one, but never so close that a face fills it.
+                let crop = crop_around(part, shape, std.f64.max(apart, 2.2 * one.w), one.x, one.y)
+                new.push(Pane { start: from, end: to, crop, area })
+            }
+        } else {
+            new.push(Pane { start: from, end: to, crop: best_crop(part, frame / source, faces), area: FULL })
+        }
+        // A cut that changes nothing in the frame needs no new pane.
+        let same = new.len() == 1 && panes.len() > 0 && panes[panes.len() - 1].area == FULL && panes[panes.len() - 1].crop == new[0].crop
+        if same {
+            let last = panes.len() - 1
+            panes[last].end = to
+        } else {
+            for p in move new { panes.push(p) }
+        }
+    }
+    panes
+}
+
+/// The part without black bars, when it makes sense.
+priv fn sound_part(p: ports.Area) -> render.Rect {
+    let r = render.Rect.new(p.x.to_f64(), p.y.to_f64(), p.width.to_f64(), p.height.to_f64())
+    let sound = r.x >= 0.0 && r.y >= 0.0 && r.w > 0.05 && r.h > 0.05 && r.x + r.w <= 1.0001 && r.y + r.h <= 1.0001
+    if sound { r } else { FULL }
+}
+
+/// Where a picture `shape` times as wide as the frame, relative to its height, fits in whole. On a
+/// tall frame a wide one sits above the captions.
+priv fn whole_area(shape: f64, format: Format) -> render.Rect {
+    if shape >= 1.0 {
+        let h = 1.0 / shape
+        let y = if format is .Tall && h <= 0.5 { 0.5 - h } else { (1.0 - h) / 2.0 }
+        render.Rect.new(0.0, y, 1.0, h)
+    } else {
+        render.Rect.new((1.0 - shape) / 2.0, 0.0, shape, 1.0)
+    }
+}
+
+/// The start of every shot in the film and the end of the last one, in seconds of the film.
+priv fn shot_edges(order: FilmOrder, s: Stretch) -> Vec<f64> {
+    let edges = [0.0f64].to_vec()
+    for cut in order.facts.cuts_us {
+        // A frame shows a shot when, half a frame into it, the cut has been: see `Stretch.aim`.
+        let at = cut.to_f64() / 1.0e6 - s.start() - s.aim()
+        if at > edges[edges.len() - 1] && at < s.length() - s.aim() { edges.push(at) }
+    }
+    edges.push(s.length())
+    edges
+}
+
+/// The faces of the source seen between two times of the film.
+priv fn faces_between(facts: ports.Facts, s: Stretch, from: f64, to: f64) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    let begin = s.start() + s.aim()
+    for f in facts.faces {
+        let start = std.f64.max(f.start_us.to_f64() / 1.0e6 - begin, from)
+        let end = std.f64.min(f.end_us.to_f64() / 1.0e6 - begin, to)
+        let (w, h) = (f.area.width.to_f64(), f.area.height.to_f64())
+        if !(end > start) || !(w > 0.0) || !(h > 0.0) { continue }
+        // Longer and closer to the camera counts more.
+        out.push(Seen { x: f.area.x.to_f64() + w / 2.0, y: f.area.y.to_f64() + h / 2.0, w, h, weight: (end - start) * std.f64.sqrt(w * h) })
+    }
+    out
+}
+
+/// The largest crop of `part` that is `shape` times as wide as high, in fractions of the source, but no
+/// wider than `widest`, with (`x`, `y`) on the eye line in its middle as far as `part` allows.
+priv fn crop_around(part: render.Rect, shape: f64, widest: f64, x: f64, y: f64) -> render.Rect {
+    let w = std.f64.min(std.f64.min(part.w, part.h * shape), widest)
+    let h = w / shape
+    render.Rect {
+        x: std.f64.clamp(x - w / 2.0, part.x, part.x + part.w - w),
+        y: std.f64.clamp(y - h * EYE_LINE, part.y, part.y + part.h - h), w, h,
+    }
+}
+
+/// The crop that shows the most of the faces that count, or the middle without any.
+priv fn best_crop(part: render.Rect, shape: f64, faces: [Seen]) -> render.Rect {
+    let best = crop_around(part, shape, 1.0, part.x + part.w / 2.0, part.y + part.h * EYE_LINE)
+    let most = 0.0
+    // Of all crops, one of the best has some face in its middle or right inside its left and top edge.
+    let tries: Vec<(f64, f64)> = []
+    for f in faces {
+        tries.push((f.x, f.y))
+        tries.push((f.x - margin(f.w, best.w) + best.w * 0.4999, f.y - margin(f.h, best.h) + best.h * (EYE_LINE - 0.0001)))
+    }
+    for t in tries {
+        let crop = crop_around(part, shape, 1.0, t.0, t.1)
+        let sum = weight_in(crop, faces)
+        if !(sum > most) { continue }
+        most = sum
+        best = crop
+        // Between the ones it shows, if they all stay in.
+        let (x, y, all) = (0.0f64, 0.0f64, 0.0f64)
+        for g in faces {
+            if !holds(crop, g) { continue }
+            x += g.x * g.weight
+            y += g.y * g.weight
+            all += g.weight
+        }
+        let middle = crop_around(part, shape, 1.0, x / all, y / all)
+        if weight_in(middle, faces) >= sum { best = middle }
+    }
+    best
+}
+
+priv fn weight_in(crop: render.Rect, faces: [Seen]) -> f64 {
+    let sum = 0.0
+    for f in faces { if holds(crop, f) { sum += f.weight } }
+    sum
+}
+
+/// Whether nearly all of a face is in the crop, as far as it is in the source.
+priv fn holds(crop: render.Rect, f: Seen) -> bool {
+    let (dx, dy) = (margin(f.w, crop.w), margin(f.h, crop.h))
+    std.f64.max(f.x - dx, 0.0) >= crop.x && std.f64.min(f.x + dx, 1.0) <= crop.x + crop.w
+        && std.f64.max(f.y - dy, 0.0) >= crop.y && std.f64.min(f.y + dy, 1.0) <= crop.y + crop.h
+}
+
+/// How far from its middle a face must be inside a crop. One larger than the crop counts by its middle.
+priv fn margin(face: f64, crop: f64) -> f64 { std.f64.min(face * 0.4, crop * 0.25) }
+
+/// The two people who count most, the left one first. A person is every face about in one place.
+priv fn two_people(faces: [Seen]) -> Option<(Seen, Seen)> {
+    let people: Vec<Seen> = []
+    for f in faces {
+        let who: Option<u64> = .None
+        for i in 0..people.len() { if (people[i].x - f.x).abs() < std.f64.max(people[i].w, f.w) { who = .Some(i) } }
+        if who is .Some(i) {
+            let p = people[i]
+            let sum = p.weight + f.weight
+            let mean = f.weight / sum
+            people[i] = Seen {
+                x: std.f64.lerp(p.x, f.x, mean), y: std.f64.lerp(p.y, f.y, mean), w: std.f64.lerp(p.w, f.w, mean),
+                h: std.f64.lerp(p.h, f.h, mean), weight: sum,
+            }
+        } else {
+            people.push(f)
+        }
+    }
+    if people.len() < 2 { return .None }
+    people.sort_by({ (a: Seen, b: Seen) -> Ordering => if a.weight > b.weight { .Less } else if a.weight < b.weight { .Greater } else { .Equal } })
+    let (a, b) = (people[0], people[1])
+    // Somebody who passes through is no second person.
+    if b.weight < a.weight * 0.2 { return .None }
+    if a.x <= b.x { .Some((a, b)) } else { .Some((b, a)) }
+}

@@ -1,0 +1,175 @@
+/// What the player asks for, says and does when a clip, a device or a machine is slow.
+namespace film
+
+priv fn compare(tape: [f32], from: u64) -> (f64, f64) {
+    let (both, own) = (0.0f64, 0.0f64)
+    let n = tape.len() / 2
+    for i in 0..n {
+        let want = mix.fakes.tone_at(TONE, 0.05, from + i, 0).to_f64()
+        both = both + want * tape[2 * i].to_f64()
+        own = own + want * want
+    }
+    let gain = both / own
+    let worst = 0.0f64
+    for i in 0..n {
+        worst = std.f64.max(worst, (tape[2 * i].to_f64() - gain * mix.fakes.tone_at(TONE, 0.05, from + i, 0).to_f64()).abs())
+    }
+    (gain, worst)
+}
+
+test "what is heard is the place that is asked for, as loud as the file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mix.fakes.World.Live([]) } {
+        let f = fonts()?
+        // The gain that brings the tone to the loudness of the file.
+        let raw: Vec<f32> = []
+        for i in 0u64..96_000 { for c in 0u64..2 { raw.push(mix.fakes.tone_at(TONE, 0.05, i, c)) } }
+        let want = std.f64.pow(10.0, (mix.SOCIAL_TARGET_LUFS - (mix.measure_lufs(raw, RATE, 2) ?? 0.0)) / 20.0)
+        provide { std.sys.MemFs, Studio, std.Log.Null, Player.Live } {
+            scope {
+                let work = fork { run_player(f) }
+                Player.fit(64, 64)
+                Player.load(.Some(long_order()))
+                assert shows(300)
+                // Past the fade at the start.
+                for us in [1_000_000u64, 2_500_000, 500_000] {
+                    let starts = mix.fakes.Control.starts()
+                    Player.seek(us)
+                    Player.play()
+                    for _ in 0u64..200 { if mix.fakes.Control.starts() == starts { a_moment() } }
+                    a_moment()
+                    let _ = mix.fakes.Control.take_tape()
+                    let heard = mix.Speaker.position()
+                    mix.fakes.Control.pull(2_000)
+                    let tape = mix.fakes.Control.take_tape()
+                    let skip = if heard == 0 { mix.fakes.LEAD_IN } else { 0 }
+                    let (gain, worst) = compare(tape.view_of()[2 * skip..tape.len()], 480_000 + us * 48 / 1000 + heard)
+                    assert (gain / want - 1.0).abs() < 0.05 && worst < 0.01
+                }
+                Player.close()
+                std.tasks.Task.join_ok(move work)
+            }
+        }
+    }
+}
+
+test "a long clip can be paused and left while its sound is made ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mix.fakes.World.Live([]) } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio, std.Log.Null, Player.Live } {
+            scope {
+                let work = fork { run_player(f) }
+                Player.fit(64, 64)
+                Player.load(.Some(long_order()))
+                assert shows(300)
+                // Every read takes so long that all of it would take a minute.
+                RoomControl.slow_sound(100)
+                Player.play()
+                a_moment()
+                assert Player.state().loading && Player.state().playing
+                Player.pause()
+                assert !Player.state().loading
+                a_moment()
+                Player.play()
+                a_moment()
+                let begin = std.sys.Clock.now()
+                Player.close()
+                std.tasks.Task.join_ok(move work)
+                assert std.sys.Clock.now() - begin < 1_000_000_000
+                assert Player.state().problem is .None && mix.fakes.Control.starts() == 0
+            }
+            assert RoomControl.left_open() == 0
+        }
+    }
+}
+
+test "a device that stops is a problem, and playing can start again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mix.fakes.World.Live([]) } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio, std.Log.Null, Player.Live } {
+            scope {
+                let work = fork { run_player(f) }
+                Player.fit(64, 64)
+                Player.load(.Some(long_order()))
+                Player.play()
+                listen(3)
+                let begin = std.sys.Clock.now()
+                let said = ""
+                while said == "" && std.sys.Clock.now() - begin < 10_000_000_000 { said = complaint() }
+                assert said == "The sound output does not respond"
+                let s = Player.state()
+                assert !s.playing && s.position_us >= 90_000
+                Player.play()
+                listen(3)
+                assert comes_to(true, s.position_us + 60_000)
+                Player.close()
+                std.tasks.Task.join_ok(move work)
+            }
+        }
+    }
+}
+
+priv fn large(width: u32, height: u32, fps: u32, matrix: ports.ColourMatrix) -> FilmOrder {
+    let f = facts()
+    f.info = info(width, height, fps, 1)
+    if f.info.video is .Some(v) { f.info.video = .Some(ports.VideoInfo { matrix, ..v.clone() }) }
+    order(f)
+}
+
+test "a costly film is read smaller and with fewer frames on screen, and never for the file" {
+    assert width_for_screen(large(1920, 1080, 60, .Bt709)) == 0
+    assert width_for_screen(large(3840, 2160, 60, .Bt709)) == 1920
+    assert width_for_screen(large(2160, 3840, 60, .Bt709)) == 1080
+    assert width_for_screen(large(3840, 2160, 60, .Bt2020)) == 1280
+    assert is_costly(large(3840, 2160, 60, .Bt2020)) && !is_costly(large(3840, 2160, 30, .Bt2020)) && !is_costly(large(3840, 2160, 60, .Bt709))
+    assert !is_costly(FilmOrder { proxy: .Some("proxy.mp4"), ..large(3840, 2160, 60, .Bt2020) })
+    let few = composition_at(large(3840, 2160, 60, .Bt2020), FEWER)
+    assert few.rate() == (30u32, 1u32) && few.duration == 10.0 && few.frames() == 300
+    assert composition_at(large(3840, 2160, 25, .Bt2020), FEWER).rate() == (25u32, 1u32)
+    // More than a quarter lost over a second, and only where there are frames to spare.
+    let sixty = composition_of(large(1920, 1080, 60, .Bt709))
+    assert Pace { shown: 40, dropped: 20 }.is_poor(sixty) && !Pace { shown: 50, dropped: 10 }.is_poor(sixty) && !Pace { shown: 5, dropped: 9 }.is_poor(sixty)
+    assert !Pace { shown: 40, dropped: 40 }.is_poor(few)
+}
+
+test "fewer frames are asked for at once for HDR, and else after it did not keep up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mix.fakes.World.Live([]) } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio, std.Log.Null, Player.Live } {
+            scope {
+                let work = fork { run_player(f) }
+                Player.fit(64, 64)
+                Player.load(.Some(FilmOrder { source: "talk.mp4", captions: .Off, ..large(3840, 2160, 60, .Bt2020) }))
+                assert comes_to_picture() && RoomControl.wants().any({ w => w.max_fps == 30 })
+                let before = RoomControl.wants().len()
+                Player.load(.Some(FilmOrder { source: "slow.mp4", captions: .Off, ..large(1920, 1080, 60, .Bt709) }))
+                assert comes_to_picture()
+                RoomControl.slow_pictures(12)
+                Player.play()
+                listen(60)
+                // The picture is far behind, and comes after in a few long steps.
+                let shown = Player.state().picture
+                for _ in 0u64..100 { if Player.state().picture < shown + 2 { a_moment(); listen(1) } }
+                assert fewest(before) == 0
+                Player.pause()
+                RoomControl.slow_pictures(0)
+                for _ in 0u64..40 { if fewest(before) == 0 { a_moment() } }
+                assert fewest(before) == 30
+                Player.close()
+                std.tasks.Task.join_ok(move work)
+            }
+            assert RoomControl.left_open() == 0
+        }
+    }
+}
+
+priv fn comes_to_picture() -> bool needs { Player, std.tasks.Tasks } {
+    for _ in 0u64..200 { if Player.state().picture > 0 { return true } else { a_moment() } }
+    false
+}
+
+priv fn fewest(before: u64) -> u32 needs { RoomControl } {
+    let most: u32 = 0
+    let all = RoomControl.wants()
+    for i in before..all.len() { most = std.num.max(most, all[i].max_fps) }
+    most
+}

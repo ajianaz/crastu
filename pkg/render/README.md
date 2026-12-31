@@ -18,7 +18,7 @@ render.apply_edits(comp, render.edits_from_json(json)?)?  // all or nothing, wit
 | `font`, `kerning`, `ink`, `surface`, `raster` | Drawing, in bands on all threads |
 | `preview`, `export` | The frame cache, and the way to a file |
 
-The app provides `Assets` (asset id to path) and `Sound` (the mix); `FileFrames(limit)` is the layer that reads pictures.
+The app provides `Assets` (asset id to path) and `Sound` (the mix); `FileFrames(limit, width, max_fps)` is the layer that reads pictures. For a preview it reads video at most `width` pixels wide and `max_fps` frames a second; with 0 as it is.
 
 A video rate can be a fraction (`fps` over `fps_den`). A caption page ends at a sentence, before a pause and when it is full, and goes away a moment after its last word. `CaptionStyle.for_frame` puts captions where apps do not cover them.
 
@@ -43,5 +43,5 @@ RENDER_SPEED=300 blood test --release pkg/render -k speed --show-output
 
 - Emoji in colour, and scripts that need shaping, such as Arabic, Hindi and Thai. A character no font has shows as a box.
 - Turning a photo by its EXIF orientation.
-- Blur, shadows and outlines.
+- Blur and shadows. A caption can have a line around its letters (`CaptionStyle.outline`), a title cannot.
 - Breaking one caption word that is wider than its area. It sticks out, because a word is what gets highlighted and filled.
