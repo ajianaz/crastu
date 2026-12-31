@@ -21,6 +21,21 @@ r.next(mut s,
 - **A finished dictation** is announced with `.History(.Refresh)`.
 - **Never log `State` text**: it holds dictations. `State` and `HistoryState` have no `Show` for that reason, and `Secret` shows a placeholder.
 
+Keys the views bind: ⌘K `.Palette(.Open)`, ⌘B `.Do(.ToggleSidebar)`, ⌥⌘B `.Do(.ToggleInspector)`, ⌘, `.Do(.Go(.Settings))`; in the palette up, down, Enter and Escape are `.Up`, `.Down`, `.Enter` and `.Close`.
+
+## Different from the Rust version
+
+- **Left out**: Voice, Clipper, Editor and Memory; the Settings pages without a v0.1 feature; the screen recording permission and YuNet in the setup; a warning toast and an action on a toast, which nothing used.
+- **Left to the views and `ui.kit`**: column widths, text cursor, arrow keys in a row of choices, colours per state, sliders and selects.
+- **Shortcut**: the four keys of `ports.HotkeyKey` instead of Option+Space and its variants. The choice is stored.
+- **Permissions**: `NotAsked` counts as an answer; the button reads the status before it asks, and asks nothing when access is already granted.
+- **Offline** stops running downloads at once instead of at the next tick.
+- **Sizes** in the setup use the same units as Settings (639.4 MB, was 609 MB), and an unknown size is TBD, as in DESIGN.md.
+- **A name over 64 characters** shows the error under the field; it is no longer cut while typing.
+- **New**: the dictation history, a link to each licence, the number of agents in the header.
+
+## Screens
+
 | Screen | Read it from | State type | Messages |
 |---|---|---|---|
 | Setup, when present, instead of the window | `s.onboarding_screen()` | `Onboarding` | `.Onboarding(OnboardingMsg)` |
@@ -36,5 +51,3 @@ r.next(mut s,
 | Command palette, when open (⌘K) | `s.palette_view()` | `Palette` | `.Palette(PaletteMsg)` |
 | Question, when open | `s.dialog()` | `Question` | `.Confirm`, `.Cancel` |
 | Toasts | `s.toasts.items()` | `Toasts` | `.DismissToast(id)` |
-
-Keys the views bind: ⌘K `.Palette(.Open)`, ⌘B `.Do(.ToggleSidebar)`, ⌥⌘B `.Do(.ToggleInspector)`, ⌘, `.Do(.Go(.Settings))`; in the palette up, down, Enter and Escape are `.Up`, `.Down`, `.Enter` and `.Close`.
