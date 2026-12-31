@@ -195,9 +195,10 @@ priv fn serve_client(host: Host, version: str, raw: i32, slots: Slots, slot: u64
                 let i = read_incoming(mut reader, fd)
                 if i is .Gone || idle == CLOSING || !turn(slots, slot, idle, BUSY) {
                     // The accept loop chose this connection to make room. A request that arrived at
-                    // the same moment does not run, and its client is told. In a `defer`, because the
-                    // scope is cancelled.
-                    { defer if slots.states[slot].load(.Acquire) == CLOSING { refuse_request(fd, !(i is .Gone)) } }
+                    // the same moment does not run, and its client is told.
+                    if slots.states[slot].load(.Acquire) == CLOSING {
+                        refuse_request(fd, !(i is .Gone) || !(reader.framer.finish_into(mut reader.line) is .Empty))
+                    }
                     return false
                 }
                 i
@@ -224,8 +225,9 @@ priv fn serve_client(host: Host, version: str, raw: i32, slots: Slots, slot: u64
     }
 }
 
-/// Says that the host is busy when a request was read, or waits to be. Says nothing to a client that
-/// asked nothing.
+/// Says that the host is busy when a request was read, in part at least, or waits to be. Says nothing
+/// to a client that asked nothing. Not in a `defer`: in a cancelled scope sending goes as far as it can
+/// without waiting, and a client that reads nothing must not keep its place.
 priv fn refuse_request(fd: std.os.Fd, was_read: bool) needs { std.sys.Net } {
     if was_read || (std.sys.Net.readable(fd) ?? 0) > 0 {
         let _ = (try send_line(fd, std.json.encode(failed_answer(0, BUSY_TEXT)))).is_ok()
