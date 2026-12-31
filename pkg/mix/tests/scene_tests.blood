@@ -1,0 +1,157 @@
+/// The promise of the mixer, and golden values of the Rust crate it was ported from.
+namespace mix
+
+/// Renders the scene from `from` in blocks whose sizes come from `next`.
+fn in_blocks(master_gain: f32, from: u64, to: u64, next: () -> u64) -> Vec<f32> fails { Error } {
+    let m = scene(master_gain)?
+    m.seek(from)
+    let out: Vec<f32> = Vec.filled((to - from) * 2, 0.0)
+    while m.position() < to {
+        let at = m.position() - from
+        let n = std.num.min(next(), to - m.position())
+        m.process(mut out[(at * 2)..((at + n) * 2)])
+    }
+    out
+}
+
+test "any block size gives the bits of one go" {
+    for gain in [1.0f32, 6.0] {
+        let whole = bounced(scene(gain)?, 0, SCENE)?
+        assert peak_of(whole) > 0.6
+        for size in [1u64, 64, 333, 480, 4096] {
+            let got = in_blocks(gain, 0, SCENE) { => size }?
+            assert first_difference(got, whole) == .None
+        }
+    }
+}
+
+test "random block sizes give the bits of one go" {
+    // Two clips start in this span, one of them in the middle of a chunk.
+    let from: u64 = 29000
+    let frames: u64 = 3000
+    let whole = bounced(scene(6.0)?, from, from + frames)?
+    let m = scene(6.0)?
+    let got: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    let rng = Noise { state: 7 }
+    for _ in 0..20 {
+        m.seek(from)
+        let done: u64 = 0
+        while done < frames {
+            let n = std.num.min(1 + ((rng.next() + 1.0) * 700.0).to_u64(), frames - done)
+            m.process(mut got[(done * 2)..((done + n) * 2)])
+            done += n
+        }
+        assert first_difference(got, whole) == .None
+    }
+}
+
+test "live playback from the middle equals the bounce of that span" {
+    let bounced = bounced(scene(6.0)?, 17000, 42000)?
+    for size in [128u64, 480, 1024] {
+        let live = in_blocks(6.0, 17000, 42000) { => size }?
+        assert first_difference(live, bounced) == .None
+    }
+}
+
+test "a span equals the slice of a longer bounce while the limiter is idle" {
+    let whole = bounced(scene(1.0)?, 0, SCENE)?
+    let part = bounced(scene(1.0)?, 8000, 33000)?
+    assert first_difference(part, whole[16000..66000]) == .None
+}
+
+/// All of `process` and `seek`, priming included, on a mixer that has just been built.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn play_without_allocating(mut m: Mixer, mut block: [f32]) {
+    for _ in 0..20 { m.process(mut block) }
+    m.seek(30000)
+    for _ in 0..20 { m.process(mut block) }
+}
+
+test "playing and seeking never allocate" {
+    let m = scene(6.0)?
+    let block: Vec<f32> = Vec.filled(1400, 0.0)
+    let before = std.perf.heap_allocs()
+    play_without_allocating(mut m, mut block)
+    assert std.perf.heap_allocs() == before
+    assert m.position() == 44000
+}
+
+/// The left and right output at a sample position.
+@derive(Copy)
+struct Golden { pos: u64, left: f32, right: f32 }
+
+/// Printed by the Rust crate for the same scene. The path is `f32` additions and products in the
+/// same order; only the filter weights and the gains in decibels come from `sin`, `cos` and
+/// `pow`, which may round differently per platform, so the values are compared within 1e-6.
+fn assert_golden(got: [f32], want: [Golden], want_energy: f64) needs { std.r#test.Asserts } {
+    for g in want {
+        assert (got[g.pos * 2] - g.left).abs() < 1.0e-6
+        assert (got[g.pos * 2 + 1] - g.right).abs() < 1.0e-6
+    }
+    assert (energy(got) / want_energy - 1.0).abs() < 1.0e-6
+}
+
+test "the scene matches the Rust mixer" {
+    let out = bounced(scene(1.0)?, 0, SCENE)?
+    assert_golden(out, [
+        Golden { pos: 100, left: -0.0002085026, right: -9.63661e-5 },
+        Golden { pos: 5000, left: -0.019266058, right: -0.15257733 },
+        Golden { pos: 8000, left: -0.075656675, right: -0.0034349964 },
+        Golden { pos: 9100, left: 0.05587584, right: -0.027676156 },
+        Golden { pos: 12345, left: -0.01977791, right: -0.0011009071 },
+        Golden { pos: 22900, left: -0.010955039, right: 0.017602716 },
+        Golden { pos: 23500, left: 0.096318185, right: 0.049430937 },
+        Golden { pos: 26000, left: 0.09897175, right: -0.0910179 },
+        Golden { pos: 30001, left: 0.081017226, right: -0.08440166 },
+        Golden { pos: 31500, left: -0.08218404, right: -0.07784237 },
+        Golden { pos: 36000, left: -0.33612025, right: -0.14461452 },
+        Golden { pos: 41000, left: -0.04862863, right: -0.15464765 },
+        Golden { pos: 47000, left: -0.0033099884, right: -0.035051893 },
+    ], 3114.8478950812314)
+    assert (true_peak(out, 2) - 0.80504036).abs() < 1.0e-5
+    assert ((measure_lufs(out, 48000, 2) ?? 0.0) + 11.47544894).abs() < 0.001
+}
+
+test "the scene matches the Rust mixer with the limiter at work" {
+    let out = bounced(scene(6.0)?, 0, SCENE)?
+    assert_golden(out, [
+        Golden { pos: 100, left: -0.0012510156, right: -0.0005781966 },
+        Golden { pos: 5000, left: -0.076481886, right: -0.6056974 },
+        Golden { pos: 8000, left: -0.4528646, right: -0.020561151 },
+        Golden { pos: 9100, left: 0.33525506, right: -0.16605693 },
+        Golden { pos: 12345, left: -0.11866747, right: -0.0066054426 },
+        Golden { pos: 22900, left: -0.06573024, right: 0.105616294 },
+        Golden { pos: 23500, left: 0.5666472, right: 0.29080594 },
+        Golden { pos: 26000, left: 0.46333697, right: -0.426101 },
+        Golden { pos: 30001, left: 0.37787262, right: -0.39365795 },
+        Golden { pos: 31500, left: -0.45510012, right: -0.4310578 },
+        Golden { pos: 36000, left: -0.6408877, right: -0.2757396 },
+        Golden { pos: 41000, left: -0.18953577, right: -0.6027573 },
+        Golden { pos: 47000, left: -0.01985993, right: -0.21031135 },
+    ], 17497.061012440507)
+    assert (true_peak(out, 2) - 0.8912715).abs() < 1.0e-5
+    assert ((measure_lufs(out, 48000, 2) ?? 0.0) + 4.36394954).abs() < 0.001
+}
+
+test "the limiter matches the Rust limiter on noise bursts" {
+    let l = Limiter.new(0.5, 32)
+    assert l.latency() == 62
+    let rng = Noise { state: 12345 }
+    let out: Vec<f32> = []
+    for i in 0..6000 {
+        let burst: f32 = if (i / 400) % 2 == 0 { 3.0 } else { 0.6 }
+        let left = rng.next() * burst
+        let (a, b) = l.push(left, rng.next() * burst)
+        out.push(a)
+        out.push(b)
+    }
+    assert_golden(out, [
+        Golden { pos: 100, left: 0.28582367, right: 0.2277452 },
+        Golden { pos: 300, left: -0.3326186, right: 0.050969522 },
+        Golden { pos: 600, left: 0.12239219, right: 0.120589666 },
+        Golden { pos: 1000, left: 0.1719908, right: -0.20597515 },
+        Golden { pos: 1300, left: 0.19867387, right: -0.3037374 },
+        Golden { pos: 2500, left: 0.29891142, right: 0.013584948 },
+        Golden { pos: 5999, left: -0.30161846, right: 0.2669233 },
+    ], 474.8083952151206)
+}

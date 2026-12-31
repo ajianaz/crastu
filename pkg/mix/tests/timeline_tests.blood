@@ -1,0 +1,84 @@
+namespace mix
+
+test "automation is linear and holds at both ends" {
+    let a = Automation.new([GainPoint { pos: 200, gain: 0.0 }, GainPoint { pos: 100, gain: 1.0 }])
+    assert a.value_at(0) == 1.0
+    assert a.value_at(100) == 1.0
+    assert (a.value_at(150) - 0.5).abs() < 1.0e-6
+    assert a.value_at(200) == 0.0
+    assert a.value_at(10000) == 0.0
+    assert Automation {}.value_at(5) == 1.0
+}
+
+test "two points at one position make a step" {
+    let a = Automation.new([GainPoint { pos: 0, gain: 1.0 }, GainPoint { pos: 10, gain: 1.0 }, GainPoint { pos: 10, gain: 0.25 }])
+    assert a.value_at(9) == 1.0
+    assert a.value_at(10) == 0.25
+}
+
+test "the fade curve hits its ends" {
+    assert smooth(0.0) == 0.0
+    assert smooth(1.0) == 1.0
+    assert (smooth(0.5) - 0.5).abs() < 1.0e-6
+}
+
+test "the duck is full inside a span and ramps around it" {
+    let d = Ducker { spans: [Span { start: 1000, end: 2000 }], floor: 0.25, attack: 100, release: 400 }
+    assert d.gain_at(0) == 1.0
+    assert d.gain_at(900) == 1.0
+    assert d.gain_at(950) > 0.25 && d.gain_at(950) < 1.0
+    assert d.gain_at(1000) == 0.25
+    assert d.gain_at(1999) == 0.25
+    assert d.gain_at(2000) == 0.25
+    assert d.gain_at(2200) > 0.25 && d.gain_at(2200) < 1.0
+    assert d.gain_at(2400) == 1.0
+}
+
+test "the duck does not jump between close spans" {
+    let d = Ducker {
+        spans: [Span { start: 1000, end: 2000 }, Span { start: 2100, end: 3000 }]
+        floor: 0.25, attack: 300, release: 300
+    }
+    let worst: f32 = 0.0
+    for p in 600..3400 { worst = std.f32.max(worst, (d.gain_at(p) - d.gain_at(p + 1)).abs()) }
+    assert worst < 0.02
+    assert d.gain_at(2050) < 1.0
+}
+
+test "events are sorted with ends before starts" {
+    let t = Timeline { clips: [
+        Clip { track: .Voice, source: 0, start: 100, length: 50 },
+        Clip { track: .Music, source: 1, start: 150, length: 100 },
+        Clip { track: .Music, source: 1, start: 0, length: 0 },
+    ] }
+    assert t.events() == [
+        Event { pos: 100, kind: .Start, clip: 0 },
+        Event { pos: 150, kind: .End, clip: 0 },
+        Event { pos: 150, kind: .Start, clip: 1 },
+        Event { pos: 250, kind: .End, clip: 1 },
+    ]
+    assert t.end() == 250
+    assert Timeline {}.end() == 0
+}
+
+test "voice spans merge touching and overlapping clips" {
+    let t = Timeline { clips: [
+        Clip { track: .Voice, source: 0, start: 100, length: 50 },
+        Clip { track: .Voice, source: 0, start: 150, length: 50 },
+        Clip { track: .Voice, source: 0, start: 120, length: 100 },
+        Clip { track: .Voice, source: 0, start: 1000, length: 10 },
+        Clip { track: .Music, source: 1, start: 0, length: 5000 },
+    ] }
+    assert t.voice_spans() == [Span { start: 100, end: 220 }, Span { start: 1000, end: 1010 }]
+}
+
+test "clip gain fades in and out and is zero outside" {
+    let c = Clip { track: .Music, source: 0, start: 1000, length: 1000 }
+    assert c.gain_at(999) == 0.0
+    assert c.gain_at(1000) == 0.0
+    let mid = c.gain_at(1000 + MIN_FADE / 2)
+    assert mid > 0.0 && mid < 1.0
+    assert c.gain_at(1500) == 1.0
+    assert c.gain_at(1999) == 0.0
+    assert c.gain_at(2000) == 0.0
+}

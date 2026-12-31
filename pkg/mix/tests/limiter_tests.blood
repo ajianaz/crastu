@@ -1,0 +1,157 @@
+namespace mix
+
+/// The 16x oversampled peak of a stereo buffer between two frames, from a 257-tap sinc: a
+/// reference that shares nothing with the limiter's own estimate.
+fn reference_true_peak(x: [f32], from: u64, to: u64) -> f64 {
+    let peak: f64 = 0.0
+    for q in 0..16 {
+        let taps: Vec<f64> = []
+        for i in 0..257 {
+            let t = std.f64.PI * (i.to_f64() - 128.0 - q.to_f64() / 16.0)
+            let sinc = if t == 0.0 { 1.0 } else { std.f64.sin(t) / t }
+            taps.push(sinc * 0.5 * (1.0 + std.f64.cos(t / 129.0)))
+        }
+        for c in 0..2 {
+            for a in from..to {
+                let sum: f64 = 0.0
+                for i in 0..257 { sum = sum + x[(a + i - 128) * 2 + c].to_f64() * taps[i] }
+                peak = std.f64.max(peak, sum.abs())
+            }
+        }
+    }
+    peak
+}
+
+/// `input` through a limiter with a 48-sample attack, moved back by its latency.
+fn limited(input: [f32], ceiling: f32) -> Vec<f32> {
+    let l = Limiter.new(ceiling, 48)
+    let late = l.latency()
+    let out: Vec<f32> = []
+    for i in 0..(input.len() / 2 + late) {
+        let inside = i * 2 < input.len()
+        let (a, b) = l.push(if inside { input[i * 2] } else { 0.0 }, if inside { input[i * 2 + 1] } else { 0.0 })
+        if i >= late { out.push(a); out.push(b) }
+    }
+    out
+}
+
+fn over_db(x: [f32], from: u64, to: u64, ceiling: f32) -> f64 {
+    20.0 * std.f64.log10(reference_true_peak(x, from, to) / ceiling.to_f64())
+}
+
+fn phased_tone(freq: f64, phase: f64, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..frames {
+        let s = std.f64.sin(std.f64.TAU * freq * i.to_f64() / 48000.0 + phase).to_f32()
+        out.push(s * 1.5)
+        out.push(s * 1.2)
+    }
+    out
+}
+
+/// A burst of 40 alternating samples, all its energy at half the sample rate.
+fn nyquist_burst() -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(2000, 0.0)
+    for i in 250..290 {
+        let s: f32 = if i % 2 == 0 { 1.5 } else { -1.5 }
+        out[i * 2] = s
+        out[i * 2 + 1] = s
+    }
+    out
+}
+
+test "a quiet signal passes unchanged" {
+    let input = stereo(sine(382.0, 0.3, 2000, RATE), flat(0.0, 2000))
+    assert first_difference(limited(input, 0.9), input) == .None
+}
+
+test "a reset limiter is as good as new" {
+    let used = Limiter.new(0.5, 48)
+    for _ in 0..777 { let _ = used.push(3.0, -2.0) }
+    used.reset()
+    let fresh = Limiter.new(0.5, 48)
+    let rng = Noise { state: 3 }
+    for _ in 0..1000 {
+        let x = rng.next() * 2.0
+        assert used.push(x, -x) == fresh.push(x, -x)
+    }
+}
+
+test "a loud signal stays under the ceiling without flat tops" {
+    let input = stereo(sine(2368.0, 3.0, 8000, RATE), sine(2368.0, -2.1, 8000, RATE))
+    let out = limited(input, 0.8)
+    let peak = peak_of(out)
+    assert peak <= 0.8
+    assert peak > 0.5
+    let flat: u64 = 0
+    for i in 1..8000 { if out[i * 2].abs() == 0.8 && out[i * 2 - 2].abs() == 0.8 { flat += 1 } }
+    assert flat == 0
+}
+
+test "the gain falls over the look-ahead instead of in one step" {
+    let input: Vec<f32> = Vec.filled(3000, 2.0)
+    for i in 0..1000 { input[i] = 0.5 }
+    let out = limited(input, 0.8)
+    let worst: f32 = 0.0
+    for i in 1..499 { worst = std.f32.max(worst, (out[i * 2] - out[i * 2 - 2]).abs()) }
+    assert worst < 0.02
+    assert out[499 * 2] < 0.3
+    assert (out[1300 * 2] - 0.8).abs() < 1.0e-4
+}
+
+/// The gain wanted for the gap in front of frame `j`, computed from the input alone.
+fn wanted_gain(x: [f32], j: u64, ceiling: f32, weights: [f32; 96]) -> f32 {
+    let left: [f32; 32] = [0.0; 32]
+    let right: [f32; 32] = [0.0; 32]
+    for k in 0..32 { left[k] = x[(j + k - 16) * 2]; right[k] = x[(j + k - 16) * 2 + 1] }
+    let peak = std.f32.max(gap_peak(weights, left, 0, 31), gap_peak(weights, right, 0, 31))
+    peak = std.f32.max(peak, std.f32.max(x[j * 2].abs(), x[j * 2 + 1].abs()))
+    if peak > ceiling { ceiling / peak } else { 1.0 }
+}
+
+test "every sample is under the wanted gain of every gap its taps reach" {
+    let rng = Noise { state: 12345 }
+    let input: Vec<f32> = []
+    for i in 0..3000 {
+        let burst: f32 = if (i / 400) % 2 == 0 { 3.0 } else { 0.6 }
+        input.push(rng.next() * burst)
+        input.push(rng.next() * burst)
+    }
+    let out = limited(input, 0.5)
+    let weights = interpolation_weights()
+    let checked: u64 = 0
+    for o in 60..2900 {
+        if input[o * 2].abs() < 0.2 { continue }
+        let applied = out[o * 2] / input[o * 2]
+        let tightest: f32 = 1.0
+        for j in (o - 15)..=(o + 16) { tightest = std.f32.min(tightest, wanted_gain(input, j, 0.5, weights)) }
+        assert applied <= tightest * 1.0001
+        checked += 1
+    }
+    assert checked > 1500
+}
+
+test "a peak between samples is seen" {
+    // A quarter-rate sine sampled off its crest: the samples reach 0.707, the wave reaches 1.
+    let x: Vec<f32> = []
+    for i in 0..64 { x.push(std.f64.sin(std.f64.HALF_PI * (i.to_f64() + 0.5)).to_f32()) }
+    assert peak_of(x) < 0.71
+    assert true_peak(x, 1) > 0.95
+}
+
+test "the true peak stays within 0.1 dB of the ceiling for tones up to 21 kHz" {
+    let ceiling = db_to_gain(-1.0)
+    for freq in [1000.0f64, 12000.0, 18000.0, 21000.0] {
+        // Several phases: the worst case is a crest that falls between two samples.
+        for step in 0..8 {
+            let out = limited(phased_tone(freq, step.to_f64() * 0.4, 1200), ceiling)
+            assert over_db(out, 500, 600, ceiling) < 0.1
+        }
+    }
+}
+
+test "a burst at half the sample rate is the known limit of the estimate" {
+    // Measured 2.5 dB over. Real sound is far from this; the test notices if it gets worse.
+    let ceiling = db_to_gain(-1.0)
+    assert over_db(limited(nyquist_burst(), ceiling), 150, 450, ceiling) < 3.0
+}
