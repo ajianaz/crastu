@@ -10,7 +10,7 @@
 #error "permissions_mac.m must be compiled with -fobjc-arc"
 #endif
 
-enum { PERMISSION_MICROPHONE = 0, PERMISSION_ACCESSIBILITY = 1, PERMISSION_INPUT_MONITORING = 2 };
+enum { PERMISSION_MICROPHONE = 0, PERMISSION_ACCESSIBILITY = 1, PERMISSION_INPUT_MONITORING = 2, PERMISSION_POSTING = 3 };
 enum { STATUS_GRANTED = 0, STATUS_DENIED = 1, STATUS_NOT_ASKED = 2, STATUS_UNKNOWN = 3 };
 
 static uint32_t microphone_status(void) {
@@ -59,6 +59,7 @@ void crastu_input_permission_request(uint32_t permission) {
             return;
         }
         case PERMISSION_INPUT_MONITORING: (void)CGRequestListenEventAccess(); return;
+        case PERMISSION_POSTING: (void)CGRequestPostEventAccess(); return;
         default: return;
         }
     }
@@ -66,15 +67,19 @@ void crastu_input_permission_request(uint32_t permission) {
 
 void crastu_input_permission_settings(uint32_t permission) {
     @autoreleasepool {
+        /* The front page of Privacy & Security, for a page whose address is not known. */
+        NSString *front = @"x-apple.systempreferences:com.apple.preference.security";
         NSString *pane = nil;
         switch (permission) {
         case PERMISSION_MICROPHONE: pane = @"Privacy_Microphone"; break;
         case PERMISSION_ACCESSIBILITY: pane = @"Privacy_Accessibility"; break;
         case PERMISSION_INPUT_MONITORING: pane = @"Privacy_ListenEvent"; break;
+        case PERMISSION_POSTING: break;
         default: return;
         }
-        NSString *link = [@"x-apple.systempreferences:com.apple.preference.security?" stringByAppendingString:pane];
-        NSURL *url = [NSURL URLWithString:link];
+        NSURL *page = pane == nil ? nil : [NSURL URLWithString:[NSString stringWithFormat:@"%@?%@", front, pane]];
+        if (page != nil && [NSWorkspace.sharedWorkspace openURL:page]) return;
+        NSURL *url = [NSURL URLWithString:front];
         if (url != nil) [NSWorkspace.sharedWorkspace openURL:url];
     }
 }

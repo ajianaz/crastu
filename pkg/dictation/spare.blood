@@ -1,0 +1,119 @@
+/// The last recording that got no text: another key ended it, or the recogniser failed. Its audio stays
+/// in memory for a while, so that what was said can still become text.
+namespace dictation
+
+struct Spare {
+    id: u64
+    target: ports.FocusTarget
+    samples: u64
+    since_ms: u64
+    /// The pill offers to bring it back until `offer_until_ms`.
+    offered: bool
+    offer_until_ms: u64 = 0
+}
+
+/// True while the audio of this recording can still be needed.
+pub fn Machine.needs_audio(m: Machine, id: u64) -> bool {
+    if m.spare is .Some(s) && s.id == id { return true }
+    m.waiting.any { u => u.id == id && !u.discard && (u.stage is .Capturing | .Waiting | .Transcribing { .. }) }
+}
+
+/// How long the recording is that has no text, in milliseconds.
+pub fn Machine.spare_ms(m: Machine) -> Option<u64> {
+    if m.spare is .Some(s) && s.samples > 0 { .Some(length_ms(s.samples)) } else { .None }
+}
+
+/// Whether the user can bring back what another key ended a moment ago.
+pub fn Machine.offers_undo(m: Machine) -> bool { if m.spare is .Some(s) { s.offered } else { false } }
+
+/// Forgets the recording without a text, also while the recogniser is on it once more: the answer is
+/// then thrown away.
+pub fn Machine.drop_spare(mut m: Machine) {
+    m.spare = .None
+    m.waiting.retain { u => u.spare_since_ms is .None || !(u.stage is .Waiting) }
+    for i in 0..m.waiting.len() {
+        if m.waiting[i].spare_since_ms is .Some(_) && m.waiting[i].stage is .Transcribing { .. } { m.waiting[i].discard = true }
+    }
+    let late = std.mem.replace(mut m.late, .None)
+    if move late is .Some(l) {
+        l.discard = true
+        m.late = .Some(move l)
+    }
+}
+
+fn Machine.forget_spare(mut m: Machine, id: u64) {
+    if m.spare is .Some(s) && s.id == id { m.spare = .None }
+}
+
+/// Another key ended the hold. Soon after the key it was a shortcut and leaves no trace; later the user
+/// has been talking, and the recording is put aside.
+fn Machine.cut_short(mut m: Machine, now_ms: u64, at_ms: u64, mut out: Vec<Command>) {
+    let taken = std.mem.replace(mut m.recording, .None)
+    let .Some(r) = move taken else { return }
+    if since(at_ms, r.down_at_ms) < m.limits.keep_ms {
+        out.push(.DropMic)
+        return
+    }
+    let id = r.id
+    m.spare = .Some(Spare { id, target: move r.target, samples: 0, since_ms: now_ms, offered: false })
+    out.push(.KeepMic { id })
+}
+
+fn Machine.put_aside(mut m: Machine, now_ms: u64, id: u64, samples: u64) {
+    let taken = std.mem.replace(mut m.spare, .None)
+    let .Some(s) = move taken else { return }
+    if s.id == id && samples == 0 {
+        m.fail_with(now_ms, ports.Failure { kind: .Device, message: "No sound came from the microphone" })
+        return
+    }
+    if s.id == id {
+        s.samples = samples
+        s.offered = true
+        s.offer_until_ms = now_ms + m.limits.undo_ms
+    }
+    m.spare = .Some(move s)
+}
+
+/// Keeps the audio of a recording whose transcription failed, unless a later one is kept already.
+fn Machine.keep_audio(mut m: Machine, now_ms: u64, i: u64) {
+    let id = m.waiting[i].id
+    if m.closing || m.waiting[i].discard || (m.spare is .Some(s) && s.id > id) { return }
+    // Another try does not make the sound stay longer.
+    let since_ms = m.waiting[i].spare_since_ms ?? now_ms
+    m.spare = .Some(Spare { id, target: m.waiting[i].target.clone(), samples: m.waiting[i].samples, since_ms, offered: false })
+}
+
+/// No words came out of it. The gate and the recogniser can both be wrong about that, so the sound is
+/// kept, but it never takes the place of a longer recording: that one had more to say than a silent hold.
+fn Machine.heard_nothing(mut m: Machine, now_ms: u64, i: u64) {
+    let longer = m.spare is .Some(s) && s.samples > m.waiting[i].samples
+    if !longer { m.keep_audio(now_ms, i) }
+    m.drop_at(i)
+    let message = if longer { "Nothing heard" } else { "Nothing heard. History can try again" }
+    m.fail_with(now_ms, ports.Failure { kind: .Device, message })
+}
+
+/// Sends the recording without a text to the recogniser. With `insert` the text goes to the app that had
+/// focus, and only while that is offered: later the user is somewhere else.
+fn Machine.once_more(mut m: Machine, now_ms: u64, insert: bool, mut out: Vec<Command>) {
+    if m.spare_ms() is .None || (insert && !m.offers_undo()) { return }
+    if m.is_worker_stuck() || m.waiting.len() >= m.limits.max_waiting {
+        m.fail_with(now_ms, ports.Failure { kind: .Internal, message: "Still working on earlier recordings" })
+        return
+    }
+    let taken = std.mem.replace(mut m.spare, .None)
+    let .Some(s) = move taken else { return }
+    m.notice = .None
+    m.waiting.push(Utterance { id: s.id, target: move s.target, stage: .Waiting, samples: s.samples, again: !insert, spare_since_ms: .Some(s.since_ms) })
+    m.transcribe_next(now_ms, mut out)
+}
+
+fn Machine.expire_spare(mut m: Machine, now_ms: u64) {
+    let taken = std.mem.replace(mut m.spare, .None)
+    let .Some(s) = move taken else { return }
+    if since(now_ms, s.since_ms) >= m.limits.spare_ms { return }
+    // While the user speaks the pill shows the level, so the offer starts again afterwards.
+    if m.recording is .Some(_) && s.offered { s.offer_until_ms = now_ms + m.limits.undo_ms }
+    if now_ms >= s.offer_until_ms { s.offered = false }
+    m.spare = .Some(move s)
+}

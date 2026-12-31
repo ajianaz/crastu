@@ -1,0 +1,181 @@
+/// Video and audio files on macOS behind `ports.Media`, with Apple's frameworks and in hardware where
+/// there is some. An app provides `mac_media.Live`. On other systems every call is `Unsupported`.
+namespace mac_media
+
+/// What an app provides for `ports.Media`.
+pub layer Live = { MediaSys, MacMedia }
+
+/// Files Apple's frameworks cannot read fail with `Unsupported`, so that another layer may try.
+///
+/// HDR, BT.2020 and Display P3 are read with 10 bits and take the way of `media_base.table_of`.
+///
+/// When one of picture and sound has to wait for the other in writing, half a second goes by before
+/// the other counts as ended. It cannot go on after that.
+pub layer MacMedia: ports.Media needs { MediaSys } {
+    let table: std.sync.Mutex<Table> = new_table()
+    defer clear(move table)
+
+    fn probe(path: str) -> ports.MediaInfo fails { ports.Failure } { look_at(path)? }
+
+    fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } {
+        let facts = facts_of(path)?
+        let .Some(video) = info_of(facts).video else { fail media_base.no_picture() }
+        let colours = media_base.table_of(colour_of(facts, video.matrix), 1.0)
+        let size = media_base.fit(video, want.width)
+        let rgba = want.format is .Rgba
+        let status: i32 = 0
+        let handle = MediaSys.open_video(
+            std.bytes.of_str(path), size.width, size.height, if rgba { 1 } else { 0 }, matrix_code(video.matrix),
+            colours, want.start_us, mut status,
+        )
+        add(table, handle, status, .Frames { size, rgba })?
+    }
+
+    fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
+        let slot = take(table, reader)?
+        defer put_back(table, slot)
+        let .Frames { size, rgba } = slot.kind else { fail media_base.not_open() }
+        pixels.resize_u8(size.width.to_u64() * size.height.to_u64() * (if rgba { 4 } else { 1 }), 0)
+        let at_us: u64 = 0
+        let status = MediaSys.next_frame(slot.handle, mut pixels, mut at_us)
+        if status == END { return .None }
+        if status != OK { fail failure_of(status) }
+        .Some(ports.FrameInfo { at_us, width: size.width, height: size.height })
+    }
+
+    fn open_audio(path: str, rate: u32, channels: u32, start_us: u64) -> u64 fails { ports.Failure } {
+        media_base.check_sound(rate, channels)?
+        if look_at(path)?.audio.is_none() { fail media_base.no_sound() }
+        let status: i32 = 0
+        let handle = MediaSys.open_audio(std.bytes.of_str(path), rate, channels, start_us, mut status)
+        add(table, handle, status, .Sound)?
+    }
+
+    fn read_audio(reader: u64, mut out: Vec<f32>, most: u64) -> u64 fails { ports.Failure } {
+        let slot = take(table, reader)?
+        defer put_back(table, slot)
+        if !(slot.kind is .Sound) { fail media_base.not_open() }
+        let chunk = Vec.filled(std.num.min(most, MOST_SAMPLES), 0.0f32)
+        let count: u64 = 0
+        let status = MediaSys.read_audio(slot.handle, mut chunk, mut count)
+        if status == END { return 0 }
+        if status != OK { fail failure_of(status) }
+        for i in 0..count { out.push(chunk[i]) }
+        count
+    }
+
+    fn create(path: str, spec: ports.WriteSpec) -> u64 fails { ports.Failure } {
+        media_base.check_spec(spec)?
+        let bits = match spec.codec { .H264 { bits_per_second } => bits_per_second, .Intra => 0 }
+        let status: i32 = 0
+        let handle = MediaSys.create(
+            std.bytes.of_str(path), spec.width, spec.height, spec.fps_num, spec.fps_den, bits, spec.audio_rate, mut status,
+        )
+        add(table, handle, status, .Writer)?
+    }
+
+    fn write_frame(writer: u64, rgba: [u8]) fails { ports.Failure } {
+        let slot = take(table, writer)?
+        defer put_back(table, slot)
+        if !(slot.kind is .Writer) { fail media_base.not_open() }
+        check(MediaSys.write_frame(slot.handle, rgba))?
+    }
+
+    fn write_audio(writer: u64, samples: [f32]) fails { ports.Failure } {
+        let slot = take(table, writer)?
+        defer put_back(table, slot)
+        if !(slot.kind is .Writer) { fail media_base.not_open() }
+        check(MediaSys.write_audio(slot.handle, samples))?
+    }
+
+    fn finish(writer: u64) fails { ports.Failure } {
+        let slot = take(table, writer)?
+        if !(slot.kind is .Writer) {
+            put_back(table, slot)
+            fail media_base.not_open()
+        }
+        let status = MediaSys.finish(slot.handle)
+        MediaSys.close(slot.handle)
+        check(status)?
+    }
+
+    fn open_copy(source: str, target: str, max_height: u32) -> u64 fails { ports.Failure } {
+        let .Some(video) = look_at(source)?.video else { fail media_base.no_picture() }
+        let size = media_base.copy_size(video, max_height)
+        let status: i32 = 0
+        let handle = MediaSys.open_copy(
+            std.bytes.of_str(source), std.bytes.of_str(target), size.width, size.height, matrix_code(video.matrix),
+            mut status,
+        )
+        add(table, handle, status, .Copy { over: false })?
+    }
+
+    fn copy_step(copy: u64) -> Option<f32> fails { ports.Failure } {
+        let slot = take(table, copy)?
+        defer put_back(table, slot)
+        let .Copy { over } = slot.kind else { fail media_base.not_open() }
+        if over { return .None }
+        let share = 0.0f32
+        let status = MediaSys.copy_step(slot.handle, mut share)
+        if status == END {
+            slot.kind = .Copy { over: true }
+            return .None
+        }
+        if status != OK { fail failure_of(status) }
+        .Some(std.num.clamp(share, 0.0f32, 0.999f32))
+    }
+
+    fn close(id: u64) { if (try take(table, id)) is .Ok(slot) { MediaSys.close(slot.handle) } }
+}
+
+/// What one `read_audio` gives at most, so that `most` may be any number.
+priv const MOST_SAMPLES: u64 = 131_072
+
+@derive(Copy)
+enum Kind { Frames { size: media_base.Size, rgba: bool }, Sound, Writer, Copy { over: bool } }
+
+@derive(Copy)
+struct Slot { id: u64, handle: MediaHandle, kind: Kind }
+
+/// A call takes its slot out and puts it back, so a long one holds nobody else up.
+struct Table { next: u64, open: Vec<Slot> }
+
+fn new_table() -> std.sync.Mutex<Table> { std.sync.Mutex.new(Table { next: 1, open: [] }) }
+
+priv fn clear(move table: std.sync.Mutex<Table>) needs { MediaSys } {
+    for slot in std.sync.Mutex.into_inner(move table).open { MediaSys.close(slot.handle) }
+}
+
+priv fn add(table: std.sync.Mutex<Table>, opened: Option<MediaHandle>, status: i32, kind: Kind) -> u64
+    fails { ports.Failure } {
+    let .Some(handle) = opened else { fail failure_of(status) }
+    table.with { mut t =>
+        let id = t.next
+        t.next += 1
+        t.open.push(Slot { id, handle, kind })
+        id
+    }
+}
+
+priv fn put_back(table: std.sync.Mutex<Table>, slot: Slot) { table.with { mut t => t.open.push(slot) } }
+
+priv fn take(table: std.sync.Mutex<Table>, id: u64) -> Slot fails { ports.Failure } {
+    let found = table.with { mut t =>
+        match std.slice.find_index(t.open, { slot => slot.id == id }) {
+            .Some(at) => t.open.try_remove(at),
+            .None => Option<Slot>.None,
+        }
+    }
+    let .Some(slot) = found else { fail media_base.not_open() }
+    slot
+}
+
+priv fn check(status: i32) fails { ports.Failure } { if status != OK { fail failure_of(status) } }
+
+priv fn facts_of(path: str) -> Facts needs { MediaSys } fails { ports.Failure } {
+    let facts = Facts {}
+    check(MediaSys.probe(std.bytes.of_str(path), mut facts))?
+    facts
+}
+
+priv fn look_at(path: str) -> ports.MediaInfo needs { MediaSys } fails { ports.Failure } { info_of(facts_of(path)?) }

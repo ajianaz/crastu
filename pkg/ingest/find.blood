@@ -23,12 +23,12 @@ priv fn find_asset(path: str, go_on: f32 -> bool) -> Option<Asset>
     let quick = quick_key(path, file.size)?
     if same_file(file, quick)? is .Some(a) {
         // Renamed or moved on its disk, or another name for one file.
-        return keep_asset(path, file, Name { fingerprint: a.fingerprint, quick, claim: .Known })?
+        return keep_asset(path, file, Name { fingerprint: a.fingerprint, quick, claim: .Known }, go_on)?
     }
-    let first = keep_asset(path, file, Name { fingerprint: quick.clone(), quick: quick.clone(), claim: .First })?
+    let first = keep_asset(path, file, Name { fingerprint: quick.clone(), quick: quick.clone(), claim: .First }, go_on)?
     if first is .Some(_) { return first }
     let .Some(name) = named_by_all(path, file, quick, go_on)? else { return .None }
-    keep_asset(path, file, name)?
+    keep_asset(path, file, name, go_on)?
 }
 
 /// What a content is called and why a file may have that name.
@@ -107,17 +107,21 @@ priv fn is_confirmed(fingerprint: str) -> bool needs { sql.Db } fails { sql.Erro
 /// The asset at `path` from now on, in one step with its content. An id stays with its content: one
 /// whose file is not where it was, and which has this content, was renamed or moved. A file that was
 /// written over keeps its id too, but one that was put in the place of another is a new asset, and
-/// the old one is lost until its file turns up again. `.None` when the claim does not hold.
-priv fn keep_asset(path: str, file: Identity, name: Name) -> Option<Asset>
+/// the old one is lost until its file turns up again. `.None` when the claim does not hold or
+/// `go_on` says stop.
+priv fn keep_asset(path: str, file: Identity, name: Name, go_on: f32 -> bool) -> Option<Asset>
     needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ports.Failure, sql.Error } {
     if identity(path)? != file { fail changed() }
     let here = asset_at(path)?
-    let stays: Option<core.Id<core.Asset>> = if here is .Some(a) {
-        if a.fingerprint == name.fingerprint { .Some(a.id) } else if moved_from(name.fingerprint)? is .Some(b) {
-            .Some(b)
-        } else if a.file.inode == file.inode && a.file.device == file.device { .Some(a.id) } else { .None }
-    } else {
-        moved_from(name.fingerprint)?
+    let same = if here is .Some(a) { a.fingerprint == name.fingerprint } else { false }
+    let moved: Moved = if same { .No } else { moved_from(name, go_on)? }
+    let stays: Option<core.Id<core.Asset>> = match moved {
+        .Stopped => return .None
+        .From { id } => .Some(id)
+        // Written over, unless another file was put in its place.
+        .No => if here is .Some(a) {
+            if same || a.file.inode == file.inode && a.file.device == file.device { .Some(a.id) } else { .None }
+        } else { .None }
     }
     let id: core.Id<core.Asset> = if stays is .Some(known) { known } else {
         core.new_id<core.Asset>() catch {
@@ -146,15 +150,38 @@ priv fn keep_asset(path: str, file: Identity, name: Name) -> Option<Asset>
     if kept { .Some(Asset { id, path: path.clone(), fingerprint: name.fingerprint.clone(), lost: false, file }) } else { .None }
 }
 
-priv fn moved_from(fingerprint: str) -> Option<core.Id<core.Asset>> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    for a in find_assets(sql"fingerprint = $fingerprint")? {
-        if a.lost || is_elsewhere(a) { return .Some(a.id) }
+@derive(Copy)
+priv enum Moved { No, From { id: core.Id<core.Asset> }, Stopped }
+
+/// The asset with this content whose file is not where it was.
+priv fn moved_from(name: Name, go_on: f32 -> bool) -> Moved needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let full: Option<str> = sql"SELECT full_hash FROM contents WHERE fingerprint = ${name.fingerprint}".scalar_opt<str>()?
+    for a in find_assets(sql"fingerprint = ${name.fingerprint}")? {
+        if a.lost { return .From { id: a.id } }
+        match now_at(a, name.quick, full, go_on) {
+            .Itself => continue
+            .Other => return .From { id: a.id }
+            .Stopped => return .Stopped
+        }
     }
-    .None
+    .No
 }
 
-/// Whether the file is not at its path any more. One that cannot be looked at counts as still there.
-priv fn is_elsewhere(a: Asset) -> bool needs { std.sys.Fs } {
-    if !(std.sys.Fs.exists_os(std.path.OsPath.from_str(a.path)) ?? true) { return true }
-    try { identity(a.path)? != a.file } catch { ports.Failure { .. } => false }
+@derive(Copy)
+priv enum Now { Itself, Other, Stopped }
+
+/// What is at the path of the asset now. A file that was only touched has another time and still the
+/// same content. When that cannot be told, it counts as the same, so that no id is given away.
+priv fn now_at(a: Asset, quick: str, full: Option<str>, go_on: f32 -> bool) -> Now needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists_os(std.path.OsPath.from_str(a.path)) ?? true) { return .Other }
+    try {
+        let now = identity(a.path)?
+        if now == a.file { return .Itself }
+        if quick_key(a.path, now.size)? != quick { return .Other }
+        let .Some(known) = full else { return .Itself }
+        match full_hash(a.path, now.size, go_on)? {
+            .Some(h) => if h == known { .Itself } else { .Other }
+            .None => .Stopped
+        }
+    } catch { ports.Failure { .. } => .Itself }
 }

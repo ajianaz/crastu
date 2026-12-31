@@ -1,0 +1,123 @@
+/// The C functions of `c/mac_media.h` and what their numbers mean.
+namespace mac_media
+
+/// The shim's handle to a reader, a writer or a copy.
+@repr(transparent) @derive(Copy)
+pub struct MediaHandle { priv raw: u64 }
+
+/// `crastu_media_facts`, field for field.
+@repr(C)
+pub struct Facts {
+    pub duration_us: u64 = 0
+    pub nominal_fps: f64 = 0.0
+    pub has_video: u32 = 0
+    pub video_codec: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub rotation: u32 = 0
+    pub frame_num: u32 = 0
+    pub frame_den: u32 = 0
+    pub matrix: u32 = 0
+    pub full_range: u32 = 0
+    pub intra_only: u32 = 0
+    pub has_audio: u32 = 0
+    pub audio_codec: u32 = 0
+    pub audio_rate: u32 = 0
+    pub audio_channels: u32 = 0
+    pub primaries: u32 = 0
+    pub transfer: u32 = 0
+}
+
+pub shareable extern service MediaSys {
+    fn probe(path: [u8], mut facts: Facts) -> i32 = "crastu_media_probe"
+    fn open_video(
+        path: [u8], width: u32, height: u32, rgba: u32, matrix: u32, table: [u16], start_us: u64,
+        mut status: i32,
+    ) -> Option<MediaHandle> = "crastu_media_open_video"
+    fn next_frame(reader: MediaHandle, mut pixels: [u8], mut at_us: u64) -> i32 = "crastu_media_next_frame"
+    fn open_audio(path: [u8], rate: u32, channels: u32, start_us: u64, mut status: i32) -> Option<MediaHandle> = "crastu_media_open_audio"
+    fn read_audio(reader: MediaHandle, mut out: [f32], mut count: u64) -> i32 = "crastu_media_read_audio"
+    fn create(
+        path: [u8], width: u32, height: u32, fps_num: u32, fps_den: u32, bits_per_second: u32, audio_rate: u32,
+        mut status: i32,
+    ) -> Option<MediaHandle> = "crastu_media_create"
+    fn write_frame(writer: MediaHandle, rgba: [u8]) -> i32 = "crastu_media_write_frame"
+    fn write_audio(writer: MediaHandle, samples: [f32]) -> i32 = "crastu_media_write_audio"
+    fn finish(writer: MediaHandle) -> i32 = "crastu_media_finish"
+    fn open_copy(source: [u8], target: [u8], width: u32, height: u32, matrix: u32, mut status: i32) -> Option<MediaHandle> = "crastu_media_open_copy"
+    fn copy_step(copy: MediaHandle, mut share: f32) -> i32 = "crastu_media_copy_step"
+    fn close(handle: MediaHandle) = "crastu_media_close"
+}
+
+// The results the shim returns, in the order of the enum in `mac_media.h`.
+const OK: i32 = 0
+const END: i32 = 1
+
+fn failure_of(status: i32) -> ports.Failure {
+    match status {
+        2 => media_base.unreadable(),
+        3 => media_base.missing(),
+        4 => media_base.exists(),
+        5 => media_base.damaged(),
+        6 => media_base.broken("Picture and sound have to be written side by side, and one of them fell behind"),
+        7 => media_base.broken("The disk is full"),
+        _ => media_base.broken("macOS could not complete this"),
+    }
+}
+
+fn matrix_code(matrix: ports.ColourMatrix) -> u32 {
+    match matrix { .Bt601 => 1, .Bt709 => 2, .Bt2020 => 3 }
+}
+
+fn colour_of(facts: Facts, matrix: ports.ColourMatrix) -> media_base.Colour {
+    let primaries: Option<media_base.Primaries> = match facts.primaries {
+        1 => .Some(.Bt709),
+        2 => .Some(.Bt2020),
+        3 => .Some(.P3),
+        _ => .None,
+    }
+    media_base.colour_of(primaries, match facts.transfer { 2 => .Hlg, 3 => .Pq, _ => .Sdr }, matrix)
+}
+
+fn info_of(facts: Facts) -> ports.MediaInfo {
+    let info = ports.MediaInfo { duration_us: facts.duration_us, video: .None, audio: .None }
+    if facts.has_video != 0 {
+        let rate = media_base.frame_rate(media_base.Rate { num: facts.frame_den, den: facts.frame_num }, facts.nominal_fps)
+        info.video = .Some(ports.VideoInfo {
+            codec: codec_name(facts.video_codec), width: facts.width, height: facts.height, rotation: facts.rotation,
+            fps_num: rate.num, fps_den: rate.den,
+            matrix: match facts.matrix {
+                1 => .Bt601,
+                2 => .Bt709,
+                3 => .Bt2020,
+                _ => media_base.untagged(facts.width, facts.height),
+            },
+            full_range: facts.full_range != 0, intra_only: facts.intra_only != 0,
+        })
+    }
+    if facts.has_audio != 0 {
+        info.audio = .Some(ports.AudioInfo {
+            codec: codec_name(facts.audio_codec), rate: facts.audio_rate, channels: facts.audio_channels,
+        })
+    }
+    info
+}
+
+/// The names FFmpeg uses too; a code without one stays as it is, in lower case.
+fn codec_name(code: u32) -> str {
+    let four = std.bytes.Bytes.new()
+    four.push_u32_be(code)
+    let name = (four.view_of().to_vec().to_str() ?? "unknown").trim().lower()
+    match name {
+        "avc1" | "avc3" => "h264",
+        "hvc1" | "hev1" | "dvh1" | "dvhe" => "hevc",
+        "apco" | "apcs" | "apcn" | "apch" | "ap4h" | "ap4x" => "prores",
+        "av01" => "av1",
+        "vp09" => "vp9",
+        "jpeg" | "mjpg" => "mjpeg",
+        "mp4v" => "mpeg4",
+        ".mp3" => "mp3",
+        "lpcm" => "pcm",
+        _ => name.clone(),
+    }
+}

@@ -9,6 +9,8 @@ pub struct Settings {
     /// page says it.
     pub calm: bool = false
     pub until: Until = .Quit
+    /// The virtual key that types a z when the app starts.
+    pub z_key: u32 = crastu.shortcuts.Z_KEY
     /// Runs the window without a display.
     pub headless: bool = false
 }
@@ -98,11 +100,22 @@ pub fn finish(mut app: crastu.state.App, jobs: std.sync.Channel<dictation.Job>, 
     let start = std.sys.Clock.now()
     while true {
         let waited = (std.sys.Clock.now() - start) / 1_000_000
-        if app.put_away(waited, jobs, replies) { return }
+        let empty = app.put_away(waited, jobs, replies)
+        note_recordings(mut app)
+        if empty { return }
         if waited >= grace_ms { break }
         std.sys.Clock.sleep(std.time.millis(5))
     }
     std.Log.log(.Warn, "app", "recordings got no text before the end", [.Uint("count", app.driver.pending())])
+}
+
+/// One line for each recording that ended, with numbers and nothing else.
+fn note_recordings(mut app: crastu.state.App) needs { std.Log } {
+    for e in app.driver.take_ended() {
+        let fields: Vec<std.log.Field> = [.Uint("length_ms", e.length_ms)]
+        if e.first_sample_ms is .Some(ms) { fields.push(.Uint("first_sample_ms", ms)) }
+        std.Log.log(.Info, "dictation", "a recording ended", fields)
+    }
 }
 
 /// Runs until `settings.until`, and then until the texts of the last recordings are with the desk.
@@ -148,8 +161,12 @@ priv fn show(
     r.set_quit_policy(.Explicit)
     r.set_idle_wait_ms(ROUND_MS)
     let start = std.sys.Clock.now()
+    // The system stamps the key's events with this same clock.
+    if std.os.target() is .MacOs { shown.app.driver.set_key_clock(start / 1_000_000) }
     let lost: u64 = 0
     let host: u64 = 0
+    // Whether the shortcut for Undo is ours. `.None`: none is yet.
+    let undo_held: Option<bool> = .None
     while true {
         let no_window = r.has_open_error(.Pill)
         if no_window {
@@ -185,10 +202,7 @@ priv fn show(
             )
             if !running { break }
             if host == 0 {
-                r.with_window(.Pill, { mut sh =>
-                    host = sh.host_handle()
-                    crastu.shortcuts.register(mut sh)
-                })
+                r.with_window(.Pill, { mut sh => host = sh.host_handle() })
                 if fonts is .Some(folder) {
                     if load_fonts(mut r, folder) {
                         crastu.front.Front.put_fonts(true)
@@ -207,6 +221,12 @@ priv fn show(
             if r.is_open(.Main) { r.with_window(.Main, { mut sh => sh.set_visible(true) }) }
         }
         if shown.app.quitting { return EXIT_OK }
+        let undo = shown.app.driver.offers_undo()
+        if host != 0 && undo_held != .Some(undo) {
+            let c = crastu.shortcuts.change(undo_held, undo)
+            r.with_window(.Pill, { mut sh => crastu.shortcuts.apply(c, settings.z_key, mut sh) })
+            undo_held = .Some(undo)
+        }
         let pill = look(settings, shown.app.pill(now))
         let landed = pill.phase is .Done { .. }
         if !(pill.phase is .Listening { .. }) { follow_pointer(mut r, mut shown) }
@@ -214,6 +234,7 @@ priv fn show(
             shown.pill = move pill
             r.invalidate(.Pill)
         }
+        note_recordings(mut shown.app)
         let lost_now = shown.app.driver.lost_samples()
         if lost_now > lost {
             lost = lost_now
