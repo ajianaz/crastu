@@ -113,6 +113,8 @@ pub fn Driver.set_key(mut d: Driver, key: ports.HotkeyKey, hold: bool) -> bool n
     d.key = key
     d.hold = hold
     d.press = .None
+    // The key up of the old key will not come.
+    d.machine.let_go()
     d.key_ready = false
     d.key_failure = .None
     d.next_key_try_ms = 0
@@ -136,7 +138,12 @@ pub fn Driver.turn(mut d: Driver, now_ms: u64, move replies: Vec<Reply>) -> Vec<
     needs { ports.Hotkey, ports.Mic, ports.Inserter }
 {
     let jobs: Vec<Job> = []
-    if d.stopped { return jobs }
+    if d.stopped {
+        for reply in move replies {
+            if move reply is .Transcribed { id, result, raw } { d.handle(now_ms, .Transcribed { id, result: move result, raw: move raw }, mut jobs) }
+        }
+        return jobs
+    }
     for reply in move replies {
         match move reply {
             .Transcribed { id, result, raw } => d.handle(now_ms, .Transcribed { id, result: move result, raw: move raw }, mut jobs)
@@ -203,27 +210,32 @@ priv fn Driver.meaning(mut d: Driver, edge: ports.HotkeyEvent) -> Option<ports.H
         }
         .Up { .. } => {
             d.press = .None
+            d.machine.let_go()
             .None
         }
         .Cancelled { at_ms } => {
             let shortcut = if d.press is .Starting { at_ms: since } { at_ms >= since + TAP_MS } else { false }
             d.press = .None
+            d.machine.let_go()
             if shortcut { .Some(edge) } else { .None }
         }
     }
 }
 
-/// Ends the flow for good: lets go of the microphone and the hotkey, and forgets the recording, the
-/// waiting texts and the kept ones. Later turns do nothing.
+/// Ends the flow for good: lets go of the microphone and the hotkey, and forgets the recording in
+/// progress and the kept texts. Nothing is inserted any more. Recordings that wait for their text are
+/// not forgotten: go on with `turn` and `take_news` while there are `pending` ones.
 pub fn Driver.stop(mut d: Driver) needs { ports.Hotkey, ports.Mic } {
     if d.machine.is_recording() { ports.Mic.stop() }
     if d.key_ready { ports.Hotkey.stop() }
     d.key_ready = false
     d.live.clear()
-    d.clips.clear()
-    d.machine = Machine.new(d.machine.limits)
+    d.machine.close()
     d.stopped = true
 }
+
+/// How many finished recordings have no text yet.
+pub fn Driver.pending(d: Driver) -> u64 { d.machine.pending() }
 
 priv fn Driver.start_key(mut d: Driver, now_ms: u64, mut jobs: Vec<Job>)
     needs { ports.Hotkey, ports.Mic, ports.Inserter }

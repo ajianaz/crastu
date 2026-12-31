@@ -60,7 +60,7 @@ layer Above = { crastu.speech.Cleaner, crastu.prefs.ShellSettings, crastu.agents
 struct Rig { app: crastu.state.App, now: u64 = 0 }
 
 @derive(Copy)
-enum Scenario { Whole, NoApp, NoDatabase, Broken, Offline, Unsaved }
+enum Scenario { Whole, NoApp, NoDatabase, Broken, Offline, Unsaved, QuitEarly }
 
 /// The app next to its desk and a recogniser that hears `script`. Returns the log.
 fn run(dir: str, scenario: Scenario, script: Vec<Result<ports.Transcript, ports.Failure>>) -> str
@@ -88,8 +88,9 @@ fn run(dir: str, scenario: Scenario, script: Vec<Result<ports.Transcript, ports.
                 .Broken => broken_parts(mut r, line, replies, starts)
                 .Offline => offline(mut r, line, replies, starts)
                 .Unsaved => unsaved(mut r, line, replies, starts)
+                .QuitEarly => quit_early(mut r, line, replies, starts)
             }
-            r.app.driver.stop()
+            crastu.app.finish(mut r.app, line, replies, 5_000)
             dictation.hang_up(line)
             crastu.downloads.stop()
             crastu.desk.Desk.close()
@@ -104,10 +105,19 @@ fn run(dir: str, scenario: Scenario, script: Vec<Result<ports.Transcript, ports.
     }
 }
 
-fn listen(line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, script: Vec<Result<ports.Transcript, ports.Failure>>) needs { dictation.Polish } {
-    provide { dictation.fakes.FakeTranscriber(script.clone(), .None) } {
+fn listen(line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, script: Vec<Result<ports.Transcript, ports.Failure>>) needs { dictation.Polish, std.sys.Clock } {
+    provide { dictation.fakes.FakeTranscriber(script.clone(), .None), Thinking } {
         dictation.serve(line, replies, ports.SpeechOptions { language: .None })
     }
+}
+
+/// Takes a moment, like a model.
+layer Thinking: ports.Transcriber needs { ports.Transcriber, std.sys.Clock } {
+    fn transcribe(samples: [f32], options: ports.SpeechOptions) -> ports.Transcript fails { ports.Failure } {
+        std.sys.Clock.sleep(std.time.millis(100))
+        ports.Transcriber.transcribe(samples, options)?
+    }
+    ..
 }
 
 fn Rig.round(mut r: Rig, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>) needs {
@@ -377,5 +387,48 @@ test "the default model can be used once its files are there, and the microphone
         assert (try ports.Mic.start()) == .Err(crastu.speech.no_model())
         crastu.speech.Readiness.set_model(true)
         assert (try ports.Mic.start()).is_ok()
+    }
+}
+
+/// Ends right after the second recording, while the recogniser is on the first.
+fn quit_early(mut r: Rig, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>) needs {
+    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, crastu.desk.Desk, crastu.front.Front,
+    shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
+    dictation.fakes.Control
+} {
+    r.speak(line, replies, starts)
+    r.speak(line, replies, starts)
+    let _ = r.app.update(crastu.shortcuts.message(.Quit))
+    r.round(line, replies, starts)
+    assert r.app.quitting && r.app.driver.pending() == 2 && dictation.fakes.Control.inserted().is_empty()
+}
+
+test "quitting while transcribing keeps the texts in the history" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let _ = run(tmp.path(), .QuitEarly, [heard("keep this"), heard("and this")])
+        let path = store.database_file(tmp.path())?
+        provide { sql.sqlite.Open(path, .{}) } {
+            let found = store.history_list(store.HistoryFilter { limit: 10 })?
+            assert found.len() == 2 && found[0].text.contains("this") && found[1].app_name == .Some("Notes")
+        }
+    }
+}
+
+test "a recording is transcribed by the loaded model when the wanted one is gone" {
+    provide { crastu.speech.Ready } {
+        let small: Option<sherpa.WhisperConfig> = .Some(sherpa.WhisperConfig.for_release("/models/small", "small"))
+        let other: Option<sherpa.WhisperConfig> = .Some(sherpa.WhisperConfig.for_release("/models/other", "other"))
+        let wake = dictation.Job.wake()
+        let job = dictation.Job { id: 1, samples: [0.0] }
+        assert crastu.speech.stays(wake, small, small)
+        assert !crastu.speech.stays(job, other, small)
+        // The recording may still be going on at the first wake.
+        assert crastu.speech.stays(wake, .None, small) && !crastu.speech.Readiness.has_model()
+        assert crastu.speech.stays(job, .None, small)
+        assert !crastu.speech.stays(wake, .None, small)
+        // It came back.
+        assert crastu.speech.stays(wake, small, small) && crastu.speech.Readiness.has_model()
     }
 }
