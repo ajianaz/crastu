@@ -1,0 +1,121 @@
+/// The rules, without any I/O: who gets a proxy, how large it is, and when a copy is good.
+namespace proxy
+
+/// Part of the file name. Raise it when copies are made differently: older ones are then removed at
+/// the next start and made again.
+pub const VERSION: u32 = 1
+
+/// The short side of a proxy's picture, so an upright video keeps the same detail as a wide one.
+priv const SHORT_SIDE: u32 = 1080
+
+/// What the user can change, as one value to store in the settings.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Settings {
+    /// Videos whose short side is above this many pixels get a proxy: 1080 means "over 1080p",
+    /// upright ones included.
+    pub above: u32 = 1080
+    /// The most the folder may take.
+    pub folder_bytes: u64 = 50_000_000_000
+    /// How much of the disk proxies always leave free.
+    pub keep_free_bytes: u64 = 20_000_000_000
+}
+
+/// A file the editor works with. `fingerprint` names its content, as in `ports.Facts`, so a copied
+/// or moved file shares its proxy. `stamp` is what `stamp_of` gave before the content was read for
+/// the fingerprint: a file that changed since then has other content.
+@derive(Eq, Show, std.Json)
+pub struct Source { pub path: str, pub fingerprint: str, pub info: ports.MediaInfo, pub stamp: Stamp }
+
+/// Size and time of a file, to notice that it was replaced.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Stamp { pub bytes: u64, pub modified_ns: i64 }
+
+pub fn needs_proxy(info: ports.MediaInfo, settings: Settings) -> bool {
+    let .Some(v) = info.video else { return false }
+    !v.intra_only && std.num.min(v.width, v.height) > settings.above
+}
+
+/// The height to ask `Media.open_copy` for. Even, as video encoders want it.
+priv fn copy_height(v: ports.VideoInfo) -> u32 {
+    let short = std.num.min(v.width, v.height)
+    if short <= SHORT_SIDE { return v.height }
+    (v.height.to_u64() * SHORT_SIDE.to_u64() / short.to_u64()).to_u32() / 2 * 2
+}
+
+/// About how large the copy will be, to make room before it starts: ProRes 422 Proxy takes 45 Mbit/s
+/// for 1080p at 30 frames per second, and the sound may be plain 24-bit samples.
+priv fn copy_bytes(info: ports.MediaInfo) -> u64 {
+    let .Some(v) = info.video else { return 0 }
+    let height = copy_height(v).to_f64()
+    let width = v.width.to_f64() * height / std.num.max(v.height, 1).to_f64()
+    let secs = info.duration_us.to_f64() / 1_000_000.0
+    let sound = match info.audio { .Some(a) => secs * a.rate.to_f64() * a.channels.to_f64() * 3.0, .None => 0.0 }
+    let pictures = secs * v.fps_num.to_f64() / std.num.max(v.fps_den, 1).to_f64()
+    (pictures * width * height * (45_000_000.0 / 8.0 / 30.0 / (1920.0 * 1080.0)) + sound).to_u64()
+}
+
+/// Whether `copy` stands in for `source`: every frame stands alone, sound is there when the source
+/// has it, shape and length are the same, and no frames are lost. Files count their last frame and
+/// their sound differently, so 100 ms or three frames may be missing. Files with a variable rate state
+/// an average or the most, and encoders fill in frames, so only a rate that is far too low counts.
+/// `make` compares the times of frames.
+priv fn is_good_copy(source: ports.MediaInfo, copy: ports.MediaInfo) -> bool {
+    let .Some(from) = source.video else { return false }
+    let .Some(to) = copy.video else { return false }
+    let frame_us = 1_000_000 * from.fps_den.to_u64() / std.num.max(from.fps_num, 1).to_u64()
+    let off = if copy.duration_us > source.duration_us { copy.duration_us - source.duration_us } else { source.duration_us - copy.duration_us }
+    let shape = ratio(from.width, from.height)
+    // Heights are rounded to even numbers.
+    let same_shape = std.f64.abs(shape - ratio(to.width, to.height)) <= shape * 0.02
+    let has_frames = ratio(to.fps_num, to.fps_den) >= ratio(from.fps_num, from.fps_den) * 0.6
+    to.intra_only && copy.audio.is_some() == source.audio.is_some() && same_shape && has_frames
+        && off <= std.num.max(100_000, 3 * frame_us)
+}
+
+priv fn ratio(a: u32, b: u32) -> f64 { a.to_f64() / std.num.max(b, 1).to_f64() }
+
+/// The most a copy may take, three times what is expected. It keeps a copy that goes wrong from
+/// pushing every other proxy out before it fails.
+priv fn most_bytes(info: ports.MediaInfo) -> u64 { std.u64.saturating_add(std.u64.saturating_mul(copy_bytes(info), 3), 1_000_000) }
+
+// File names: `<SHA-256 of the fingerprint>-v<VERSION>.mov`. The hash keeps any fingerprint a plain
+// name. The ending stays `.mov` for an unfinished file too, because encoders read it.
+
+priv const DONE: str = "-v$VERSION.mov"
+priv const PARTIAL: str = "-v$VERSION.partial.mov"
+priv const REFUSED: str = "-v$VERSION.refused"
+
+priv fn key_of(fingerprint: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(fingerprint))) }
+
+@derive(Copy, Eq, Show)
+priv enum FileState {
+    Done
+    /// Unfinished.
+    Partial
+    /// No good copy can be made of this film: holds the `Stamp` it had.
+    Refused
+    /// Made by another version.
+    Stale
+}
+
+/// What a file in the folder is; `.None` for one that is not a proxy, which is never touched.
+priv fn state_of(name: str) -> Option<FileState> {
+    let ending: u64 = if name.ends_with(".partial.mov") { 12 } else if name.ends_with(".mov") { 4 } else if name.ends_with(".refused") { 8 } else { return .None }
+    if name.len() < 64 + ending || !name.is_char_boundary(64) { return .None }
+    for i in 0..64 {
+        let b = name.byte(i)
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return .None }
+    }
+    let rest = name[64..name.len()]
+    if rest == DONE { return .Some(.Done) }
+    if rest == PARTIAL { return .Some(.Partial) }
+    if rest == REFUSED { return .Some(.Refused) }
+    // Another version: `-v`, digits, and one of the endings. A user may keep files named after
+    // their hash here, such as `<hash>-video.mov`.
+    let digits = rest.len() - ending
+    if !rest.starts_with("-v") || digits < 3 { return .None }
+    for i in 2..digits {
+        if rest.byte(i) < '0' || rest.byte(i) > '9' { return .None }
+    }
+    .Some(.Stale)
+}

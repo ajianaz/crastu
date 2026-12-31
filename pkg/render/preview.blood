@@ -1,0 +1,55 @@
+/// The picture on screen while editing, with a cache for scrubbing.
+namespace render
+
+/// Finished frames by their key, near `limit` bytes; the ones unused for longest go first.
+pub struct FrameCache { priv limit: u64, priv turn: u64 = 0, priv bytes: u64 = 0, priv items: Vec<Cached> = [] }
+
+priv struct Cached { key: str, surface: Surface, used: u64 }
+
+pub fn FrameCache.new(limit: u64) -> FrameCache { FrameCache { limit } }
+
+/// How many frames it holds.
+pub fn FrameCache.len(c: FrameCache) -> u64 { c.items.len() }
+
+priv fn find_cached(mut c: FrameCache, key: str) -> Option<u64> {
+    c.turn += 1
+    let .Some(i) = c.items.find_index { x => x.key == key } else { return .None }
+    c.items[i].used = c.turn
+    .Some(i)
+}
+
+/// Keeps a copy of `surface`, unless it alone is over the limit.
+priv fn keep_frame(mut c: FrameCache, move key: str, surface: Surface) {
+    let size = surface.pixels.len()
+    if size > c.limit { return }
+    while c.bytes + size > c.limit {
+        let old = oldest(c.items.map { x => x.used }) ?? 0
+        c.bytes -= c.items[old].surface.pixels.len()
+        c.items = without(move c.items, old)
+    }
+    c.bytes += size
+    let copy = Surface { width: surface.width, height: surface.height, pixels: surface.pixels.clone() }
+    c.items.push(Cached { key, surface: copy, used: c.turn })
+}
+
+/// Draws frame `index` of `comp`. The preview and the export both come here, so they cannot differ.
+pub fn draw_frame(mut raster: Rasterizer, comp: Composition, index: u64, fonts: Fonts)
+    needs { Frames, std.tasks.Tasks } fails { ports.Failure } {
+    raster.draw(render_at(comp, comp.frame_time(index), fonts), fonts)?
+}
+
+pub struct Preview { priv raster: Rasterizer, pub cache: FrameCache }
+
+/// `limit` is what the cache may hold, in bytes. A 1080x1920 frame takes 8 MB.
+pub fn Preview.new(limit: u64) -> Preview { Preview { raster: Rasterizer.new(), cache: FrameCache.new(limit) } }
+
+/// The frame an export shows at `t` seconds, drawn or from the cache.
+pub fn Preview.at(mut p: Preview, comp: Composition, t: f64, fonts: Fonts) -> view Surface from { p }
+    needs { Frames, std.tasks.Tasks } fails { ports.Failure } {
+    let index = comp.frame_at(t)
+    let key = frame_key(comp, comp.frame_time(index), fonts)
+    if find_cached(mut p.cache, key) is .Some(i) { return p.cache.items[i].surface }
+    draw_frame(mut p.raster, comp, index, fonts)?
+    keep_frame(mut p.cache, move key, p.raster.surface)
+    p.raster.surface
+}

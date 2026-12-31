@@ -1,0 +1,135 @@
+/// `Clips` and `Storage` in memory, for tests and for the demo. `FakeClipsControl.step` lets the work
+/// go on for a moment.
+namespace shell
+
+@derive(Eq)
+pub struct ClipsWorld {
+    pub known: ClipsSnapshot = ClipsSnapshot { text_model: .None, orders_seen: 0 }
+    /// What `ChooseFiles` adds, one each time.
+    pub files: Vec<Source> = []
+    /// What `FindClips` finds, for whichever source.
+    pub finds: Vec<Clip> = []
+    /// What the check finds in every clip of an export.
+    pub problems: Vec<Problem> = []
+    pub playback: Playback = Playback {}
+    pub storage: StorageUse = StorageUse { proxies: .Some(0), facts: .Some(0) }
+    pub complaints: Vec<str> = []
+    /// Orders are only kept in `held`.
+    pub is_slow: bool = false
+    pub held: Vec<ClipOrder> = []
+    /// Every order, as text.
+    pub orders: Vec<str> = []
+    /// The words of `orders` that do nothing but complain, for example `FindClips`.
+    pub broken: Vec<str> = []
+}
+
+pub service FakeClipsControl {
+    fn clips_world() -> ClipsWorld;
+    fn set_clips_world(w: ClipsWorld);
+    /// Everything that runs gets `part` further, and then ends as it would.
+    fn step(part: f32);
+}
+
+priv struct Kept { world: ClipsWorld, revision: u64 }
+
+pub layer FakeClips: Clips, Storage, FakeClipsControl {
+    let state: std.sync.Shared<std.sync.Mutex<Kept>> = std.sync.Shared.new_mutex(Kept { world: ClipsWorld {}, revision: 1 })
+
+    fn clips_world() -> ClipsWorld { state.with_mutex { mut k => k.world.clone() } }
+    fn set_clips_world(w: ClipsWorld) { state.with_mutex { mut k => k.world = w.clone(); k.revision += 1 } }
+    fn step(part: f32) { state.with_mutex { mut k => if step_world(mut k.world, part) { k.revision += 1 } } }
+
+    fn revision() -> u64 { state.with_mutex { mut k => k.revision } }
+    fn snapshot() -> ClipsSnapshot { state.with_mutex { mut k => k.world.known.clone() } }
+    fn playback() -> Playback { state.with_mutex { mut k => k.world.playback.clone() } }
+    fn order(number: u64, o: ClipOrder) {
+        state.with_mutex { mut k =>
+            // One that is held back stays unseen, as with a worker that has not come to it.
+            if k.world.is_slow { k.world.held.push(o.clone()) } else { take_order(mut k.world, o); k.world.known.orders_seen = number }
+            k.revision += 1
+        }
+    }
+    fn take_problem() -> Option<str> { state.with_mutex { mut k => k.world.complaints.try_remove(0) } }
+
+    fn usage() -> StorageUse { state.with_mutex { mut k => k.world.storage.clone() } }
+    fn clear_proxies() {
+        state.with_mutex { mut k =>
+            k.world.orders.push("clear_proxies")
+            if k.world.broken.contains("clear_proxies") { k.world.storage.problem = .Some("clear_proxies is broken") } else {
+                k.world.storage.proxies = .Some(0)
+                k.world.storage.problem = .None
+            }
+        }
+    }
+}
+
+priv fn take_order(mut w: ClipsWorld, o: ClipOrder) {
+    let text = "$o"
+    w.orders.push(text.clone())
+    for word in w.broken { if text.contains(word) { w.complaints.push("$word is broken."); return } }
+    match o {
+        .ChooseFiles => if w.files.try_remove(0) is .Some(x) {
+            let all: Vec<Source> = [move x]
+            for old in w.known.sources { all.push(old.clone()) }
+            w.known.sources = move all
+        }
+        .MarkClip { source, from_ms, to_ms } => for x in mut w.known.sources {
+            if x.id == source {
+                let n = x.clips.len()
+                x.clips.push(Clip { id: "$source-hand-$n", title: "Clip at ${clock(from_ms)}", start_ms: from_ms, end_ms: to_ms, score: .None, reason: "", rubric: "", by_hand: true })
+            }
+        }
+        .Play { clip, .. } => {
+            let at: u64 = if w.playback.clip == Option.Some(clip.clone()) { w.playback.at_ms } else { 0 }
+            w.playback = Playback { clip: .Some(clip.clone()), playing: true, at_ms: at, picture: w.playback.picture }
+        }
+        .Pause => w.playback.playing = false
+        other => apply_order(mut w.known, other)
+    }
+}
+
+/// A step of 1 plays three seconds.
+priv fn play_on(mut w: ClipsWorld, part: f32) -> bool {
+    if !w.playback.playing { return false }
+    let length: u64 = 0
+    for x in w.known.sources { for c in x.clips { if w.playback.clip == Option.Some(c.id.clone()) { length = c.end_ms - c.start_ms } } }
+    let next = w.playback.at_ms + (part * 3000.0).to_u64()
+    if next >= length { w.playback.playing = false; w.playback.at_ms = 0 } else { w.playback.at_ms = next }
+    true
+}
+
+/// True when something moved.
+priv fn step_world(mut w: ClipsWorld, part: f32) -> bool {
+    let moved = play_on(mut w, part)
+    let finds = w.finds.clone()
+    let problems = w.problems.clone()
+    for x in mut w.known.sources {
+        // One stage at a time.
+        for t in mut x.stages {
+            if t.state is .Running { part: at } { t.state = if at + part >= 1.0 { .Done } else { .Running(at + part) }; moved = true; break }
+            if t.state is .Waiting { t.state = .Running(part); moved = true; break }
+        }
+        if x.finding is .Running { part: at } {
+            moved = true
+            if at + part >= 1.0 { x.finding = .Done; x.clips = finds.clone() } else { x.finding = .Running(at + part) }
+        }
+        for c in mut x.clips {
+            if !is_exporting(c) { continue }
+            let .Some(e) = c.export else { continue }
+            let run = e.clone()
+            run.state = match run.state {
+                .Running { part: at } if at + part < 1.0 => .Running(at + part)
+                .Running { .. } => .Checking
+                .Checking => {
+                    run.findings = problems.clone()
+                    if !run.anyway && problems.any({ p => p.severity == Severity.P0 }) { .Stopped } else { .Done("${c.id}.mp4") }
+                }
+                _ => .Running(part)
+            }
+            c.export = .Some(run)
+            moved = true
+            break
+        }
+    }
+    moved
+}

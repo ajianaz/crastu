@@ -1,0 +1,33 @@
+/// How long a seek takes: from asking for a time to having its picture.
+namespace proxy
+
+@derive(Copy, Eq, Show)
+pub struct SeekTimes { pub p50_us: u64, pub p99_us: u64 }
+
+/// Opens the file at `count` places spread over its length, in an order that jumps around as a hand
+/// on the timeline does, and reads one picture `width` pixels wide at each. Every place is a fresh
+/// reader, so the time to open the file is part of it.
+pub fn measure_seeks(path: str, duration_us: u64, width: u32, count: u64) -> SeekTimes
+    needs { ports.Media } fails { ports.Failure } {
+    let times: Vec<u64> = []
+    let pixels: Vec<u8> = []
+    for i in 0..count {
+        let began = std.perf.now_ns()
+        // Steps of the golden ratio: spread evenly for any count, and never in order.
+        let start_us = ((i * 618_034 % 1_000_000).to_f64() / 1_000_000.0 * duration_us.to_f64() * 0.95).to_u64()
+        let reader = ports.Media.open_video(path, .{ format: .Rgba, width, start_us })?
+        defer ports.Media.close(reader)
+        if ports.Media.next_frame(reader, mut pixels)? is .None {
+            fail ports.Failure { kind: .Unsupported, message: "the video has no picture at a place inside it" }
+        }
+        times.push((std.perf.now_ns() - began) / 1000)
+    }
+    times.sort()
+    SeekTimes { p50_us: percentile(times, 50), p99_us: percentile(times, 99) }
+}
+
+/// The nearest rank. `sorted` ascends; 0 when it is empty.
+priv fn percentile(sorted: [u64], p: u64) -> u64 {
+    if sorted.is_empty() { return 0 }
+    sorted[std.num.max((sorted.len() * p + 99) / 100, 1) - 1]
+}
