@@ -76,9 +76,12 @@ pub fn App.round(
         match action {
             .Quit => a.quitting = true
             .CopyLast => a.driver.release_last()
+            .Undo => a.driver.undo()
+            .TranscribeAgain => a.driver.transcribe_again()
             .PasteLast => if a.in_front && a.other is .Some(target) { a.driver.paste_last_into(target) } else { a.driver.paste_last() }
         }
     }
+    if a.shell.history.is_deleting_all() { a.driver.forget_spare() }
     let _ = a.driver.set_key(a.shell.shortcut.key, a.shell.shortcut.hold)
     a.driver.turn_with(now_ms, jobs, replies)
     let recording = a.driver.is_recording()
@@ -93,6 +96,9 @@ pub fn App.round(
     // Before the news of the desk, so that what it shows is as new.
     let moved = shell.exchange(mut a.shell, std.num.min(now_ms - a.exchanged_ms, 60_000).to_u32())
     a.exchanged_ms = now_ms
+    let spare = a.driver.spare_ms()
+    let seconds: Option<u32> = if spare is .Some(ms) { .Some((ms / 1000).to_u32()) } else { .None }
+    if a.shell.show_spare(seconds) { moved = true }
     let changed = crastu.desk.Desk.changed()
     if changed.open { let _ = a.update(.OpenMain) }
     if changed.history { moved = true; let _ = shell.update(mut a.shell, .History(.Refresh)) }
@@ -112,7 +118,13 @@ pub fn App.round(
         offline: shell.Offline.is_on()
         offline_locked: shell.Offline.is_locked()
     })
-    crastu.front.Front.put_status(crastu.front.Status { host, last_text: a.driver.last_text(), has_target: a.other is .Some(_) })
+    crastu.front.Front.put_status(crastu.front.Status {
+        host
+        last_text: a.driver.last_text()
+        has_target: a.other is .Some(_)
+        can_undo: a.driver.offers_undo()
+        has_spare: spare is .Some(_)
+    })
     moved
 }
 
@@ -151,6 +163,7 @@ pub fn App.pill(a: App, now_ms: u64) -> crastu.pill.Pill {
         hold: a.shell.shortcut.hold
         key_failure: a.driver.key_failure()
         kept: a.driver.kept_count()
+        undo: a.driver.offers_undo()
         theme: match a.shell.appearance.theme { .Graphite => .Graphite, .Paper => .Paper, .Signal => .Signal }
         calm: a.shell.appearance.motion is .Reduced
     }
