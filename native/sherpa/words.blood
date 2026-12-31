@@ -72,17 +72,20 @@ const TOKEN_CAP: u64 = 512
 priv fn words_in_pieces(samples: [f32], options: ports.SpeechOptions) -> Vec<ports.Word> needs { TimedModel } fails { ports.Failure } {
     let found: Vec<ports.Word> = []
     let pieces = split_at_pauses(samples, WORD_PIECE, SEARCH)
-    // As in `transcribe_pieces`: one call, one language.
+    // As in `transcribe_pieces`: one call, one language, from the first piece that surely has speech.
     let language = match options.language { .Some(tag) => whisper_language(tag), .None => "" }
     if pieces.len() > 0 { TimedModel.load()? }
     for piece in pieces {
         let clip = samples[piece.start..piece.end]
+        if !may_be_voice(clip) { continue }
         let (tokens, heard) = TimedModel.hear(clip, language)?
-        let words = join_tokens(tokens)
+        let words = without_notes(join_tokens(tokens))
         if words.is_empty() { continue }
-        if language == "" { language = heard }
         let loudness = Loudness.of(clip)
+        // Whisper makes up words for noise, in any language.
+        if language == "" && has_speech(loudness) { language = heard }
         for w in words { push_after(mut found, place(w, loudness, piece.start)) }
+        end_by(mut found, piece.end / FRAME * FRAME_US)
     }
     found
 }
@@ -95,6 +98,18 @@ priv fn push_after(mut found: Vec<ports.Word>, move w: ports.Word) {
         w.end_us = std.num.max(w.end_us, w.start_us + FRAME_US)
     }
     found.push(move w)
+}
+
+/// Moves words that were pushed past `limit` back before it, each at least a frame long.
+priv fn end_by(mut found: Vec<ports.Word>, limit: u64) {
+    let free = limit
+    let i = found.len()
+    while i > 0 && found[i - 1].end_us > free && free >= FRAME_US {
+        i -= 1
+        found[i].end_us = free
+        found[i].start_us = std.num.min(found[i].start_us, free - FRAME_US)
+        free = found[i].start_us
+    }
 }
 
 /// A word and its times in the clip, in seconds.

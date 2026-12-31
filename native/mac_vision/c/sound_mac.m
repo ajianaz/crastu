@@ -38,7 +38,7 @@
     (void)request;
     if (![(NSObject *)result isKindOfClass:[SNClassificationResult class]]) return;
     SNClassificationResult *sound = (SNClassificationResult *)result;
-    /* The classifier knows about 300 sounds; these are the ones each kind is made of. */
+    /* The classifier knows 303 sounds, and these names are in its `knownClassifications` on macOS 27. */
     static NSString *const groups[5][6] = {
         {@"speech", @"whispering", @"shout", nil},
         {@"music", @"singing", nil},
@@ -90,6 +90,7 @@ static int64_t classify(const float *samples, size_t count, uint32_t rate, float
     SNClassifySoundRequest *request =
         [[SNClassifySoundRequest alloc] initWithClassifierIdentifier:SNClassifierIdentifierVersion1 error:&error];
     if (format == nil || request == nil) return CRASTU_SENSE_FAILED;
+    /* It takes 0.5 to 15 seconds, and Apple advises one second or more (WWDC21, session 10036). */
     request.windowDuration = CMTimeMakeWithSeconds(1.0, 48000);
     request.overlapFactor = 0.5;
 

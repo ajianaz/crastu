@@ -26,6 +26,8 @@ Not released. Crastu moved from Rust and GPUI to Blood, a young language that is
 | Logs, audio mixer, renderer | Ported as libraries |
 | Voice, auto-clipper, editor | Not started |
 
+Finding faces, reading text in pictures and naming sounds use what macOS has built in (Vision and SoundAnalysis). There are no portable models for them, because the app is for the Mac.
+
 Two parts stay outside Blood because nothing else exists: thin Objective-C shims for macOS, and prebuilt engines such as sherpa-onnx with ONNX Runtime. The Rust code (`crates/`, `xtask/`, `apps/crastu-*`) is frozen and stays only as the reference for the ports.
 
 | Document | Content |

@@ -7,8 +7,11 @@
 // one byte of the pinned file changes. sherpa-onnx's own export script makes the same output.
 #include "word_model.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -164,16 +167,32 @@ size_t word_model_tail(int text_layers, int text_heads, unsigned char out[WORD_M
   return model.len;
 }
 
+// Whether the next `n` bytes of both files are the same.
+static int same_bytes(FILE *a, FILE *b, off_t n) {
+  enum { STEP = 1 << 20 };
+  unsigned char *buf = malloc(2 * STEP);
+  int ok = buf != NULL;
+  while (ok && n > 0) {
+    size_t want = n < STEP ? (size_t)n : STEP;
+    ok = fread(buf, 1, want, a) == want && fread(buf + STEP, 1, want, b) == want && memcmp(buf, buf + STEP, want) == 0;
+    n -= (off_t)want;
+  }
+  free(buf);
+  return ok;
+}
+
+// Reads both files, because neither size nor time tells a damaged copy or a replaced decoder. The
+// model is about to be read from the copy anyway, so most of this is not lost.
 int word_model_is_ready(const char *decoder, const char *copy, int text_layers, int text_heads) {
   unsigned char tail[WORD_MODEL_TAIL], end[WORD_MODEL_TAIL];
   size_t n = word_model_tail(text_layers, text_heads, tail);
   struct stat from, to;
   if (!n || stat(decoder, &from) != 0 || stat(copy, &to) != 0 || !S_ISREG(to.st_mode)) return 0;
   if (to.st_size != from.st_size + (off_t)n) return 0;
-  FILE *f = fopen(copy, "rb");
-  if (!f) return 0;
-  int ok = fseeko(f, from.st_size, SEEK_SET) == 0 && fread(end, 1, n, f) == n && memcmp(end, tail, n) == 0;
-  fclose(f);
+  FILE *original = fopen(decoder, "rb"), *f = fopen(copy, "rb");
+  int ok = original && f && same_bytes(original, f, from.st_size) && fread(end, 1, n, f) == n && memcmp(end, tail, n) == 0;
+  if (original) fclose(original);
+  if (f) fclose(f);
   return ok;
 }
 
@@ -220,10 +239,34 @@ static int start_copy(const char *decoder, const char *path) {
   return fd;
 }
 
+// Removes what programs that ended in the middle of a copy left: `<copy>.<process>.<address>.part`.
+static void remove_old_parts(const char *copy) {
+  const char *slash = strrchr(copy, '/'), *name = slash ? slash + 1 : copy;
+  size_t length = strlen(name), folder = (size_t)(name - copy);
+  char path[PATH_MAX];
+  if (folder >= sizeof path) return;
+  memcpy(path, folder ? copy : ".", folder ? folder : 1);
+  path[folder ? folder : 1] = 0;
+  DIR *dir = opendir(path);
+  if (!dir) return;
+  for (struct dirent *e; (e = readdir(dir)) != NULL;) {
+    size_t n = strlen(e->d_name);
+    if (n < length + 6 || strncmp(e->d_name, name, length) != 0 || e->d_name[length] != '.') continue;
+    if (strcmp(e->d_name + n - 5, ".part") != 0) continue;
+    char *rest;
+    long owner = strtol(e->d_name + length + 1, &rest, 10);
+    // A program that still runs may be writing it.
+    if (*rest != '.' || owner <= 0 || kill((pid_t)owner, 0) == 0 || errno != ESRCH) continue;
+    if (snprintf(path + folder, sizeof path - folder, "%s", e->d_name) < (int)(sizeof path - folder)) unlink(path);
+  }
+  closedir(dir);
+}
+
 int word_model_make(const char *decoder, const char *copy, int text_layers, int text_heads) {
   unsigned char tail[WORD_MODEL_TAIL];
   size_t n = word_model_tail(text_layers, text_heads, tail);
   if (!n) return WORD_MODEL_UNKNOWN;
+  remove_old_parts(copy);
   if (word_model_is_ready(decoder, copy, text_layers, text_heads)) return WORD_MODEL_OK;
   size_t room = strlen(copy) + 64;
   char *part = malloc(room);

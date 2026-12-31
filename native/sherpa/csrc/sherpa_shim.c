@@ -71,6 +71,7 @@ typedef struct {
   pthread_mutex_t turn;
   pthread_cond_t idle;
   int busy, urgent;
+  int loaded; // how far, as the last turn left it: 1 for text, 2 for word times too
   // Everything below belongs to the one whose turn it is.
   Api api;
   const SherpaOnnxOfflineRecognizer *recognizer; // NULL until loaded
@@ -93,9 +94,18 @@ static void take_turn(Stt *h, int patient) {
 
 static void end_turn(Stt *h) {
   pthread_mutex_lock(&h->turn);
+  h->loaded = h->recognizer ? 1 + h->has_words : 0;
   h->busy = 0;
   pthread_cond_broadcast(&h->idle);
   pthread_mutex_unlock(&h->turn);
+}
+
+// Asked before each clip. A turn for the answer alone would let a long job in between.
+static int is_loaded(Stt *h, int wanted) {
+  pthread_mutex_lock(&h->turn);
+  int loaded = h->loaded;
+  pthread_mutex_unlock(&h->turn);
+  return loaded >= wanted;
 }
 
 static char *copy_text(const uint8_t *s, size_t n) {
@@ -345,8 +355,7 @@ static int32_t load(Stt *h, int words) {
     return create(h, 0);
   }
   if (create(h, 1) == LOAD_OK) return LOAD_OK;
-  // A damaged copy, or a decoder built in another way.
-  unlink(h->word_decoder);
+  unlink(h->word_decoder); // a decoder built in another way
   h->refuses_words = words;
   int32_t code = create(h, 0);
   return words && code == LOAD_OK ? LOAD_NO_WORDS : code;
@@ -356,6 +365,7 @@ static int32_t load(Stt *h, int words) {
 int32_t crastu_stt_load(uint64_t handle) {
   Stt *h = (Stt *)(uintptr_t)handle;
   if (!h) return LOAD_MEMORY;
+  if (is_loaded(h, 1)) return LOAD_OK;
   take_turn(h, 0);
   int32_t code = load(h, 0);
   end_turn(h);
@@ -366,6 +376,7 @@ int32_t crastu_stt_load(uint64_t handle) {
 int32_t crastu_stt_load_words(uint64_t handle) {
   Stt *h = (Stt *)(uintptr_t)handle;
   if (!h) return LOAD_MEMORY;
+  if (is_loaded(h, 2)) return LOAD_OK;
   take_turn(h, 1);
   int32_t code = load(h, 1);
   end_turn(h);

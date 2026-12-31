@@ -58,3 +58,39 @@ test "broken samples do not break the answer" {
     for i in 0..500 { out[i] = std.f32.NAN; out[i + 8000] = std.f32.INFINITY }
     assert heard(out)?.len() > 0
 }
+
+fn mixed(a: [f32], b: [f32]) -> Vec<f32> { [a[i] + b[i] for i in 0..std.num.min(a.len(), b.len())] }
+
+test "speech over loud music is speech" {
+    let speech: Vec<f32> = []
+    chatter(mut speech, 4000)
+    for volume in [0.05f32, 0.1f32, 0.15f32] {
+        let music: Vec<f32> = [volume * 1.41f32 * std.f32.sin(i.to_f32() * 0.17f32) for i in 0..64000]
+        assert [s.kind for s in heard(mixed(speech, music))?] == [ports.SoundKind.Speech]
+    }
+}
+
+test "a low rumble is noise" {
+    let last: f32 = 0.0
+    let out: Vec<f32> = []
+    for s in noise(8000, 0.5) {
+        last = last * 0.99 + s * 0.05
+        out.push(last)
+    }
+    assert heard(out)? == [ports.SoundSpan { kind: .Noise, start_us: 0, end_us: 8_000_000 }]
+}
+
+test "noise is no voice and quiet speech is one" {
+    for volume in [0.0f32, 0.0003, 0.0009, 0.009, 0.1] { assert !may_be_voice(noise(12000, volume)) }
+    // A switch is no voice.
+    let room = noise(12000, 0.002)
+    for i in 100000..100300 { room[i] = 0.4 }
+    assert !may_be_voice(room)
+    // The peak is at -50 dBFS, over a room 15 dB below it.
+    for ms in [300u64, 1000, 12000] {
+        let quiet: Vec<f32> = []
+        chatter(mut quiet, ms)
+        for i in 0..quiet.len() { quiet[i] = quiet[i] * 0.01 }
+        assert may_be_voice(mixed(quiet, noise(ms, 0.001)))
+    }
+}
