@@ -178,15 +178,27 @@ priv fn look_around(mut b: Book) needs { sql.Db, std.sys.Fs, jobs.Queue, proxy.P
         let gone = !is_file(f.path)
         // Whether a file that is back is still this one, the next reading finds out.
         if gone != f.gone && !(f.gone && ingest.assets()?.any({ a => a.lost && a.path == f.path })) { f.gone = gone }
-        if f.proxied || f.active || f.gone || f.stopped { continue }
-        if proxy_source(f) is .Some(s) {
+    }
+    // The queue has no order of its own, so it gets one at a time, the films that play worst without first.
+    if jobs.Queue.active().any({ j => j.kind == proxy.KIND }) { return }
+    for heavy in [true, false] {
+        for f in mut b.films {
+            if f.proxied || f.active || f.gone || f.stopped { continue }
+            let .Some(s) = proxy_source(f) else { continue }
+            if is_heavy(s.info) != heavy { continue }
             f.proxied = true
-            let _ = proxy.request(s) catch { ports.Failure { message, .. } => {
+            let asked = proxy.request(s) catch { ports.Failure { message, .. } => {
                 std.Log.log(.Warn, "clips", "no proxy was asked for", [.Str("why", message)])
                 .None
             } }
+            if asked is .Some(_) { return }
         }
     }
+}
+
+/// HDR, which comes in BT.2020, and 4K.
+priv fn is_heavy(info: ports.MediaInfo) -> bool {
+    info.video is .Some(v) && (v.matrix is .Bt2020 || std.num.min(v.width, v.height) >= 2160)
 }
 
 /// `.None` when the file is not known well enough for a proxy.

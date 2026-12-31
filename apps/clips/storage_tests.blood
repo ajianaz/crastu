@@ -131,3 +131,38 @@ priv fn no_sound(film: str) needs { Stage, shell.Clips, jobs.Queue, std.sys.Cloc
 test "a lost loudspeaker takes no proxy away, and the user hears of it" {
     provide { Machine, StageLive } { check_film("film 170 large", false, { film => .NoSound { film: film.clone() } }, []) }
 }
+
+priv fn copies_asked() -> Vec<str> needs { jobs.Queue } {
+    // One after the other, so the last change is of the last one.
+    let paths: Vec<str> = []
+    for j in jobs.Queue.changes(0).jobs {
+        if j.kind == proxy.KIND { let s = std.json.decode<proxy.Source>(j.input) ?? continue; paths.push(s.path.clone()) }
+    }
+    paths
+}
+
+/// The copy of `first` is at work while three others are read. The heavy ones come before the one that was there earlier.
+priv fn in_order(first: str) needs { Stage, shell.Clips, jobs.Queue, std.sys.Fs, std.sys.Clock } {
+    let folder = std.path.parent(first) ?? ""
+    let (wide, large, hdr) = (std.path.join(folder, "wide.mp4"), std.path.join(folder, "large.mp4"), std.path.join(folder, "hdr.mp4"))
+    for (path, text) in [(wide.clone(), "film 30 wide"), (large.clone(), "film 31 large"), (hdr.clone(), "film 32 hdr")] { std.sys.write_text(path, text) ?? () }
+    let p = Page {}
+    Stage.set(.HoldCopies { on: true })
+    let _ = searched(mut p, first)
+    for _ in 0..2000 { if copies_asked().len() == 1 { break }; wait_ms(5) }
+    Stage.set(.Files { paths: [wide.clone(), large.clone(), hdr.clone()] })
+    ask(mut p, .ChooseFiles)
+    let _ = until(p) { s => s.sources.len() == 4 && is_read(s) }
+    // It looks around in the meantime, and leaves them in its own line.
+    wait_ms(2_500)
+    assert copies_asked().len() == 1
+    Stage.set(.HoldCopies { on: false })
+    for _ in 0..4000 { if copies_asked().len() == 4 { break }; wait_ms(5) }
+    let order = copies_asked()
+    assert order.len() == 4 && order[0] == first && order[3] == wide
+}
+
+@timeout(ms: 60000)
+test "HDR and 4K get their proxies first" {
+    provide { Machine, StageLive } { check_film("film 170 wide", false, { film => .ProxiesInOrder { film: film.clone() } }, []) }
+}
