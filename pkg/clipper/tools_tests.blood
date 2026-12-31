@@ -11,16 +11,25 @@ priv const JOB: str = "0193a7e2-0000-7000-8000-000000000001"
 
 /// The library behind the service, as the app does it.
 priv layer Stored: Clips needs { sql.Db, std.sys.Clock } {
-    fn suggest(source: str) -> std.Uuid fails { ports.Failure } {
-        if source != "a" { fail unusable() }
+    fn suggest(source: str, wish: str) -> std.Uuid fails { ports.Failure } {
+        if source != "a" || (wish != "" && wish != "gaji") { fail unusable() }
         std.Uuid.parse(JOB) catch { _ => fail unusable() }
     }
     fn list(source: str, all: bool) -> ClipList fails { ports.Failure } {
-        list_clips(source, all) catch { _ => fail unusable() }
+        list_clips(source, judge(), all) catch { _ => fail unusable() }
     }
     fn decide(clip: i64, accepted: bool, by: Decider) -> bool fails { ports.Failure } {
         clipper.decide(clip, accepted, by) catch { _ => fail unusable() }
     }
+    fn move_ends(clip: i64, first_word: u64, last_word: u64, by: Decider) -> bool fails { ports.Failure } {
+        move_clip(clip, first_word, last_word, talk_of_a(), by) catch { _ => fail unusable() }
+    }
+}
+
+priv fn talk_of_a() -> ports.Facts {
+    let facts = spoken(talk(10))
+    facts.fingerprint = "a"
+    facts
 }
 
 priv fn unusable() -> ports.Failure { ports.Failure { kind: .Internal, message: "it did not work" } }
@@ -32,8 +41,8 @@ priv fn use(name: str, args: str) -> str needs { agents.Toolbox } {
 test "the clip tools have their risks and valid names" {
     provide { Fresh, NoTools, Stored, ClipTools } {
         let specs = agents.checked_specs(agents.Toolbox.specs())?
-        assert [s.name.clone() for s in specs] == ["clip_accept", "clip_list", "clip_reject", "clip_suggest"]
-        assert [s.risk for s in specs] == [agents.Risk.Change, agents.Risk.Read, agents.Risk.Change, agents.Risk.Change]
+        assert [s.name.clone() for s in specs] == ["clip_accept", "clip_list", "clip_move", "clip_reject", "clip_suggest"]
+        assert [s.risk for s in specs] == [agents.Risk.Change, agents.Risk.Read, agents.Risk.Change, agents.Risk.Change, agents.Risk.Change]
         for s in specs { assert s.input_schema.is_object() }
     }
 }
@@ -42,8 +51,9 @@ test "an agent suggests, lists, accepts and rejects" {
     provide { Fresh, NoTools, Stored, ClipTools } {
         let _ = store.migrate(clips_schema())?
         assert use("clip_suggest", r#"{"source":"a"}"#) == "{\"job\":\"$JOB\"}"
+        assert use("clip_suggest", r#"{"source":"a","look_for":"gaji"}"#) == "{\"job\":\"$JOB\"}"
         save_clips("a", clips_like(2, .Model { name: "judge-1" }, 5))?
-        let ids = [c.id for c in list_clips("a", true)?.clips]
+        let ids = [c.id for c in list_clips("a", judge(), true)?.clips]
         assert use("clip_accept", "{\"clip\":${ids[0]}}") == "{\"clip\":${ids[0]},\"state\":\"accepted\"}"
         assert use("clip_reject", "{\"clip\":${ids[1]}}") == "{\"clip\":${ids[1]},\"state\":\"rejected\"}"
         let listed = std.json.decode<Listing>(use("clip_list", r#"{"source":"a"}"#))?
@@ -51,6 +61,12 @@ test "an agent suggests, lists, accepts and rejects" {
         assert listed.clips[0].state == "accepted" && listed.clips[0].end_ms == 10_000
         assert listed.clips[0].scored_by == "model" && listed.clips[0].model == .Some("judge-1")
         assert listed.clips[0].rubric == 1 && listed.clips[0].marks.len() == 4
+        assert listed.clips[0].first_word == 0 && listed.clips[0].last_word == 9 && !listed.clips[0].scores_are_for_old_words
+        let there = "{\"clip\":${ids[0]},\"first_word\":3,\"last_word\":12}"
+        assert use("clip_move", there) == there
+        let after = std.json.decode<Listing>(use("clip_list", r#"{"source":"a"}"#))?
+        let assert .Some(moved) = after.clips.find({ c => c.clip == ids[0] })
+        assert moved.first_word == 3 && moved.scores_are_for_old_words && moved.state == "open"
         // It was an agent, so the user's agreement is untouched.
         assert agreement(1, .Model { name: "judge-1" })?.decisions() == 0
     }
@@ -66,10 +82,16 @@ test "wrong arguments and failures are explained without quoting" {
         for args in ["{}", r#"{"clip":"1"}"#, r#"{"clip":1.5}"#] {
             assert use("clip_accept", args) == "invalid arguments: `clip` (whole number) is required"
         }
+        assert use("clip_suggest", r#"{"source":"a","look_for":5}"#) == "invalid arguments: `look_for` is text"
+        let long = std.text.repeat("é", WISH_CHARS + 1)
+        assert use("clip_suggest", "{\"source\":\"a\",\"look_for\":\"$long\"}") == "invalid arguments: `look_for` can have at most 5000 characters"
+        assert use("clip_move", r#"{"clip":1,"first_word":-1,"last_word":2}"#) == "invalid arguments: `first_word` (whole number) is required"
+        assert use("clip_move", r#"{"clip":1,"first_word":1}"#) == "invalid arguments: `last_word` (whole number) is required"
         // No tables yet, so the database fails.
         assert use("clip_accept", r#"{"clip":1}"#) == "it did not work"
         let _ = store.migrate(clips_schema())?
         assert use("clip_reject", r#"{"clip":1}"#) == "there is no such clip"
+        assert use("clip_move", r#"{"clip":1,"first_word":1,"last_word":2}"#) == "there is no such clip, or no words in that range"
         assert use("clip_burn", "{}") == "unknown tool: clip_burn"
     }
 }

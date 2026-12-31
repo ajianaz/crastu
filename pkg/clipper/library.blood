@@ -3,7 +3,7 @@
 namespace clipper
 
 pub fn clips_schema() -> store.Schema {
-    // A clip's scores never change: another run writes new clips. Ids are never used again, so an
+    // A clip's scores never change, also not when it is moved: another run writes new clips. Ids are never used again, so an
     // id an agent holds cannot come to name another clip.
     store.Schema { part: "clipper", steps: [[
         "CREATE TABLE clips (
@@ -11,14 +11,23 @@ pub fn clips_schema() -> store.Schema {
             source TEXT NOT NULL,
             start_us INTEGER NOT NULL,
             end_us INTEGER NOT NULL,
+            first_word INTEGER NOT NULL,
+            last_word INTEGER NOT NULL,
             text TEXT NOT NULL,
+            -- The words the scores are for. The clip can have moved since.
+            scored_first INTEGER NOT NULL,
+            scored_last INTEGER NOT NULL,
             rubric INTEGER NOT NULL,
             scorer TEXT NOT NULL,
             marks TEXT NOT NULL,
             total INTEGER NOT NULL,
             passed INTEGER NOT NULL,
             reason TEXT NOT NULL,
+            lift INTEGER NOT NULL,
+            below_line INTEGER NOT NULL,
             state TEXT NOT NULL DEFAULT 'open',
+            -- The user decided on it or moved it, so no new run takes it away.
+            touched INTEGER NOT NULL DEFAULT 0,
             created_ms INTEGER NOT NULL
         )",
         "CREATE INDEX clips_by_source ON clips (source)",
@@ -28,6 +37,8 @@ pub fn clips_schema() -> store.Schema {
             clip INTEGER NOT NULL,
             accepted INTEGER NOT NULL,
             decider TEXT NOT NULL,
+            -- Taken after the clip was moved, so it says nothing about the scores.
+            moved INTEGER NOT NULL,
             rubric INTEGER NOT NULL,
             scorer TEXT NOT NULL,
             marks TEXT NOT NULL,
@@ -62,12 +73,19 @@ pub struct Clip {
     pub source: str
     pub span: Span
     pub text: str
+    /// The first and last word, as they are numbered in `Facts.words`.
+    pub first_word: u64
+    pub last_word: u64
     pub score: Score
+    /// The clip was moved after it was scored, so `score` is for the words it had before.
+    pub moved: bool
+    pub lift: u32
+    pub below_line: bool
     pub state: ClipState
 }
 
 pub struct ClipList {
-    /// Best first.
+    /// Best first, those below the line last.
     pub clips: Vec<Clip>
     /// Open clips left out for their low score. Say so wherever the list is shown.
     pub hidden: u32
@@ -79,13 +97,18 @@ priv struct ClipRow {
     source: str
     start_us: i64
     end_us: i64
+    first_word: i64
+    last_word: i64
     text: str
+    moved: bool
     rubric: u32
     scorer: str
     marks: str
     total: u32
     passed: bool
     reason: str
+    lift: u32
+    below_line: bool
     state: str
 }
 
@@ -94,7 +117,12 @@ priv fn clip_of(r: ClipRow) -> Clip fails { sql.Error } {
         id: r.id,
         source: r.source.clone(),
         span: Span { start_us: r.start_us.to_u64(), end_us: r.end_us.to_u64() },
+        first_word: r.first_word.to_u64(),
+        last_word: r.last_word.to_u64(),
         text: r.text.clone(),
+        moved: r.moved,
+        lift: r.lift,
+        below_line: r.below_line,
         score: Score {
             rubric: r.rubric, scorer: Scorer.from_key(r.scorer),
             marks: std.json.decode<Vec<Mark>>(r.marks) catch { _ => fail sql.Error.Decode },
@@ -104,58 +132,78 @@ priv fn clip_of(r: ClipRow) -> Clip fails { sql.Error } {
     }
 }
 
-/// Stores the result of a run on `source` (`Facts.fingerprint`). Clips of earlier runs that nobody
-/// decided on go; decided ones stay.
+/// Clips that a new run leaves alone: accepted ones, and what the user decided on or moved. What only
+/// an agent rejected comes back as open, for the user to judge.
+priv const KEPT: str = "(state = 'accepted' OR touched)"
+
+/// Stores the result of a run on `source` (`Facts.fingerprint`) in place of the last one. A moment
+/// that was decided while the run was busy is not stored a second time.
 pub fn save_clips(source: str, candidates: [Candidate]) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_ms()
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        let _ = tx.exec(sql"DELETE FROM clips WHERE source = $source AND state = 'open'")?
+        let _ = tx.exec(sql"DELETE FROM clips WHERE source = $source AND NOT ${sql.frag(KEPT)}")?
+        let kept = [span_from(r) for r in tx.query_as<SpanRow>(sql"SELECT start_us, end_us FROM clips WHERE source = $source")?]
         for c in candidates {
+            if kept.any({ k => overlaps(k, c.span, OVERLAP_PERCENT) }) { continue }
             let (start, end, s) = (c.span.start_us.to_i64(), c.span.end_us.to_i64(), c.score.clone())
+            let (first, last) = (c.first_word.to_i64(), c.last_word.to_i64())
             let _ = tx.exec(sql"INSERT INTO clips
-                (source, start_us, end_us, text, rubric, scorer, marks, total, passed, reason, created_ms)
-                VALUES ($source, $start, $end, ${c.text}, ${s.rubric}, ${s.scorer.key()}, ${std.json.encode(s.marks)},
-                    ${s.total}, ${s.passed}, ${s.reason}, $now)")?
+                (source, start_us, end_us, first_word, last_word, text, scored_first, scored_last,
+                    rubric, scorer, marks, total, passed, reason, lift, below_line, created_ms)
+                VALUES ($source, $start, $end, $first, $last, ${c.text}, $first, $last,
+                    ${s.rubric}, ${s.scorer.key()}, ${std.json.encode(s.marks)}, ${s.total}, ${s.passed}, ${s.reason},
+                    ${c.lift}, ${c.below_line}, $now)")?
         }
     })?
 }
 
-/// The moments of `source` that are decided, for `SuggestOptions.decided`.
+@derive(Copy, sql.Row)
+priv struct SpanRow { start_us: i64, end_us: i64 }
+
+priv fn span_from(r: SpanRow) -> Span { Span { start_us: r.start_us.to_u64(), end_us: r.end_us.to_u64() } }
+
+/// The moments of `source` that are settled, for `SuggestOptions.decided`.
 pub fn decided_spans(source: str) -> Vec<Span> needs { sql.Db } fails { sql.Error } {
-    let rows = clip_rows(sql"source = $source AND state <> 'open'")?
-    [Span { start_us: r.start_us.to_u64(), end_us: r.end_us.to_u64() } for r in rows]
+    let rows = sql"SELECT start_us, end_us FROM clips WHERE source = $source AND ${sql.frag(KEPT)} ORDER BY id".query_as<SpanRow>()?
+    [span_from(r) for r in rows]
 }
 
-/// The clips of `source`. With `all`, low scores show also while they are hidden.
-pub fn list_clips(source: str, all: bool) -> ClipList needs { sql.Db } fails { sql.Error } {
+/// The clips of `source`. `scorer` is the one in use now: only its low scores can be hidden, and only
+/// while `scoring_status(scorer).hiding`. With `all`, nothing is. A clip that fits the user's wish,
+/// was moved or was decided on is never hidden.
+pub fn list_clips(source: str, scorer: Scorer, all: bool) -> ClipList needs { sql.Db } fails { sql.Error } {
+    let (rubric, key) = (current_rubric().version, scorer.key())
+    let hiding = !all && is_hiding(rubric, key)?
     let clips: Vec<Clip> = []
     let hidden: u32 = 0
-    // A list can hold clips of more than one scorer, and each has to earn hiding by itself.
-    let hiding: Vec<(u32, str, bool)> = []
-    for row in clip_rows(sql"source = $source")? {
-        if !all && row.state == "open" && !row.passed {
-            let known = hiding.find_index({ h => h.0 == row.rubric && h.1 == row.scorer })
-            let hide = match known {
-                .Some(i) => hiding[i].2
-                .None => {
-                    let hide = is_hiding(row.rubric, row.scorer)?
-                    hiding.push((row.rubric, row.scorer.clone(), hide))
-                    hide
-                }
-            }
-            if hide {
-                hidden += 1
-                continue
-            }
+    for row in sql"SELECT id, source, start_us, end_us, first_word, last_word, text,
+            (first_word <> scored_first OR last_word <> scored_last) AS moved,
+            rubric, scorer, marks, total, passed, reason, lift, below_line, state
+        FROM clips WHERE source = $source ORDER BY below_line, total + lift DESC, start_us, id".query_as<ClipRow>()? {
+        let low = row.state == "open" && !row.passed && !row.moved && row.lift == 0
+        if hiding && low && row.rubric == rubric && row.scorer == key {
+            hidden += 1
+        } else {
+            clips.push(clip_of(row)?)
         }
-        clips.push(clip_of(row)?)
     }
     ClipList { clips, hidden }
 }
 
-priv fn clip_rows(where: sql.Query) -> Vec<ClipRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, source, start_us, end_us, text, rubric, scorer, marks, total, passed, reason, state
-        FROM clips WHERE $where ORDER BY total DESC, start_us, id".query_as<ClipRow>()?
+/// Moves the start and end of a clip to other words of `facts`, the facts of its source. The scores
+/// stay with the words they were given for: the clip says `moved`, and a decision taken now counts
+/// for preferences but not for agreement. Back on its old words, everything holds again. When an agent
+/// moves a clip that was accepted, it is open again, because nobody accepted this one. False when
+/// there is no such clip in this source or no word in the range.
+pub fn move_clip(clip: i64, first_word: u64, last_word: u64, facts: ports.Facts, by: Decider) -> bool
+    needs { sql.Db } fails { sql.Error } {
+    let .Some((span, text)) = stretch_at(facts, first_word, last_word) else { return false }
+    let (start, end, first, last) = (span.start_us.to_i64(), span.end_us.to_i64(), first_word.to_i64(), last_word.to_i64())
+    let user = by == .User
+    sql"UPDATE clips SET start_us = $start, end_us = $end, text = $text, touched = touched OR $user,
+            state = CASE WHEN $user OR state <> 'accepted' OR (first_word = $first AND last_word = $last) THEN state ELSE 'open' END,
+            first_word = $first, last_word = $last
+        WHERE id = $clip AND source = ${facts.fingerprint}".exec()? > 0
 }
 
 /// Accepts or rejects a clip, which can also change an earlier decision. False when there is no
@@ -163,12 +211,14 @@ priv fn clip_rows(where: sql.Query) -> Vec<ClipRow> needs { sql.Db } fails { sql
 pub fn decide(clip: i64, accepted: bool, by: Decider) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_ms()
     let state = if accepted { "accepted" } else { "rejected" }
+    let user = by == .User
     sql.tx_write(|mut tx: sql.Tx| -> bool {
-        if tx.exec(sql"UPDATE clips SET state = $state WHERE id = $clip")? == 0 { return false }
+        if tx.exec(sql"UPDATE clips SET state = $state, touched = touched OR $user WHERE id = $clip")? == 0 { return false }
         let _ = tx.exec(sql"INSERT INTO clip_decisions
-            (clip, accepted, decider, rubric, scorer, marks, total, passed, decided_ms)
-            SELECT id, $accepted, ${by.name()}, rubric, scorer, marks, total, passed, $now FROM clips WHERE id = $clip")?
-        if by == .User { keep_preferences(mut tx)? }
+            (clip, accepted, decider, moved, rubric, scorer, marks, total, passed, decided_ms)
+            SELECT id, $accepted, ${by.name()}, first_word <> scored_first OR last_word <> scored_last,
+                rubric, scorer, marks, total, passed, $now FROM clips WHERE id = $clip")?
+        if user { keep_preferences(mut tx)? }
         true
     })?
 }
@@ -183,7 +233,7 @@ pub fn forget_clips(source: str) needs { sql.Db } fails { sql.Error } {
     store.scrub()?
 }
 
-/// Agreement of the user with one scorer: the user's last word on each clip.
+/// Agreement of the user with one scorer: the user's last word on each clip as it was scored.
 pub fn agreement(rubric: u32, scorer: Scorer) -> Agreement needs { sql.Db } fails { sql.Error } {
     agreement_with(rubric, scorer.key())?
 }
@@ -195,7 +245,7 @@ priv fn agreement_with(rubric: u32, key: str) -> Agreement needs { sql.Db } fail
             count(*) FILTER (WHERE NOT accepted AND passed) AS dropped_passed,
             count(*) FILTER (WHERE NOT accepted AND NOT passed) AS dropped_failed
         FROM clip_decisions WHERE rubric = $rubric AND scorer = $key
-            AND id IN (SELECT max(id) FROM clip_decisions WHERE decider = 'user' GROUP BY clip)".query_one<Agreement>()?
+            AND id IN (SELECT max(id) FROM clip_decisions WHERE decider = 'user' AND NOT moved GROUP BY clip)".query_one<Agreement>()?
 }
 
 /// Turns "Hide low scores" on or off for one scorer. False, and nothing changes, when its agreement

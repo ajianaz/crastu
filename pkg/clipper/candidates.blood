@@ -7,27 +7,45 @@ pub struct Span { pub start_us: u64, pub end_us: u64 }
 
 pub fn Span.len_us(s: Span) -> u64 { less(s.end_us, s.start_us) }
 
+priv const OVERLAP_PERCENT: u32 = 20
+
 pub struct SuggestOptions {
     pub shortest_us: u64 = 15_000_000
     pub longest_us: u64 = 90_000_000
     /// Among equals, a length near this one wins.
     pub target_us: u64 = 40_000_000
     /// How much of the shorter one of two clips may also be in the other, in percent.
-    pub overlap_percent: u32 = 20
+    pub overlap_percent: u32 = OVERLAP_PERCENT
     pub limit: u32 = 20
+    /// How many of the next best come along, marked `below_line`.
+    pub extra: u32 = 10
+    /// What the user is looking for, in their own words, up to `WISH_CHARS`. Empty for anything.
+    pub wish: str = ""
     /// Moments the user has already decided on. None is suggested again.
     pub decided: Vec<Span> = []
 }
 
 /// A suggested clip, scored. No `Show`, so that what was said cannot slip into a message.
 @derive(Eq)
-pub struct Candidate { pub span: Span, pub text: str, pub score: Score }
+pub struct Candidate {
+    pub span: Span
+    /// The first and last word, as they are numbered in `Facts.words`.
+    pub first_word: u64
+    pub last_word: u64
+    pub text: str
+    pub score: Score
+    /// How far the wish moves it up the list. No part of the score.
+    pub lift: u32
+    /// One of the next best after `SuggestOptions.limit`.
+    pub below_line: bool
+}
 
 /// A place between two words where a clip can begin or end: before word `next`.
 @derive(Copy)
 priv struct Seam {
     next: u64
-    /// 3: a sentence ends and there is a pause or a cut. 2: one of them. 1: a short pause. 0: none.
+    /// 3: a sentence ends and there is a pause or a cut. 2: one of them. 1: a short pause. 0: only
+    /// because there is nothing better near.
     strength: u32
 }
 
@@ -40,37 +58,66 @@ priv const SHORT_PAUSE_US: u64 = 250_000
 /// Air kept around the words where the pause allows it.
 priv const LEAD_US: u64 = 150_000
 priv const TAIL_US: u64 = 300_000
-/// Without punctuation, pauses or cuts, a clip may begin this often.
+/// Where there is no punctuation, pause or cut, a clip may begin this often.
 priv const BLIND_STEP_US: u64 = 5_000_000
 /// Ends tried for each beginning. It bounds the work for a long video.
 priv const ENDS_PER_START: u64 = 8
 
 /// The best clips of a video by the heuristic, best first, without a model. Fails when the words
-/// were not looked for yet. A video without speech gives none.
+/// were not looked for yet. A video without speech gives none. A wish only lifts clips that share
+/// its words, and their reason says so.
 pub fn suggest(facts: ports.Facts, options: SuggestOptions) -> Vec<Candidate> fails { ports.Failure } {
+    pick(script_of(checked(facts)?), facts, options, [])
+}
+
+priv fn checked(facts: ports.Facts) -> view ports.Facts from { facts } fails { ports.Failure } {
     if !facts.done.contains(ports.FactStage.Words) {
         fail ports.Failure { kind: .Unsupported, message: "The words of this video are not known yet" }
     }
-    let words = usable_words(facts)
+    facts
+}
+
+/// `wished` are times that a model found for the wish.
+priv fn pick(script: Script, facts: ports.Facts, options: SuggestOptions, wished: [u64]) -> Vec<Candidate> {
+    let words: [ports.Word] = script.words
     let rubric = current_rubric()
+    let hits = hits_of(words, wish_words(options.wish))
     let found: Vec<Candidate> = []
     let ranks: Vec<(u32, u32, u64)> = []
     for s in stretches(words, facts, options) {
         let score = heuristic_score(rubric, words, s.first, s.last, facts)
-        ranks.push((score.total, s.seams, less_apart(s.span.len_us(), options.target_us)))
-        found.push(Candidate { span: s.span, text: text_of(words, s.first, s.last), score })
+        let shared = shared_words(hits, s.first, s.last)
+        if !shared.is_empty() { score.reason.push(shared_note(shared)) }
+        let named = wished.to_vec().any({ t => t >= s.span.start_us && t < s.span.end_us })
+        let lift = if named { MOST_LIFT } else { lift_for(shared.len()) }
+        ranks.push((score.total + lift, s.seams, less_apart(s.span.len_us(), options.target_us)))
+        found.push(Candidate {
+            span: s.span, first_word: script.at[s.first], last_word: script.at[s.last],
+            text: "", score, lift, below_line: false,
+        })
     }
     let order: Vec<u64> = [i for i in 0..found.len()]
     order.sort_by({ (a: u64, b: u64) -> Ordering => better(ranks[a], ranks[b], found[a].span, found[b].span) })
     let picked: Vec<Candidate> = []
     for i in order {
-        if picked.len() >= options.limit.to_u64() { break }
+        if picked.len() >= options.limit.to_u64() + options.extra.to_u64() { break }
         let span = found[i].span
         if options.decided.any({ d => overlaps(d, span, options.overlap_percent) }) { continue }
         if picked.any({ p => overlaps(p.span, span, options.overlap_percent) }) { continue }
-        picked.push(found[i].clone())
+        let c = found[i].clone()
+        c.text = text_of(words, from_index(script, c.first_word), from_index(script, c.last_word))
+        picked.push(move c)
     }
+    draw_line(mut picked, options.limit)
     picked
+}
+
+/// Where the word that is number `at` in `Facts.words` is in the script: the number of usable words
+/// before it.
+priv fn from_index(script: Script, at: u64) -> u64 { count_until(script.at, at) - 1 }
+
+priv fn draw_line(mut picked: Vec<Candidate>, limit: u32) {
+    for i in 0..picked.len() { picked[i].below_line = i >= limit.to_u64() }
 }
 
 /// Higher total first, then better seams, then a length nearer the target, then the earlier one.
@@ -88,37 +135,41 @@ priv fn overlaps(a: Span, b: Span, percent: u32) -> bool {
     shared * 100 > std.num.min(a.len_us(), b.len_us()) * percent.to_u64()
 }
 
-/// The words in order. One that ends before it starts, goes back in time or lies past the end of
-/// the file is left out, because the times come from a model.
-priv fn usable_words(facts: ports.Facts) -> Vec<ports.Word> {
-    let out: Vec<ports.Word> = []
-    let from: u64 = 0
-    for w in facts.words {
-        if w.text.trim() == "" || w.start_us < from || w.end_us < w.start_us || w.end_us > facts.info.duration_us { continue }
-        from = w.start_us
-        out.push(w.clone())
+/// Every stretch of a wanted length between good seams. Each part of the video uses the best seams
+/// it has, so one well punctuated minute does not decide for an hour without punctuation.
+priv fn stretches(words: [ports.Word], facts: ports.Facts, options: SuggestOptions) -> Vec<Stretch> {
+    let all = seams(words, facts)
+    // Good seams further apart than this could leave a part without any clip.
+    let most = std.num.max(std.num.min(options.shortest_us, less(options.longest_us, options.shortest_us)), BLIND_STEP_US)
+    let good = with_seams_between([s for s in all if s.strength >= 2], [s for s in all if s.strength == 1], words, most, 0)
+    let used = with_seams_between(good, [s for s in all if s.strength == 0], words, most, BLIND_STEP_US)
+    stretches_between(words, facts, used, options)
+}
+
+/// `at`, and between two of them that are more than `most_us` apart also those of `more` that keep
+/// `step_us` between each other. Both are in order.
+priv fn with_seams_between(at: [Seam], more: [Seam], words: [ports.Word], most_us: u64, step_us: u64) -> Vec<Seam> {
+    let out: Vec<Seam> = []
+    let m: u64 = 0
+    for i in 0..at.len {
+        out.push(at[i])
+        if i + 1 == at.len { break }
+        let (from, to) = (seam_time(at[i], words), seam_time(at[i + 1], words))
+        let last = from
+        while m < more.len && more[m].next < at[i + 1].next {
+            let time = seam_time(more[m], words)
+            if more[m].next > at[i].next && less(to, from) > most_us && less(time, last) >= step_us {
+                out.push(more[m])
+                last = time
+            }
+            m += 1
+        }
     }
     out
 }
 
-/// Every stretch of a wanted length between good seams. When speech has none, seams at a steady
-/// distance have to do.
-priv fn stretches(words: [ports.Word], facts: ports.Facts, options: SuggestOptions) -> Vec<Stretch> {
-    let all = seams(words, facts)
-    for least in [2u32, 1u32] {
-        let found = stretches_between(words, facts, [s for s in all if s.strength >= least], options)
-        if !found.is_empty() { return found }
-    }
-    let steady: Vec<Seam> = []
-    let from: u64 = 0
-    for s in all {
-        let at = if s.next < words.len { words[s.next].start_us } else { std.u64.MAX }
-        if steady.is_empty() || s.strength > 0 || less(at, from) >= BLIND_STEP_US {
-            steady.push(s)
-            from = at
-        }
-    }
-    stretches_between(words, facts, steady, options)
+priv fn seam_time(s: Seam, words: [ports.Word]) -> u64 {
+    if s.next < words.len { words[s.next].start_us } else { words[words.len - 1].end_us }
 }
 
 /// One seam before every word and one after the last.
@@ -173,17 +224,17 @@ priv fn span_of(words: [ports.Word], facts: ports.Facts, first: u64, last: u64) 
 
 /// The last cut from `from` to `to`, both included, when there is one.
 priv fn cut_between(cuts: [u64], from: u64, to: u64) -> Option<u64> {
-    let i = cuts_until(cuts, to)
+    let i = count_until(cuts, to)
     if i > 0 && cuts[i - 1] >= from { .Some(cuts[i - 1]) } else { .None }
 }
 
 priv fn first_cut_between(cuts: [u64], from: u64, to: u64) -> Option<u64> {
-    let i = if from == 0 { 0 } else { cuts_until(cuts, from - 1) }
+    let i = if from == 0 { 0 } else { count_until(cuts, from - 1) }
     if i < cuts.len && cuts[i] <= to { .Some(cuts[i]) } else { .None }
 }
 
-/// How many of the sorted cuts are at `to` or before it.
-priv fn cuts_until(cuts: [u64], to: u64) -> u64 {
+/// How many of the sorted numbers are at most `to`.
+priv fn count_until(cuts: [u64], to: u64) -> u64 {
     let low: u64 = 0
     let high = cuts.len
     while low < high {
@@ -193,16 +244,13 @@ priv fn cuts_until(cuts: [u64], to: u64) -> u64 {
     low
 }
 
-priv fn ends_sentence(word: str) -> bool {
-    let bare = std.text.trim_bytes(word, { b => b == '"' || b == '\'' || b == ')' || b == ' ' })
-    bare.ends_with(".") || bare.ends_with("!") || bare.ends_with("?") || bare.ends_with("…")
+/// The span and text of the words `first` to `last` of `Facts.words`, for a clip that a person moved.
+/// `.None` when there is no usable word in that range.
+priv fn stretch_at(facts: ports.Facts, first: u64, last: u64) -> Option<(Span, str)> {
+    if first > last || last >= facts.words.len() { return .None }
+    let script = script_of(facts)
+    let from = if first == 0 { 0 } else { count_until(script.at, first - 1) }
+    let past = count_until(script.at, last)
+    if from >= past { return .None }
+    .Some((span_of(script.words, facts, from, past - 1), text_of(script.words, from, past - 1)))
 }
-
-priv fn text_of(words: [ports.Word], first: u64, last: u64) -> str {
-    std.text.join([words[i].text.trim() for i in first..last + 1], " ")
-}
-
-/// `a - b`, or 0.
-priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
-
-priv fn less_apart(a: u64, b: u64) -> u64 { less(a, b) + less(b, a) }

@@ -66,9 +66,9 @@ priv fn heuristic_score(rubric: Rubric, words: [ports.Word], first: u64, last: u
 
 priv fn mark_hook(mut t: Tally, clip: [ports.Word]) {
     let opening = [plain(w.text) for w in clip if less(w.start_us, clip[0].start_us) < OPENING_US]
-    let asks = one_of(opening[0], QUESTION_WORDS)
-        || clip.any({ w => less(w.start_us, clip[0].start_us) < OPENING_US && w.text.contains("?") })
-    if asks { note(mut t, 1, "It opens with a question.") }
+    let question = one_of(opening[0], QUESTION_WORDS)
+        || clip.any({ w => less(w.start_us, clip[0].start_us) < OPENING_US && asks(w.text) })
+    if question { note(mut t, 1, "It opens with a question.") }
     if opening.any({ w => one_of(w, STRONG_WORDS) }) { note(mut t, 1, "The opening uses strong words.") }
     if opening.any({ w => w != "" && std.text.is_ascii_digit(w.byte(0)) }) { note(mut t, 1, "The opening has a number.") }
     if one_of(opening[0], FILLERS) { note(mut t, -1, "It opens with a filler.") }
@@ -82,10 +82,14 @@ priv fn mark_clarity(mut t: Tally, clip: [ports.Word]) {
         if one_of(plain(clip[i].text), FILLERS) { fillers += 1 }
         if i > 0 && less(clip[i].start_us, clip[i - 1].end_us) >= DEAD_AIR_US { dead += 1 }
     }
+    // Without spaces, a "word" can be one character, and a pace in words means nothing.
+    let spaceless: u64 = 0
+    for w in clip { if is_spaceless(ends_of(w.text.trim()).0) { spaceless += 1 } }
+    let countable = spaceless * 2 < clip.len
     let took = std.num.max(less(clip[clip.len - 1].end_us, clip[0].start_us), 1)
     let per_minute = clip.len * 60_000_000 / took
-    if per_minute >= 110 && per_minute <= 190 { note(mut t, 1, "It is spoken at an easy pace.") }
-    if per_minute < 70 || per_minute > 240 { note(mut t, -1, "The pace is hard to follow.") }
+    if countable && per_minute >= 110 && per_minute <= 190 { note(mut t, 1, "It is spoken at an easy pace.") }
+    if countable && (per_minute < 70 || per_minute > 240) { note(mut t, -1, "The pace is hard to follow.") }
     if fillers * 100 > clip.len * 6 { note(mut t, -1, "It has many fillers.") }
     if dead > 1 { note(mut t, -1, "It has long silences.") }
 }
@@ -102,7 +106,7 @@ priv fn mark_payoff(mut t: Tally, clip: [ports.Word], facts: ports.Facts) {
     if clip.any({ w => less(end, w.start_us) < ENDING_US && one_of(plain(w.text), CLOSING_WORDS) }) {
         note(mut t, 1, "It ends with a conclusion.")
     }
-    if asks_at_end(clip[clip.len - 1].text) { note(mut t, -1, "It ends on a question without the answer.") }
+    if asks(clip[clip.len - 1].text) { note(mut t, -1, "It ends on a question without the answer.") }
     if !ends_sentence(clip[clip.len - 1].text) { note(mut t, -1, "It may stop in the middle of a sentence.") }
 }
 
@@ -114,23 +118,4 @@ priv fn mark_standalone(mut t: Tally, clip: [ports.Word], after_sentence: bool) 
     } else {
         note(mut t, -1, "It may begin in the middle of a sentence.")
     }
-}
-
-/// Whether `word` ends with a question mark, closing quotes aside.
-priv fn asks_at_end(word: str) -> bool {
-    let bare = std.text.trim_bytes(word.trim(), { b => b == '"' || b == '\'' || b == ')' })
-    bare.ends_with("?")
-}
-
-/// `word` in lower case without the marks around it.
-priv fn plain(word: str) -> str {
-    let low = std.text.lower(word.trim())
-    std.text.trim_bytes(low, { b => b < 128 && !std.text.is_ascii_alnum(b) })
-}
-
-priv fn one_of(word: str, list: [str]) -> bool {
-    for item in list {
-        if item == word { return true }
-    }
-    false
 }

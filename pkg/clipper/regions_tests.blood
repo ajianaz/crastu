@@ -1,0 +1,97 @@
+/// Videos where only some parts have punctuation or pauses, and times that do not quite fit.
+namespace clipper
+
+/// One word every 300 ms without a pause, `n` of them from `start_us`.
+priv fn stream(n: u64, start_us: u64) -> Vec<ports.Word> {
+    [ports.Word { text: "kata", start_us: start_us + i * 300_000, end_us: start_us + i * 300_000 + 300_000 } for i in 0..n]
+}
+
+/// Pushes everything from word `from` on back by `by_us`.
+priv fn pause_before(mut words: Vec<ports.Word>, from: u64, by_us: u64) {
+    for i in from..words.len() {
+        words[i].start_us += by_us
+        words[i].end_us += by_us
+    }
+}
+
+test "two pauses in an hour do not hide the rest of it" {
+    let words = stream(12_000, 0)
+    pause_before(mut words, 6_000, 700_000)
+    pause_before(mut words, 6_100, 700_000)
+    let got = suggest(facts_with(words, 3_602_000_000), .{})?
+    assert got.len() >= 20
+}
+
+test "a punctuated first minute does not hide the other sixty" {
+    let facts = spoken(talk(11))
+    let from = facts.info.duration_us
+    assert from > 50_000_000 && from < 65_000_000
+    facts.words.append_move(stream(12_000, from))
+    facts.info.duration_us = from + 3_600_000_000
+    let got = suggest(facts, .{})?
+    assert got.len() >= 20
+    assert got.count({ c => c.span.start_us > from }) >= 15
+}
+
+test "a last word that ends just past the file stays in the clip" {
+    let facts = spoken(talk(2))
+    let last = facts.words.len() - 1
+    facts.info.duration_us = facts.words[last].end_us - 10_000
+    let got = suggest(facts, short_clips())?
+    assert got[0].text.ends_with(facts.words[last].text)
+    assert got[0].span.end_us == facts.info.duration_us
+}
+
+test "the tail stops where the next word starts" {
+    // Sentences only 100 ms apart, less than the air a clip likes to have.
+    let words: Vec<ports.Word> = []
+    for i in 0..100 {
+        let text = if i % 10 == 9 { "selesai." } else { "kata" }
+        words.push(ports.Word { text: text.clone(), start_us: 1_000_000 + i * 400_000, end_us: 1_000_000 + i * 400_000 + 300_000 })
+    }
+    let facts = facts_with(words, 60_000_000)
+    let got = suggest(facts, short_clips())?
+    assert got.len() >= 3
+    for c in got {
+        if c.last_word + 1 < facts.words.len() { assert c.span.end_us == facts.words[c.last_word + 1].start_us }
+        if c.first_word > 0 { assert c.span.start_us == facts.words[c.first_word - 1].end_us }
+    }
+}
+
+test "sentences of scripts without spaces end and join as they are written" {
+    let sentence = ["今日", "は", "お金", "の", "話", "です", "。"]
+    let words: Vec<ports.Word> = []
+    for i in 0..140 {
+        words.push(ports.Word { text: sentence[i % 7].clone(), start_us: i * 400_000, end_us: i * 400_000 + 400_000 })
+    }
+    let got = suggest(facts_with(words, 56_000_000), short_clips())?
+    assert !got.is_empty()
+    for c in got { assert c.text.starts_with("今日はお金の話です。今日は") && c.text.ends_with("です。") }
+    assert !got[0].score.reason.contains("pace")
+    for end in ["好。", "好！", "好？」", "ok.\"", "ok?)", "baik…"] { assert ends_sentence(end) }
+    for not_end in ["好", "ok,", "\"", ""] { assert !ends_sentence(not_end) }
+    let mixed = facts_with([ports.Word { text: w.clone(), start_us: 0, end_us: 1 } for w in ["pakai", "東京", "タワー", "app", "ini"]], 9)
+    assert text_of(mixed.words, 0, 4) == "pakai 東京タワー app ini"
+}
+
+test "the next best come along, marked" {
+    let facts = spoken(talk(80))
+    let options = short_clips()
+    options.limit = 4
+    options.extra = 3
+    let got = suggest(facts, options)?
+    assert [c.below_line for c in got] == [false, false, false, false, true, true, true]
+    options.extra = 0
+    assert suggest(facts, options)? == got.slice(0, 4)
+}
+
+test "words are numbered as in the facts, also when some are unusable" {
+    let facts = spoken(talk(10))
+    facts.words[3].text = " "
+    facts.words[12].start_us = 0
+    for c in suggest(facts, short_clips())? {
+        assert c.text.starts_with(facts.words[c.first_word].text) && c.text.ends_with(facts.words[c.last_word].text)
+        assert stretch_at(facts, c.first_word, c.last_word) is .Some((span, text)) && span == c.span && text == c.text
+    }
+    assert stretch_at(facts, 3, 3) is .None && stretch_at(facts, 12, 12) is .None
+}
