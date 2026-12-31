@@ -1,0 +1,106 @@
+/// The rows of the menu and the layer that shows them.
+namespace mac_shell
+
+/// Every call belongs to the main thread, so this is not shareable.
+pub extern service MenuSys {
+    priv fn open(reopen_id: u32, label: [u8]) -> u64 = "crastu_shell_menu_open"
+    priv fn row(menu: u64, index: u32, id: u32, flags: u32, title: [u8]) = "crastu_shell_menu_row"
+    priv fn next(menu: u64) -> u32 = "crastu_shell_menu_next"
+    priv fn close(menu: u64) = "crastu_shell_menu_close"
+}
+
+/// What VoiceOver and the tooltip call the item.
+priv const LABEL: str = "Crastu"
+
+// Row flags, see c/mac_shell.h.
+priv const ENABLED: u32 = 1
+priv const TICKED: u32 = 2
+priv const SEPARATOR: u32 = 4
+
+@derive(Eq, Show)
+priv struct Row {
+    title: str
+    /// `.None` for a line that only informs.
+    event: Option<ports.MenuEvent> = .None
+    enabled: bool = false
+    ticked: bool = false
+    separator: bool = false
+}
+
+/// The number and the order of the rows never change, so a menu that is open can be updated.
+priv fn rows(s: ports.MenuState) -> Vec<Row> {
+    let line = Row { title: "", separator: true }
+    [
+        Row { title: "Open Crastu", event: .Some(.Open), enabled: true },
+        line.clone(),
+        Row { title: "Paste last dictation", event: .Some(.PasteLast), enabled: s.has_last },
+        Row { title: "Copy last dictation", event: .Some(.CopyLast), enabled: s.has_last },
+        line.clone(),
+        Row { title: "Dictation key: ${s.key}" },
+        Row { title: "Offline", event: .Some(.ToggleOffline), enabled: !s.offline_locked, ticked: s.offline },
+        line.clone(),
+        Row { title: "Quit Crastu", event: .Some(.Quit), enabled: true },
+    ]
+}
+
+priv fn flags_of(r: Row) -> u32 {
+    (if r.enabled { ENABLED } else { 0 }) | (if r.ticked { TICKED } else { 0 }) | (if r.separator { SEPARATOR } else { 0 })
+}
+
+/// 0 is "nothing" on the C side.
+priv fn code_of(event: Option<ports.MenuEvent>) -> u32 {
+    let .Some(e) = event else { return 0 }
+    match e { .Open => 1, .PasteLast => 2, .CopyLast => 3, .ToggleOffline => 4, .Quit => 5 }
+}
+
+priv fn event_of(code: u32) -> Option<ports.MenuEvent> {
+    match code {
+        1 => .Some(.Open)
+        2 => .Some(.PasteLast)
+        3 => .Some(.CopyLast)
+        4 => .Some(.ToggleOffline)
+        5 => .Some(.Quit)
+        _ => .None
+    }
+}
+
+priv struct Shown { handle: u64, state: Option<ports.MenuState> }
+
+priv fn nothing_shown() -> std.sync.Mutex<Shown> { std.sync.Mutex.new(Shown { handle: 0, state: .None }) }
+
+priv fn close_menu(shown: std.sync.Mutex<Shown>) needs { MenuSys } {
+    let handle = shown.with { mut s => s.handle }
+    if handle != 0 { MenuSys.close(handle) }
+}
+
+/// The item appears with the first `set` after the app's first window opened, because that is what
+/// starts AppKit. While the menu is open macOS runs its own loop, and `poll` waits until it closes.
+pub layer MacMenuBar: ports.MenuBar needs { MenuSys } {
+    let shown: std.sync.Mutex<Shown> = nothing_shown()
+    defer close_menu(shown)
+
+    fn set(state: ports.MenuState) {
+        let handle = shown.with { mut s => s.handle }
+        if handle == 0 {
+            handle = MenuSys.open(code_of(.Some(.Open)), LABEL)
+            if handle == 0 { return }
+        }
+        let same = shown.with { mut s =>
+            s.handle = handle
+            let known = if s.state is .Some(old) { old == state } else { false }
+            if !known { s.state = .Some(state.clone()) }
+            known
+        }
+        if same { return }
+        let index: u32 = 0
+        for r in rows(state) {
+            MenuSys.row(handle, index, code_of(r.event), flags_of(r), r.title)
+            index += 1
+        }
+    }
+
+    fn poll() -> Option<ports.MenuEvent> {
+        let handle = shown.with { mut s => s.handle }
+        if handle == 0 { .None } else { event_of(MenuSys.next(handle)) }
+    }
+}
