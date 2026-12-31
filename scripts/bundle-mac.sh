@@ -6,7 +6,7 @@
 # Environment:
 #   CRASTU_SIGN_ID  codesign identity. Without it the signature is ad hoc, and macOS asks for the
 #                   microphone and accessibility permissions again after every build.
-#   CRASTU_VERSION  CFBundleShortVersionString (default 0.0.0)
+#   CRASTU_VERSION  CFBundleShortVersionString (default: VERSION in apps/crastu/start.blood)
 #   BLOOD           the compiler (default: blood on PATH)
 set -eu
 
@@ -22,7 +22,7 @@ done
 [ "$(uname -s)" = Darwin ] || die "this script needs macOS"
 
 cd "$(dirname "$0")/.."
-version=${CRASTU_VERSION:-0.0.0}
+version=${CRASTU_VERSION:-$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' apps/crastu/start.blood)}
 case "$version" in
     "" | *[!0-9.]*) die "CRASTU_VERSION must be digits and dots, not '$version'" ;;
 esac
@@ -60,21 +60,32 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint "$app/Contents/Info.plist" > /dev/null
 
+# The two libraries that the speech part loads at run time. It looks next to the program and then in
+# Contents/Frameworks, and the first finds the second next to itself, so no path in them changes.
 vendor=native/sherpa/vendor/lib
-if [ -d "$vendor" ]; then
-    mkdir -p "$macos/lib"
-    # -R without -L keeps the version links between libraries.
-    for lib in "$vendor"/*.dylib; do
-        cp -R "$lib" "$macos/lib/" || die "could not copy $lib"
-    done
-fi
+frameworks=$app/Contents/Frameworks
+mkdir -p "$frameworks"
+for lib in libonnxruntime.dylib libsherpa-onnx-c-api.dylib; do
+    # Without -R a link becomes the file it names.
+    [ -f "$vendor/$lib" ] || die "$vendor/$lib is missing: run sh scripts/fetch-native.sh"
+    cp "$vendor/$lib" "$frameworks/$lib"
+done
+
+resources=$app/Contents/Resources
+fonts=crates/ui/crastu-ui/assets/fonts
+mkdir -p "$resources/Fonts" "$resources/Licences"
+cp "$fonts"/inter/*.ttf "$fonts"/jetbrains-mono/*.ttf "$resources/Fonts/"
+cp apps/crastu/licences/*.txt "$resources/Licences/"
+cp LICENSE "$resources/Licences/crastu.txt"
+cp "$fonts/inter/OFL.txt" "$resources/Licences/inter.txt"
+cp "$fonts/jetbrains-mono/OFL.txt" "$resources/Licences/jetbrains-mono.txt"
 
 # Inner code first: the app's signature covers it. No hardened runtime: only notarising needs it,
 # and it would need a microphone entitlement.
 sign_id=${CRASTU_SIGN_ID:--}
-if [ -d "$macos/lib" ]; then
-    find "$macos/lib" -type f -name '*.dylib' -exec codesign --force --timestamp=none --sign "$sign_id" {} +
-fi
+for lib in "$frameworks"/*.dylib; do
+    codesign --force --timestamp=none --sign "$sign_id" "$lib"
+done
 codesign --force --timestamp=none --sign "$sign_id" "$app"
 codesign --verify --deep --strict "$app" || die "the signature does not verify"
 

@@ -16,14 +16,21 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_00
 
 pub layer DemoHotkey(move presses: Vec<Press>): ports.Hotkey needs { std.sys.Clock } {
     let start: u64 = now_ms()
+    let down_ms: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     let sent: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     fn start(_key: ports.HotkeyKey) fails { ports.Failure } {}
     fn poll() -> Option<ports.HotkeyEvent> {
         let i = sent.load(.Relaxed)
         if i / 2 >= presses.len() { return .None }
         let press = presses[i / 2]
-        let at = if i % 2 == 0 { press.down_ms } else { press.up_ms }
-        if now_ms() - start < at { return .None }
+        let now = now_ms() - start
+        // A slow round must not make the press shorter than it is.
+        let at = if i % 2 == 0 { press.down_ms } else { down_ms.load(.Relaxed) + press.up_ms - press.down_ms }
+        if now < at { return .None }
+        if i % 2 == 0 {
+            at = now
+            down_ms.store(now, .Relaxed)
+        }
         sent.store(i + 1, .Relaxed)
         .Some(if i % 2 == 0 { .Down { at_ms: at } } else { .Up { at_ms: at } })
     }
@@ -73,21 +80,31 @@ pub layer DemoTranscriber(think_ms: u64): ports.Transcriber needs { std.sys.Cloc
     }
 }
 
+/// The window's pages are the shell's own fakes, so nothing of the user's is read or written.
 pub fn run(settings: crastu.app.Settings, move presses: Vec<Press>, think_ms: u64) -> u8
-    needs { ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    needs { ui.WindowHost, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.Log }
 {
     let jobs = std.sync.Channel.new<dictation.Job>(0)
     let replies = std.sync.Channel.new<dictation.Reply>(0)
+    let starts = std.sync.Channel.new<u64>(0)
     let status: u8 = 0
     scope {
         let worker = fork {
-            provide { DemoTranscriber(think_ms) } { dictation.serve(jobs, replies, ports.SpeechOptions { language: .None }) }
+            provide { DemoTranscriber(think_ms), dictation.Plain } { dictation.serve(jobs, replies, ports.SpeechOptions { language: .None }) }
         }
-        provide { DemoHotkey(move presses), DemoMic, DemoInserter } { status = crastu.app.run(settings, jobs, replies) }
-        if !crastu.app.wind_down(jobs, worker, crastu.app.QUIT_GRACE_MS) { std.sys.Process.exit(status) }
+        provide {
+            DemoHotkey(move presses), DemoMic, DemoInserter, shell.Fake, crastu.desk.Live, crastu.front.Live,
+        } {
+            // Without the setup, so that the demo is about the pill.
+            shell.Settings.put("app.onboarded", .Some("true")) ?? ()
+            status = crastu.app.run(settings, jobs, replies, starts)
+        }
+        dictation.hang_up(jobs)
+        if !crastu.app.wind_down(worker, crastu.app.QUIT_GRACE_MS) { std.sys.Process.exit(status) }
         std.tasks.Task.join_ok(move worker)
     }
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move replies)
+    std.sync.Channel.release(move starts)
     status
 }

@@ -1,0 +1,217 @@
+/// The dictation history over `store`: every text is written, or kept and written later.
+///
+/// `store` has no column for what the recogniser heard and how the text got into the app, so those
+/// are in a table of the app's own, which follows the entry when it is deleted.
+namespace crastu.history
+
+/// A text on its way to the database. No `Show`: it is what the user said.
+@derive(Eq, std.Json)
+pub struct Entry {
+    /// The driver's id in this run, 0 for a text of an earlier run.
+    pub id: u64
+    pub text: str
+    pub raw: str
+    pub app_id: str
+    pub app_name: str
+    pub language: Option<str>
+    pub duration_ms: u32
+    /// `paste` or `type`, once it landed.
+    pub how: Option<str> = .None
+}
+
+/// Texts that are not in the database yet, and the rows of the last ones that are.
+pub struct Book {
+    pub waiting: Vec<Entry> = []
+    /// The driver's id and the row.
+    priv rows: Vec<(u64, i64)> = []
+    /// Whether `waiting` is also in the side file.
+    priv on_disk: bool = false
+}
+
+/// Where the texts wait when the database does not work, so that quitting does not lose them.
+pub const WAITING_FILE: str = "unsaved-dictations.json"
+
+priv const ROWS_KEPT: u64 = 20
+
+/// The app's own table. Migrate it after `store.history_schema()`.
+pub fn details_schema() -> store.Schema {
+    store.Schema { part: "dictation-details", steps: [[
+        "CREATE TABLE dictation_details (id INTEGER PRIMARY KEY, raw TEXT NOT NULL, how TEXT)",
+        "CREATE TRIGGER dictation_details_deleted AFTER DELETE ON dictations BEGIN
+            DELETE FROM dictation_details WHERE id = old.id;
+        END",
+        // A row while a deleted text may still be in the files, so that a restart does not forget it.
+        "CREATE TABLE scrub_owed (id INTEGER PRIMARY KEY CHECK (id = 1))",
+    ]] }
+}
+
+/// For a run without a data folder.
+pub fn Book.empty() -> Book { Book {} }
+
+/// Reads what an earlier run could not store.
+pub fn Book.open(dir: str) -> Book needs { std.sys.Fs, std.Log } {
+    let path = std.path.join(dir, WAITING_FILE)
+    if !(std.sys.Fs.exists(path) ?? true) { return Book {} }
+    let read: Option<Vec<Entry>> = (try { std.json.decode<Vec<Entry>>(std.sys.Fs.read_text(path)?)? }).ok()
+    let .Some(waiting) = read else {
+        // Out of the way, so that the next save does not overwrite texts that a person can still read.
+        std.sys.Fs.rename(path, "$path.damaged") catch {
+            std.sys.IoError { kind, .. } => {
+                let why = kind.message()
+                std.Log.log(.Warn, "history", "the damaged side file could not be set aside", [.Str("why", why)])
+            }
+        }
+        return Book {}
+    }
+    for e in mut waiting { e.id = 0 }
+    Book { waiting, on_disk: true }
+}
+
+pub fn Book.hear(mut b: Book, news: dictation.News) {
+    if news is .Spoken { id, text, raw, target, language, duration_ms } {
+        b.waiting.push(Entry {
+            id
+            text: text.clone()
+            raw: raw.clone()
+            app_id: target.bundle_id.clone()
+            app_name: target.name.clone()
+            language: language.clone()
+            duration_ms
+        })
+    }
+}
+
+/// Writes how a text landed, into the entry that waits or into its row. The text itself is safe
+/// already, so a failure here is no loss.
+pub fn Book.placed(mut b: Book, id: u64, how: ports.InsertMethod) needs { sql.Db } fails { sql.Error } {
+    let word = how_word(how)
+    for e in mut b.waiting {
+        if e.id == id { e.how = .Some(word.clone()) }
+    }
+    for (spoken, row) in b.rows {
+        if spoken == id { let _ = sql"UPDATE dictation_details SET how = $word WHERE id = $row".exec()? }
+    }
+}
+
+/// Without a database: only what waits can be changed.
+pub fn Book.placed_waiting(mut b: Book, id: u64, how: ports.InsertMethod) {
+    for e in mut b.waiting {
+        if e.id == id { e.how = .Some(how_word(how)) }
+    }
+}
+
+/// Stores what waits, oldest first. Each text leaves the list only when it is in the database.
+/// Returns how many were stored.
+pub fn Book.store_all(mut b: Book, dir: str) -> u64
+    needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    let stored: u64 = 0
+    while !b.waiting.is_empty() {
+        let e = b.waiting[0].clone()
+        let row = store.history_add(store.NewDictation {
+            text: e.text.clone()
+            app_id: filled(e.app_id)
+            app_name: filled(e.app_name)
+            language: e.language.clone()
+            duration_ms: e.duration_ms
+        })?
+        let _ = b.waiting.try_remove(0)
+        stored += 1
+        if e.id != 0 {
+            b.rows.push((e.id, row))
+            if b.rows.len() > ROWS_KEPT { let _ = b.rows.try_remove(0) }
+        }
+        let _ = sql"INSERT INTO dictation_details (id, raw, how) VALUES ($row, ${e.raw}, ${e.how})".exec()?
+    }
+    if b.on_disk {
+        b.on_disk = !(try std.sys.Fs.remove(std.path.join(dir, WAITING_FILE))).is_ok()
+    }
+    stored
+}
+
+/// Puts what waits in the side file, for this user only. True when it is there.
+pub fn Book.save_waiting(mut b: Book, dir: str) -> bool needs { std.sys.Fs } {
+    if b.waiting.is_empty() { return true }
+    let done: Result<(), std.sys.IoError> = try {
+        store.make_data_dir(dir)?
+        // `write` replaces the file in one step and gives a new one mode 0600.
+        std.sys.Fs.write(std.path.join(dir, WAITING_FILE), std.bytes.of_str(std.json.encode(b.waiting)))?
+    }
+    if done.is_ok() { b.on_disk = true }
+    done.is_ok()
+}
+
+/// Deletes an entry. False when there is none. The entry is gone when this returns; its words may
+/// stay in the files until `scrub_owed` succeeds.
+pub fn delete(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR IGNORE INTO scrub_owed (id) VALUES (1)".exec()?
+    match try store.history_delete(id) {
+        .Ok(found) => found
+        .Err(e) => {
+            // `Busy` comes from the deletion, which then did not happen, or from the scrub after it.
+            if sql"SELECT id, '' AS raw, NULL AS how FROM dictations WHERE id = $id".query_opt<Detail>()? is .Some(_) { fail e }
+            true
+        }
+    }
+}
+
+/// Gets the words of deleted entries out of the files, if that is still to be done. `Busy` while
+/// another program reads the database: try again later.
+pub fn scrub_owed() needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT id, '' AS raw, NULL AS how FROM scrub_owed".query_opt<Detail>()? is .None { return }
+    store.scrub()?
+    let _ = sql"DELETE FROM scrub_owed".exec()?
+}
+
+@derive(sql.Row)
+priv struct Detail { id: i64, raw: str, how: Option<str> }
+
+pub fn read(want: crastu.desk.Want) -> Vec<shell.HistoryEntry> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let rows = store.history_list(store.HistoryFilter { search: want.text.clone(), limit: std.num.min(want.limit, 10_000).to_u32() })?
+    if rows.is_empty() { return [] }
+    let newest = rows[0].id
+    let oldest = rows[rows.len() - 1].id
+    let details: Map<i64, Detail> = Map.new()
+    let found = sql"SELECT id, raw, how FROM dictation_details WHERE id BETWEEN $oldest AND $newest".query_as<Detail>()?
+    for d in move found { details.insert(d.id, move d) }
+    let out: Vec<shell.HistoryEntry> = []
+    for d in rows {
+        let detail = details.remove(d.id)
+        out.push(shell.HistoryEntry {
+            id: "${d.id}"
+            at: local(d.created_ms)
+            app: d.app_name.clone() ?? d.app_id.clone() ?? "Unknown app"
+            text: d.text.clone()
+            raw: if detail is .Some(x) { x.raw.clone() } else { d.text.clone() }
+            seconds: (d.duration_ms + 500) / 1_000
+            language: d.language.clone()
+            how: if detail is .Some(x) { method(x.how) } else { .None }
+        })
+    }
+    out
+}
+
+/// UTC when the system does not know its time zone.
+priv fn local(created_ms: i64) -> std.time.DateTime needs { std.sys.Clock } {
+    let at = std.time.Timestamp { ns: created_ms * 1_000_000 }
+    (try std.time.local(at)).ok() ?? std.time.utc(at)
+}
+
+priv fn filled(s: str) -> Option<str> { if s.is_empty() { .None } else { .Some(s.clone()) } }
+
+priv fn how_word(how: ports.InsertMethod) -> str { match how { .Paste => "paste", .Type => "type" } }
+
+priv fn method(word: Option<str>) -> Option<ports.InsertMethod> {
+    match word { .Some("paste") => .Some(.Paste), .Some("type") => .Some(.Type), _ => .None }
+}
+
+/// `shell.History` over the desk.
+pub layer ShellHistory: shell.History needs { crastu.desk.Desk, std.sys.Clock } {
+    fn find(text: str, limit: u64) -> Vec<shell.HistoryEntry> fails { ports.Failure } {
+        crastu.desk.Desk.entries(crastu.desk.Want { text: text.clone(), limit })?
+    }
+    fn delete(id: str) fails { ports.Failure } {
+        let row = std.num.parse_i64(id) catch { _ => fail ports.Failure { kind: .Internal, message: "there is no such entry" } }
+        let _ = crastu.desk.Desk.carry_out(.Delete { id: row })?
+    }
+    fn today() -> std.time.Date { local(std.sys.Clock.wall().ns / 1_000_000).date }
+}

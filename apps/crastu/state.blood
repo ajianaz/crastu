@@ -1,0 +1,115 @@
+/// What the interface knows and one round of its work, without a window: the composed app is tested
+/// here. `app.blood` puts it on the screen.
+namespace crastu.state
+
+@derive(Eq, Show)
+pub enum Msg {
+    Shell { msg: shell.Msg }
+    OpenMain
+    CloseMain
+}
+
+pub struct App {
+    pub shell: shell.State
+    pub driver: dictation.Driver
+    pub main_open: bool = false
+    /// Asked to end.
+    pub quitting: bool = false
+    /// The app that was in front before Crastu's own window.
+    priv other: Option<ports.FocusTarget> = .None
+    /// Whether Crastu's own window is in front.
+    priv in_front: bool = false
+    priv was_recording: bool = false
+    priv ticked_ms: u64 = 0
+    priv wake_ms: u64 = 0
+}
+
+/// How often the speech thread looks whether the model or a setting changed.
+const WAKE_MS: u64 = 2_000
+
+pub fn App.start() -> App
+    needs { ports.Permissions, shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop } {
+    let state = shell.start()
+    let driver = dictation.Driver.new(state.shortcut.key)
+    let main_open = state.onboarding is .Some(_)
+    App { shell: move state, driver: move driver, main_open }
+}
+
+/// Applies a click or a shortcut. Returns where the focus goes.
+pub fn App.update(mut a: App, move msg: Msg) -> Option<shell.Focus>
+    needs { ports.Permissions, shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop } {
+    match move msg {
+        .Shell { msg: m } => return shell.update(mut a.shell, move m)
+        .OpenMain => a.main_open = true
+        .CloseMain => a.main_open = false
+    }
+    .None
+}
+
+/// One turn of everything that does not wait for a click. True when the main window has something
+/// new to show. `starts` hears each beginning of a recording.
+pub fn App.round(
+    mut a: App,
+    now_ms: u64,
+    jobs: std.sync.Channel<dictation.Job>,
+    replies: std.sync.Channel<dictation.Reply>,
+    starts: std.sync.Channel<u64>,
+    host: u64,
+) -> bool needs {
+    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions,
+    shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
+    crastu.desk.Desk, crastu.front.Front
+} {
+    // First, while "the last text" is still the one the user meant.
+    for action in crastu.front.Front.take_wishes() {
+        match action {
+            .Quit => a.quitting = true
+            .CopyLast => a.driver.release_last()
+            .PasteLast => if a.in_front && a.other is .Some(target) { a.driver.paste_last_into(target) } else { a.driver.paste_last() }
+        }
+    }
+    let _ = a.driver.set_key(a.shell.shortcut.key, a.shell.shortcut.hold)
+    a.driver.turn_with(now_ms, jobs, replies)
+    let recording = a.driver.is_recording()
+    if recording && !a.was_recording { let _ = starts.try_send(1) }
+    a.was_recording = recording
+    if !recording && now_ms >= a.wake_ms && jobs.len() == 0 {
+        a.wake_ms = now_ms + WAKE_MS
+        let _ = jobs.try_send(dictation.Job.wake())
+    }
+    for news in a.driver.take_news() { crastu.desk.Desk.tell(news) }
+
+    let moved = false
+    let changed = crastu.desk.Desk.changed()
+    if changed.history { moved = true; let _ = shell.update(mut a.shell, .History(.Refresh)) }
+    if changed.agents { moved = true; let _ = shell.update(mut a.shell, .Agents(.Refresh)) }
+    if a.shell.tick_ms() is .Some(ms) {
+        if now_ms - a.ticked_ms >= ms.to_u64() {
+            moved = true
+            let _ = shell.update(mut a.shell, .Tick { elapsed_ms: std.num.min(now_ms - a.ticked_ms, 60_000).to_u32() })
+            a.ticked_ms = now_ms
+        }
+    } else { a.ticked_ms = now_ms }
+
+    a.look_at_front()
+    crastu.front.Front.put_status(crastu.front.Status { host, last_text: a.driver.last_text(), has_target: a.other is .Some(_) })
+    moved
+}
+
+priv fn App.look_at_front(mut a: App) needs { ports.Inserter } {
+    let front = ports.Inserter.focused()
+    a.in_front = front is .Some(f) && f.pid.to_i64() == std.os.current_pid().to_i64()
+    if !a.in_front { a.other = move front }
+}
+
+/// The pill's look follows the Appearance page.
+pub fn App.pill(a: App, now_ms: u64) -> crastu.pill.Pill {
+    crastu.pill.Pill {
+        phase: a.driver.phase(now_ms)
+        key: a.shell.shortcut.key
+        key_failure: a.driver.key_failure()
+        kept: a.driver.kept_count()
+        theme: match a.shell.appearance.theme { .Graphite => .Graphite, .Paper => .Paper, .Signal => .Signal }
+        calm: a.shell.appearance.motion is .Reduced
+    }
+}

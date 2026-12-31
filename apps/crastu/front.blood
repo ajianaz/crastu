@@ -1,0 +1,93 @@
+/// `shell.Desktop`, and the note board between it and the interface loop: a page asks for something
+/// that only the loop can do, and the loop does it in its next round. All on the UI thread.
+namespace crastu.front
+
+/// What the loop knows. Holds dictated text: no `Show`.
+@derive(Eq)
+pub struct Status {
+    /// A window to reach the clipboard through; 0 without one.
+    pub host: u64 = 0
+    /// What "paste last" would paste.
+    pub last_text: Option<str> = .None
+    /// Whether there is an app to paste into.
+    pub has_target: bool = false
+}
+
+pub service Front {
+    fn status() -> Status;
+    fn put_status(status: Status);
+    fn wish(action: shell.AppAction);
+    fn take_wishes() -> Vec<shell.AppAction>;
+}
+
+pub layer Live: Front {
+    let status: std.sync.Mutex<Status> = no_status()
+    let wishes: std.sync.Mutex<Vec<shell.AppAction>> = no_wishes()
+    fn status() -> Status { status.with { mut s => s.clone() } }
+    fn put_status(new: Status) { status.with { mut s => if s != new { s = new.clone() } } }
+    fn wish(action: shell.AppAction) { wishes.with { mut w => w.push(action) } }
+    fn take_wishes() -> Vec<shell.AppAction> { wishes.with { mut w => std.mem.take(mut w) } }
+}
+
+priv fn no_status() -> std.sync.Mutex<Status> { std.sync.Mutex.new(Status {}) }
+priv fn no_wishes() -> std.sync.Mutex<Vec<shell.AppAction>> { std.sync.Mutex.new(Vec<shell.AppAction>.new()) }
+
+/// The system's clipboard, apart so that tests can have one.
+pub service Clipboard { fn write(host: u64, text: str) -> bool; }
+
+pub layer WindowClipboard: Clipboard needs { ui.WindowHost } {
+    fn write(host: u64, text: str) -> bool { ui.engine.host_clipboard_write(host, text) }
+}
+
+pub layer Desktop(about: shell.AboutInfo): shell.Desktop needs { Front, Clipboard, crastu.journal.Journal, std.sys.Process } {
+    fn about() -> shell.AboutInfo { about.clone() }
+    fn open_logs() fails { ports.Failure } {
+        let .Some(folder) = about.log_folder else { fail refused("this run writes no logs") }
+        open_with_system(folder)?
+    }
+    fn diagnostics() -> str fails { ports.Failure } { crastu.journal.Journal.report()? }
+    fn copy(text: str) fails { ports.Failure } { put_on_clipboard(text)? }
+    fn open_url(url: str) fails { ports.Failure } {
+        // Anything else could start a program.
+        if !url.starts_with("https://") { fail refused("the address is not a web page") }
+        open_with_system(url)?
+    }
+    fn perform(action: shell.AppAction) fails { ports.Failure } {
+        let s = Front.status()
+        match action {
+            .Quit => {}
+            .PasteLast => {
+                if s.last_text is .None { fail refused("there is no dictation yet") }
+                if !s.has_target { fail refused("no app is in front to paste into") }
+            }
+            .CopyLast => {
+                let .Some(text) = s.last_text else { fail refused("there is no dictation yet") }
+                put_on_clipboard(text)?
+            }
+        }
+        Front.wish(action)
+    }
+}
+
+priv fn refused(why: str) -> ports.Failure { ports.Failure { kind: .Unsupported, message: why.clone() } }
+
+priv fn put_on_clipboard(text: str) needs { Front, Clipboard } fails { ports.Failure } {
+    if !Clipboard.write(Front.status().host, text) { fail ports.Failure { kind: .Internal, message: "the clipboard did not take it" } }
+}
+
+/// Opens a folder or a web page without waiting for it.
+priv fn open_with_system(what: str) needs { std.sys.Process } fails { ports.Failure } {
+    let program = if std.os.target() is .MacOs { "/usr/bin/open" } else { "xdg-open" }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
+    }
+    let command = std.sys.command(program)
+    command.args.push(what.clone())
+    let child = std.sys.spawn_io(command, options) catch {
+        _ => fail ports.Failure { kind: .Internal, message: "the system did not open it" }
+    }
+    match child.detach() {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child: left, .. } = move e; let _ = left.abort() }
+    }
+}

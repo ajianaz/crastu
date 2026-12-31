@@ -1,0 +1,381 @@
+/// The composed app from the key to the history: the real driver, shell, desk, store, cleanup and
+/// jobs, with fakes for the keyboard, the microphone, the other apps and the recogniser.
+namespace crastu.composed_tests
+
+/// Yes to every permission.
+layer Granted: ports.Permissions {
+    fn status(_p: ports.Permission) -> ports.PermissionStatus { .Granted }
+    fn request(_p: ports.Permission) {}
+    fn open_settings(_p: ports.Permission) {}
+}
+
+service Pasteboard { fn copied() -> str; }
+
+layer FakeClipboard: crastu.front.Clipboard, Pasteboard {
+    let last: std.sync.Mutex<str> = nothing_copied()
+    fn write(host: u64, text: str) -> bool {
+        last.with { mut t => t = text.clone() }
+        host != 0
+    }
+    fn copied() -> str { last.with { mut t => t.clone() } }
+}
+
+fn nothing_copied() -> std.sync.Mutex<str> { std.sync.Mutex.new("") }
+
+/// Everything the log was told.
+shareable service Logged {
+    fn add(line: str);
+    fn text() -> str;
+}
+
+layer Paper: Logged {
+    let lines: std.sync.Mutex<str> = nothing_copied()
+    fn add(line: str) { lines.with { mut l => l.push("$line\n") } }
+    fn text() -> str { lines.with { mut l => l.clone() } }
+}
+
+layer LogBook: std.Log needs { std.Log, Logged } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "$target $msg"
+        for f in fields { if f is .Str(k, v) { line.push(" $k=$v") } }
+        Logged.add(line)
+    }
+    ..
+}
+
+layer NoAddresses: crastu.text_model.Addresses {
+    fn is_known(_host: str) -> bool { false }
+    fn look_up(_host: str) -> bool { false }
+}
+
+/// Between these two `run` provides the settings, the gate and the web.
+layer Below = {
+    std.Log.Null, Paper, LogBook, jobs.Queue.Live, crastu.journal.Live,
+    store.Secrets.Memory, crastu.desk.Live, crastu.speech.Ready, NoAddresses,
+    dictation.fakes.Fakes, Granted, FakeClipboard, crastu.front.Live,
+}
+layer Above = { crastu.speech.Cleaner, crastu.prefs.ShellSettings, crastu.agents_desk.ShellAgents, crastu.history.ShellHistory }
+
+struct Rig { app: crastu.state.App, now: u64 = 0 }
+
+@derive(Copy)
+enum Scenario { Whole, NoApp, NoDatabase, Broken, Offline, Unsaved }
+
+/// The app next to its desk and a recogniser that hears `script`. Returns the log.
+fn run(dir: str, scenario: Scenario, script: Vec<Result<ports.Transcript, ports.Failure>>) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+    let assert .Ok(catalogue) = try models.Catalogue.builtin()
+    let folder: Option<str> = .Some(dir.clone())
+    let readable = !(scenario is .Unsaved)
+    provide {
+        Below, core.NetGate(true), http.Client.Stub(http.ClientStubConfig.empty()),
+        crastu.prefs.Stored(store.Settings.in_memory(), readable), Above,
+        crastu.prefs.ShellOffline(false), crastu.downloads.ShellModels(catalogue, folder), crastu.front.Desktop(shell.AboutInfo {}),
+    } {
+        let line = std.sync.Channel.new<dictation.Job>(0)
+        let replies = std.sync.Channel.new<dictation.Reply>(0)
+        let starts = std.sync.Channel.new<u64>(0)
+        scope {
+            let desk = fork { crastu.desk_work.run(folder) }
+            let speech = fork { listen(line, replies, script) }
+            let downloads = fork { fetch(dir) }
+            let r = Rig { app: crastu.state.App.start() }
+            match scenario {
+                .Whole => whole(mut r, line, replies, starts)
+                .NoApp => no_app(mut r, line, replies, starts)
+                .NoDatabase => no_database(mut r, line, replies, starts)
+                .Broken => broken_parts(mut r, line, replies, starts)
+                .Offline => offline(mut r, line, replies, starts)
+                .Unsaved => unsaved(mut r, line, replies, starts)
+            }
+            r.app.driver.stop()
+            dictation.hang_up(line)
+            crastu.downloads.stop()
+            crastu.desk.Desk.close()
+            std.tasks.Task.join_ok(move speech)
+            std.tasks.Task.join_ok(move downloads)
+            std.tasks.Task.join_ok(move desk)
+        }
+        std.sync.Channel.release(move line)
+        std.sync.Channel.release(move replies)
+        std.sync.Channel.release(move starts)
+        Logged.text()
+    }
+}
+
+fn listen(line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, script: Vec<Result<ports.Transcript, ports.Failure>>) needs { dictation.Polish } {
+    provide { dictation.fakes.FakeTranscriber(script.clone(), .None) } {
+        dictation.serve(line, replies, ports.SpeechOptions { language: .None })
+    }
+}
+
+fn Rig.round(mut r: Rig, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>) needs {
+    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, crastu.desk.Desk, crastu.front.Front,
+    shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop
+} {
+    r.now += 5
+    let _ = r.app.round(r.now, line, replies, starts, 7)
+}
+
+/// Rounds until `ready`, for at most some five seconds.
+fn Rig.until(mut r: Rig, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>, ready: |crastu.state.App| -> bool) -> bool needs {
+    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, crastu.desk.Desk, crastu.front.Front, std.sys.Clock,
+    shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop
+} {
+    for _ in 0..2_000 {
+        r.round(line, replies, starts)
+        if ready(r.app) { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+/// Holds the key for a second and speaks.
+fn Rig.speak(mut r: Rig, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>) needs {
+    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, crastu.desk.Desk, crastu.front.Front, dictation.fakes.Control,
+    shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop
+} {
+    r.round(line, replies, starts)
+    let _ = dictation.fakes.Control.apply(.Key { event: .Down { at_ms: r.now } })
+    r.round(line, replies, starts)
+    let _ = dictation.fakes.Control.apply(.Hear { samples: 16_000, level: 0.3 })
+    r.now += 1_000
+    r.round(line, replies, starts)
+    let _ = dictation.fakes.Control.apply(.Key { event: .Up { at_ms: r.now } })
+    r.round(line, replies, starts)
+}
+
+fn fetch(dir: str) needs { std.sys.Fs, http.Client, ports.NetGate, jobs.Queue, std.tasks.Tasks } {
+    let assert .Ok(catalogue) = try models.Catalogue.builtin()
+    provide { crastu.downloads.Downloader(catalogue, dir) } { jobs.run_jobs(jobs.Slots {}) }
+}
+
+fn heard(text: str) -> Result<ports.Transcript, ports.Failure> { .Ok(dictation.fakes.transcript(text)) }
+
+fn broken(message: str) -> ports.Failure { ports.Failure { kind: .Device, message: message.clone() } }
+
+/// `.None`, or why the pill says that it failed.
+fn failure(app: crastu.state.App, now: u64) -> Option<str> {
+    if app.driver.phase(now) is .Failed { reason } { .Some(reason.message.clone()) } else { .None }
+}
+
+fn whole(mut r: Rig, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>) needs {
+    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, crastu.desk.Desk, crastu.front.Front, std.sys.Clock,
+    shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
+    dictation.fakes.Control, Pasteboard
+} {
+    r.speak(line, replies, starts)
+    assert r.until(line, replies, starts) { a => a.shell.history.entries.any({ e => e.how is .Some(_) }) }
+    let put = dictation.fakes.Control.inserted()
+    assert put.len() == 1 && put[0].into == "Notes"
+    assert put[0].text.contains("zanzibar report") && !put[0].text.lower().contains("um")
+    let e = r.app.shell.history.entries[0].clone()
+    assert e.text.trim() == put[0].text.trim() && e.raw == "um, send the zanzibar report"
+    assert e.app == "Notes" && e.language == .Some("en") && e.seconds == 1
+    let _ = r.app.update(crastu.shortcuts.message(.CopyLast))
+    assert Pasteboard.copied() == e.text
+    let _ = r.app.update(crastu.shortcuts.message(.PasteLast))
+    assert r.until(line, replies, starts) { _a => dictation.fakes.Control.inserted().len() == 2 }
+    let _ = r.app.update(crastu.shortcuts.message(.Quit))
+    r.round(line, replies, starts)
+    assert r.app.quitting
+}
+
+fn no_app(mut r: Rig, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>) needs {
+    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, crastu.desk.Desk, crastu.front.Front, std.sys.Clock,
+    shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
+    dictation.fakes.Control
+} {
+    let _ = dictation.fakes.Control.apply(.BreakInsert { reason: .Some(broken("no")) })
+    r.speak(line, replies, starts)
+    assert r.until(line, replies, starts) { a => a.shell.history.entries.len() == 1 && a.driver.kept_count() == 1 }
+    assert r.app.shell.history.entries[0].how is .None
+    let _ = dictation.fakes.Control.apply(.BreakInsert { reason: .None })
+    let _ = r.app.update(crastu.shortcuts.message(.PasteLast))
+    assert r.until(line, replies, starts) { a => a.shell.history.entries.any({ e => e.how is .Some(_) }) }
+    assert r.app.shell.history.entries.len() == 1 && r.app.driver.kept_count() == 0
+}
+
+fn no_database(mut r: Rig, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>) needs {
+    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, crastu.desk.Desk, crastu.front.Front, std.sys.Clock,
+    shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
+    dictation.fakes.Control
+} {
+    r.speak(line, replies, starts)
+    assert r.until(line, replies, starts) { _a => dictation.fakes.Control.inserted().len() == 1 }
+    assert r.until(line, replies, starts) { a => a.shell.history.unread is .Some(_) }
+}
+
+fn broken_parts(mut r: Rig, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>) needs {
+    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, crastu.desk.Desk, crastu.front.Front, std.sys.Clock,
+    shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
+    dictation.fakes.Control
+} {
+    r.speak(line, replies, starts)
+    let now = r.now
+    assert r.until(line, replies, starts) { a => a.pill(now + 5).phase is .Failed { .. } }
+    assert failure(r.app, r.now) == .Some("The model broke")
+    let _ = dictation.fakes.Control.apply(.BreakMic { reason: .Some(broken("No microphone")) })
+    r.now += 10_000
+    r.speak(line, replies, starts)
+    assert failure(r.app, r.now) == .Some("No microphone")
+    let _ = dictation.fakes.Control.apply(.BreakMic { reason: .None })
+    r.now += 10_000
+    r.speak(line, replies, starts)
+    assert r.until(line, replies, starts) { a => a.shell.history.entries.len() == 1 }
+    assert r.app.shell.history.entries[0].text.lower().contains("after")
+}
+
+fn offline(mut r: Rig, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>) needs {
+    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, crastu.desk.Desk, crastu.front.Front, std.sys.Clock,
+    shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop
+} {
+    let id = r.app.shell.models.rows[0].info.id.clone()
+    let _ = r.app.update(.Shell { msg: .Models { msg: .Download { id: id.clone() } } })
+    r.round(line, replies, starts)
+    assert r.app.shell.models.rows[0].status is .Absent && !r.app.shell.toasts.items().is_empty()
+    // Now the gate lets it through, and there is no server.
+    let _ = r.app.update(.Shell { msg: .Do { command: .SetOffline { on: false } } })
+    let _ = r.app.update(.Shell { msg: .Models { msg: .Download { id } } })
+    assert r.app.shell.models.rows[0].status.is_running()
+    assert r.until(line, replies, starts) { a => a.shell.models.rows[0].status is .Failed { .. } }
+}
+
+fn unsaved(mut r: Rig, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>) needs {
+    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, crastu.desk.Desk, crastu.front.Front,
+    shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
+    dictation.fakes.Control
+} {
+    let before = dictation.fakes.Control.seen().key_starts
+    r.round(line, replies, starts)
+    let _ = r.app.update(.Shell { msg: .Do { command: .SetHotkey { key: .F13 } } })
+    assert !r.app.shell.toasts.items().is_empty()
+    r.round(line, replies, starts)
+    r.round(line, replies, starts)
+    assert dictation.fakes.Control.seen().key_starts == before + 2
+}
+
+test "a dictation is cleaned, inserted and kept in the history, and can be copied and pasted again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let log = run(tmp.path(), .Whole, [heard("um, send the zanzibar report")])
+        assert !log.contains("zanzibar")
+    }
+}
+
+test "a text that no app takes is in the history, and says so until it was pasted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let _ = run(tmp.path(), .NoApp, [heard("keep this")])
+    }
+}
+
+test "without a working database the text still arrives, and waits in a private file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
+        defer std.r#test.TempDir.close(move tmp)?
+        // A folder where the database should be.
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), store.DATABASE_FILE))?
+        let log = run(tmp.path(), .NoDatabase, [heard("keep this safe")])
+        assert std.sys.Fs.read_text(std.path.join(tmp.path(), crastu.history.WAITING_FILE))?.contains("safe")
+        assert log.contains("database") && !log.contains("safe")
+    }
+}
+
+test "a recogniser and a microphone that do not work are said on the pill, and leave no entry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let _ = run(tmp.path(), .Broken, [.Err(broken("The model broke")), heard("after")])
+    }
+}
+
+test "Offline refuses a download, and one that fails says so on its page" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let _ = run(tmp.path(), .Offline, [])
+    }
+}
+
+test "settings that cannot be saved are said, and the new key works in this run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let _ = run(tmp.path(), .Unsaved, [])
+    }
+}
+
+/// Whether an agent reaches the app within some seconds.
+fn host_answers(socket: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    for _ in 0..200 {
+        match try agents.Client.connect(socket) {
+            .Ok(client) => {
+                client.close()
+                return true
+            }
+            .Err(_) => {}
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+test "every part starts and ends together, without a model and without a display" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let settings = store.Settings.in_memory()
+        settings.set(crastu.prefs.HOST_KEY, std.json.Value.Bool { value: true })
+        let socket = std.path.join(tmp.path(), "agents/crastu.sock")
+        let place = crastu.compose.Place {
+            dir: .Some(tmp.path().clone()), settings, socket: .Some(socket.clone()), readable: true, offline: true, locked: false,
+            about: shell.AboutInfo {},
+        }
+        let presses: Vec<crastu.demo.Press> = [crastu.demo.Press { down_ms: 1, up_ms: 301 }]
+        provide {
+            ui.WindowHost, sherpa.Stt, tls.awslc.Sys, tls.awslc.Live, std.Log.Null, crastu.journal.Live, jobs.Queue.Live,
+            crastu.demo.DemoHotkey(move presses), crastu.demo.DemoMic, crastu.demo.DemoInserter, Granted,
+        } {
+            let settings = crastu.app.Settings { headless: true, until: .Elapsed { ms: 1_500 } }
+            let status: u8 = 9
+            let answered = false
+            scope {
+                let agent = fork { host_answers(socket) }
+                status = crastu.compose.run(settings, place)
+                answered = std.tasks.Task.join_ok(move agent)
+            }
+            assert status == crastu.app.EXIT_OK && answered
+        }
+        assert std.sys.Fs.exists(std.path.join(tmp.path(), store.DATABASE_FILE))?
+    }
+}
+
+test "the default model can be used once its files are there, and the microphone waits for it" {
+    provide { std.sys.Host, dictation.fakes.Fakes, crastu.speech.Ready, crastu.speech.GuardedMic } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let catalogue = models.Catalogue.builtin()?
+        let folder: Option<str> = .Some(tmp.path().clone())
+        provide { crastu.prefs.Stored(store.Settings.in_memory(), true) } {
+            assert crastu.speech.installed_model(catalogue, folder) is .None
+            let assert .Some(m) = catalogue.get(crastu.prefs.DEFAULT_MODEL)
+            std.sys.Fs.make_dir_all(m.folder(tmp.path()))?
+            for f in m.files {
+                let file = store.open_private(std.path.join(m.folder(tmp.path()), f.name))?
+                let sized = try std.sys.Fs.truncate(file, f.size_bytes)
+                std.sys.close_quiet(move file)
+                assert sized.is_ok()
+            }
+            assert crastu.speech.installed_model(catalogue, folder)
+                == .Some(sherpa.WhisperConfig.for_release(m.folder(tmp.path()), "small"))
+        }
+        crastu.speech.Readiness.set_model(false)
+        assert (try ports.Mic.start()) == .Err(crastu.speech.no_model())
+        crastu.speech.Readiness.set_model(true)
+        assert (try ports.Mic.start()).is_ok()
+    }
+}
