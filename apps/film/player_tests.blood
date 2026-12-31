@@ -1,0 +1,242 @@
+namespace film
+
+/// Four seconds from second 10 on, a square picture and no captions, so that a shade is a frame.
+priv fn long_order() -> FilmOrder { FilmOrder { end_us: 14_000_000, captions: .Off, ..short_order() } }
+
+/// Waits until the player shows frame `n` of the source; false after two seconds.
+priv fn shows(n: u64) -> bool needs { Player, std.tasks.Tasks } {
+    for _ in 0u64..2000 {
+        if Player.picture(0) is .Some(p) && p.pixels[p.width.to_u64() / 2 * 4] == shade(n) { return true }
+        if (try std.tasks.sleep(std.time.millis(1))) is .Err(_) { return false }
+    }
+    false
+}
+
+/// Waits for `playing` and at least `position_us`; false after two seconds.
+priv fn comes_to(playing: bool, position_us: u64) -> bool needs { Player, std.tasks.Tasks } {
+    for _ in 0u64..2000 {
+        let s = Player.state()
+        if s.playing == playing && s.position_us >= position_us { return true }
+        if (try std.tasks.sleep(std.time.millis(1))) is .Err(_) { return false }
+    }
+    false
+}
+
+/// Waits for a problem; empty after two seconds.
+priv fn complaint() -> str needs { Player, std.tasks.Tasks } {
+    for _ in 0u64..2000 {
+        if Player.state().problem is .Some(p) { return p.clone() }
+        if (try std.tasks.sleep(std.time.millis(1))) is .Err(_) { return "" }
+    }
+    ""
+}
+
+/// Long enough for both tasks to do what was asked.
+priv fn a_moment() needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(50)) }
+
+/// The device takes `frames` thirtieths of a second, no faster than it gets them.
+priv fn listen(frames: u64) needs { Player, mix.Speaker, mix.fakes.Control, std.tasks.Tasks } {
+    for _ in 0..frames {
+        let want = mix.Speaker.position() + 1600
+        for _ in 0u64..2000 {
+            let have = mix.Speaker.position()
+            if have >= want || !Player.state().playing { break }
+            mix.fakes.Control.pull(std.num.min(want - have, 400))
+            if (try std.tasks.sleep(std.time.millis(1))) is .Err(_) { return }
+        }
+    }
+}
+
+test "it shows the first frame, plays by the clock of the sound, pauses and jumps" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mix.fakes.World.Live([]) } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio, Player.Live } {
+            scope {
+                let work = fork { run_player(f) }
+                Player.fit(200, 100)
+                Player.load(.Some(long_order()))
+                assert Player.state().duration_us == 4_000_000
+                assert shows(300)
+                let s = Player.state()
+                assert !s.playing && !s.loading && s.position_us == 0 && s.problem is .None && s.picture > 0
+                let p = Player.picture(0) ?? Shown { number: 0, width: 0, height: 0, pixels: [] }
+                assert (p.width, p.height) == (100u32, 100u32) && p.pixels.len() == 40_000
+                assert Player.picture(p.number) is .None
+                // The proxy is what it reads, and no sound before it is wanted.
+                assert RoomControl.paths().filter { x => x != "proxy.mp4" }.is_empty()
+                assert mix.fakes.Control.starts() == 0
+
+                Player.play()
+                assert comes_to(true, 0)
+                listen(10)
+                assert comes_to(true, 300_000) && shows(300 + mix.Speaker.position() / 1600)
+                Player.pause()
+                a_moment()
+                let at = Player.state().position_us
+                mix.fakes.Control.pull(4800)
+                a_moment()
+                assert Player.state().position_us == at && !Player.state().playing
+
+                Player.seek(2_000_000)
+                assert Player.state().position_us == 2_000_000 && shows(360)
+                Player.seek(100_000)
+                assert shows(303)
+                Player.play()
+                assert comes_to(true, 100_000)
+                listen(3)
+                assert comes_to(true, 199_000)
+
+                // At the end it stops, on the last frame, and starts over from there.
+                Player.seek(3_950_000)
+                a_moment()
+                listen(3)
+                assert comes_to(false, 4_000_000) && shows(419)
+                Player.play()
+                assert Player.state().position_us < 1_000_000 && shows(300)
+                Player.close()
+                std.tasks.Task.join_ok(move work)
+            }
+            assert RoomControl.left_open() == 0
+        }
+    }
+}
+
+test "a late picture is dropped and the sound does not wait for it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mix.fakes.World.Live([]) } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio, Player.Live } {
+            scope {
+                let work = fork { run_player(f) }
+                Player.fit(64, 64)
+                Player.load(.Some(long_order()))
+                assert shows(300)
+                Player.play()
+                listen(2)
+                let before = Player.state().picture
+                // The next picture takes a second, and ten go by meanwhile.
+                RoomControl.slow_down(1000)
+                listen(10)
+                assert comes_to(true, 350_000) && Player.state().picture <= before + 2
+                assert shows(300 + mix.Speaker.position() / 1600)
+                assert Player.state().picture <= before + 4
+                Player.close()
+                std.tasks.Task.join_ok(move work)
+            }
+        }
+    }
+}
+
+test "another look keeps the place, another clip starts anew" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mix.fakes.World.Live([]) } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio, Player.Live } {
+            scope {
+                let work = fork { run_player(f) }
+                Player.fit(64, 64)
+                Player.load(.Some(long_order()))
+                Player.play()
+                assert comes_to(true, 0)
+                listen(5)
+                assert comes_to(true, 100_000)
+                Player.load(.Some(FilmOrder { layout: .Whole, captions: .Karaoke, ..long_order() }))
+                let s = Player.state()
+                assert s.clip == 2 && s.playing && s.position_us >= 100_000 && !s.loading
+                listen(5)
+                assert comes_to(true, 300_000) && mix.fakes.Control.starts() == 1
+                // The proxy is gone: it goes on with the original.
+                Player.load(.Some(FilmOrder { proxy: .None, ..long_order() }))
+                listen(1)
+                assert comes_to(true, 300_000) && RoomControl.paths().contains("talk.mp4")
+
+                Player.load(.Some(FilmOrder { start_us: 20_000_000, end_us: 21_000_000, ..long_order() }))
+                assert Player.state() == PlayerState { clip: 4, loading: true, duration_us: 1_000_000 } || !Player.state().loading
+                assert shows(600) && !Player.state().playing
+                Player.load(.None)
+                assert Player.state() == PlayerState { clip: 5 } && Player.picture(0) is .None
+                Player.play()
+                Player.seek(5)
+                assert Player.state() == PlayerState { clip: 5 }
+                Player.load(.Some(FilmOrder { end_us: 0, ..long_order() }))
+                assert complaint() == "There is nothing to play"
+                Player.close()
+                std.tasks.Task.join_ok(move work)
+            }
+            assert RoomControl.left_open() == 0
+        }
+    }
+}
+
+test "what cannot be read or heard is said, and can be tried again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mix.fakes.World.Live([]) } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio, Player.Live } {
+            RoomControl.break_reading(true)
+            scope {
+                let work = fork { run_player(f) }
+                Player.load(.Some(long_order()))
+                assert complaint() == lost().message && !Player.state().loading
+                RoomControl.break_reading(false)
+                Player.load(.Some(long_order()))
+                assert shows(300) && Player.state().problem is .None
+                mix.fakes.Control.break_start(ports.Failure { kind: .Device, message: "No loudspeaker" })
+                Player.play()
+                assert complaint() == "No loudspeaker" && !Player.state().playing
+                Player.play()
+                assert comes_to(true, 0) && Player.state().problem is .None
+                listen(2)
+                assert comes_to(true, 60_000)
+                Player.close()
+                std.tasks.Task.join_ok(move work)
+            }
+            assert RoomControl.left_open() == 0
+        }
+    }
+}
+
+test "a film without sound still plays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mix.fakes.World.Live([]) } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio, Player.Live } {
+            let o = FilmOrder { source: "mute.mp4", proxy: .None, ..long_order() }
+            o.facts.info.audio = .None
+            scope {
+                let work = fork { run_player(f) }
+                Player.fit(64, 64)
+                Player.load(.Some(o))
+                Player.play()
+                assert comes_to(true, 0)
+                listen(4)
+                assert comes_to(true, 120_000) && Player.state().problem is .None
+                Player.close()
+                std.tasks.Task.join_ok(move work)
+            }
+        }
+    }
+}
+
+test "a small picture is the large one, smaller" {
+    let o = FilmOrder { format: .Tall, captions: .Bold, ..long_order() }
+    let whole = composition_of(o)
+    let small = fitted(whole, Fit { width: 500, height: 480 })
+    assert (small.width, small.height) == (270u32, 480u32)
+    small.validate()?
+    // Never larger, and as it is without a place.
+    assert fitted(whole, Fit { width: 9000, height: 9000 }) == whole && fitted(whole, Fit {}) == whole
+    provide { std.sys.Host, std.tasks.PoolTasks, mix.fakes.World.Live([]) } {
+        let f = fonts()?
+        // The same words in the same lines.
+        let a = render.render_at(whole, 0.1, f).ops
+        let b = render.render_at(small, 0.1, f).ops
+        assert a.len() == b.len()
+        for i in 0..a.len() {
+            if a[i] is .Text { run: x } && b[i] is .Text { run: y } {
+                assert x.text == y.text && (x.rect.x / 4.0 - y.rect.x).abs() < 0.01 && (x.rect.y / 4.0 - y.rect.y).abs() < 0.01
+            }
+        }
+        provide { std.sys.MemFs, Studio } {
+            let s = still(o, f, 1_000_000, 270, 480)?
+            assert (s.width, s.height) == (270u32, 480u32) && s.pixels[135 * 4] == shade(330)
+            assert RoomControl.left_open() == 0
+        }
+    }
+}

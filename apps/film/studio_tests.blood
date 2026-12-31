@@ -15,6 +15,9 @@ priv struct Room {
     sound: Vec<f32> = []
     spec: Option<ports.WriteSpec> = .None
     finish_fails: bool = false
+    /// How long the next frame that is read takes, once, in milliseconds.
+    pause_ms: u64 = 0
+    unreadable: bool = false
     tone: f32 = 0.05
 }
 
@@ -26,6 +29,8 @@ priv shareable service RoomControl {
     /// Readers and writers that nobody closed.
     fn left_open() -> u64;
     fn break_finish();
+    fn slow_down(ms: u64);
+    fn break_reading(broken: bool);
     fn set_tone(level: f32);
 }
 
@@ -35,7 +40,7 @@ priv const WRITER: u64 = 1_000_000
 /// The shade of frame `n`: neighbours differ, and nothing flashes.
 priv fn shade(n: u64) -> u8 { (60 + n % 100).to_u8() }
 
-priv layer Studio: ports.Media, RoomControl needs { std.sys.Fs } {
+priv layer Studio: ports.Media, RoomControl needs { std.sys.Fs, std.tasks.Tasks } {
     let room: std.sync.Mutex<Room> = std.sync.Mutex.new(Room {})
     defer leave(move room)
 
@@ -45,6 +50,8 @@ priv layer Studio: ports.Media, RoomControl needs { std.sys.Fs } {
     fn spec() -> Option<ports.WriteSpec> { room.with { mut r => r.spec } }
     fn left_open() -> u64 { room.with { mut r => r.open.len() } }
     fn break_finish() { room.with { mut r => r.finish_fails = true } }
+    fn slow_down(ms: u64) { room.with { mut r => r.pause_ms = ms } }
+    fn break_reading(broken: bool) { room.with { mut r => r.unreadable = broken } }
     fn set_tone(level: f32) { room.with { mut r => r.tone = level } }
 
     fn probe(path: str) -> ports.MediaInfo fails { ports.Failure } {
@@ -61,7 +68,11 @@ priv layer Studio: ports.Media, RoomControl needs { std.sys.Fs } {
         }
     }
     fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
+        // Outside the lock, so that the sound can read on.
+        let ms = room.with { mut r => std.mem.take(mut r.pause_ms) }
+        if ms > 0 { let _ = try std.tasks.sleep(std.time.millis(ms.to_i64())) }
         room.with { mut r =>
+            if r.unreadable { fail lost() }
             let i = r.open.find_index { o => o.id == reader } ?? fail lost()
             let n = r.open[i].next
             if n >= LONG { return .None }

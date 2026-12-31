@@ -1,0 +1,167 @@
+/// The work behind `Player`: one task for the sound, whose clock leads, and one for the picture, which
+/// always draws the frame of now. A frame that would come late is never drawn, and the sound waits
+/// for nothing.
+namespace film
+
+/// Plays what `Player` is asked for until `Player.close`. It blocks, so give it a task of its own.
+pub fn run_player(fonts: render.Fonts) needs { Player, Booth, ports.Media, mix.Speaker, std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let picture = fork { show_pictures(fonts) }
+        play_sound()
+        // Also when the sound ended because the task was cancelled.
+        Player.close()
+        std.tasks.Task.join_ok(move picture)
+    }
+}
+
+/// Milliseconds between two looks at the device while it plays. It has a second of sound in store.
+priv const LISTEN: u64 = 10
+/// Between two looks at the clock while the picture moves.
+priv const LOOK: u64 = 4
+/// While nothing moves. A new wish ends the wait.
+priv const REST: u64 = 1000
+
+/// The sound of a clip, ready to play.
+priv struct Voice { path: str, stretch: Stretch, player: mix.Player }
+
+priv fn play_sound() needs { Booth, ports.Media, mix.Speaker } {
+    let seen: u64 = 0
+    let order: Option<FilmOrder> = .None
+    // The one voice, from the first `play` on: looking through clips makes no sound ready.
+    let voice: Vec<Voice> = []
+    defer silence(mut voice)
+    while true {
+        let w = Booth.sound_wish(seen)
+        if w.closed { return }
+        if w.clip != seen {
+            seen = w.clip
+            order = w.order.clone()
+            let same = if order is .Some(o) && voice.len() > 0 { voice[0].path == played(o) && voice[0].stretch == stretch_of(o) } else { false }
+            if !same { silence(mut voice) }
+        }
+        let moving = false
+        if order is .Some(o) {
+            play_on(o, w, mut voice) catch { e => {
+                silence(mut voice)
+                Booth.stopped(seen, .Some(e.message.clone()))
+            } }
+            if voice.len() > 0 { moving = voice[0].player.is_playing() }
+        }
+        if !Booth.sound_wait(if moving { LISTEN } else { REST }) { return }
+    }
+}
+
+/// Does what is wished and fills the device.
+priv fn play_on(o: FilmOrder, w: Wish, mut voice: Vec<Voice>) needs { Booth, ports.Media, mix.Speaker } fails { ports.Failure } {
+    if voice.is_empty() {
+        if !w.playing { return }
+        voice.push(ready(o)?)
+        voice[0].player.seek(to_samples(w.position_us))?
+    } else if w.seek is .Some(us) {
+        voice[0].player.seek(to_samples(us))?
+    }
+    let was = voice[0].player.is_playing()
+    if w.playing && !was { voice[0].player.play()? }
+    if !w.playing && was { voice[0].player.pause() }
+    if w.playing { voice[0].player.pump()? }
+    if w.playing || was { Booth.heard(w.clip, voice[0].player.position() * 1_000_000 / RATE.to_u64()) }
+    if w.playing && !voice[0].player.is_playing() { Booth.stopped(w.clip, .None) }
+}
+
+/// As loud as the finished file will be.
+priv fn ready(o: FilmOrder) -> Voice needs { ports.Media, mix.Speaker } fails { ports.Failure } {
+    let stretch = stretch_of(o)
+    let mixer = mixer_of(o, stretch, played(o))?
+    if o.facts.info.audio is .Some(_) {
+        level(mut mixer, (stretch.length() * RATE.to_f64()).to_u64()) catch { e => { mixer.close(); fail e } }
+    }
+    Voice { path: played(o), stretch, player: mix.Player.new(move mixer) }
+}
+
+priv fn silence(mut voice: Vec<Voice>) needs { ports.Media, mix.Speaker } {
+    for v in mut voice { v.player.pause() }
+    voice.clear()
+}
+
+priv fn to_samples(us: u64) -> u64 { us * RATE.to_u64() / 1_000_000 }
+
+/// The file that the player reads.
+priv fn played(o: FilmOrder) -> str { o.proxy.clone() ?? o.source.clone() }
+
+priv fn show_pictures(fonts: render.Fonts) needs { Booth, ports.Media, std.sys.Fs, std.tasks.Tasks } {
+    while true {
+        let w = Booth.picture_wish(0)
+        if w.closed { return }
+        if w.order is .Some(o) {
+            // Its readers close with it when another file is shown.
+            provide { OneFile(played(o)), render.FileFrames(HELD) } { show_file(o, fonts) }
+        } else if !Booth.picture_wait(REST) {
+            return
+        }
+    }
+}
+
+/// Finished frames to go back to, in bytes.
+priv const SCRUB: u64 = 64 << 20
+
+/// Draws from the file of `first` until another one is wished for.
+priv fn show_file(first: FilmOrder, fonts: render.Fonts) needs { Booth, render.Frames, std.tasks.Tasks } {
+    let preview = render.Preview.new(SCRUB)
+    let seen: u64 = 0
+    let whole = composition_of(first)
+    let comp = whole.clone()
+    let fit = Fit {}
+    let drawn: Option<u64> = .None
+    while true {
+        let w = Booth.picture_wish(seen)
+        if w.closed { return }
+        if w.clip != seen {
+            let .Some(o) = w.order else { return }
+            if played(o) != played(first) { return }
+            whole = composition_of(o)
+        }
+        if w.clip != seen || w.fit != fit {
+            seen = w.clip
+            fit = w.fit
+            comp = fitted(whole, fit)
+            drawn = .None
+        }
+        // A microsecond more, because the time of a frame is cut to whole ones.
+        let t = (w.position_us + 1).to_f64() / 1.0e6
+        let frame = comp.frame_at(t)
+        if drawn != .Some(frame) {
+            drawn = .Some(frame)
+            match (try preview.at(comp, t, fonts)) {
+                .Ok(picture) => Booth.show(seen, picture),
+                .Err(e) => Booth.unseen(seen, e.message),
+            }
+        }
+        if !Booth.picture_wait(if w.playing { LOOK } else { REST }) { return }
+    }
+}
+
+/// The composition no larger than `fit` in pixels, in its own shape. 0 by 0: as it is.
+priv fn fitted(comp: render.Composition, fit: Fit) -> render.Composition {
+    let out = comp.clone()
+    if fit.width == 0 || fit.height == 0 { return out }
+    let scale = std.f64.min(1.0, std.f64.min(fit.width.to_f64() / comp.width.to_f64(), fit.height.to_f64() / comp.height.to_f64()))
+    out.width = std.num.max(std.f64.round(comp.width.to_f64() * scale).to_u32(), 2)
+    out.height = std.num.max(std.f64.round(comp.height.to_f64() * scale).to_u32(), 2)
+    for i in 0..comp.layers.len() {
+        if comp.layers[i].kind is .Caption { words, style } {
+            out.layers[i].kind = .Caption { words: words.clone(), style: render.CaptionStyle { font_size: style.font_size * scale, ..style.clone() } }
+        }
+    }
+    out
+}
+
+/// One picture of the film at `at_us`, for a list. No larger than `width` by `height`. Belongs on a worker.
+pub fn still(order: FilmOrder, fonts: render.Fonts, at_us: u64, width: u32, height: u32) -> Shown
+    needs { ports.Media, std.sys.Fs, std.tasks.Tasks } fails { ports.Failure } {
+    let comp = fitted(composition_of(order), Fit { width, height })
+    provide { OneFile(played(order)), render.FileFrames(HELD) } {
+        let raster = render.Rasterizer.new()
+        render.draw_frame(mut raster, comp, comp.frame_at((at_us + 1).to_f64() / 1.0e6), fonts)?
+        Shown { number: 1, width: comp.width, height: comp.height, pixels: std.mem.take(mut raster.surface.pixels) }
+    }
+}
