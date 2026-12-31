@@ -134,7 +134,7 @@ pub fn exchange_clips(mut s: State) -> bool needs { Clips, Storage } {
     let revision = Clips.revision()
     if !s.clips.connected || revision != s.clips.revision {
         s.clips.revision = revision
-        take_snapshot(mut s.clips, Clips.snapshot())
+        take_snapshot(mut s.clips, Clips.snapshot(!s.clips.connected))
         moved = true
     }
     s.clips.connected = true
@@ -148,17 +148,17 @@ pub fn exchange_clips(mut s: State) -> bool needs { Clips, Storage } {
 
 /// Cleans what a model or a file wrote, sorts the clips by score and keeps the choices that still exist.
 priv fn take_snapshot(mut c: ClipsState, move new: ClipsSnapshot) {
-    for source in mut new.sources {
-        source.name = clean(source.name, DETAIL_MAX)
-        for clip in mut source.clips { clean_clip(mut clip) }
-        source.clips.sort_by({ (a: Clip, b: Clip) -> Ordering => score_or_zero(b).cmp(score_or_zero(a)) })
-    }
+    new.sources = [tidy(move x) for x in move new.sources]
+    let newest: Option<str> = match new.order { .Some(ids) => if ids.is_empty() { .None } else { .Some(ids[0].clone()) }, .None => if new.sources.is_empty() { .None } else { .Some(new.sources[0].id.clone()) } }
     new.calibration.rubric = clean(new.calibration.rubric, LABEL_MAX)
     if new.calibration.model is .Some(name) { new.calibration.model = .Some(clean(name, LABEL_MAX)) }
     let had: Vec<str> = []
-    for x in c.known.sources { for k in x.clips { if k.by_hand { had.push(k.id.clone()) } } }
+    if c.shows_new { for x in c.known.sources { for k in x.clips { if k.by_hand { had.push(k.id.clone()) } } } }
     // A new source comes on screen: it is the one that was just added.
-    let added = !new.sources.is_empty() && !c.known.sources.any({ x => x.id == new.sources[0].id })
+    let added = match newest { .Some(id) => !c.known.sources.any({ x => x.id == id }), .None => false }
+    if std.mem.take(mut new.order) is .Some(ids) {
+        new.sources = merged(std.mem.take(mut c.known.sources), std.mem.take(mut new.sources), ids)
+    }
     c.known = move new
     add_unseen(mut c)
     let gone = match c.source { .Some(id) => !c.known.sources.any({ x => x.id == id }), .None => true }
@@ -168,6 +168,16 @@ priv fn take_snapshot(mut c: ClipsState, move new: ClipsSnapshot) {
     }
     if c.clip is .Some(id) && find_clip(c, id) is .None { let here = c.source.clone(); show_source(mut c, here, .None) }
     if c.shows_new { show_marked(mut c, had) }
+}
+
+/// The sources that changed in the place of the old ones, in the order of `ids`.
+priv fn merged(move old: Vec<Source>, move changed: Vec<Source>, ids: Vec<str>) -> Vec<Source> {
+    let all: Map<str, Source> = Map.new()
+    for x in move old { all.insert(x.id.clone(), move x) }
+    for x in move changed { all.insert(x.id.clone(), move x) }
+    let out: Vec<Source> = []
+    for id in ids { if all.remove(id) is .Some(x) { out.push(move x) } }
+    out
 }
 
 /// The clip that was just marked by hand comes on screen.

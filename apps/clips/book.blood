@@ -1,0 +1,213 @@
+/// What the worker knows between two looks at the database. Only its thread has it.
+namespace clips
+
+/// One content. Files with the same content are one source on the page, or their clips would be there
+/// twice under one name.
+priv struct Film {
+    /// The source's id for the page. It stays while Crastu runs, also when the content becomes known.
+    id: str
+    /// Missing until the file was found.
+    fingerprint: Option<str> = .None
+    path: str
+    /// Sorts the newest last.
+    rank: str
+    /// The file is not where it was, or another one is there.
+    gone: bool = false
+    /// The file as it was when its content was read.
+    stamp: Option<proxy.Stamp> = .None
+    facts: Option<ports.Facts> = .None
+    /// What the queue last said about each of `ingest.STAGES`.
+    seen: Vec<Option<shell.StageState>> = [.None, .None, .None, .None, .None, .None]
+    /// Jobs still read it.
+    active: bool = false
+    /// The user stopped it; the jobs may take a moment.
+    stopped: bool = false
+    /// The job that the last reading began with. How older ones ended says nothing about it.
+    since: Option<core.Id<core.Job>> = .None
+    finding: shell.Finding = .Idle
+    search: Option<Search> = .None
+    clips: Vec<shell.Clip> = []
+    links: Map<str, Link> = Map.new()
+    /// The clips before the last search, for an order that was on its way when it ended.
+    past: Map<str, Link> = Map.new()
+    /// A proxy was asked for since Crastu runs.
+    proxied: bool = false
+    /// Counts up when its clips were read again or an order was about it.
+    turn: u64 = 0
+    /// What the page has.
+    sent: Option<Shape> = .None
+}
+
+/// All of a source that changes without `turn`.
+@derive(Eq)
+priv struct Shape { turn: u64, name: str, duration_ms: u64, stages: Vec<shell.Stage>, finding: shell.Finding, gone: bool, exports: Vec<(str, shell.ExportState)> }
+
+@derive(Copy)
+priv struct Search { job: core.Id<core.Job>, ticket: u64 }
+
+/// What is behind a clip of the page.
+priv struct Link {
+    /// The clipper's number, or the one of a clip by hand.
+    number: i64
+    by_hand: bool
+    start_us: u64
+    end_us: u64
+    /// Its first and last word. Missing for a clip by hand in which nothing is said.
+    words: Option<(u64, u64)>
+    title: str
+    layout: shell.ClipLayout
+}
+
+/// An export that has not ended.
+priv struct Errand { film: str, clip: str, format: shell.ClipFormat, captions: shell.CaptionLook, anyway: bool }
+
+priv struct Running {
+    job: core.Id<core.Job>
+    ticket: u64
+    errand: Errand
+    state: shell.ExportState
+    cancelled: bool = false
+    /// Nobody wants to hear how it ends: the clip changed.
+    dropped: bool = false
+}
+
+/// What the player was given last.
+priv struct OnStage { clip: str, piece: Piece, source: Option<proxy.Source>, playing: bool }
+
+/// How an export ended, until the database has it. The page is told at once.
+priv struct Ended { errand: Errand, state: str, detail: str = "", findings: Vec<shell.Problem> = [] }
+
+priv struct Book {
+    /// The newest first.
+    films: Vec<Film> = []
+    cursor: u64 = 0
+    orders_seen: u64 = 0
+    choosing: bool = false
+    /// Exports in their order. They are in the database too, as waiting.
+    line: Vec<Errand> = []
+    ended: Vec<Ended> = []
+    /// Contents whose clips have to be read again before the page is told anything.
+    touched: Vec<str> = []
+    /// The agreement with the scorer has to be read again.
+    recount: bool = false
+    /// It is not certain what an order left behind: look for exports that wait for nothing.
+    unsure: bool = false
+    /// Jobs to stop once an order is stored.
+    to_cancel: Vec<core.Id<core.Job>> = []
+    /// Writing failed last time, and is tried again from then on.
+    write_failed: bool = false
+    write_again_at: u64 = 0
+    running: Option<Running> = .None
+    model: Model = Model { place: .NotKnown, name: .None }
+    calibration: shell.Calibration = shell.Calibration {}
+    /// The proxy that the player reads.
+    hold: u64 = 0
+    on_screen: Option<OnStage> = .None
+    /// The contents that have a proxy since the last look.
+    proxied: Vec<str> = []
+    /// What was last said about the player.
+    player_failed: Option<str> = .None
+    looked_at: Option<u64> = .None
+    measured_at: Option<u64> = .None
+    ready: bool = false
+    /// Results of searches that are not stored yet, because the database did not work.
+    later: Vec<Task> = []
+}
+
+priv fn film_at(b: Book, id: str) -> Option<u64> {
+    for i in 0..b.films.len() { if b.films[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn film_with(b: Book, fingerprint: str) -> Option<u64> {
+    for i in 0..b.films.len() { if b.films[i].fingerprint == .Some(fingerprint.clone()) { return .Some(i) } }
+    .None
+}
+
+/// The film a clip is in.
+priv fn film_of(b: Book, clip: str) -> Option<u64> {
+    for i in 0..b.films.len() { if b.films[i].links.contains(clip) { return .Some(i) } }
+    .None
+}
+
+/// Where the model is that scores, and its name.
+@derive(Eq)
+priv struct Model { place: shell.TextModel, name: Option<str> }
+
+/// Offline nothing is asked, so the rules score.
+priv fn model_now() -> Model needs { Choices, core.NetSwitch } {
+    match Choices.chosen() {
+        .None => Model { place: .None, name: .None }
+        .NotKnown => Model { place: .NotKnown, name: .None }
+        .Model { base_url, model } => if core.NetSwitch.is_offline() { Model { place: .None, name: .None } } else {
+            Model { place: place_of(base_url), name: .Some(model.clone()) }
+        }
+    }
+}
+
+priv fn place_of(base_url: str) -> shell.TextModel {
+    let url = (try std.url.parse(base_url)).ok() ?? return .NotKnown
+    let host = std.text.ascii_lower_str(url.host)
+    if host == "" { return .NotKnown }
+    let here = host == "localhost" || host.ends_with(".localhost") || host == "::1" || host == "[::1]" || is_loopback(host)
+    if here { .OnThisComputer } else { .Elsewhere { host } }
+}
+
+/// `127.x.y.z`, and not a name that only begins like it.
+priv fn is_loopback(host: str) -> bool {
+    let parts = host.split(".")
+    parts.len() == 4 && parts[0] == "127" && !parts.any({ p => p == "" || p.len() > 3 || std.text.trim_bytes(p, { c => std.text.is_ascii_digit(c) }) != "" })
+}
+
+priv fn scorer_of(m: Model) -> clipper.Scorer { match m.name { .Some(name) => .Model { name: name.clone() }, .None => .Heuristic } }
+
+priv fn rubric_name(version: u32) -> str { "$version" }
+
+/// With the same words for rubric and model as `clip_for` has.
+priv fn calibration_for(m: Model) -> shell.Calibration needs { sql.Db } fails { sql.Error } {
+    let s = clipper.scoring_status(scorer_of(m))?
+    shell.Calibration {
+        agreement: s.percent, accepted: s.agreement.accepted().to_u64(), rejected: s.agreement.rejected().to_u64(),
+        needed_agreement: clipper.MIN_AGREEMENT, needed_decisions: clipper.MIN_DECISIONS.to_u64(), needed_of_each: clipper.MIN_OF_EACH.to_u64(),
+        may_hide: s.may_hide, low_below: s.pass_mark, rubric: rubric_name(s.rubric), model: m.name.clone()
+    }
+}
+
+/// Tells the page what is new. The sources that did not change are not even looked through.
+priv fn publish(mut b: Book) needs { Board } {
+    let changed: Vec<shell.Source> = []
+    for i in 0..b.films.len() {
+        let shape = shape_of(b, b.films[i])
+        if b.films[i].sent == .Some(shape.clone()) { continue }
+        changed.push(shell.tidy(source_for(b, b.films[i], shape)))
+        b.films[i].sent = .Some(move shape)
+    }
+    let head = shell.ClipsSnapshot { calibration: b.calibration.clone(), text_model: b.model.place.clone(), orders_seen: b.orders_seen, choosing: b.choosing }
+    Board.publish(head, [f.id.clone() for f in b.films], changed)
+}
+
+priv fn shape_of(b: Book, f: Film) -> Shape {
+    let exports: Vec<(str, shell.ExportState)> = []
+    for e in b.ended { if f.links.contains(e.errand.clip) { exports.push((e.errand.clip.clone(), state_of(e.state, e.detail))) } }
+    if b.running is .Some(r) && !r.cancelled && f.links.contains(r.errand.clip) { exports.push((r.errand.clip.clone(), r.state.clone())) }
+    let duration_ms: u64 = if f.facts is .Some(known) { known.info.duration_us / 1000 } else { 0 }
+    Shape { turn: f.turn, name: name_of(f.path), duration_ms, stages: stages_for(f), finding: f.finding.clone(), gone: f.gone, exports }
+}
+
+priv fn source_for(b: Book, f: Film, shape: Shape) -> shell.Source {
+    let clips = f.clips.clone()
+    for c in mut clips {
+        // How an export stands is known here before it is in the database.
+        for e in b.ended { if e.errand.clip == c.id { c.export = .Some(export_of(e.errand, state_of(e.state, e.detail), e.findings)) } }
+        if b.running is .Some(r) && r.errand.clip == c.id && !r.cancelled { c.export = .Some(export_of(r.errand, r.state, [])) }
+    }
+    shell.Source {
+        id: f.id.clone(), name: shape.name.clone(), duration_ms: shape.duration_ms, stages: shape.stages.clone(), finding: shape.finding.clone(), clips: move clips, gone: shape.gone
+    }
+}
+
+priv fn export_of(e: Errand, state: shell.ExportState, findings: Vec<shell.Problem>) -> shell.Export {
+    shell.Export { format: e.format, captions: e.captions, state: state.clone(), findings: findings.clone(), anyway: e.anyway }
+}
+
+priv fn name_of(path: str) -> str { if std.path.file_name_view(path) is .Some(n) { n.to_owned() } else { path.clone() } }

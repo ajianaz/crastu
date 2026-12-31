@@ -44,7 +44,8 @@ pub fn clips_schema() -> store.Schema {
             created_ms INTEGER NOT NULL
         )",
         "CREATE INDEX clips_by_source ON clips (source)",
-        // Every decision, never changed. It holds the scores itself, so that it outlives the clip.
+        // Every decision that the user did not take back. It holds the scores itself, so that it outlives
+        // the clip.
         "CREATE TABLE clip_decisions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             clip INTEGER NOT NULL,
@@ -306,6 +307,17 @@ pub fn decide(clip: i64, accepted: bool, by: Decider) -> Outcome needs { sql.Db,
             SELECT id, $accepted, ${by.name()}, copied OR first_word <> scored_first OR last_word <> scored_last,
                 rubric, scorer, marks, total, passed, $now FROM clips WHERE id = $clip")?
         if user { keep_preferences(mut tx)? }
+        .Done { clip }
+    })?
+}
+
+/// Takes the user's decision on a clip back: it is open again, and counts neither for agreement nor for
+/// preferences. The clip stays the user's, so no agent decides on it and no new run removes it.
+pub fn take_back(clip: i64) -> Outcome needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Outcome {
+        if tx.exec(sql"UPDATE clips SET state = 'open', touched = 1 WHERE id = $clip")? == 0 { return .NoClip }
+        let _ = tx.exec(sql"DELETE FROM clip_decisions WHERE clip = $clip AND decider = 'user'")?
+        keep_preferences(mut tx)?
         .Done { clip }
     })?
 }

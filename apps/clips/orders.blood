@@ -1,0 +1,328 @@
+/// What each order of the page does. A failure here is one sentence for the page; the order still
+/// counts as seen, so the page takes back what it had shown already.
+namespace clips
+
+priv fn trouble(message: str) -> ports.Failure { ports.Failure { kind: .Internal, message: message.clone() } }
+
+priv const NO_CLIP: str = "This clip is not there any more."
+priv const REPLACED: str = "A new search took the place of this clip, so nothing was changed. Choose again from the new list."
+priv const NO_SOURCE: str = "This video is not there any more."
+priv const NO_FILE: str = "The file of this video is not where it was. Put it back, or choose it again."
+
+priv fn carry_out(mut b: Book, number: u64, o: shell.ClipOrder)
+    needs { Board, FileShow, Films, proxy.Proxies, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    // It is sent to the page again, whatever comes of the order.
+    if film_about(b, o) is .Some(at) { b.films[at].turn += 1 }
+    if carry_out_without(mut b, number, o)? { return }
+    match o {
+        .ReadAgain { source } => {
+            let at = source_at(b, source)?
+            if !is_file(b.films[at].path) { fail trouble(NO_FILE) }
+            let path = b.films[at].path.clone()
+            read_file(mut b, path)?
+        }
+        .FindClips { source, brief, length } => find_clips(mut b, source_at(b, source)?, brief.text, length)?
+        .Play { clip, format, captions } => {
+            defer Board.told_player(number)
+            play(mut b, clip_now(b, clip)?, format, captions)?
+        }
+        .ShowFile { clip } => show_file(b, clip_now(b, clip)?)?
+        _ => store_order(mut b, o)?
+    }
+}
+
+/// The orders that need no database, so they work whatever became of it. False for the others.
+priv fn carry_out_without(mut b: Book, number: u64, o: shell.ClipOrder) -> bool needs { Board, Films, jobs.Queue } fails { ports.Failure } {
+    match o {
+        .ChooseFiles => if !b.choosing {
+            b.choosing = true
+            Board.open_dialog()
+        }
+        .CancelReading { source } => {
+            let at = source_at(b, source)?
+            b.films[at].stopped = true
+            ingest.cancel(b.films[at].path)
+        }
+        .CancelFinding { source } => {
+            let at = source_at(b, source)?
+            end_search(mut b.films[at])
+        }
+        .Pause => {
+            if b.on_screen.clone() is .Some(now) { b.on_screen = .Some(OnStage { playing: false, ..now }) }
+            Films.pause()
+            Board.told_player(number)
+        }
+        .CancelExport => cancel_exports(mut b)
+        _ => return false
+    }
+    true
+}
+
+/// The film an order names, by itself or by a clip.
+priv fn film_about(b: Book, o: shell.ClipOrder) -> Option<u64> {
+    match o {
+        .CancelReading { source } | .ReadAgain { source } | .CancelFinding { source } => film_at(b, source)
+        .FindClips { source, .. } => film_at(b, source)
+        .MarkClip { source, .. } => film_at(b, source)
+        .Decide { clip, .. } => film_of(b, clip)
+        .Cut { clip, .. } => film_of(b, clip)
+        .Correct { clip, .. } => film_of(b, clip)
+        .SetLayout { clip, .. } => film_of(b, clip)
+        .Export { clips, .. } => if clips.is_empty() { .None } else { film_of(b, clips[0]) }
+        _ => .None
+    }
+}
+
+/// An order that changes what is stored does all of it or nothing, in the database and here.
+priv fn store_order(mut b: Book, o: shell.ClipOrder)
+    needs { jobs.Queue, sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    // It builds on what the one before left.
+    read_touched(mut b)?
+    let (line, running, ended) = (b.line.clone(), b.running.clone(), b.ended.clone())
+    try { write_whole(mut b, o)? } catch {
+        ports.Failure { kind, message } => {
+            take_back_order(mut b, line, running, ended)
+            fail ports.Failure { kind, message }
+        }
+        e => {
+            take_back_order(mut b, line, running, ended)
+            fail e
+        }
+    }
+    for job in std.mem.take(mut b.to_cancel) { let _ = jobs.Queue.cancel(job) }
+    // The order is stored. When this fails, it is done before the page hears of anything.
+    let _ = try read_touched(mut b)
+}
+
+priv fn take_back_order(mut b: Book, line: Vec<Errand>, running: Option<Running>, ended: Vec<Ended>) {
+    b.line = line.clone()
+    b.running = running.clone()
+    b.ended = ended.clone()
+    b.to_cancel = []
+    b.unsure = true
+}
+
+priv fn write_whole(mut b: Book, o: shell.ClipOrder) needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    sql.tx_write(|mut tx: sql.Tx| -> () { write_in(tx.id(), mut b, o)? })?
+}
+
+/// The transactions of the features become parts of this one.
+priv fn write_in(tx: u64, mut b: Book, o: shell.ClipOrder) needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    provide { sql.InTx(tx) } { write_order(mut b, o)? }
+}
+
+priv fn write_order(mut b: Book, o: shell.ClipOrder) needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    match o {
+        .Decide { clip, decision } => decide(mut b, clip_now(b, clip)?, decision)?
+        .Cut { clip, from, to } => cut(mut b, clip_now(b, clip)?, from, to)?
+        .Correct { clip, word, text } => correct(mut b, clip_now(b, clip)?, word, text.text)?
+        .SetLayout { clip, layout } => set_layout(mut b, clip_now(b, clip)?, layout)?
+        .MarkClip { source, from_ms, to_ms } => mark(mut b, source_at(b, source)?, from_ms * 1000, to_ms * 1000)?
+        .Export { clips, format, captions, anyway } => for c in clips { queue_export(mut b, Errand { film: "", clip: clip_now(b, c)?, format, captions, anyway })? }
+        _ => ()
+    }
+}
+
+/// Reads again what orders changed. What fails stays to be read.
+priv fn read_touched(mut b: Book) needs { sql.Db } fails { sql.Error } {
+    if b.unsure {
+        for r in waiting_exports()? {
+            let known = b.line.any({ e => e.clip == r.name }) || b.ended.any({ e => e.errand.clip == r.name }) || (if b.running is .Some(x) { x.errand.clip == r.name } else { false })
+            if !known { b.ended.push(Ended { errand: Errand { film: "", clip: r.name.clone(), format: format_of(r.format), captions: look_of(r.captions), anyway: r.anyway }, state: "cancelled" }) }
+        }
+        // Whatever it was, it is read again.
+        for f in b.films { if f.fingerprint is .Some(p) && !f.links.is_empty() { touch_source(mut b, p.clone()) } }
+        b.recount = true
+        b.unsure = false
+    }
+    while !b.touched.is_empty() {
+        if film_with(b, b.touched[0]) is .Some(at) { reload_clips(mut b, at)? }
+        let _ = b.touched.try_remove(0)
+    }
+    if b.recount {
+        b.calibration = calibration_for(b.model)?
+        b.recount = false
+    }
+}
+
+priv fn touch(mut b: Book, at: u64) { if b.films[at].fingerprint.clone() is .Some(p) { touch_source(mut b, p) } }
+
+priv fn touch_source(mut b: Book, source: str) { if !b.touched.contains(source) { b.touched.push(source.clone()) } }
+
+/// The clip as it is called now. A search can have taken it away while the order was on its way; then
+/// the one at the same place counts.
+priv fn clip_now(b: Book, id: str) -> str fails { ports.Failure } {
+    if film_of(b, id) is .Some(_) { return id.clone() }
+    for f in b.films {
+        let .Some(old) = f.past.lookup(id) else { continue }
+        for name in f.links.keys_view() {
+            let .Some(x) = f.links.lookup(name) else { continue }
+            if is_same_place(old, x) { return name.clone() }
+        }
+        fail trouble(REPLACED)
+    }
+    fail trouble(NO_CLIP)
+}
+
+/// Nine tenths of the longer one are in both.
+priv fn is_same_place(a: Link, b: Link) -> bool {
+    let longer = std.num.max(a.end_us - std.num.min(a.start_us, a.end_us), b.end_us - std.num.min(b.start_us, b.end_us))
+    let (start, end) = (std.num.max(a.start_us, b.start_us), std.num.min(a.end_us, b.end_us))
+    end > start && (end - start) * 10 >= longer * 9
+}
+
+priv fn source_at(b: Book, id: str) -> u64 fails { ports.Failure } { film_at(b, id) ?? fail trouble(NO_SOURCE) }
+
+/// The film and what is behind the clip.
+priv fn clip_at(b: Book, id: str) -> (u64, Link) fails { ports.Failure } {
+    let .Some(at) = film_of(b, id) else { fail trouble(NO_CLIP) }
+    let .Some(link) = b.films[at].links.lookup(id) else { fail trouble(NO_CLIP) }
+    (at, link)
+}
+
+priv fn facts_at(b: Book, at: u64) -> ports.Facts fails { ports.Failure } {
+    b.films[at].facts.clone() ?? fail trouble("This video has not been read yet.")
+}
+
+/// The clipper takes untouched clips away with the next search. One the user worked on stays: moving
+/// it to its own words tells the clipper that.
+priv fn keep_clip(b: Book, at: u64, link: Link) needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    if link.by_hand { return }
+    if link.words is .Some((a, z)) { moved(clipper.move_clip(link.number, a, z, facts_at(b, at)?, .User)?)? }
+}
+
+priv fn moved(o: clipper.Outcome) fails { ports.Failure } {
+    match o {
+        .Done { .. } => ()
+        .NoClip => fail trouble(NO_CLIP)
+        .NoWords => fail trouble("There are no words in that part.")
+        .UsersClip | .TooLong | .TooMany => fail trouble("The clip could not be changed.")
+    }
+}
+
+/// Another export of this clip shows something else from now on.
+priv fn is_out_of_date(mut b: Book, clip: str) needs { sql.Db } fails { sql.Error } {
+    b.line.retain { e => e.clip != clip }
+    b.ended.retain { e => e.errand.clip != clip }
+    if b.running is .Some(r) && r.errand.clip == clip && !r.dropped {
+        b.to_cancel.push(r.job)
+        let stopped = r.clone()
+        stopped.cancelled = true
+        stopped.dropped = true
+        b.running = .Some(move stopped)
+    }
+    drop_export(clip)?
+}
+
+priv fn decide(mut b: Book, clip: str, d: shell.Decision) needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    let (at, link) = clip_at(b, clip)?
+    if link.by_hand {
+        let _ = sql"UPDATE clip_marks SET state = ${decision_word(d)} WHERE id = ${link.number}".exec()?
+    } else {
+        moved(match d {
+            .Open => clipper.take_back(link.number)?
+            .Accepted => clipper.decide(link.number, true, .User)?
+            .Rejected => clipper.decide(link.number, false, .User)?
+        })?
+    }
+    // Every decision counts for how far the scorer agrees with the user.
+    b.recount = true
+    touch(mut b, at)
+}
+
+priv fn cut(mut b: Book, clip: str, from: u64, to: u64) needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    let (at, link) = clip_at(b, clip)?
+    let facts = facts_at(b, at)?
+    if from > to || to >= facts.words.len() { fail trouble("There are no words in that part.") }
+    if link.by_hand {
+        let (start, end) = span_with_air(facts.words, from, to)
+        let _ = sql"UPDATE clip_marks SET start_us = ${start.to_i64()}, end_us = ${end.to_i64()}, first_word = ${from.to_i64()},
+            last_word = ${to.to_i64()}, changed = 1 WHERE id = ${link.number}".exec()?
+    } else { moved(clipper.move_clip(link.number, from, to, facts, .User)?)? }
+    is_out_of_date(mut b, clip)?
+    touch(mut b, at)
+}
+
+/// For every clip that has the word.
+priv fn correct(mut b: Book, clip: str, word: u64, text: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    let (at, link) = clip_at(b, clip)?
+    let facts = facts_at(b, at)?
+    let .Some(source) = b.films[at].fingerprint.clone() else { fail trouble(NO_SOURCE) }
+    if word >= facts.words.len() { fail trouble("This word is not there any more.") }
+    keep_text(source, word, facts.words[word].text, text.trim())?
+    keep_clip(b, at, link)?
+    let have = [c.id.clone() for c in b.films[at].clips]
+    for id in have {
+        if b.films[at].links.lookup(id) is .Some(l) && l.words is .Some((a, z)) && a <= word && word <= z { is_out_of_date(mut b, id)? }
+    }
+    touch(mut b, at)
+}
+
+priv fn set_layout(mut b: Book, clip: str, layout: shell.ClipLayout) needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    let (at, link) = clip_at(b, clip)?
+    let word = layout_word(layout)
+    if link.by_hand {
+        let _ = sql"UPDATE clip_marks SET layout = $word WHERE id = ${link.number}".exec()?
+    } else {
+        let _ = sql"UPDATE clip_names SET layout = $word WHERE name = $clip".exec()?
+        keep_clip(b, at, link)?
+    }
+    is_out_of_date(mut b, clip)?
+    touch(mut b, at)
+}
+
+priv fn mark(mut b: Book, at: u64, start_us: u64, end_us: u64) needs { sql.Db } fails { sql.Error, ports.Failure } {
+    let facts = facts_at(b, at)?
+    let .Some(source) = b.films[at].fingerprint.clone() else { fail trouble(NO_SOURCE) }
+    let length = facts.info.duration_us
+    let end = if length > 0 { std.num.min(end_us, length) } else { end_us }
+    if start_us >= end { fail trouble("The clip has to start before it ends, inside the video.") }
+    add_mark(source, start_us, end, words_in(facts.words, start_us, end))?
+    touch(mut b, at)
+}
+
+/// What the player and the export need of a clip.
+priv fn piece_of(b: Book, at: u64, link: Link, format: shell.ClipFormat, captions: shell.CaptionLook) -> Piece
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, ports.Failure } {
+    let f = b.films[at].clone()
+    let facts = facts_at(b, at)?
+    if f.gone || !is_file(f.path) { fail trouble(NO_FILE) }
+    let all: Map<u64, str> = if f.fingerprint is .Some(source) { texts_of(source, facts.words)? } else { Map.new() }
+    let corrections: Map<u64, str> = Map.new()
+    if link.words is .Some((a, z)) { for w in a..z + 1 { if all.lookup(w) is .Some(t) { corrections.insert(w, t) } } }
+    Piece { path: f.path.clone(), facts, start_us: link.start_us, end_us: link.end_us, corrections, layout: link.layout, format, captions }
+}
+
+priv fn play(mut b: Book, clip: str, format: shell.ClipFormat, captions: shell.CaptionLook)
+    needs { Films, proxy.Proxies, sql.Db, std.sys.Fs } fails { sql.Error, ports.Failure } {
+    let (at, link) = clip_at(b, clip)?
+    let piece = piece_of(b, at, link, format, captions)?
+    b.on_screen = .Some(OnStage { clip: clip.clone(), piece, source: proxy_source(b.films[at]), playing: true })
+    show_again(mut b)
+}
+
+/// Gives the player its clip, from the proxy when there is one. It goes on from the same place.
+priv fn show_again(mut b: Book) needs { Films, proxy.Proxies } {
+    let .Some(now) = b.on_screen.clone() else { return }
+    let before = b.hold
+    b.hold = 0
+    now.piece.proxy = .None
+    if now.source is .Some(s) {
+        let place = proxy.Proxies.place_for(s, .Preview)
+        b.hold = place.hold
+        if place.is_proxy() { now.piece.proxy = .Some(place.path.clone()) }
+    }
+    Films.play(now.clip, now.piece)
+    if !now.playing { Films.pause() }
+    // Only now is the last one closed.
+    proxy.Proxies.let_go(before)
+}
+
+priv fn show_file(b: Book, clip: str) needs { FileShow, sql.Db, std.sys.Fs } fails { sql.Error, ports.Failure } {
+    let (at, _) = clip_at(b, clip)?
+    let .Some(source) = b.films[at].fingerprint.clone() else { fail trouble(NO_SOURCE) }
+    let .Some(r) = exports_of(source)?.lookup(clip) else { fail trouble("This clip has not been exported.") }
+    if r.state != "done" { fail trouble("This clip has not been exported.") }
+    if !is_file(r.detail) { fail trouble("The exported file is not where Crastu put it.") }
+    FileShow.show(r.detail)?
+}

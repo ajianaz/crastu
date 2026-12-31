@@ -1,0 +1,288 @@
+/// Every statement of every order fails once. Afterwards the page, the database and a Crastu that starts
+/// again must say the same, and it is either all of the order or nothing.
+namespace clips
+
+@derive(Copy)
+priv struct Fault { countdown: u64 = 0, happened: bool = false, full: bool = false, late: bool = false }
+
+priv service Faults {
+    /// The statement that fails, counted from 1. 0 for none.
+    fn arm(at: u64);
+    fn happened() -> bool;
+    /// The next transaction is stored, and yet reported as failed.
+    fn arm_late();
+    fn is_late() -> bool;
+    /// From now on nothing can be written.
+    fn fill(full: bool);
+    priv fn step(writes: bool) fails { sql.Error };
+}
+
+priv fn no_fault() -> std.sync.Mutex<Fault> { std.sync.Mutex.new(Fault {}) }
+
+priv layer FaultsLive: Faults {
+    let state: std.sync.Mutex<Fault> = no_fault()
+    fn arm(at: u64) { state.with { mut f => f = Fault { countdown: at, full: f.full } } }
+    fn arm_late() { state.with { mut f => f.late = true } }
+    fn is_late() -> bool { state.with { mut f => std.mem.replace(mut f.late, false) } }
+    fn happened() -> bool { state.with { mut f => f.happened } }
+    fn fill(full: bool) { state.with { mut f => f.full = full } }
+    fn step(writes: bool) fails { sql.Error } { count_down(state, writes)? }
+}
+
+priv layer Faulty: sql.Db needs { sql.Db, Faults } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        Faults.step(!(kind is .Query))?
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        Faults.step(false)?
+        sql.Db.begin(mode)?
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        Faults.step(false)?
+        sql.Db.commit(tx_id)?
+        if Faults.is_late() { fail .Busy }
+    }
+    ..
+}
+
+priv fn count_down(state: std.sync.Mutex<Fault>, writes: bool) fails { sql.Error } {
+    let fails_now = state.with { mut f =>
+        if f.full && writes { return true }
+        if f.countdown == 0 { return false }
+        f.countdown -= 1
+        if f.countdown == 0 { f.happened = true }
+        f.countdown == 0
+    }
+    if fails_now { fail .Busy }
+}
+
+/// A film with clips, one of which was exported, and one by hand.
+priv fn world() -> Book needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    for t in ["clips", "clip_decisions", "clip_preferences", "clip_names", "clip_texts", "clip_marks", "clip_exports", "clip_searches", "sqlite_sequence"] { let _ = sql"DELETE FROM ${sql.ident(t)}".exec()? }
+    let facts = read_facts()
+    clipper.save_clips("f", clipper.suggest(facts, .{})?, .User)?
+    let b = fresh_book(facts)?
+    mark(mut b, 0, 1_000_000, 5_000_000)?
+    b = fresh_book(facts)?
+    let (first, second) = (b.films[0].clips[0].id.clone(), b.films[0].clips[1].id.clone())
+    decide(mut b, second, .Accepted)?
+    keep_errand(b, 0, Errand { film: "f", clip: first, format: .Tall, captions: .Bold, anyway: false }, "done", "/out/a.mp4", [])?
+    fresh_book(facts)?
+}
+
+/// As after a start.
+priv fn fresh_book(facts: ports.Facts) -> Book needs { sql.Db } fails { sql.Error } {
+    let b = Book { ready: true, recount: true, model: Model { place: .None, name: .None } }
+    b.films.push(Film { id: "f", fingerprint: .Some("f"), path: "/a.mp4", rank: "1", facts: .Some(facts.clone()), finding: search_of("f")? })
+    touch_source(mut b, "f")
+    read_touched(mut b)?
+    b
+}
+
+/// What the page shows of it, without what only one of the two can know.
+priv fn page_of(b: Book) -> (Vec<shell.Clip>, shell.Calibration) {
+    (shell.tidy(source_for(b, b.films[0], shape_of(b, b.films[0]))).clips, b.calibration.clone())
+}
+
+/// The worker's next two rounds, without new exports.
+priv fn calm_down(mut b: Book) needs { Board, sql.Db, std.sys.Clock } fails { sql.Error } {
+    for _ in 0..2 {
+        store_results(mut b)?
+        store_ended(mut b)?
+        read_touched(mut b)?
+    }
+}
+
+priv fn all_orders(b: Book) -> Vec<shell.ClipOrder> {
+    let ids = [c.id.clone() for c in b.films[0].clips]
+    let hand = ids[ids.len() - 1].clone()
+    let (a, c) = (ids[0].clone(), ids[1].clone())
+    let assert .Some(w) = b.films[0].clips[0].words.clone()
+    [
+        .Decide { clip: a.clone(), decision: .Accepted }, .Decide { clip: a.clone(), decision: .Rejected }, .Decide { clip: c.clone(), decision: .Open },
+        .Decide { clip: hand.clone(), decision: .Accepted },
+        .Cut { clip: a.clone(), from: w.from + 1, to: w.to }, .Cut { clip: hand.clone(), from: 3, to: 9 },
+        .Correct { clip: a.clone(), word: w.from + 2, text: shell.Private { text: "Zanzibar" } },
+        .SetLayout { clip: a.clone(), layout: .Whole }, .SetLayout { clip: hand.clone(), layout: .Whole },
+        .MarkClip { source: "f", from_ms: 20_000, to_ms: 30_000 },
+        .Export { clips: [a.clone(), c.clone(), hand.clone()], format: .Square, captions: .Off, anyway: false },
+    ]
+}
+
+test "an order whose statement fails is done as a whole or not at all, and the page knows which" {
+    provide { Machine, StageLive, sql.sqlite.Memory, FaultsLive, Faulty, jobs.Queue.Live, FakeApp, FakeFilms, Board.Live, proxy.Proxies.Off } {
+        let _ = store.migrate(clipper.clips_schema())?
+        let _ = store.migrate(kept_schema())?
+        let facts = read_facts()
+        let tried: u64 = 0
+        for i in 0..all_orders(world()?).len() {
+            // The state after the order when nothing fails.
+            let whole = world()?
+            let order = all_orders(whole)[i].clone()
+            let before = page_of(whole)
+            do_task(mut whole, .Order { number: 1, order: order.clone() })
+            calm_down(mut whole)?
+            let after = page_of(whole)
+            assert before != after && Board.take_problem() is .None
+            for at in 1..500u64 {
+                let b = world()?
+                Faults.arm(at)
+                do_task(mut b, .Order { number: 1, order: all_orders(b)[i].clone() })
+                let happened = Faults.happened()
+                Faults.arm(0)
+                if !happened { break }
+                tried += 1
+                assert at < 499
+                calm_down(mut b)?
+                let page = page_of(b)
+                // An order that was stored but could not be read back at once is no problem.
+                let refused = Board.take_problem() is .Some(_)
+                assert page == (if refused { before } else { after })
+                assert b.orders_seen == 1 && page == page_of(fresh_book(facts)?)
+                assert b.line.len() == (if !refused && order is .Export { .. } { 3 } else { 0 })
+            }
+        }
+        // A transaction that was stored although it said it was not: the page shows what is there.
+        for i in 0..all_orders(world()?).len() {
+            let b = world()?
+            let before = page_of(b)
+            Faults.arm_late()
+            do_task(mut b, .Order { number: 1, order: all_orders(b)[i].clone() })
+            assert Board.take_problem() is .Some(_)
+            calm_down(mut b)?
+            assert page_of(b) != before && page_of(b) == page_of(fresh_book(facts)?) && b.line.is_empty()
+            // Nothing makes these exports, so none may look as if it waited.
+            assert !page_of(b).0.any({ c => if c.export is .Some(e) { e.state is .Waiting } else { false } })
+        }
+        // Or this test would try nothing.
+        assert tried > 100
+    }
+}
+
+test "exports on their way end or wait, whatever statement fails" {
+    provide { Machine, StageLive, sql.sqlite.Memory, FaultsLive, Faulty, jobs.Queue.Live, FakeApp, FakeFilms, Board.Live, proxy.Proxies.Off } {
+        let _ = store.migrate(clipper.clips_schema())?
+        let _ = store.migrate(kept_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-clips")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let film = tmp.join("a.mp4")?
+        std.sys.write_text(film, "film 160")?
+        let (out, facts) = (tmp.join("out")?, read_facts())
+        let tried: u64 = 0
+        for at in 1..200u64 {
+            let b = world()?
+            b.films[0].path = film.clone()
+            let ids = [c.id.clone() for c in b.films[0].clips]
+            do_task(mut b, .Order { number: 1, order: .Export { clips: [ids[0].clone(), ids[1].clone(), ids[2].clone()], format: .Tall, captions: .Bold, anyway: false } })
+            // The first is made, the second begins and is cancelled with the third.
+            Faults.arm(at)
+            for _ in 0..3 { write_rest(mut b, out) }
+            let assert .Some(one) = b.running.clone()
+            take_export(mut b, one.ticket, .Ok(.Written { path: "/out/one.mp4", findings: [] }))
+            for _ in 0..3 { write_rest(mut b, out) }
+            assert b.running is .Some(two) && two.errand.clip == ids[1]
+            do_task(mut b, .Order { number: 2, order: .CancelExport })
+            assert b.line.is_empty()
+            let assert .Some(two) = b.running.clone()
+            take_export(mut b, two.ticket, .Ok(.Cancelled))
+            for _ in 0..3 { write_rest(mut b, out) }
+            let happened = Faults.happened()
+            Faults.arm(0)
+            let _ = try read_touched(mut b)
+            read_touched(mut b)?
+            assert b.running is .None && b.ended.is_empty() && Board.take_problem() is .None
+            let source = shell.tidy(source_for(b, b.films[0], shape_of(b, b.films[0])))
+            let shown: Vec<Option<shell.Export>> = []
+            for id in ids { for c in source.clips { if c.id == id { shown.push(c.export.clone()) } } }
+            assert shown[0] is .Some(x) && x.state == .Done { file: "one.mp4" } && shown[1] is .Some(y) && y.state is .Cancelled && shown[2] is .Some(z) && z.state is .Cancelled
+            assert page_of(b).0 == page_of(fresh_book(facts)?).0
+            if !happened { break }
+            tried += 1
+        }
+        assert tried > 5
+    }
+}
+
+test "with a full disk the page still plays and cancels, and nothing that was found is lost" {
+    provide { Machine, StageLive, sql.sqlite.Memory, FaultsLive, Faulty, jobs.Queue.Live, FakeApp, FakeFilms, Board.Live, proxy.Proxies.Off } {
+        let _ = store.migrate(clipper.clips_schema())?
+        let _ = store.migrate(kept_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-clips")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let film = tmp.join("a.mp4")?
+        std.sys.write_text(film, "film 160")?
+        let (out, facts, b) = (tmp.join("out")?, read_facts(), world()?)
+        b.films[0].path = film
+        let clip = b.films[0].clips[0].id.clone()
+        do_task(mut b, .Order { number: 1, order: .Export { clips: [clip.clone()], format: .Tall, captions: .Bold, anyway: false } })
+        do_task(mut b, .Order { number: 2, order: .FindClips { source: "f", brief: shell.Private { text: "" }, length: .Upto { seconds: 20 } } })
+        let assert .Some(s) = b.films[0].search
+        Faults.fill(true)
+        let short = clipper.suggest(facts, options_for(.Upto { seconds: 20 }, "", [], .{}))?
+        do_task(mut b, .Searched { ticket: s.ticket, source: "f", by: .User, suggestions: clipper.Suggestions { candidates: short.clone(), model_failure: .None } })
+        write_rest(mut b, out)
+        assert b.later.len() == 1 && b.films[0].finding is .Running { .. }
+        do_task(mut b, .Order { number: 3, order: .Play { clip: clip.clone(), format: .Tall, captions: .Bold } })
+        assert Films.now().playing && Board.take_problem() is .None
+        do_task(mut b, .Order { number: 4, order: .CancelExport })
+        assert b.line.is_empty() && shape_of(b, b.films[0]).exports == [(clip.clone(), .Cancelled)] && Board.take_problem() is .None
+        do_task(mut b, .Order { number: 5, order: .Decide { clip: clip.clone(), decision: .Accepted } })
+        assert Board.take_problem() is .Some(_)
+        Faults.fill(false)
+        write_rest(mut b, out)
+        read_touched(mut b)?
+        assert b.later.is_empty() && b.ended.is_empty() && b.films[0].finding is .Done && Board.is_saved(s.ticket)
+        // What was found next to the two that stay.
+        assert !short.is_empty() && b.films[0].clips.len() > 2 && b.films[0].past.len() > 2
+        // A clip from before the search: at the same place it counts, elsewhere the user hears why not.
+        let gone = Link { number: 0, by_hand: false, start_us: b.films[0].links.lookup(clip).map({ move l => l.start_us }) ?? 0, end_us: b.films[0].links.lookup(clip).map({ move l => l.end_us }) ?? 0, words: .None, title: "", layout: .OneFace }
+        b.films[0].past.insert("old", gone.clone())
+        b.films[0].past.insert("other", Link { start_us: 150_000_000, end_us: 151_000_000, title: "", ..gone })
+        do_task(mut b, .Order { number: 6, order: .Decide { clip: "old", decision: .Accepted } })
+        do_task(mut b, .Order { number: 7, order: .Decide { clip: "other", decision: .Accepted } })
+        read_touched(mut b)?
+        assert Board.take_problem() == .Some(REPLACED) && b.films[0].clips.any({ c => c.id == clip && c.decision is .Accepted })
+    }
+}
+
+test "what a crash left of an export goes at the next start, and nothing else" {
+    provide { Machine, sql.sqlite.Memory, jobs.Queue.Live, Board.Live } {
+        let _ = store.migrate(clipper.clips_schema())?
+        let _ = store.migrate(kept_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-clips")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let (own, other, mine) = (tmp.join("${WORK_PREFIX}1")?, tmp.join("${WORK_PREFIX}2")?, tmp.join("holiday")?)
+        for d in [own.clone(), other.clone(), mine.clone()] { std.sys.Fs.make_dir_all(d)?; std.sys.write_text(std.path.join(d, "a.part"), "x")? }
+        let e = ExportRow { name: "a", format: "tall", captions: "bold", anyway: false, state: "waiting", detail: own.clone(), findings: "[]" }
+        keep_export("f", e)?
+        // Whatever stands in the database, only a folder with the name of one that was made for an export goes.
+        keep_export("f", ExportRow { name: "b", detail: mine.clone(), ..e })?
+        end_old_exports()?
+        assert !(std.sys.Fs.exists(own)?) && std.sys.Fs.exists(other)? && std.sys.Fs.exists(mine)?
+        assert waiting_exports()?.is_empty()
+        // A finished file takes the first free name and never the place of another.
+        let made = std.path.join(other, "Talk.mp4")
+        std.sys.write_text(tmp.join("Talk.mp4")?, "first")?
+        std.sys.write_text(made, "second")?
+        let to = move_out(made, tmp.path())?
+        assert name_of(to) == "Talk 2.mp4" && std.sys.Fs.read_text(to)? == "second" && std.sys.Fs.read_text(tmp.join("Talk.mp4")?)? == "first"
+    }
+}
+
+test "quitting waits once for a database that takes nothing" {
+    provide { Machine, StageLive, sql.sqlite.Memory, FaultsLive, Faulty, jobs.Queue.Live, FakeApp, FakeFilms, Board.Live, proxy.Proxies.Off } {
+        let _ = store.migrate(clipper.clips_schema())?
+        let _ = store.migrate(kept_schema())?
+        let b = world()?
+        let clip = b.films[0].clips[0].id.clone()
+        Faults.fill(true)
+        Board.close()
+        for n in 1..6u64 { do_task(mut b, .Order { number: n, order: .Decide { clip: clip.clone(), decision: .Accepted } }) }
+        // The first was tried. Each of the others would have waited for seconds.
+        assert b.orders_seen == 1 && b.write_failed
+        stop_work(mut b)
+        Faults.fill(false)
+        assert page_of(b) == page_of(fresh_book(read_facts())?)
+    }
+}
