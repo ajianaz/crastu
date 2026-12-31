@@ -5,7 +5,10 @@ namespace dictation
 pub struct Limits {
     pub min_hold_ms: u64 = 200
     pub max_recording_ms: u64 = 300_000
+    /// How long a transcription may take, with loading the model and the cleanup: a fixed part, and
+    /// this much more for each second of the recording.
     pub transcribe_timeout_ms: u64 = 120_000
+    pub transcribe_per_second_ms: u64 = 2_000
     pub done_ms: u64 = 1_500
     pub failed_ms: u64 = 4_000
     pub max_waiting: u64 = 3
@@ -99,15 +102,19 @@ pub struct Machine {
     /// The recording the worker is on, also after it took too long: a transcription cannot be
     /// interrupted, and nothing else is sent before its answer.
     priv at_worker: Option<u64>
+    /// The recording that took too long, until its answer comes: the text is still worth keeping.
+    priv late: Option<Utterance>
     /// Texts that no app took, oldest first. In memory only.
     priv kept: Vec<Kept>
     /// The last text that landed, for pasting it once more.
     priv last: Option<Kept>
     priv news: Vec<News>
+    /// The program ends: texts still go to the history, and nowhere else.
+    priv closing: bool
 }
 
 pub fn Machine.new(limits: Limits) -> Machine {
-    Machine { limits, next_id: 1, recording: .None, waiting: [], notice: .None, notice_until_ms: 0, level: 0.0, held_since_ms: .None, at_worker: .None, kept: [], last: .None, news: [] }
+    Machine { limits, next_id: 1, recording: .None, waiting: [], notice: .None, notice_until_ms: 0, level: 0.0, held_since_ms: .None, at_worker: .None, late: .None, kept: [], last: .None, news: [], closing: false }
 }
 
 pub fn Machine.is_recording(m: Machine) -> bool { m.recording is .Some(_) }
@@ -129,16 +136,39 @@ pub fn Machine.last_text(m: Machine) -> Option<str> {
 /// What happened since the last call, oldest first.
 pub fn Machine.take_news(mut m: Machine) -> Vec<News> { std.mem.take(mut m.news) }
 
+/// Forgets the recording in progress, what is shown and the kept texts. Recordings that have no text
+/// yet stay: their texts still come out as `News`, and are not inserted.
+pub fn Machine.close(mut m: Machine) {
+    m.closing = true
+    m.recording = .None
+    m.notice = .None
+    m.held_since_ms = .None
+    m.kept.clear()
+    m.last = .None
+    m.waiting.retain { u => u.stage is .Waiting | .Transcribing { .. } }
+}
+
+/// How many finished recordings have no text yet.
+pub fn Machine.pending(m: Machine) -> u64 {
+    let n: u64 = if m.late is .Some(_) { 1 } else { 0 }
+    for u in m.waiting { if u.stage is .Waiting | .Transcribing { .. } { n += 1 } }
+    n
+}
+
+/// The key is up, but that does not end a recording: it is tapped, not held.
+pub fn Machine.let_go(mut m: Machine) { m.held_since_ms = .None }
+
 /// Lets go of the newest kept text, once the user has it another way.
 pub fn Machine.release_last(mut m: Machine) { let _ = m.kept.pop() ?? return }
 
 /// True when nothing is in progress and nothing is shown. Kept texts do not count.
 pub fn Machine.is_idle(m: Machine) -> bool {
-    m.recording is .None && m.notice is .None && m.waiting.is_empty()
+    m.closing || (m.recording is .None && m.notice is .None && m.waiting.is_empty())
 }
 
 /// What the pill shows: the recording first, then a result or failure, then the oldest waiting text.
 pub fn Machine.phase(m: Machine, now_ms: u64) -> ports.DictationPhase {
+    if m.closing { return .Idle }
     if m.recording is .Some(r) {
         return .Listening { level: m.level, elapsed_ms: std.num.min(since(now_ms, r.started_ms), 0xFFFF_FFFF).to_u32() }
     }
@@ -245,27 +275,27 @@ priv fn Machine.transcribe_next(mut m: Machine, now_ms: u64, mut out: Vec<Comman
 
 priv fn Machine.transcribed(mut m: Machine, now_ms: u64, id: u64, move result: Result<ports.Transcript, ports.Failure>, move raw: str, mut out: Vec<Command>) {
     if m.at_worker == .Some(id) { m.at_worker = .None }
-    // An answer after the timeout, or a second answer, finds nothing here and is dropped.
     let .Some(i) = m.find(id) else {
+        // Too late to insert: the user has moved on. A second answer finds nothing here either.
+        if m.late is .Some(l) && l.id == id {
+            let target = l.target.clone()
+            let samples = l.samples
+            m.late = .None
+            if move result is .Ok(t) && m.hear(id, target, samples, move t, move raw) is .Some(text) && !m.closing {
+                m.keep(Kept { id, text: move text })
+            }
+        }
         m.transcribe_next(now_ms, mut out)
         return
     }
     if !(m.waiting[i].stage is .Transcribing { .. }) { return }
     match move result {
         .Ok(t) => {
-            // A cleaned text may have line breaks on purpose.
-            let text = if raw.is_empty() { tidy(t.text) } else { t.text.clone() }
-            if text.trim().is_empty() { m.drop_at(i) } else {
-                m.news.push(.Spoken {
-                    id
-                    text: text.clone()
-                    raw: if raw.is_empty() { t.text.clone() } else { move raw }
-                    target: m.waiting[i].target.clone()
-                    language: t.language.clone()
-                    duration_ms: std.num.min(m.waiting[i].samples * 1_000 / ports.SPEECH_RATE.to_u64(), 0xFFFF_FFFF).to_u32()
-                })
-                m.waiting[i].stage = .Ready { text: move text, since_ms: now_ms }
-            }
+            let target = m.waiting[i].target.clone()
+            let text = m.hear(id, target, m.waiting[i].samples, move t, move raw)
+            if move text is .Some(words) && !m.closing {
+                m.waiting[i].stage = .Ready { text: move words, since_ms: now_ms }
+            } else { m.drop_at(i) }
         }
         .Err(reason) => {
             m.drop_at(i)
@@ -274,6 +304,24 @@ priv fn Machine.transcribed(mut m: Machine, now_ms: u64, id: u64, move result: R
     }
     m.transcribe_next(now_ms, mut out)
 }
+
+/// Tells the history of a text and returns it, or `.None` when nothing was said.
+priv fn Machine.hear(mut m: Machine, id: u64, target: ports.FocusTarget, samples: u64, move t: ports.Transcript, move raw: str) -> Option<str> {
+    // A cleaned text may have line breaks on purpose.
+    let text = if raw.is_empty() { tidy(t.text) } else { t.text.clone() }
+    if text.trim().is_empty() { return .None }
+    m.news.push(.Spoken {
+        id
+        text: text.clone()
+        raw: if raw.is_empty() { t.text.clone() } else { move raw }
+        target: target.clone()
+        language: t.language.clone()
+        duration_ms: std.num.min(length_ms(samples), 0xFFFF_FFFF).to_u32()
+    })
+    .Some(move text)
+}
+
+priv fn length_ms(samples: u64) -> u64 { samples * 1_000 / ports.SPEECH_RATE.to_u64() }
 
 priv fn Machine.inserted(mut m: Machine, now_ms: u64, id: u64, move result: Result<ports.InsertReport, ports.Failure>) {
     let .Some(i) = m.find(id) else { return }
@@ -354,11 +402,11 @@ priv fn Machine.expire_notice(mut m: Machine, now_ms: u64) {
 priv fn Machine.expire_transcription(mut m: Machine, now_ms: u64, mut out: Vec<Command>) {
     for i in 0..m.waiting.len() {
         let late = if m.waiting[i].stage is .Transcribing { since_ms } {
-            since(now_ms, since_ms) >= m.limits.transcribe_timeout_ms
+            since(now_ms, since_ms) >= m.limits.transcribe_timeout_ms + length_ms(m.waiting[i].samples) * m.limits.transcribe_per_second_ms / 1_000
         } else { false }
         if late {
             out.push(.Forget { id: m.waiting[i].id })
-            m.drop_at(i)
+            m.late = m.waiting.try_remove(i)
             m.fail_with(now_ms, ports.Failure { kind: .Timeout, message: "Transcribing took too long" })
             return
         }

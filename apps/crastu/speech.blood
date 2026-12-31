@@ -26,6 +26,7 @@ fn release_size(m: models.Model) -> Option<str> {
 /// Whether there is a model to dictate with. The microphone asks before the user speaks, so that
 /// nobody talks into nothing.
 pub shareable service Readiness {
+    /// Whether a recording may start.
     fn has_model() -> bool;
     fn set_model(there: bool);
 }
@@ -70,15 +71,29 @@ pub fn run(
         let first = std.mem.replace(mut next, .None)
         if model is .Some(config) {
             provide { sherpa.Whisper(config) } {
-                next = dictation.serve_while(jobs, replies, move first, { => installed_model(catalogue, dir) == model }, { => options() })
+                next = dictation.serve_while(jobs, replies, move first, { job => stays(job, installed_model(catalogue, dir), model) }, { => options() })
             }
         } else {
             provide { NoModel } {
-                next = dictation.serve_while(jobs, replies, move first, { => installed_model(catalogue, dir) is .None }, { => options() })
+                next = dictation.serve_while(jobs, replies, move first, { _job => installed_model(catalogue, dir) is .None }, { => options() })
             }
         }
         if next is .None { return }
     }
+}
+
+/// Whether the loaded `model` takes `job`, now that the settings name `now`. A recording is never
+/// handed to nobody: when the wanted model is missing, the loaded one still takes what was said. It
+/// goes at the second wake that finds this. The first closes the microphone, and as nothing wakes this
+/// thread during a recording, the last one is here before the second.
+fn stays(job: dictation.Job, now: Option<sherpa.WhisperConfig>, model: Option<sherpa.WhisperConfig>) -> bool needs { Readiness } {
+    if now is .Some(_) {
+        Readiness.set_model(true)
+        return now == model
+    }
+    let known = !Readiness.has_model()
+    Readiness.set_model(false)
+    job.id != 0 || !known
 }
 
 pub fn options() -> ports.SpeechOptions needs { crastu.prefs.Prefs } {
@@ -87,7 +102,7 @@ pub fn options() -> ports.SpeechOptions needs { crastu.prefs.Prefs } {
 
 /// Cleans with the rules, and with the user's model when there is one. Runs on the speech thread.
 pub layer Cleaner: dictation.Polish needs {
-    crastu.prefs.Prefs, store.Secrets, crastu.text_model.Addresses, http.Client, ports.NetGate, std.Log
+    crastu.prefs.Prefs, ports.Secrets, crastu.text_model.Addresses, http.Client, ports.NetGate, std.Log
 } {
     fn polish(raw: str, app: str) -> str {
         let options = cleanup.Options { style: cleanup.Style.for_app(app), vocabulary: crastu.prefs.words(crastu.prefs.VOCABULARY_KEY) }

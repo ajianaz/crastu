@@ -1,0 +1,84 @@
+namespace mac_shell
+
+fn state() -> ports.MenuState { ports.MenuState { has_last: true, key: "Right Option", offline: false } }
+
+fn row_of(s: ports.MenuState, event: ports.MenuEvent) -> Row {
+    for r in rows(s) { if r.event == .Some(event) { return r.clone() } }
+    Row { title: "missing" }
+}
+
+test "the rows come in the agreed order" {
+    let titles = [r.title.clone() for r in rows(state())]
+    assert titles == [
+        "Open Crastu", "", "Paste last dictation", "Copy last dictation", "",
+        "Dictation key: Right Option", "Offline", "", "Quit Crastu",
+    ]
+}
+
+test "the state changes ticks and enabled rows, never the number of rows" {
+    let s = ports.MenuState { has_last: false, key: "Fn", offline: true, offline_locked: true }
+    assert rows(s).len() == rows(state()).len()
+    assert !row_of(s, .PasteLast).enabled
+    assert !row_of(s, .CopyLast).enabled
+    assert row_of(s, .ToggleOffline).ticked
+    assert !row_of(s, .ToggleOffline).enabled
+    assert row_of(state(), .PasteLast).enabled
+    assert flags_of(row_of(state(), .ToggleOffline)) == ENABLED
+    assert row_of(s, .Open).enabled
+    assert row_of(s, .Quit).enabled
+}
+
+test "the dictation key is a line that cannot be chosen" {
+    let line = rows(state())[5].clone()
+    assert !line.enabled
+    assert line.event is .None
+    assert code_of(line.event) == 0
+}
+
+test "every event survives the trip through C" {
+    for e in [ports.MenuEvent.Open, ports.MenuEvent.PasteLast, ports.MenuEvent.CopyLast, ports.MenuEvent.ToggleOffline, ports.MenuEvent.Quit] {
+        assert event_of(code_of(.Some(e))) == .Some(e)
+    }
+    assert event_of(0) is .None
+    assert event_of(99) is .None
+}
+
+test "a refusal says what to do" {
+    let f = failure_of(REFUSED)
+    assert f.kind == ports.FailureKind.Permission
+    assert f.message.contains(SERVICE)
+}
+
+// Without a window there is no NSApplication either, so this holds everywhere.
+test "without an app the menu bar does nothing" {
+    provide { MenuSys, MacMenuBar } {
+        ports.MenuBar.set(state())
+        ports.MenuBar.set(state())
+        assert ports.MenuBar.poll() is .None
+    }
+}
+
+@target(os: "linux")
+test "off macOS secrets are not supported" {
+    provide { KeychainSys, Keychain } {
+        assert (try ports.Secrets.get("a")) is .Err(ports.Failure { kind: .Unsupported, .. })
+        assert (try ports.Secrets.set("a", "b")) is .Err(ports.Failure { kind: .Unsupported, .. })
+        assert (try ports.Secrets.delete("a")) is .Err(ports.Failure { kind: .Unsupported, .. })
+    }
+}
+
+// Items this process made itself are read without a dialog. The service is not the app's own.
+@target(os: "macos") @timeout(ms: 20000)
+test "a secret is kept, replaced and deleted in the Keychain" {
+    provide { KeychainSys } {
+        let service = "dev.crastu.desktop.tests"
+        remove(service, "probe")?
+        assert read(service, "probe")? is .None
+        save(service, "probe", "one")?
+        save(service, "probe", "two é")?
+        assert read(service, "probe")? == .Some("two é")
+        remove(service, "probe")?
+        remove(service, "probe")?
+        assert read(service, "probe")? is .None
+    }
+}

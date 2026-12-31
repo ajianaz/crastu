@@ -44,6 +44,11 @@ test "a text is in the history with what was heard and how it landed, also after
                 assert found[0].text == "hello world" && found[0].raw == "um hello world" && found[0].app == "Notes"
                 assert found[0].seconds == 3 && found[0].how == .Some(.Type) && found[0].language == .Some("en")
                 assert crastu.desk.Desk.changed().history
+                assert (try crastu.desk.Desk.carry_out(.Clear)) is .Ok(.Answer { yes: true })
+                assert entries_when(all()) { e => e.is_empty() }.is_empty()
+                assert (try crastu.desk.Desk.entries(all())) == .Ok([])
+                crastu.desk.Desk.tell(spoken(2, "hello world"))
+                assert entries_when(all()) { e => e.len() == 1 }.len() == 1
             }
         }
         provide { crastu.desk.Live } {
@@ -138,7 +143,7 @@ fn files_hold(dir: str, word: str) -> bool needs { std.sys.Fs } fails { std.sys.
 
 /// An entry whose text, raw text and app are all words to look for.
 fn store_word(mut book: crastu.history.Book, dir: str, id: u64, word: str)
-    needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     book.hear(.Spoken {
         id, text: "text$word", raw: "raw$word", target: notes_app(), language: .None, duration_ms: 1,
     })
@@ -204,5 +209,114 @@ test "a side file that cannot be read is kept" {
         std.sys.Fs.write(side, std.bytes.of_str("[{ half a text"))?
         assert crastu.history.Book.open(tmp.path()).waiting.is_empty()
         assert std.sys.Fs.read_text("$side.damaged")?.contains("half a text") && !std.sys.Fs.exists(side)?
+    }
+}
+
+test "a side file that outlives the storing of its texts does not store them twice" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-desk")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let path = store.database_file(dir)?
+        provide { sql.sqlite.Open(path, .{}) } {
+            let _ = store.migrate(store.history_schema())?
+            let _ = store.migrate(crastu.history.details_schema())?
+            let book = crastu.history.Book.empty()
+            book.hear(spoken(1, "one"))
+            book.hear(spoken(2, "two"))
+            book.save_waiting(dir)?
+            let side = std.path.join(dir, crastu.history.WAITING_FILE)
+            let left = std.sys.Fs.read_text(side)?
+            assert book.store_all(dir)? == 2 && !std.sys.Fs.exists(side)?
+            // As after a crash before the file was removed.
+            std.sys.Fs.write(side, std.bytes.of_str(left))?
+            let again = crastu.history.Book.open(dir)
+            assert again.waiting.len() == 2
+            let _ = again.store_all(dir)?
+            assert store.history_list(store.HistoryFilter { limit: 10 })?.len() == 2 && !std.sys.Fs.exists(side)?
+        }
+    }
+}
+
+test "an entry is stored with what was heard, or not at all" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-desk")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let path = store.database_file(dir)?
+        provide { sql.sqlite.Open(path, .{}) } {
+            let _ = store.migrate(store.history_schema())?
+            let _ = store.migrate(crastu.history.details_schema())?
+            let _ = sql"CREATE TRIGGER broken BEFORE INSERT ON dictation_details BEGIN SELECT RAISE(ABORT, 'no'); END".exec()?
+            let book = crastu.history.Book.empty()
+            book.hear(spoken(1, "one"))
+            assert (try book.store_all(dir)) is .Err(_)
+            assert store.history_list(store.HistoryFilter { limit: 10 })?.is_empty() && book.waiting.len() == 1
+            let _ = sql"DROP TRIGGER broken".exec()?
+            assert book.store_all(dir)? == 1 && store.history_list(store.HistoryFilter { limit: 10 })?.len() == 1
+        }
+    }
+}
+
+test "deleting everything also takes what waits and the damaged side file" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-desk")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let path = store.database_file(dir)?
+        provide { sql.sqlite.Open(path, .{}) } {
+            let _ = store.migrate(store.history_schema())?
+            let _ = store.migrate(crastu.history.details_schema())?
+            std.sys.Fs.write(std.path.join(dir, crastu.history.WAITING_FILE), std.bytes.of_str("[{ zanzibar"))?
+            let book = crastu.history.Book.open(dir)
+            store_word(mut book, dir, 1, "zanzibar")?
+            book.hear(spoken(2, "zanzibar"))
+            book.save_waiting(dir)?
+            assert files_hold(dir, "zanzibar")?
+            assert book.clear(dir)? == 1 && book.waiting.is_empty()
+            crastu.history.scrub_owed()?
+            assert !files_hold(dir, "zanzibar")?
+        }
+    }
+}
+
+fn days_ago(n: i64) -> std.time.Timestamp needs { std.sys.Clock } {
+    std.time.Timestamp { ns: std.sys.Clock.wall().ns - n * 86_400_000_000_000 }
+}
+
+test "a damaged side file goes after a week" {
+    provide { std.sys.Host, std.Log.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-desk")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let side = std.path.join(dir, crastu.history.WAITING_FILE)
+        let aside = std.path.join(dir, crastu.history.DAMAGED_FILE)
+        std.sys.Fs.write(side, std.bytes.of_str("[{ half a text"))?
+        std.sys.Fs.set_times(side, .Omit, .At { value: days_ago(30) })?
+        let _ = crastu.history.Book.open(dir)
+        // Its days count from the moment it was set aside.
+        crastu.history.forget_damaged(dir)
+        assert std.sys.Fs.exists(aside)?
+        std.sys.Fs.set_times(aside, .Omit, .At { value: days_ago(8) })?
+        crastu.history.forget_damaged(dir)
+        assert !std.sys.Fs.exists(aside)?
+    }
+}
+
+test "a second Crastu is told that there is one, until the first ends" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-desk")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let first = crastu.single.claim(.Some(tmp.path().clone()))
+        let second = crastu.single.claim(.Some(tmp.path().clone()))
+        assert !first.taken && second.taken
+        second.release()
+        first.release()
+        let third = crastu.single.claim(.Some(tmp.path().clone()))
+        assert !third.taken
+        third.release()
+        let nowhere = crastu.single.claim(.None)
+        assert !nowhere.taken
+        nowhere.release()
     }
 }

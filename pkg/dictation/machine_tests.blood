@@ -203,11 +203,11 @@ test "every failed step shows its reason and goes back to idle by itself" {
     assert other.phase() == shown
 }
 
-test "a recogniser that never answers times out, and its late answer is dropped" {
+test "a recogniser that takes too long is given up, and its late text is kept but not inserted" {
     let r = rig()
     let _ = r.speak(1, "Notes")
     let _ = r.speak(2, "Notes")
-    assert r.tick(118_999).is_empty()
+    assert r.tick(120_999).is_empty()
     // The worker is still on the first: sending the second now would only let it time out too.
     assert r.tick(1) == [.Forget { id: 1 }]
     assert r.phase() is .Failed { .. }
@@ -217,6 +217,9 @@ test "a recogniser that never answers times out, and its late answer is dropped"
     assert r.send(.Up { at_ms: r.now }).is_empty()
     assert r.send(said(1, "too late")) == [.Transcribe { id: 2 }]
     assert r.tick(16).is_empty()
+    let news = r.m.take_news()
+    assert news.len() == 1 && news[0] is .Spoken { id: 1, .. } && r.m.last_kept() == .Some("too late")
+    assert r.send(said(1, "twice")).is_empty() && r.m.take_news().is_empty()
     let _ = r.send(said(2, "in time"))
     assert r.tick(16) == [.Insert { id: 2, text: "in time", target: app("Notes") }]
 }
@@ -349,4 +352,13 @@ test "tidy trims and collapses white space and keeps the words" {
     assert dictation.tidy("um, UM - 'ok'") == "um, UM - 'ok'"
     assert dictation.tidy(" \n ") == ""
     assert dictation.tidy("日本 語 👍") == "日本 語 👍"
+}
+
+test "a long recording may take longer" {
+    let r = rig()
+    let _ = r.down("Notes")
+    assert r.tick(300_000) == [.StopMic { id: 1 }]
+    let _ = r.send(.Captured { id: 1, samples: 4_800_000 })
+    assert r.tick(719_999).is_empty()
+    assert r.tick(1) == [.Forget { id: 1 }]
 }
