@@ -1,0 +1,103 @@
+/// A window without a display, over the fake services. Shared by the tests of this package.
+namespace views
+
+priv layer World = { shell.Fake }
+
+/// What the toolkit's test loop holds: the state it draws and the messages it was sent.
+priv struct Turn { state: shell.State, sent: Vec<shell.Msg> = [] }
+
+priv struct Desk { scene: ui.Scene<shell.Msg>, screen: ui.FakeShell, state: shell.State, sent: Vec<shell.Msg> = [] }
+
+/// Changes the fake world.
+priv fn change(edit: |mut shell.World| -> ()) needs { shell.FakeControl } {
+    let w = shell.FakeControl.world()
+    edit(mut w)
+    shell.FakeControl.set_world(w)
+}
+
+priv fn entry(id: str, app: str, text: str) -> shell.HistoryEntry {
+    shell.HistoryEntry {
+        id: id.clone()
+        at: std.time.DateTime {
+            date: std.time.Date { year: 2026, month: 12, day: 31 }
+            time: std.time.TimeOfDay { hour: 9, minute: 5, second: 0, nano: 0 }
+        }
+        app: app.clone()
+        text: text.clone()
+        raw: "eh $text"
+        seconds: 7
+        language: .Some("en")
+        how: .Some(.Paste)
+    }
+}
+
+/// Two dictations, two agents and one installed model, after the setup.
+priv fn furnish() needs { shell.FakeControl } {
+    change() { mut w =>
+        w.settings = [shell.Line { label: "app.onboarded", value: "true" }]
+        w.history = [entry("2", "Slack", "Second text"), entry("1", "Notes", "First text")]
+        w.agents.agents = [shell.Agent { name: "tole", created_at: "2026-12-12T09:00:00Z" }, shell.Agent { name: "old", created_at: "", revoked: true }]
+        w.agents.recent = [shell.Call { at: "2026-12-31T10:42:00Z", agent: "tole", paired: true, tool: "history_search", decision: "auto", outcome: "ok" }]
+        w.installed = ["silero-vad"]
+    }
+}
+
+priv fn desk(width: f32, height: f32) -> Desk needs { World } {
+    let d = Desk { scene: ui.Scene.open<shell.Msg>(1024, width, height), screen: ui.FakeShell {}, state: shell.start() }
+    show(mut d)
+    d
+}
+
+priv fn show(mut d: Desk) {
+    d.scene.invalidate()
+    let _ = d.scene.step_with(d.state, mut d.screen, ui.OutlineText {}, { s, mut v => draw(s, mut v) })
+}
+
+/// One event, as the app handles it, and the frame after it.
+priv fn input(mut d: Desk, event: ui.Input) needs { World } {
+    let turn = Turn { state: d.state.clone() }
+    // The toolkit's own test loop cannot call services, so the messages are applied after it.
+    d.scene.input_with(mut turn, event, { a, mut v => draw(a.state, mut v) }, { mut a, move msg, move cmds => a.sent.push(move msg); cmds })
+    for msg in turn.sent { send(mut d, msg) }
+    show(mut d)
+}
+
+priv fn press_key(mut d: Desk, key: ui.KeyIn, mods: ui.Mods) needs { World } { input(mut d, .Key { key, mods }) }
+
+priv fn type_text(mut d: Desk, text: str) needs { World } { input(mut d, .Commit { text: text.clone() }) }
+
+/// A message from outside the window.
+priv fn send(mut d: Desk, msg: shell.Msg) needs { World } {
+    let focus = shell.update(mut d.state, msg.clone())
+    d.sent.push(msg.clone())
+    show(mut d)
+    if focus is .Some(f) { input(mut d, .Focus { id: focus_id(f, ui.Id.root()) }) }
+}
+
+priv fn row(part: str) -> Option<u64> {
+    let i: Option<u64> = try std.num.parse_u64(part)
+    i
+}
+
+/// The node at a path of keys; a number is a row's index.
+priv fn at(path: str) -> ui.Id {
+    let id = ui.Id.root()
+    for part in path.split("/") {
+        id = match row(part) { .Some(i) => id.index(i), .None => id.child(part) }
+    }
+    id
+}
+
+priv fn is_shown(d: Desk, path: str) -> bool { d.scene.rect_of(at(path)) is .Some(_) }
+
+/// Clicks the middle of a node with the pointer. False when it is not there.
+priv fn click(mut d: Desk, path: str) -> bool needs { World } {
+    let .Some(r) = d.scene.rect_of(at(path)) else { return false }
+    let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    input(mut d, .Move { x, y })
+    input(mut d, .Down { x, y })
+    input(mut d, .Up { x, y })
+    true
+}
+
+priv fn has_focus(d: Desk, path: str) -> bool { d.scene.focused() == at(path) }

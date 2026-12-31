@@ -1,0 +1,43 @@
+/// The main window with sample data, so that it can be looked at without the rest of Crastu.
+/// Nothing is stored, downloaded or sent.
+namespace views.demo
+
+priv const USAGE: str = "usage: views-demo [--setup | --pictures FOLDER [--headless-daemon]]"
+
+@derive(Copy, Eq)
+priv enum Win { Main }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, shell.Fake } {
+        let args = std.os.args()
+        if args.len() == 0 { return open_window(false) }
+        if args.len() == 1 && args[0] == "--setup" { return open_window(true) }
+        // `--headless-daemon` is for the window host of `ui`, which reads it itself on Linux.
+        let pictures = args.len() == 2 || (args.len() == 3 && args[2] == "--headless-daemon")
+        if pictures && args[0] == "--pictures" { return views.demo.pictures.save_all(args[1]) }
+        std.sys.Stdio.eprintln(USAGE)
+        2
+    }
+}
+
+/// Every service the window asks for.
+layer Services = { shell.Fake }
+
+priv fn open_window(setup: bool) -> u8 needs { ui.WindowHost, Services } {
+    views.demo.sample.fill(setup)
+    let s = shell.start()
+    let r = ui.app.Runner.open<Win, shell.Msg>()
+    defer r.close()
+    while r.next(
+        mut s,
+        { s, mut sh =>
+            sh.window_with(.Main, "Crastu", views.window_spec(s))
+            if s.tick_ms() is .Some(ms) { sh.every("tick", std.time.millis(ms.to_i64()), .Tick(ms)) }
+        },
+        { _w, s, mut v => views.draw(s, mut v) },
+        { mut s, move msg, mut cmds =>
+            if shell.update(mut s, move msg) is .Some(f) { cmds.focus(views.focus_id(f, ui.Id.root())) }
+        },
+    ) {}
+    if r.has_open_error(.Main) { 2 } else { 0 }
+}

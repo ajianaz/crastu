@@ -1,0 +1,113 @@
+/// What lies over the window: the command palette, the question and the toasts.
+namespace views
+
+priv const PALETTE_WIDTH: f32 = 560.0
+priv const PALETTE_TOP: f32 = 96.0
+priv const DIALOG_WIDTH: f32 = 440.0
+priv const TOAST_WIDTH: f32 = 380.0
+priv const GROUP_WIDTH: f32 = 84.0
+priv const SCRIM: f32 = 0.5
+
+/// Darkens the window and keeps clicks and the focus away from it. A click on it sends `close`.
+priv fn modal(mut v: ui.View<shell.Msg>, key: str, justify: ui.Justify, top: f32, width: f32, close: shell.Msg, l: Look, body: |mut ui.View<shell.Msg>| -> ()) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(l.t.scrim.with_alpha(SCRIM)) })
+    v.stack(key, ui.Box { h: .Fill, style: scrim }) { mut v =>
+        v.key(.Escape, ui.Mods {}, close.clone())
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("outside", ui.Box { h: .Fill, style: clear })
+        // Tab stops here too, as in the dialog of `ui.kit`; Enter then closes, which is safe.
+        v.on_click(close.clone())
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, align: .Center, justify, pad: ui.Insets { left: design.SPACE_24, top, right: design.SPACE_24, bottom: design.SPACE_24 } }) { mut v =>
+            let panel = v.style(ui.Style {
+                overlay: true
+                bg: .Some(l.t.raised)
+                border_w: LINE
+                border: .Some(l.t.border)
+                radius: design.RADIUS_CARD
+                shadow_blur: design.SPACE_32
+                shadow_dy: design.SPACE_16
+                shadow_alpha: 0.28
+            })
+            v.col("panel", ui.Box { max_w: width, style: panel }) { mut v =>
+                v.describe_dialog()
+                body(mut v)
+            }
+        }
+    }
+}
+
+priv fn question(mut v: ui.View<shell.Msg>, d: shell.Dialog, l: Look) {
+    modal(mut v, "question", .Center, design.SPACE_24, DIALOG_WIDTH, d.cancel.msg, l) { mut v =>
+        v.col("inside", ui.Box { gap: design.SPACE_12, pad: ui.Insets.all(design.SPACE_20) }) { mut v =>
+            prose(mut v, "title", d.title, design.title(), l.t.text)
+            v.describe_heading()
+            prose(mut v, "text", d.text, design.body(), l.t.text_2)
+            v.row("buttons", ui.Box { gap: design.SPACE_8, justify: .End }) { mut v =>
+                button(mut v, "cancel", d.cancel, l)
+                button(mut v, "confirm", d.confirm, l)
+            }
+        }
+    }
+}
+
+priv fn palette(mut v: ui.View<shell.Msg>, p: shell.PaletteView, l: Look) {
+    modal(mut v, "palette", .Start, PALETTE_TOP, PALETTE_WIDTH, .Palette(.Close), l) { mut v =>
+        v.row("find", ui.Box { pad: ui.Insets.all(design.SPACE_12) }) { mut v =>
+            field(mut v, "field", p.placeholder, p.placeholder, p.query, false, l) { move text => shell.Msg.Palette(.Typed(move text)) }
+            v.on_key(.Up, ui.Mods {}, .Palette(.Up))
+            v.on_key(.Down, ui.Mods {}, .Palette(.Down))
+            v.on_key(.Enter, ui.Mods {}, .Palette(.Enter))
+        }
+        divider(mut v, l)
+        v.col("rows", ui.Box { pad: ui.Insets.all(design.SPACE_8), gap: design.SPACE_4 * 0.5 }) { mut v =>
+            if p.empty is .Some(text) { v.row("empty", ui.Box { pad: ui.Insets.all(design.SPACE_8) }) { mut v => hint(mut v, "text", text, l) } }
+            for i in 0..p.rows.len() { v.row_ix(i, ui.Box {}) { mut v => palette_row(mut v, p.rows[i], l) } }
+        }
+    }
+}
+
+priv fn palette_row(mut v: ui.View<shell.Msg>, r: shell.PaletteRow, l: Look) {
+    let st = v.style(ui.Style {
+        bg: .Some(if r.selected { l.t.accent_soft } else { ui.Color.clear() })
+        hover_bg: .Some(if r.selected { l.t.accent_soft } else { l.t.surface })
+        radius: design.RADIUS_CONTROL
+        pad: ui.Insets.xy(design.SPACE_12, 0.0)
+    })
+    v.row("row", ui.Box { h: .Fixed(l.hit + design.SPACE_4), gap: design.SPACE_12, align: .Center, style: st }) { mut v =>
+        v.on_click(r.msg.clone())
+        v.describe(if r.selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.describe_label(r.label)
+        let group = v.style(ui.Style { font: design.label(), color: .Some(l.t.text_2) })
+        v.text_box("group", r.group, .Fixed(GROUP_WIDTH), .Hug, group)
+        prose(mut v, "label", r.label, design.body(), l.t.text)
+        if !r.keys.is_empty() { words(mut v, "keys", r.keys, design.figures(), l.t.text_2) }
+    }
+}
+
+/// In the middle of the bottom edge: the corners hold the buttons of the inspector and Settings.
+priv fn toasts(mut v: ui.View<shell.Msg>, items: [shell.Toast], l: Look) {
+    if items.len() == 0 { return }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("toasts", ui.Box { h: .Fill, justify: .End, align: .Center, gap: design.SPACE_8, pad: ui.Insets.all(design.SPACE_16), style: layer }) { mut v =>
+        for t in items {
+            let st = v.style(ui.Style {
+                overlay: true
+                bg: .Some(l.t.raised)
+                border_w: LINE
+                border: .Some(l.t.border)
+                radius: design.RADIUS_CARD
+                pad: ui.Insets.all(design.SPACE_12)
+                shadow_blur: design.SPACE_20
+                shadow_dy: design.SPACE_8
+                shadow_alpha: 0.18
+            })
+            v.row_ix(t.id, ui.Box { max_w: TOAST_WIDTH, gap: design.SPACE_12, align: .Center, style: st }) { mut v =>
+                words(mut v, "mark", t.mark(), design.strong(), tone_ink(t.tone(), l))
+                prose(mut v, "text", t.text, design.body(), l.t.text)
+                v.describe_live_polite()
+                button(mut v, "dismiss", t.dismiss(), l)
+            }
+        }
+    }
+}

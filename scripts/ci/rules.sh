@@ -14,7 +14,10 @@ features="dictation voice clipper timeline"
 for m in $(git ls-files 'pkg/*package.blood' 'native/*package.blood'); do
     dir=$(dirname "$m"); own=$(basename "$dir")
     for d in $(deps_of "$m"); do
-        case "$d" in ui|ui.*) [ "$own" = design ] || fail "$m: only pkg/design and apps may depend on $d" ;; esac
+        case "$d" in ui|ui.*) case "$dir" in
+            pkg/design|pkg/views|pkg/views/demo) ;;
+            *) fail "$m: only pkg/design, pkg/views and apps may depend on $d" ;;
+        esac ;; esac
         for a in $features; do for b in $features; do
             if [ "$own" = "$a" ] && [ "$d" = "$b" ] && [ "$a/$b" != clipper/timeline ]; then
                 fail "$m: feature $a must not depend on feature $b"
@@ -23,7 +26,7 @@ for m in $(git ls-files 'pkg/*package.blood' 'native/*package.blood'); do
     done
     grep -qE '^ *caps:' "$m" || fail "$m: declare caps"
 done
-literals=$(git ls-files 'apps/crastu/*.blood' | grep -v _tests.blood | xargs -r grep -nE 'Color\.(rgb|rgba|hex)|0x[0-9A-Fa-f]{6,8}' || true)
+literals=$(git ls-files 'apps/crastu/*.blood' 'pkg/views/*.blood' | grep -v _tests.blood | xargs -r grep -nE 'Color\.(rgb|rgba|hex)|0x[0-9A-Fa-f]{6,8}' || true)
 [ -z "$literals" ] || fail "colours belong in pkg/design:
 $literals"
 exit "$bad"

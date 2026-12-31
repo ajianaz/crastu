@@ -1,0 +1,100 @@
+/// Every screen in every theme, density and size against the toolkit's own checks: no text that is
+/// cut off, no overlapping controls, no click target that is too small and enough contrast.
+namespace views
+
+priv const LONG: str = "Supercalifragilisticexpialidocious and a sentence that goes on for so long that no column of the window can hold it on a single line, whatever its width is"
+
+priv struct Screen { name: str, msgs: Vec<shell.Msg> }
+
+priv fn screens() -> Vec<Screen> {
+    [
+        Screen { name: "dictation", msgs: [.History(.Select("2"))] }
+        Screen { name: "dictation, folded", msgs: [.Do(.ToggleSidebar), .Do(.ToggleInspector)] }
+        Screen { name: "no match", msgs: [.History(.SearchTyped("nothing has this"))] }
+        Screen { name: "palette", msgs: [.Palette(.Open)] }
+        Screen { name: "appearance", msgs: [.Do(.OpenSettings(.Appearance))] }
+        Screen { name: "models", msgs: [.Do(.OpenSettings(.Models)), .Models(.Download("yunet"))] }
+        Screen { name: "models, offline", msgs: [.Do(.OpenSettings(.Models)), .Do(.SetOffline(true))] }
+        Screen { name: "agents", msgs: [.Do(.OpenSettings(.Agents)), .Agents(.NameTyped("Not Allowed"))] }
+        Screen { name: "token", msgs: [.Do(.OpenSettings(.Agents)), .Agents(.NameTyped("new")), .Agents(.Pair)] }
+        Screen { name: "question", msgs: [.Do(.OpenSettings(.Agents)), .Agents(.AskRevoke("tole"))] }
+        Screen { name: "shortcuts", msgs: [.Do(.OpenSettings(.Shortcuts))] }
+        Screen { name: "privacy", msgs: [.Do(.OpenSettings(.Privacy))] }
+        Screen { name: "about, toast", msgs: [.Do(.OpenSettings(.About)), .About(.CopyDiagnostics)] }
+    ]
+}
+
+priv fn setup_screens() -> Vec<Screen> {
+    [
+        Screen { name: "welcome", msgs: [] }
+        Screen { name: "permissions", msgs: [.Onboarding(.GoTo(.Permissions))] }
+        Screen { name: "setup models", msgs: [.Onboarding(.GoTo(.Models))] }
+        Screen { name: "setup shortcut", msgs: [.Onboarding(.GoTo(.Shortcut))] }
+        Screen { name: "setup agents", msgs: [.Onboarding(.GoTo(.Agents))] }
+        Screen { name: "setup done", msgs: [.Onboarding(.GoTo(.Done))] }
+    ]
+}
+
+/// What the checks find, one line each.
+priv fn findings(name: str, d: Desk) -> Vec<str> {
+    let theme: ui.tokens.Theme = if look(d.state.appearance).t.light { .Light } else { .Dark }
+    let found = ui.lint_layout(d.scene, ui.LayoutLintConfig { theme, check_viewport_read: true })
+    ui.lint_contrast(d.scene, ui.ContrastConfig { theme }, mut found)
+    ["$name: ${f.rule} ${f.detail} (${f.measured} against ${f.limit}) at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}" for f in found]
+}
+
+priv fn check(list: Vec<Screen>, width: f32, height: f32, looks: Vec<shell.Msg>) -> Vec<str> needs { World } {
+    let out: Vec<str> = []
+    for screen in list {
+        let d = desk(width, height)
+        for m in looks { send(mut d, m) }
+        for m in screen.msgs { send(mut d, m) }
+        out.append_move(findings(screen.name, d))
+    }
+    out
+}
+
+priv fn report(found: Vec<str>) needs { std.test.Asserts } {
+    for line in found { let _ = dbg(line.clone()) }
+    assert found.is_empty()
+}
+
+test "every page is sound in every theme" {
+    for theme in [shell.Theme.Graphite, .Paper, .Signal] {
+        provide { shell.Fake } {
+            furnish()
+            report(check(screens(), WIDTH, HEIGHT, [.Do(.SetTheme(theme))]))
+        }
+    }
+}
+
+test "every page is sound in the smallest window with large controls" {
+    provide { shell.Fake } {
+        furnish()
+        report(check(screens(), MIN_WIDTH, MIN_HEIGHT, [.Do(.SetDensity(.Comfortable))]))
+    }
+}
+
+test "every page is sound with long texts" {
+    provide { shell.Fake } {
+        furnish()
+        change() { mut w =>
+            w.history = [entry("2", "An app with a rather long name", LONG), entry("1", "Notes", LONG)]
+            w.agents.agents[0].name = "an-agent-name-of-the-longest-kind-that-the-host-allows-to-exist"
+            w.agents.recent[0].tool = LONG
+            w.catalogue[0].name = "A model with a name that is longer than most of the others"
+            w.catalogue[0].terms = .Conditional(LONG)
+            w.about.log_folder = .Some("/Users/somebody/Library/Logs/$LONG")
+        }
+        report(check(screens(), MIN_WIDTH, MIN_HEIGHT, []))
+    }
+}
+
+test "every step of the setup is sound, large and small" {
+    for (width, height) in [(WIDTH, HEIGHT), (MIN_WIDTH, MIN_HEIGHT)] {
+        provide { shell.Fake } {
+            change() { mut w => w.permissions = [shell.PermissionState { permission: .Microphone, status: .Granted }, shell.PermissionState { permission: .Accessibility, status: .Denied }] }
+            report(check(setup_screens(), width, height, []))
+        }
+    }
+}
