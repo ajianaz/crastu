@@ -1,0 +1,72 @@
+/// The work on files gives way while the user dictates.
+///
+/// - Between two steps it waits: a picture, a piece of sound, a piece of speech, a step of a copy.
+/// - FFmpeg runs at a low priority (`media.Programs.gives_way`), for what it does in between.
+/// - On a Mac, where the work is done in this process, its threads have the priority of utilities.
+///
+/// The player and the export are not under this: somebody waits for them.
+namespace crastu.quiet
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Recording, Writing }
+
+/// How long the work waits for one stage of a dictation. One that is stuck must not stop it for ever, and
+/// a long recording needs the machine only at its end, which is the next stage.
+const LIMIT_NS: u64 = 120_000_000_000
+
+/// What the user is dictating, told by the interface.
+pub shareable service Floor {
+    /// `.None` when nobody dictates.
+    fn put(stage: Option<Stage>);
+    /// Whether the work on files is to wait now.
+    fn is_taken() -> bool;
+}
+
+@derive(Copy)
+struct Taken { stage: Option<Stage> = .None, since: u64 = 0 }
+
+pub layer Live: Floor needs { std.sys.Clock } {
+    let now: std.sync.Mutex<Taken> = nobody()
+
+    fn put(stage: Option<Stage>) { now.with { mut t => if t.stage != stage { t = Taken { stage, since: std.sys.Clock.now() } } } }
+    fn is_taken() -> bool { now.with { mut t => t.stage is .Some(_) && std.sys.Clock.now() - t.since < LIMIT_NS } }
+}
+
+fn nobody() -> std.sync.Mutex<Taken> { std.sync.Mutex.new(Taken {}) }
+
+/// Waits until nobody dictates, or the threads are to end.
+pub fn give_way() needs { Floor, crastu.engines.Ending, std.sys.Clock } {
+    while Floor.is_taken() && !crastu.engines.Ending.is_set() { std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
+/// Files for work in the background. A program that writes to a pipe stops too while nobody reads.
+pub layer Reading: ports.Media needs { ports.Media, Floor, crastu.engines.Ending, std.sys.Clock } {
+    fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } { give_way(); ports.Media.open_video(path, want)? }
+    fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
+        give_way()
+        ports.Media.next_frame(reader, mut pixels)?
+    }
+    fn open_audio(path: str, rate: u32, channels: u32, start_us: u64) -> u64 fails { ports.Failure } {
+        give_way()
+        ports.Media.open_audio(path, rate, channels, start_us)?
+    }
+    fn read_audio(reader: u64, mut out: Vec<f32>, most: u64) -> u64 fails { ports.Failure } {
+        give_way()
+        ports.Media.read_audio(reader, mut out, most)?
+    }
+    fn open_copy(source: str, target: str, max_height: u32) -> u64 fails { ports.Failure } {
+        give_way()
+        ports.Media.open_copy(source, target, max_height)?
+    }
+    fn copy_step(copy: u64) -> Option<f32> fails { ports.Failure } { give_way(); ports.Media.copy_step(copy)? }
+    ..
+}
+
+/// Between two pieces of speech in the running job of `kind`: it gives way, and ends when the job was
+/// cancelled. Jobs with speech run one at a time.
+pub layer Pieces(kind: str): sherpa.Between needs { Floor, crastu.engines.Ending, jobs.Queue, std.sys.Clock } {
+    fn go_on() -> bool {
+        give_way()
+        !crastu.engines.Ending.is_set() && !jobs.Queue.active().any({ j => j.kind == kind && jobs.Queue.is_cancelled(j.id) })
+    }
+}

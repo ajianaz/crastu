@@ -1,0 +1,81 @@
+/// How much a film that is being read slows a dictation. Only with the test model:
+///   sh scripts/fetch-native.sh --test-model && blood test apps/crastu --tag pace --show-output
+namespace crastu.pace_tests
+
+const SPEAK_MS: i64 = 700
+
+/// Milliseconds from the end of the recording to the text, for `count` dictations while `goes_on`.
+fn dictate(samples: [f32], count: u64, goes_on: || -> bool) -> Vec<u64> needs { sherpa.Stt, sherpa.Engines, crastu.quiet.Floor, std.sys.Clock } {
+    let took: Vec<u64> = []
+    provide { sherpa.Gate.Live, sherpa.SharedWhisper(crastu.engines_tests.tiny()) } {
+        assert (try ports.Transcriber.warm_up()).is_ok()
+        while took.len() < count && goes_on() {
+            crastu.quiet.Floor.put(.Some(.Recording))
+            std.sys.Clock.sleep(std.time.millis(SPEAK_MS))
+            crastu.quiet.Floor.put(.Some(.Writing))
+            let from = std.sys.Clock.now()
+            let t = try ports.Transcriber.transcribe(samples, ports.SpeechOptions { language: .Some("en") })
+            assert t is .Ok(said) && said.text.contains("yellow lamps")
+            took.push((std.sys.Clock.now() - from) / 1_000_000)
+            crastu.quiet.Floor.put(.None)
+            std.sys.Clock.sleep(std.time.millis(300))
+        }
+    }
+    took.sort()
+    took
+}
+
+fn speech() -> Vec<f32> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("${crastu.engines_tests.TINY}/test_wavs/0.wav") ?? []
+    // 44 bytes of header, then 16-bit samples at the rate of the model.
+    [((bytes[44 + 2 * i].to_u16() | (bytes[45 + 2 * i].to_u16() << 8)).to_i16().to_f32() / 32768.0) for i in 0..(bytes.len() - 44) / 2]
+}
+
+/// Called with everything running.
+fn compare(film: str) needs {
+    sherpa.Stt, sherpa.Engines, jobs.Queue, proxy.Proxies, ports.Media, crastu.quiet.Floor, std.sys.Fs, std.sys.Clock, std.sys.Stdio
+} {
+    let samples = speech()
+    let idle = dictate(samples, 9, { => true })
+    assert (try ingest.import(film, .Some("en"))).is_ok()
+    let assert .Ok(info) = try ports.Media.probe(film)
+    let assert .Some(stamp) = proxy.stamp_of(film)
+    let assert .Ok(.Some(copy)) = try proxy.request(proxy.Source { path: film.clone(), fingerprint: "pace", info, stamp })
+    let from = std.sys.Clock.now()
+    let busy = dictate(samples, 15, { => !jobs.Queue.active().is_empty() })
+    std.sys.Stdio.eprintln("dictation: ${idle[4]} ms alone, with a film median ${busy[busy.len() / 2]} ms, worst ${busy[busy.len() - 1]} ms, ${busy.len()} times in ${(std.sys.Clock.now() - from) / 1_000_000} ms")
+    let left = [j.kind.clone() for j in jobs.Queue.active()]
+    std.sys.Stdio.eprintln("still at work: ${left}")
+    let _ = jobs.Queue.cancel(copy)
+    // The goal. It is a matter of the machine, so the model has to be there and nobody else at work.
+    assert busy.len() >= 9 && busy[busy.len() / 2] * 2 <= idle[4] * 3
+}
+
+@tag("pace") @timeout(ms: 300000)
+test "a dictation is as fast while a film is read" {
+    provide {
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, sherpa.Stt, mac_media.MediaSys, mac_vision.SenseSys, std.Log.Null,
+        jobs.Queue.Live, crastu.compose.Outer, crastu.engines.Shared, crastu.engines_tests.Tiny,
+        crastu.prefs.Stored(store.Settings.in_memory(), true), core.NetGate(true), store.Secrets.Memory, crastu.keys.Live,
+        http.DnsLookup, crastu.text_model.Known, http.ClientFetch(provider.client_config()),
+    } {
+        if !crastu.engines_tests.has_model() { return }
+        let tmp = std.r#test.TempDir.with_prefix("crastu-pace")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let film = std.path.join(std.sys.Fs.resolve(dir)?, "holiday.mp4")
+        let catalogue = models.Catalogue.builtin()?
+        crastu.engines_tests.make_film(film, true, "1920x1080", 60)
+        let assert .Some(owner) = crastu.desk_work.own_jobs(.Some(dir.clone()))
+        let proxies = proxy.owned_folder(owner, std.path.join(dir, "proxies"))
+        provide { media.Ffmpeg(crastu.media_programs.find()), proxy.Disk.Df, proxy.Proxies.Folder(proxies, proxy.Settings { above: 100, keep_free_bytes: 0 }) } {
+            scope {
+                let engines = fork { crastu.engines.run(catalogue, .Some(dir.clone())) }
+                compare(film)
+                crastu.engines.stop()
+                engines.join_ok()
+            }
+        }
+        owner.release()
+    }
+}

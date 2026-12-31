@@ -35,7 +35,34 @@ const PROXIES: str = "proxies"
 
 pub fn run(app: crastu.app.Settings, place: Place) -> u8 needs {
     ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, ports.Secrets, ports.Media,
-    sherpa.Stt, mac_vision.SenseSys, tls.Tls, std.os.Libc,
+    sherpa.Stt, mac_media.MediaSys, mac_vision.SenseSys, tls.Tls, std.os.Libc,
+    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
+    std.Log, crastu.journal.Journal, jobs.Queue
+} {
+    provide {
+        crastu.prefs.Stored(place.settings, place.readable), core.NetGate(place.offline), Outer,
+        crastu.engines.Whisper(catalogue(), models_in(place.dir)),
+    } { run_with(app, place) }
+}
+
+/// What the ears for files need too, so that a test can give others to `run_with`, and answer the
+/// questions of agents.
+pub layer Outer = { sherpa.SharedEngines, crastu.engines.NotYet, crastu.quiet.Live, crastu.approvals.Live }
+
+/// Part of the program, and read by the tests of `pkg/models`.
+fn catalogue() -> models.Catalogue {
+    let assert .Ok(all) = try models.Catalogue.builtin()
+    all
+}
+
+fn models_in(dir: Option<str>) -> Option<str> { if dir is .Some(d) { .Some(std.path.join(d, crastu.downloads.FOLDER)) } else { .None } }
+
+/// The app inside `Outer`, the settings and the gate of the network, with the ears for files that the caller provides.
+pub fn run_with(app: crastu.app.Settings, place: Place) -> u8 needs {
+    ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, ports.Secrets, ports.Media,
+    sherpa.Stt, mac_media.MediaSys, mac_vision.SenseSys, tls.Tls, std.os.Libc,
+    sherpa.Engines, crastu.engines.FileEars, crastu.engines.Ending, crastu.quiet.Floor, crastu.approvals.Board, crastu.prefs.Prefs, core.NetSwitch, ports.NetGate,
     std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
     std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
     std.Log, crastu.journal.Journal, jobs.Queue
@@ -60,24 +87,23 @@ pub fn run(app: crastu.app.Settings, place: Place) -> u8 needs {
 
 priv fn run_threads(o: crastu.app.Settings, place: Place, right: std.sync.Channel<jobs.Owner>) -> u8 needs {
     ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, ports.Secrets, ports.Media,
-    sherpa.Stt, mac_vision.SenseSys, proxy.Proxies, tls.Tls, std.os.Libc,
+    sherpa.Stt, mac_media.MediaSys, mac_vision.SenseSys, proxy.Proxies, tls.Tls, std.os.Libc,
+    sherpa.Engines, crastu.engines.FileEars, crastu.engines.Ending, crastu.quiet.Floor, crastu.approvals.Board, crastu.prefs.Prefs, core.NetSwitch, ports.NetGate,
     std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
     std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
     std.Log, crastu.journal.Journal, jobs.Queue
 } {
-    // Part of the program, and read by the tests of `pkg/models`.
-    let assert .Ok(catalogue) = try models.Catalogue.builtin()
-    let folder: Option<str> = if place.dir is .Some(d) { .Some(std.path.join(d, crastu.downloads.FOLDER)) } else { .None }
+    let catalogue = catalogue()
+    let folder = models_in(place.dir)
     let line = std.sync.Channel.new<dictation.Job>(0)
     let replies = std.sync.Channel.new<dictation.Reply>(0)
     let starts = std.sync.Channel.new<u64>(0)
     let status: u8 = 0
     let agents_on = crastu.prefs.lets_agents_in(place.settings, place.readable)
     provide {
-        crastu.prefs.Stored(place.settings, place.readable), core.NetGate(place.offline), crastu.keys.Live,
-        crastu.desk.Live, crastu.speech.Ready, crastu.trials.Live, crastu.approvals.Live, crastu.host_switch.Live(agents_on),
+        crastu.keys.Live, crastu.desk.Live, crastu.speech.Ready, crastu.trials.Live, crastu.host_switch.Live(agents_on),
         http.DnsLookup, crastu.text_model.Known, http.ClientFetch(provider.client_config()),
-        crastu.engines.Shared, crastu.engines.Whisper(catalogue, folder), crastu.clip_desk.NoPage,
+        crastu.engines.Shared, crastu.clip_desk.NoPage,
     } {
         scope {
             let speech = fork {

@@ -1,33 +1,46 @@
 /// The one way to the database file. SQLite cannot be opened for the first time by two at once: each
 /// holds the new file open while it waits for the other to let go, until both give up as busy after
 /// five seconds. So the first opening happens alone, under a lock between threads and processes, and makes
-/// the tables of every part.
+/// the tables of each part.
 namespace crastu.database
 
 /// How long the first opening waits for another one. A process that was stopped in the middle must
 /// not keep this one from starting; after it the risk of a busy database is taken.
 priv const WAIT_MS: i64 = 4_000
 
-/// The tables of every part that keeps something. The agents' own come with `agents.SqlStore`.
-priv fn schemas() -> Vec<store.Schema> {
-    let all = [store.history_schema(), crastu.history.details_schema(), jobs.jobs_schema(), ingest.facts_schema()]
-    all.append_move(crastu.clip_desk.schemas())
-    all
+/// What keeps something on its own. A part whose tables cannot be used does not stop the others.
+@derive(Copy, Eq, Show)
+pub enum Part { History, Films, Clips }
+
+/// The agents' tables come with `agents.SqlStore`.
+priv fn schemas_of(part: Part) -> Vec<store.Schema> {
+    match part {
+        .History => [store.history_schema(), crastu.history.details_schema(), jobs.jobs_schema()]
+        .Films => [ingest.facts_schema()]
+        .Clips => crastu.clip_desk.schemas()
+    }
 }
 
-/// Applies what is missing of them. `ready` does it; again after opening, it repairs a database that was
-/// put back from an older copy.
-pub fn migrate() needs { sql.Db } fails { sql.Error, store.NewerSchema } {
-    for s in schemas() { let _ = store.migrate(s)? }
+priv const PARTS: [Part; 3] = [.History, .Films, .Clips]
+
+/// Fails unless the tables of `parts` can be used; the failure names the one that cannot. Ask it after
+/// opening what `ready` gave. It also makes tables that are missing, as in a database that was put back
+/// from an older copy.
+pub fn check(parts: [Part]) needs { sql.Db } fails { sql.Error, store.NewerSchema } {
+    for part in parts { for s in schemas_of(part) { let _ = store.migrate(s)? } }
 }
 
 /// The versions this program knows, for the marker: another program has to look again.
-priv fn versions() -> str { std.text.join(["${s.part} ${s.steps.len()}\n" for s in schemas()], "") }
+priv fn versions() -> str { 
+    let all = ""
+    for part in PARTS { for s in schemas_of(part) { all.push("${s.part} ${s.steps.len()}\n") } }
+    all
+}
 
-/// The database file in `dir` with all its tables, ready for `sql.sqlite.Open` by any number of threads
-/// and processes.
+/// The database file in `dir`, ready for `sql.sqlite.Open` by any number of threads and processes, with
+/// the tables of every part that can have them: see `check`.
 pub fn ready(dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
-    fails { std.sys.IoError, sql.Error, store.NewerSchema } {
+    fails { std.sys.IoError, sql.Error } {
     store.make_data_dir(dir)?
     let path = std.path.join(dir, store.DATABASE_FILE)
     // Not read from the database itself: closing it would drop the locks this process holds on it.
@@ -42,11 +55,24 @@ pub fn ready(dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random 
     // Another one may have done it while this one waited.
     if is_marked(marker) && std.sys.Fs.stat(path)?.len > 0 { return path }
     // Opening once writes the header that later openings only read.
-    provide { sql.sqlite.Open(path, .{}) } { migrate()? }
+    let whole = provide { sql.sqlite.Open(path, .{}) } { make_all()? }
+    if !whole { return path }
     // Private from the start, and only then written.
     std.sys.close_quiet(move store.open_private(marker)?)
     std.sys.write_text(marker, versions())?
     path
+}
+
+/// False when a part cannot have its tables. Whoever needs it hears why from `check`.
+priv fn make_all() -> bool needs { sql.Db } fails { sql.Error } {
+    let whole = true
+    for part in PARTS {
+        let made: Option<()> = try check([part])
+        if made is .None { whole = false }
+    }
+    // Writes the header also when no part could.
+    let _ = store.schema_version("dictation")?
+    whole
 }
 
 priv fn is_marked(marker: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text(marker) ?? "") == versions() }

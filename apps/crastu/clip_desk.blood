@@ -43,9 +43,13 @@ pub layer Searches(dir: str): jobs.Worker needs {
         let count = try {
             // A worker thread belongs to no part, so each search has its own connection.
             let path = crastu.database.ready(dir)?
-            provide { sql.sqlite.Open(path, .{}) } { search(job.id, wanted)? }
+            provide { sql.sqlite.Open(path, .{}) } {
+                crastu.database.check([.Films, .Clips])?
+                search(job.id, wanted)?
+            }
         } catch {
             ports.Failure { kind, message } => fail ports.Failure { kind, message }
+            store.NewerSchema { part, .. } => fail trouble(newer(part))
             _ => fail trouble("The database cannot be used")
         }
         "{\"clips\":$count}"
@@ -135,12 +139,15 @@ fn facts_for(source: str) -> ports.Facts needs { sql.Db } fails { ports.Failure,
 
 fn unread(e: sql.Error) -> ports.Failure { trouble(if e is .Busy { "The database is busy" } else { "The database cannot be used" }) }
 
+fn newer(part: str) -> str { "$part is from a newer version of Crastu" }
+
 fn trouble(message: str) -> ports.Failure { ports.Failure { kind: .Internal, message: message.clone() } }
 
 /// Says in the question which file it is about: nobody knows a file by its id. Provide it after the tools
 /// and not in one layer with them: the order in there is not the written one.
 pub layer NamedFiles: agents.Toolbox needs { agents.Toolbox, sql.Db } {
     fn prepare(name: str, args: std.json.Value) -> std.json.Value fails { agents.ToolError } {
+        check_tables(name)?
         let ready = agents.Toolbox.prepare(name, args)?
         let field = match name { "asset_facts" => "asset", "clip_list" | "clip_suggest" => "source", _ => return ready }
         let .Some(file) = file_name(ready, field) else { return ready }
@@ -152,9 +159,25 @@ pub layer NamedFiles: agents.Toolbox needs { agents.Toolbox, sql.Db } {
     ..
 }
 
+fn name_in(path: str) -> Option<str> { if std.path.file_name_view(path) is .Some(n) { .Some(n.to_owned()) } else { .None } }
+
+/// Before the person is asked: without its tables the tool cannot answer.
+fn check_tables(name: str) needs { sql.Db } fails { agents.ToolError } {
+    let parts: Vec<crastu.database.Part> = if name == "asset_facts" { [.Films] } else if name.starts_with("clip_") { [.Films, .Clips] } else { return }
+    crastu.database.check(parts) catch {
+        store.NewerSchema { part, .. } => fail .Failed { message: newer(part) }
+        e => fail .Failed { message: unread(e).message }
+    }
+}
+
 fn file_name(args: std.json.Value, field: str) -> Option<str> needs { sql.Db } {
     let .Some(.Str { value }) = args.get_view(field) else { return .None }
-    let .Ok(id) = try core.parse_id<core.Asset>(value) else { return .None }
-    let .Ok(.Some(found)) = try ingest.asset(id) else { return .None }
-    if std.path.file_name_view(found.path) is .Some(n) { .Some(n.to_owned()) } else { .None }
+    // The id of a file, or the name of its content.
+    if (try core.parse_id<core.Asset>(value)) is .Ok(id) {
+        let .Ok(.Some(a)) = try ingest.asset(id) else { return .None }
+        return name_in(a.path)
+    }
+    let .Ok(all) = try ingest.assets() else { return .None }
+    let .Some(a) = all.find({ a => a.fingerprint == value }) else { return .None }
+    name_in(a.path)
 }
