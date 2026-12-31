@@ -1,4 +1,10 @@
+/// Exports at a loudness, and that neither they nor their files are held in memory.
 namespace mix
+
+/// One file, a hundred hours long.
+fn hum() -> Vec<mix.fakes.File> {
+    [mix.fakes.File { path: "hum", channels: 2, sound: .Tone { hz: 220.0, level: 0.1, frames: 100 * 3600 * 48000 } }]
+}
 
 /// Voice and music far under any target.
 fn quiet_mix() -> Mixer fails { Error } {
@@ -11,89 +17,144 @@ fn quiet_mix() -> Mixer fails { Error } {
     Mixer.new(move timeline, sources.to_vec(), Config {})?
 }
 
-/// Loudness of a finished WAV file, read back from its bytes.
-fn wav_lufs(wav: [u8]) -> f64 fails { audio.Error } {
-    let b = audio.decode_wav(wav)?
-    measure_lufs(b.samples, b.sample_rate, 2) ?? 0.0
+struct Exported { wav: Vec<u8>, level: Level, sound: audio.Buffer }
+
+fn Mixer.exported(mut m: Mixer, frames: u64, target: Option<f64>) -> Exported needs { ports.Media } fails { ports.Failure, Error, audio.Error } {
+    let wav: Vec<u8> = []
+    let level = m.export_wav(0, frames, target) { piece => wav.push_bytes(piece) }?
+    let sound = audio.decode_wav(wav)?
+    Exported { wav, level, sound }
 }
+
+fn Exported.lufs(e: Exported) -> f64 { measure_lufs(e.sound.samples, e.sound.sample_rate, 2) ?? 0.0 }
 
 test "an export hits the target and is 24-bit stereo" {
-    for target in [SOCIAL_TARGET_LUFS, BROADCAST_TARGET_LUFS] {
-        let out = quiet_mix()?.exported(4 * RATE, .Some(target))?
-        assert (wav_lufs(out.wav)? - target).abs() <= 0.11
-        assert (wav_lufs(out.wav)? - (out.lufs ?? 0.0)).abs() < 0.01
-        assert std.bytes.load_u16_le(out.wav, 22) == 2
-        assert std.bytes.load_u32_le(out.wav, 24) == 48000
-        assert std.bytes.load_u16_le(out.wav, 34) == 24
-        assert out.wav.len() == 44 + 4 * RATE * 6
+    provide { mix.fakes.World.Live(hum()) } {
+        for target in [SOCIAL_TARGET_LUFS, BROADCAST_TARGET_LUFS] {
+            let m = quiet_mix()?
+            let out = m.exported(4 * RATE, .Some(target))?
+            assert (out.lufs() - target).abs() <= 0.11
+            assert (out.lufs() - (out.level.lufs ?? 0.0)).abs() < 0.001
+            assert std.bytes.load_u16_le(out.wav, 22) == 2
+            assert std.bytes.load_u32_le(out.wav, 24) == 48000
+            assert std.bytes.load_u16_le(out.wav, 34) == 24
+            assert out.wav.len() == 44 + 4 * RATE * 6
+        }
     }
-}
-
-fn Mixer.exported(move m: Mixer, frames: u64, target: Option<f64>) -> WavExport fails { Error } {
-    m.export_wav(0, frames, target)?
 }
 
 test "an export with the limiter at work still hits the target under the ceiling" {
-    // The scene is so uneven that one gain step leaves it under the target.
-    let once = scene(1.0)?.exported(SCENE, .None)?
-    let gain = gain_to_target(once.lufs ?? 0.0, -7.0)
-    let one_step = bounced(scene(gain)?, 0, SCENE)?
-    assert -7.0 - (measure_lufs(one_step, 48000, 2) ?? 0.0) > 0.1
-    let out = scene(1.0)?.exported(SCENE, .Some(-7.0))?
-    assert ((out.lufs ?? 0.0) + 7.0).abs() <= 0.1
-    let b = audio.decode_wav(out.wav)?
-    assert true_peak(b.samples, 2) <= db_to_gain(-1.0) * db_to_gain(0.1)
-}
-
-test "an export without a target is the bounce, and playback at its gain is the export" {
-    let plain = scene(1.0)?.exported(SCENE, .None)?
-    assert plain.master_gain == 1.0
-    let loud = scene(1.0)?.exported(SCENE, .Some(-9.0))?
-    for out in [move plain, move loud] {
-        let written = audio.decode_wav(out.wav)?
-        let played = bounced(scene(out.master_gain)?, 0, SCENE)?
-        for i in 0..played.len() { assert (written.samples[i] - played[i]).abs() < 4.0e-7 }
+    provide { mix.fakes.World.Live(hum()) } {
+        // The scene is so uneven that one gain step leaves it under the target.
+        let m = scene(1.0)?
+        let gain = gain_to_target(m.exported(SCENE, .None)?.lufs(), -7.0)
+        let one_step = bounced(scene(gain)?, 0, SCENE)
+        assert -7.0 - (measure_lufs(one_step, 48000, 2) ?? 0.0) > 0.1
+        let out = m.exported(SCENE, .Some(-7.0))?
+        assert (out.lufs() + 7.0).abs() <= 0.11
+        assert true_peak(out.sound.samples, 2) <= db_to_gain(-1.0) * db_to_gain(0.1)
     }
 }
 
-test "an export leaves the mixer's own gain alone" {
-    let m = scene(1.0)?
-    let before = m.bounce(0, SCENE)?
-    let out = m.export_wav(0, SCENE, .Some(-9.0))?
-    assert out.master_gain != 1.0
-    assert m.position() == SCENE
-    assert first_difference(m.bounce(0, SCENE)?, before) == .None
+test "an export is what the mixer plays at the gain it reports, and leaves the mixer's own alone" {
+    provide { mix.fakes.World.Live(hum()) } {
+        let m = scene(1.0)?
+        for target in [Option<f64>.None, .Some(-9.0)] {
+            let out = m.exported(SCENE, target)?
+            assert m.gain() == 1.0
+            assert (out.level.gain == 1.0) == target.is_none()
+            let played = scene(1.0)?
+            played.set_gain(out.level.gain)?
+            let want = bounced(move played, 0, SCENE)
+            let worst: f32 = 0.0
+            for i in 0..want.len() { worst = std.f32.max(worst, (out.sound.samples[i] - want[i]).abs()) }
+            assert worst < 4.0e-7
+        }
+    }
 }
 
 test "silence and a target out of reach do not run away" {
-    let quiet = solo(Clip { track: .Voice, source: 0, start: 0, length: RATE }, mono(flat(0.0, RATE)))?
-    let out = quiet.export_wav(0, RATE, .Some(-14.0))?
-    assert out.lufs == .None
-    assert out.master_gain == 1.0
-    // Room noise at -60 LUFS is raised by 24 dB and no further.
-    let hum = solo(Clip { track: .Voice, source: 0, start: 0, length: RATE }, mono(sine(997.0, 0.001, RATE, RATE)))?
-    let raised = hum.export_wav(0, RATE, .Some(-14.0))?
-    assert raised.master_gain == MAX_BOOST
-    assert ((raised.lufs ?? 0.0) + 36.0).abs() < 0.2
-}
-
-test "an export that cannot be written is refused" {
-    let m = scene(1.0)?
-    assert (try m.export_wav(0, SCENE, .Some(std.f64.NAN))) is .Err(.Gain)
-    assert (try m.export_wav(0, std.u64.MAX, .None)) is .Err(.TooLong { .. })
-    let odd = Mixer.new(Timeline {}, [], Config { sample_rate: 4000000000 })?
-    assert (try odd.export_wav(0, 10, .None)) is .Err(.Wav)
+    provide { mix.fakes.World.Live(hum()) } {
+        let quiet = solo(Clip { track: .Voice, source: 0, start: 0, length: RATE }, mono(flat(0.0, RATE)))?
+        assert quiet.match_loudness(0, RATE, -14.0)? == Level { gain: 1.0, lufs: .None }
+        // Room noise at -60 LUFS is raised by 24 dB and no further.
+        let hum = solo(Clip { track: .Voice, source: 0, start: 0, length: RATE }, mono(sine(997.0, 0.001, RATE, RATE)))?
+        let raised = hum.match_loudness(0, RATE, -14.0)?
+        assert raised.gain == MAX_BOOST
+        assert ((raised.lufs ?? 0.0) + 36.0).abs() < 0.2
+    }
 }
 
 test "a target the limiter cannot reach stops the gain early" {
-    // Bursts of 5 ms every half second over a bed far below them: more gain only squashes them.
-    let x = sine(500.0, 0.003, 4 * RATE, RATE)
-    for i in 0..x.len() { if i % 24000 < 240 { x[i] = x[i] * 300.0 } }
-    let clip = Clip { track: .Voice, source: 0, start: 0, length: 4 * RATE }
-    let before = solo(clip, mono(x.clone()))?.exported(4 * RATE, .None)?.lufs ?? 0.0
-    let out = solo(clip, mono(move x))?.exported(4 * RATE, .Some(-14.0))?
-    assert (out.lufs ?? 0.0) > before
-    assert (out.lufs ?? 0.0) < -15.0
-    // The one step that the measurement asked for, and nothing on top of it.
-    assert out.master_gain == gain_to_target(before, -14.0)
+    provide { mix.fakes.World.Live(hum()) } {
+        // Bursts of 5 ms every half second over a bed far below them: more gain only squashes them.
+        let x = sine(500.0, 0.003, 4 * RATE, RATE)
+        for i in 0..x.len() { if i % 24000 < 240 { x[i] = x[i] * 300.0 } }
+        let m = solo(Clip { track: .Voice, source: 0, start: 0, length: 4 * RATE }, mono(move x))?
+        let before = measure_lufs(rendered(mut m, 0, 4 * RATE), 48000, 2) ?? 0.0
+        let out = m.match_loudness(0, 4 * RATE, -14.0)?
+        assert (out.lufs ?? 0.0) > before
+        assert (out.lufs ?? 0.0) < -15.0
+        // The one step that the measurement asked for, and nothing on top of it.
+        assert (out.gain - gain_to_target(before, -14.0)).abs() < 0.01
+    }
+}
+
+test "an idle limiter needs one pass to measure and one to write" {
+    provide { mix.fakes.World.Live(hum()) } {
+        let clip = Clip { track: .Music, source: 0, start: 0, length: 2 * RATE }
+        let m = solo(clip, Source.of_file("hum")?)?
+        let level = m.export_wav(0, 2 * RATE, .Some(-14.0)) { _ => {} }?
+        assert ((level.lufs ?? 0.0) + 14.0).abs() < 0.01
+        assert mix.fakes.Control.opened() == 2
+        assert mix.fakes.Control.open_files() == 0
+    }
+}
+
+/// Bytes allocated by an export of `seconds` of a file that is a hundred hours long.
+fn export_cost(seconds: u64) -> u64 needs { ports.Media } fails { ports.Failure, Error } {
+    let start = 90 * 3600 * RATE
+    let clip = Clip { track: .Music, source: 0, start: 0, length: std.u64.MAX, source_offset: start }
+    let m = solo(clip, Source.of_file("hum")?)?
+    let before = std.perf.heap_bytes()
+    let _ = m.export_wav(0, seconds * RATE, .Some(-20.0)) { _ => {} }?
+    std.perf.heap_bytes() - before
+}
+
+test "a long export costs no more memory than a short one" {
+    provide { mix.fakes.World.Live(hum()) } {
+        let short = export_cost(2)?
+        let long = export_cost(8)?
+        // A few bytes for the loudness of each 100 ms, against 2.3 MB of sound.
+        assert long < short + 20_000
+        assert short < 3_000_000
+    }
+}
+
+test "a WAV holds four hours and refuses more" {
+    let hours: u64 = 3600 * 48000
+    let header = wav_header(48000, 4 * hours)?
+    assert header.len() == 44
+    assert std.bytes.load_u32_le(header, 40).to_u64() == 4 * hours * 6
+    assert (try wav_header(48000, 5 * hours)) is .Err(.TooLong { .. })
+    assert (try wav_header(4000000000, 10)) is .Err(.SampleRate)
+}
+
+@derive(Copy, Eq, Show)
+struct Full { at: u64 }
+
+test "a writer that fails ends the export and closes the files" {
+    provide { mix.fakes.World.Live(hum()) } {
+        let clip = Clip { track: .Music, source: 0, start: 0, length: 9 * RATE }
+        let m = solo(clip, Source.of_file("hum")?)?
+        let written: u64 = 0
+        let full = try { let _ = m.export_wav(0, 9 * RATE, .None) { piece =>
+            written += piece.len()
+            if written > 100_000 { fail Full { at: written } }
+        }?; false } catch { Full { .. } => true, _ => ? }
+        assert full
+        assert written < 200_000
+        assert mix.fakes.Control.open_files() == 0
+        assert try { let _ = m.match_loudness(0, RATE, std.f64.NAN)?; false } catch { Error.Gain => true, _ => ? }
+    }
 }
