@@ -1,0 +1,118 @@
+/// The pictures of the clips in the list. They are made one at a time while nothing else waits, those of
+/// the source on screen first, and are kept in memory.
+namespace clips
+
+pub const STILL: str = "clips-still"
+
+/// Twice the size of a card, and enough for the clip beside the list until it plays.
+priv const STILL_LONG: u32 = 384
+priv const STILL_SHORT: u32 = 216
+
+/// So many are kept, which is about 30 MB. Then those of sources that are not on screen go.
+priv const MOST_STILLS: u64 = 90
+
+/// What a picture shows. Another cut, layout or format needs another one, and so does what the reading
+/// finds out later about where to crop: the shots with the black bars, and the faces.
+@derive(Copy, Eq)
+priv struct View { start_us: u64, end_us: u64, layout: shell.ClipLayout, format: shell.ClipFormat, cuts: bool, faces: bool }
+
+/// `picture` is false for a clip of which none can be made.
+@derive(Copy)
+priv struct Still { view: View, picture: bool }
+
+priv struct Drawing { job: core.Id<core.Job>, ticket: u64, clip: str, view: View }
+
+priv fn view_of_clip(f: Film, l: Link, format: shell.ClipFormat) -> View {
+    let (cuts, faces) = if f.facts is .Some(known) { (known.done.contains(.Cuts), known.done.contains(.Faces)) } else { (false, false) }
+    // All of the picture is all of it, wherever the faces are.
+    View { start_us: l.start_us, end_us: l.end_us, layout: l.layout, format, cuts, faces: faces && !(l.layout is .Whole) }
+}
+
+/// Begins the next picture when there is time for it. Pictures that show something else by now go at once.
+priv fn next_still(mut b: Book) needs { Board, Choices, Films, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let (format, _) = Choices.look()
+    drop_old_stills(mut b, format)
+    if b.drawing is .Some(_) || Films.now().playing { return }
+    if jobs.Queue.active().any({ j => j.status is .Queued }) { return }
+    let .Some((at, clip)) = clip_without(b) else { return }
+    let .Some(link) = b.films[at].links.lookup(clip) else { return }
+    let view = view_of_clip(b.films[at], link, format)
+    // The queue remembers only so many jobs, and nobody asks for these.
+    let _ = jobs.Queue.forget(STILL, std.sys.Clock.wall().ns / 1_000_000)
+    let begun: Result<Drawing, ports.Failure> = try {
+        let piece = piece_of(b, at, link, format, .Off)?
+        let ticket = Board.deposit(.Still { piece })
+        .Ok(Drawing { job: jobs.Queue.submit(STILL, .Cpu, std.json.encode(Ticket { ticket }))?, ticket, clip: clip.clone(), view })
+    } catch { ports.Failure { kind, message } => .Err(ports.Failure { kind, message }), e => fail e }
+    match begun {
+        .Ok(d) => b.drawing = .Some(d)
+        // Such as a file that is away. It is tried again when the clip changes or Crastu starts.
+        .Err(_) => b.stills.insert(clip, Still { view, picture: false })
+    }
+}
+
+/// The clips that are to have a picture, in the order in which they get it: the source on screen, then the
+/// newest ones, as long as there is room. Nothing can be drawn of a film that is away.
+priv fn wanted_stills(b: Book) -> Vec<(u64, str)> {
+    let first: Option<u64> = if b.on_page.clone() is .Some(id) { film_at(b, id) } else { .None }
+    let order: Vec<u64> = if first is .Some(i) { [i] } else { [] }
+    for i in 0..b.films.len() { if first != .Some(i) { order.push(i) } }
+    let out: Vec<(u64, str)> = []
+    for at in order {
+        if b.films[at].gone { continue }
+        for clip in b.films[at].shown {
+            if out.len() == MOST_STILLS { return out }
+            out.push((at, clip.clone()))
+        }
+    }
+    out
+}
+
+priv fn clip_without(b: Book) -> Option<(u64, str)> {
+    for (at, clip) in wanted_stills(b) { if !b.stills.contains(clip) { return .Some((at, clip.clone())) } }
+    .None
+}
+
+/// Those that show something else, and those that are not wanted any more.
+priv fn drop_old_stills(mut b: Book, format: shell.ClipFormat) needs { Board } {
+    let wanted: Set<str> = Set.new()
+    for (_, clip) in wanted_stills(b) { let _ = wanted.insert(clip.clone()) }
+    let old: Vec<str> = []
+    for clip in b.stills.keys_view() {
+        let .Some(s) = b.stills.lookup(clip) else { continue }
+        let now: Option<View> = if film_of(b, clip) is .Some(at) { b.films[at].links.lookup(clip).map({ move l => view_of_clip(b.films[at], l, format) }) } else { .None }
+        if now != .Some(s.view) || !wanted.contains(clip) { old.push(clip.clone()) }
+    }
+    for clip in old {
+        if b.stills.remove(clip) is .Some(s) && s.picture {
+            Board.put_still(clip, .None)
+            if film_of(b, clip) is .Some(at) { b.films[at].turn += 1 }
+        }
+    }
+}
+
+priv fn take_still(mut b: Book, ticket: u64, picture: Option<Picture>) needs { Board } {
+    let .Some(d) = b.drawing.clone() else { return }
+    if d.ticket != ticket { return }
+    b.drawing = .None
+    b.stills.insert(d.clip.clone(), Still { view: d.view, picture: picture is .Some(_) })
+    let .Some(p) = picture else { return }
+    b.still_count += 1
+    Board.put_still(d.clip, .Some(Picture { number: b.still_count, ..p.clone() }))
+    // The page gets the source again, with its picture.
+    if film_of(b, d.clip) is .Some(at) { b.films[at].turn += 1 }
+}
+
+priv fn hear_still(mut b: Book, j: jobs.Job) {
+    // What it made comes as a task of its own, before the job ends.
+    if b.drawing is .Some(d) && d.job == j.id && j.status is .Failed { .. } | .Cancelled | .Interrupted { b.drawing = .None }
+}
+
+priv fn run_still(job: jobs.Job) -> str needs { Board, Films } {
+    let ticket = ticket_of(job)
+    let .Some(.Still { piece }) = Board.take_load(ticket) else { return DONE }
+    let (width, height) = match piece.format { .Tall => (STILL_SHORT, STILL_LONG), .Square => (STILL_SHORT, STILL_SHORT), .Wide => (STILL_LONG, STILL_SHORT) }
+    let made: Option<Option<Picture>> = try Films.still(piece, width, height)
+    Board.tell(.Drawn { ticket, picture: made ?? .None })
+    DONE
+}

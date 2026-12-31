@@ -78,6 +78,7 @@ priv fn store_order(mut b: Book, o: shell.ClipOrder)
     needs { jobs.Queue, sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
     // It builds on what the one before left.
     read_touched(mut b)?
+    stop_jobs(mut b)
     let (line, running, ended) = (b.line.clone(), b.running.clone(), b.ended.clone())
     try { write_whole(mut b, o)? } catch {
         ports.Failure { kind, message } => {
@@ -89,10 +90,12 @@ priv fn store_order(mut b: Book, o: shell.ClipOrder)
             fail e
         }
     }
-    for job in std.mem.take(mut b.to_cancel) { let _ = jobs.Queue.cancel(job) }
     // The order is stored. When this fails, it is done before the page hears of anything.
     let _ = try read_touched(mut b)
+    stop_jobs(mut b)
 }
+
+priv fn stop_jobs(mut b: Book) needs { jobs.Queue } { for job in std.mem.take(mut b.to_cancel) { let _ = jobs.Queue.cancel(job) } }
 
 priv fn take_back_order(mut b: Book, line: Vec<Errand>, running: Option<Running>, ended: Vec<Ended>) {
     b.line = line.clone()
@@ -126,7 +129,16 @@ priv fn write_order(mut b: Book, o: shell.ClipOrder) needs { sql.Db, std.sys.Clo
 /// Reads again what orders changed. What fails stays to be read.
 priv fn read_touched(mut b: Book) needs { sql.Db } fails { sql.Error } {
     if b.unsure {
-        for r in waiting_exports()? {
+        let waiting = waiting_exports()?
+        // An order that was stored after all took these exports away.
+        b.line.retain { e => waiting.any({ r => r.name == e.clip }) }
+        if b.running.clone() is .Some(x) && !x.dropped && !x.cancelled && !waiting.any({ r => r.name == x.errand.clip }) {
+            b.to_cancel.push(x.job)
+            x.cancelled = true
+            x.dropped = true
+            b.running = .Some(move x)
+        }
+        for r in waiting {
             let known = b.line.any({ e => e.clip == r.name }) || b.ended.any({ e => e.errand.clip == r.name }) || (if b.running is .Some(x) { x.errand.clip == r.name } else { false })
             if !known { b.ended.push(Ended { errand: Errand { film: "", clip: r.name.clone(), format: format_of(r.format), captions: look_of(r.captions), anyway: r.anyway }, state: "cancelled" }) }
         }
@@ -298,16 +310,19 @@ priv fn play(mut b: Book, clip: str, format: shell.ClipFormat, captions: shell.C
     let (at, link) = clip_at(b, clip)?
     let piece = piece_of(b, at, link, format, captions)?
     b.on_screen = .Some(OnStage { clip: clip.clone(), piece, source: proxy_source(b.films[at]), playing: true })
-    show_again(mut b)
+    // What was wrong with the last one is not found out any more.
+    proxy.Proxies.let_go(std.mem.replace(mut b.suspect, 0))
+    show_again(mut b, true)
 }
 
-/// Gives the player its clip, from the proxy when there is one. It goes on from the same place.
-priv fn show_again(mut b: Book) needs { Films, proxy.Proxies } {
+/// Gives the player its clip, from the proxy when there is one and `proxies`. It goes on from the same
+/// place.
+priv fn show_again(mut b: Book, proxies: bool) needs { Films, proxy.Proxies } {
     let .Some(now) = b.on_screen.clone() else { return }
     let before = b.hold
     b.hold = 0
     now.piece.proxy = .None
-    if now.source is .Some(s) {
+    if proxies && now.source is .Some(s) {
         let place = proxy.Proxies.place_for(s, .Preview)
         b.hold = place.hold
         if place.is_proxy() { now.piece.proxy = .Some(place.path.clone()) }

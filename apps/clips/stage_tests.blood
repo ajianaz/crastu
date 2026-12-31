@@ -28,7 +28,12 @@ priv struct Props {
     /// The player cannot read them.
     bad_proxies: bool = false
     hold_copies: bool = false
+    no_sound: bool = false
     drawn: Vec<u64> = []
+    freed: Vec<u32> = []
+    /// Of which pieces a picture was made.
+    stilled: Vec<str> = []
+    hold_stills: bool = false
 }
 
 priv shareable service Stage {
@@ -56,7 +61,13 @@ priv enum Change {
     Limit { gb: Option<u64> }
     Asked
     Drawn { number: u64 }
+    Freed { raw: u32 }
+    Stilled { clip: str }
+    HoldStills { on: bool }
     BadProxies
+    /// The loudspeaker is gone, whatever is read.
+    NoSound { on: bool }
+    At { ms: u64 }
     HoldCopies { on: bool }
     Window { number: u64 }
 }
@@ -83,8 +94,13 @@ priv layer StageLive: Stage {
                 .Limit { gb } => p.limit = gb
                 .Asked => p.asked += 1
                 .BadProxies => p.bad_proxies = true
+                .NoSound { on } => p.no_sound = on
+                .At { ms } => p.playing.at_ms = ms
                 .HoldCopies { on } => p.hold_copies = on
                 .Drawn { number } => p.drawn.push(number)
+                .Freed { raw } => p.freed.push(raw)
+                .Stilled { clip } => p.stilled.push(clip.clone())
+                .HoldStills { on } => p.hold_stills = on
                 .Window { number } => p.window = number
             }
         }
@@ -216,9 +232,15 @@ priv layer FakeFilms: Films needs { Stage, jobs.Queue, std.sys.Fs, std.sys.Clock
         Stage.set(.Made { path: "judged", piece: piece.clone() })
         check.Report { findings: [check.Finding { severity: .P0, rule: .EndsInWord, start_us: 0, end_us: 1, place: .None, layer: .None, message: "It ends in a word.", fix: "Move the end." }], skipped: [] }
     }
+    fn still(piece: Piece, width: u32, height: u32) -> Option<Picture> fails { ports.Failure } {
+        while Stage.props().hold_stills { std.sys.Clock.sleep(std.time.millis(2)) }
+        Stage.set(.Stilled { clip: "${piece.start_us}-${piece.end_us} ${layout_word(piece.layout)} ${width}x$height" })
+        .Some(Picture { number: 0, width: 1, height: 1, pixels: [0, 0, 0, 255] })
+    }
     fn play(clip: str, piece: Piece) {
-        let bad = Stage.props().bad_proxies && piece.proxy is .Some(_)
-        let failed: Option<str> = if bad { .Some("The copy cannot be read") } else { .None }
+        let props = Stage.props()
+        let bad = props.no_sound || props.bad_proxies && piece.proxy is .Some(_)
+        let failed: Option<str> = if props.no_sound { .Some("The sound output does not respond") } else if bad { .Some("The copy cannot be read") } else { .None }
         Stage.set(.Now { playing: Playing { clip: .Some(clip.clone()), playing: !bad, failed }, piece: .Some(piece.clone()) })
     }
     fn pause() {
@@ -236,7 +258,8 @@ priv layer FakeFilms: Films needs { Stage, jobs.Queue, std.sys.Fs, std.sys.Clock
 /// A main window with the number of the second frame as its image.
 priv layer FakeScreen: Screen needs { Stage } {
     fn window() -> u64 { Stage.props().window }
-    fn show(picture: Picture) -> u32 { Stage.set(.Drawn { number: picture.number }); (Stage.props().window * 100 + picture.number).to_u32() }
+    fn show(picture: Picture, _instead: u32) -> u32 { Stage.set(.Drawn { number: picture.number }); (Stage.props().window * 100 + picture.number).to_u32() }
+    fn free(raw: u32) { Stage.set(.Freed { raw }) }
 }
 
 priv layer NoOthers: jobs.Worker { fn run(_job: jobs.Job) -> str fails { ports.Failure } { fail no_layer("Such a job") } }
