@@ -25,14 +25,17 @@ provide { ingest.Desk.Live, TheWorkerOfTheApp, ingest.Ingester } {
 - `assets`, `asset` and `facts` read the results, `forget` deletes them (off the interface's thread, see `store.scrub`).
 - `FactTools` adds the tool `asset_facts` for agents.
 
+Each file has jobs of its own. Of two files with the same content the second waits for what the first is finding and does not look for it again, and cancelling one leaves the other alone.
+
 At shutdown cancel the jobs, close the queue and close the desk.
 
 ## Which file is which
 
 1. The same path, size, time and inode: the same file, nothing is read.
 2. The same inode, size, time and quick key under another path: renamed. Its asset keeps its id.
-3. The quick key (size, first and last MiB) is new: a new content. Reading starts at once, and `ingest-hash` reads the whole file in the background.
-4. The quick key is known: the full hashes of both files decide. When the earlier file cannot be read as it was any more, its facts are not reused, because nobody can tell whose they are.
+3. The quick key (size, first and last MiB) is new: a new content. Reading starts at once, and `ingest-hash` reads the whole file once the format, and the jobs for cuts, words and sounds, are under way.
+4. A file in the place of another is a new asset; the old one is `lost`, with its facts, until its file turns up again. A file that was written over keeps its id and is read again.
+5. The quick key is known: the full hashes of both files decide. When the earlier file cannot be read as it was any more, its facts are not reused, because nobody can tell whose they are.
 
 A file is compared with its size, time and inode before and after every stage, so what was read while it changed is thrown away.
 
@@ -44,15 +47,17 @@ A file is compared with its size, time and inode before and after every stage, s
 - **Dissolve and fade**: the picture went from one to another, has settled, and half-way it was a blend of both. Movement is never a blend.
 - **Black or white** between two shots belongs to neither; the cut is at the first frame that shows something.
 
-Compared on 2026-12-31 with PySceneDetect 0.6.4 (default settings) on nine films of 16 minutes in all, H.264, that were made after the rules were fixed. They have 126 shots of FFmpeg's test sources at random (some with film grain, some moving), 37 flashes, and random transitions:
+- **Shaken camera**: steps of about the same size come before and after the jump.
+
+Compared on 2026-12-31 with PySceneDetect 0.6.4 (default settings) on nine films of 15 minutes in all, H.264, that no rule was tuned on. They have 126 shots of FFmpeg's test sources at random (some with film grain, some moving), 30 flashes, and random transitions:
 
 | | Hard cuts | Fades through black | Dissolves (0.4 to 2 s) | False cuts |
 |---|---|---|---|---|
-| `CutFinder` | 67 of 67 | 20 of 20 | 25 of 30 | 1 |
-| `detect-content` | 67 of 67 | 20 of 20 | 4 of 30 | 40 |
-| `detect-adaptive` | 67 of 67 | 16 of 20 | 8 of 30 | 40 |
+| `CutFinder` | 62 of 62 | 14 of 14 | 27 of 41 | 9 |
+| `detect-content` | 61 of 62 | 13 of 14 | 13 of 41 | 46 |
+| `detect-adaptive` | 61 of 62 | 9 of 14 | 6 of 41 | 32 |
 
-These are drawn pictures. **Real footage was not tried**: hand-held cameras, changing light and compression at low rates may need other thresholds. A dissolve between two similar or fast-moving shots can be missed, and a slow change of the light in one shot can look like a dissolve.
+All nine false cuts are in slowly turning colour gradients, which change from one picture to a blend and to another just as a dissolve does. An earlier set of nine films, on which one rule was corrected later, gave 67 of 67, 20 of 20, 25 of 30 and 1. These are drawn pictures. **Real footage was not tried**: hand-held cameras, changing light and compression at low rates may need other thresholds. A dissolve between two similar or fast-moving shots can be missed, a slow change of the light in one shot can look like a dissolve, and a shaken camera can still give a false cut now and then.
 
 In a release build on the 4-core Linux machine of the CI sandbox, comparing costs 0.13 ms a frame, which is 14 s for an hour at 30 fps without the decoding, and the full hash reads 1.4 GiB a second from memory.
 
@@ -68,4 +73,4 @@ Sound is read in pieces of 60 s that share 6 s with the next, 4 MB at a time. Wo
 
 - A stage that ends with `Unsupported` is tried again with the next import.
 - Words are not made again when only the language of the import changes: `forget` the file first.
-- Facts of a content go when its last file is forgotten or replaced.
+- Facts of a content go when its last file is forgotten or written over.

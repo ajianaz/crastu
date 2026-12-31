@@ -12,6 +12,12 @@ pub const CUT_SCORE: f64 = 10.0
 
 /// How long a flash may last.
 priv const FLASH_US: u64 = 250_000
+/// A jump with at least this many like it before and after is a camera that is shaken.
+priv const LIKE_IT: f64 = 0.5
+/// How long before the jump they are looked for: a shaken camera is still for moments.
+priv const SHAKE_US: u64 = 1_000_000
+priv const CLEARLY_MORE: f64 = 1.5
+priv const SHAKES: u64 = 2
 /// A shot shorter than this belongs to the one before.
 priv const MIN_SHOT_US: u64 = 300_000
 /// How far back a slow change may start.
@@ -22,6 +28,8 @@ priv const FADE_DIFFERENCE: f64 = 16.0
 /// or the other at every place. The most by which the picture there may differ from the blend, as a
 /// share of the difference between the ends.
 priv const FADE_BLEND: f64 = 0.25
+/// And no single step of it makes this share of the whole, as those of a shaken camera do.
+priv const ONE_STEP: f64 = 0.35
 /// From how many places in the frames that are kept a slow change is looked for.
 priv const FADE_STARTS: u64 = 6
 /// A slow change is over when it went on over the last moment at less than this share of its pace.
@@ -40,7 +48,8 @@ priv const BLACK: f64 = 20.0
 priv const WHITE: f64 = 235.0
 priv const EVEN: f64 = 3.0
 
-priv struct Shown { at_us: u64, luma: Vec<u8> }
+/// `step` is the difference to the frame before.
+priv struct Shown { at_us: u64, luma: Vec<u8>, step: f64 }
 
 /// A jump that is a cut unless the picture before it comes back.
 priv struct Jump { before: Vec<u8>, size: f64, at_us: u64 }
@@ -85,16 +94,18 @@ pub fn CutFinder.push(mut c: CutFinder, at_us: u64, luma: [u8]) {
         } else if at_us - jump.at_us > FLASH_US {
             // One step of many is the start of a fast fade, which `find_slow_change` looks at.
             let whole = mean_difference(jump.before, luma)
-            c.settle(jump.at_us, jump.size >= whole * HARD_SHARE)
+            c.settle(jump.at_us, jump.size >= whole * HARD_SHARE && !c.is_shaken(jump))
         } else {
-            // Two shots can meet in more than one step.
+            // Two shots can meet in more than one step, and a step of a shaken camera can come just
+            // before a cut: the new shot begins with the one that clearly is the largest.
+            if difference > jump.size * CLEARLY_MORE { jump.at_us = at_us }
             jump.size = std.num.max(jump.size, difference)
             c.jump = .Some(move jump)
         }
     } else if jumped {
         c.jump = .Some(Jump { before: move before, size: difference, at_us })
     }
-    c.recent.push_back(Shown { at_us, luma: luma.to_vec() })
+    c.recent.push_back(Shown { at_us, luma: luma.to_vec(), step: difference })
     while c.recent.front() is .Some(f) { if f.at_us + FADE_US >= at_us { break } else { let _ = c.recent.pop_front() } }
     if c.jump is .None {
         c.look(at_us, is_blank(luma))
@@ -104,7 +115,7 @@ pub fn CutFinder.push(mut c: CutFinder, at_us: u64, luma: [u8]) {
 
 /// Every cut, sorted. A jump at the very end counts: nothing came back.
 pub fn CutFinder.finish(mut c: CutFinder) -> Vec<u64> {
-    if std.mem.take(mut c.jump) is .Some(jump) { c.settle(jump.at_us, true) }
+    if std.mem.take(mut c.jump) is .Some(jump) { c.settle(jump.at_us, !c.is_shaken(jump, true)) }
     c.cuts.clone()
 }
 
@@ -121,6 +132,19 @@ pub fn mean_difference(a: [u8], b: [u8]) -> f64 {
     let sum: u64 = 0
     for i in 0..n { sum += std.num.max(a[i], b[i]).to_u64() - std.num.min(a[i], b[i]).to_u64() }
     sum.to_f64() / n.to_f64()
+}
+
+/// Whether there are steps of about its size on both sides of the jump. On one side only, a calm shot
+/// meets a busy one. Nothing comes after a jump at the end of the film.
+priv fn CutFinder.is_shaken(c: CutFinder, jump: Jump, at_end: bool = false) -> bool {
+    let (before, after) = (0u64, 0u64)
+    for i in 0..c.recent.len() {
+        if c.recent.get(i) is .Some(f) {
+            if f.at_us + SHAKE_US < jump.at_us || f.step < jump.size * LIKE_IT { continue }
+            if f.at_us < jump.at_us { before += 1 } else if f.at_us > jump.at_us { after += 1 }
+        }
+    }
+    before >= SHAKES && (at_end || after >= SHAKES)
 }
 
 /// The picture did not come back after the jump at `at_us`: looks at the frames since then, with a
@@ -187,7 +211,7 @@ priv fn CutFinder.find_slow_change(mut c: CutFinder) {
         let .Some(old) = c.recent.get(from) else { return }
         let far = mean_difference(old.luma, new.luma)
         if far < FADE_DIFFERENCE { return }
-        if c.has_settled(from, moment, now) {
+        if c.has_settled(from, moment, now) && c.largest_step(from, now) < far * ONE_STEP {
             let half = c.half_way(from, now, far)
             let .Some(middle) = c.recent.get(half) else { return }
             if half > from + 1 && blend_error(old.luma, new.luma, middle.luma, far) < far * FADE_BLEND { at_us = middle.at_us; break }
@@ -211,6 +235,12 @@ priv fn CutFinder.has_settled(c: CutFinder, from: u64, moment: u64, now: u64) ->
     let pace = far * (new.at_us - shortly.at_us).to_f64() / std.num.max(new.at_us - old.at_us, 1).to_f64()
     far - mean_difference(old.luma, shortly.luma) <= pace * SETTLED
         && mean_difference(shortly.luma, new.luma) - std.num.min(c.difference, STILL) < far * MOVING
+}
+
+priv fn CutFinder.largest_step(c: CutFinder, from: u64, now: u64) -> f64 {
+    let most: f64 = 0.0
+    for i in from + 1..now + 1 { if c.recent.get(i) is .Some(f) { most = std.num.max(most, f.step) } }
+    most
 }
 
 /// The first frame after `from` that is nearer to the one at `now` than to the one at `from`.

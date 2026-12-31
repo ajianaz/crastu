@@ -50,6 +50,46 @@ test "an agent gets the facts of an imported file in parts, each thing once" {
     }
 }
 
+test "what starts at one moment is told once, wherever a part ends" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, NoTools, FactTools } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let a = with_words(tmp.join("a.mp4")?, 700)?
+        // Words 498 to 501 begin together: the 500th entry is in the middle of them.
+        let words = [ports.Word { text: "word$i", start_us: if i >= 498 && i <= 501 { 498_000 } else { i * 1000 }, end_us: i * 1000 + 500 } for i in 0..700]
+        assert save_stage(a.fingerprint, .Words, std.json.encode(words))?
+        let id = a.id.uuid.text()
+        let first = std.json.decode<Answer>(ask("{\"asset\":\"$id\"}")?)?
+        assert first.next_us == .Some(498_000) && first.facts.words.len() == 498
+        let second = std.json.decode<Answer>(ask("{\"asset\":\"$id\",\"start_us\":498000}")?)?
+        assert second.facts.words.len() == 202 && second.facts.words[0].text == "word498" && second.next_us == .None
+        // More at one moment than an answer holds: the next part still goes on.
+        let burst = [ports.Word { text: "w", start_us: 7, end_us: 8 } for i in 0..ANSWER_ENTRIES + 50]
+        assert save_stage(a.fingerprint, .Words, std.json.encode(burst))?
+        let crowded = std.json.decode<Answer>(ask("{\"asset\":\"$id\",\"start_us\":7}")?)?
+        assert crowded.next_us == .Some(8) && crowded.facts.words.len() == ANSWER_ENTRIES
+    }
+}
+
+test "a long list goes on with the older files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, NoTools, FactTools } {
+        let _ = store.migrate(facts_schema())?
+        let _ = sql"INSERT INTO contents (fingerprint, quick) VALUES ('f', 'f')".exec()?
+        for i in 0..ANSWER_ENTRIES + 3 {
+            let id = std.Uuid.v7_from(1000 + i, 0, 0).text()
+            let path = "/films/$i.mp4"
+            let _ = sql"INSERT INTO assets (id, path, lost, fingerprint, size, modified_ns, device, inode) VALUES ($id, $path, 0, 'f', 1, 1, 1, 1)".exec()?
+        }
+        let first = std.json.Value.parse(ask("{}")?)?
+        let next = first.get("next_before")?.as_str() ?? ""
+        assert first.get("assets")?.len() == ANSWER_ENTRIES && first.get("assets")?.at(0)?.get("name")?.as_str() == .Some("502.mp4")
+        let rest = std.json.Value.parse(ask("{\"before\":\"$next\"}")?)?
+        assert rest.get("assets")?.len() == 3 && rest.get("assets")?.at(0)?.get("name")?.as_str() == .Some("2.mp4")
+        assert rest.get_view("next_before") is .None && rest.get("total")?.as_u64() == .Some(ANSWER_ENTRIES + 3)
+        assert ask("{\"before\":\"x\"}")? == "error: invalid arguments: `before` is not a valid id"
+    }
+}
+
 test "the list names files, not folders" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, NoTools, FactTools } {
         let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?

@@ -1,4 +1,5 @@
-/// Films that exist only as a line of text in their file: `film SECONDS [silent] [blind] [unreadable] [boxed]`.
+/// Films that exist only as a line of text in their file: `film SECONDS [silent] [blind] [unreadable] [boxed]
+/// [endless]`, the last for a file that does not say how long it is.
 /// The picture changes every 10 seconds, and somebody says a word every half second.
 namespace ingest
 
@@ -27,6 +28,10 @@ priv struct Projector {
     longest: u64 = 0
     /// Reading waits at this second of the film until it is let go.
     hold_at: Option<u64> = .None
+    /// How many reads wait there.
+    waiting: u64 = 0
+    /// What was asked for, in order.
+    log: Vec<str> = []
 }
 
 /// What the tests see and set.
@@ -36,6 +41,8 @@ priv shareable service Booth {
     fn left_open() -> u64;
     fn heard() -> (u64, u64);
     fn hold(second: Option<u64>);
+    fn waiting() -> u64;
+    fn log() -> Vec<str>;
     /// Runs before every read of sound, for what happens to a file in the meantime.
     fn note_heard(samples: u64) -> u64;
 }
@@ -46,10 +53,10 @@ priv layer Cinema: ports.Media, Booth needs { std.sys.Fs, std.sys.Clock } {
     let state: std.sync.Mutex<Projector> = new_projector()
 
     fn probe(path: str) -> ports.MediaInfo fails { ports.Failure } {
-        state.with { mut p => p.opened += 1 }
+        state.with { mut p => p.opened += 1; p.log.push("probe") }
         let script = script_of(path)?
         ports.MediaInfo {
-            duration_us: seconds_of(script) * SECOND_US
+            duration_us: if script.contains("endless") { 0 } else { seconds_of(script) * SECOND_US }
             video: if script.contains("blind") { .None } else { .Some(ports.VideoInfo {
                 codec: "h264", width: 1920, height: 1080, rotation: 0, fps_num: 2, fps_den: 1, matrix: .Bt709, full_range: false, intra_only: false,
             }) }
@@ -57,6 +64,7 @@ priv layer Cinema: ports.Media, Booth needs { std.sys.Fs, std.sys.Clock } {
         }
     }
     fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } {
+        state.with { mut p => p.log.push(if want.format is .Luma { "luma" } else { "rgba" }) }
         load(state, Reel { seconds: seconds_of(script_of(path)?), at: want.start_us / PICTURE_US, luma: want.format is .Luma, width: want.width, boxed: script_of(path)?.contains("boxed") })
     }
     fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
@@ -100,6 +108,8 @@ priv layer Cinema: ports.Media, Booth needs { std.sys.Fs, std.sys.Clock } {
     fn opened() -> u64 { state.with { mut p => p.opened } }
     fn left_open() -> u64 { state.with { mut p => p.reels.len() } }
     fn heard() -> (u64, u64) { state.with { mut p => (p.heard, p.longest) } }
+    fn waiting() -> u64 { state.with { mut p => p.waiting } }
+    fn log() -> Vec<str> { state.with { mut p => p.log.clone() } }
     fn hold(second: Option<u64>) { state.with { mut p => p.hold_at = second } }
     fn note_heard(samples: u64) -> u64 { state.with { mut p => p.heard += 1; p.longest = std.num.max(p.longest, samples); p.heard } }
 }
@@ -128,7 +138,10 @@ priv fn turn(state: std.sync.Mutex<Projector>, reader: u64, by: u64) -> Reel fai
 }
 
 priv fn wait_at(state: std.sync.Mutex<Projector>, second: u64) needs { std.sys.Clock } {
+    if state.with({ mut p => p.hold_at != .Some(second) }) { return }
+    state.with { mut p => p.waiting += 1 }
     while (state.with { mut p => p.hold_at == .Some(second) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+    state.with { mut p => p.waiting -= 1 }
 }
 
 /// Hears whole words as `w0`, `w1`, and rubbish where a piece cuts one in two. Its times are off by a

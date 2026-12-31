@@ -52,8 +52,8 @@ priv fn running(kind: str, order: Order) -> Option<core.Id<core.Job>> needs { jo
     for job in jobs.Queue.active() {
         if job.kind != kind || jobs.Queue.is_cancelled(job.id) { continue }
         if order_of(job) is .Some(o) {
-            let same = if order.fingerprint.is_empty() { o.path == order.path } else { o.fingerprint == order.fingerprint }
-            if same { return .Some(job.id) }
+            // A copy has jobs of its own, so that cancelling one file does not stop the other.
+            if o.path == order.path && o.fingerprint == order.fingerprint { return .Some(job.id) }
         }
     }
     .None
@@ -68,9 +68,18 @@ pub shareable service Desk {
     /// Waits for a job. `.None` when closed.
     priv fn take() -> Option<jobs.Job>;
     priv fn answer(id: core.Id<core.Job>, result: Result<str, ports.Failure>);
+    /// Takes the right to find one thing about one content. False while another thread has it: two
+    /// files with the same content need it found only once.
+    priv fn claim(what: str) -> bool;
+    priv fn give_back(what: str);
 }
 
-priv struct Trays { taken: Set<core.Id<core.Job>> = Set.new(), answers: Map<core.Id<core.Job>, Result<str, ports.Failure>> = Map.new(), closed: bool = false }
+priv struct Trays {
+    taken: Set<core.Id<core.Job>> = Set.new()
+    answers: Map<core.Id<core.Job>, Result<str, ports.Failure>> = Map.new()
+    claims: Set<str> = Set.new()
+    closed: bool = false
+}
 
 pub layer Desk.Live: Desk needs { jobs.Queue, std.sys.Clock } {
     let trays: std.sync.Mutex<Trays> = empty_trays()
@@ -87,12 +96,18 @@ pub layer Desk.Live: Desk needs { jobs.Queue, std.sys.Clock } {
     }
     fn take() -> Option<jobs.Job> {
         let job = line.recv() catch { std.sync.ChannelClosed {} => return .None }
-        let closed = trays.with { mut t => let _ = t.taken.insert(job.id); t.closed }
-        if closed { .None } else { .Some(job) }
+        // A job that nobody will do is not taken: `ask` waits for an answer to a taken one.
+        let mine = trays.with { mut t =>
+            if !t.closed { let _ = t.taken.insert(job.id) }
+            !t.closed
+        }
+        if mine { .Some(job) } else { .None }
     }
     fn answer(id: core.Id<core.Job>, result: Result<str, ports.Failure>) {
         trays.with { mut t => let _ = t.taken.remove(id); t.answers.insert(id, result.clone()) }
     }
+    fn claim(what: str) -> bool { trays.with { mut t => t.claims.insert(what.clone()) } }
+    fn give_back(what: str) { trays.with { mut t => let _ = t.claims.remove(what) } }
 }
 
 priv fn empty_trays() -> std.sync.Mutex<Trays> { std.sync.Mutex.new(Trays {}) }
@@ -139,7 +154,7 @@ priv const DONE: str = r#"{"state":"done"}"#
 priv const UNSUPPORTED: str = r#"{"state":"unsupported"}"#
 
 priv fn do_job(job: jobs.Job) -> str needs {
-    jobs.Queue, ports.Media, ports.WordFinder, ports.PictureSense, ports.SoundSense, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random
+    Desk, jobs.Queue, ports.Media, ports.WordFinder, ports.PictureSense, ports.SoundSense, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random
 } fails { ports.Failure, sql.Error } {
     let r = Run { job: job.id }
     let .Some(order) = order_of(job) else { fail ports.Failure { kind: .Internal, message: "The job has no order" } }
@@ -148,12 +163,19 @@ priv fn do_job(job: jobs.Job) -> str needs {
         let .Some(a) = find_asset(order.path) { share => go_on(r, (share * 1000.0).to_u64(), 1000) }? else { return DONE }
         order.asset = a.id.uuid.text()
         order.fingerprint = a.fingerprint.clone()
-        if !is_confirmed(a.fingerprint)? { submit_once(r, HASH, order)? }
         submit_missing(r, order, [.Probe])?
         return std.json.encode(order)
     }
+    let what = "${job.kind} ${order.fingerprint}"
+    while !Desk.claim(what) {
+        if jobs.Queue.is_cancelled(job.id) { return DONE }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    defer Desk.give_back(what)
     if job.kind == HASH {
-        let _ = confirm(order.fingerprint) { share => go_on(r, (share * 1000.0).to_u64(), 1000) }?
+        if !is_confirmed(order.fingerprint)? {
+            let _ = confirm(order.fingerprint) { share => go_on(r, (share * 1000.0).to_u64(), 1000) }?
+        }
         return DONE
     }
     let .Some(stage) = stage_of(job) else { fail ports.Failure { kind: .Internal, message: "There is no such stage" } }
@@ -164,14 +186,18 @@ priv fn run_stage(r: Run, stage: ports.FactStage, order: Order) -> str needs {
     jobs.Queue, ports.Media, ports.WordFinder, ports.PictureSense, ports.SoundSense, sql.Db, std.sys.Fs
 } fails { ports.Failure, sql.Error } {
     check_unchanged(order)?
-    let found: Option<str> = try { find_facts(r, stage, order.path, facts(order.fingerprint)?, order.language)? } catch {
+    let known = facts(order.fingerprint)?
+    if known is .Some(f) {
+        // A copy of the file was faster.
+        if f.done.contains(stage) { submit_missing(r, order, after(stage))?; return DONE }
+    }
+    let found: Option<str> = try { find_facts(r, stage, order.path, known, order.language)? } catch {
         ports.Failure { kind, message } => {
             // Without a format there is nothing to go on with, so that is a failure to show.
             if !(kind is .Unsupported) || stage == .Probe { fail ports.Failure { kind, message } }
             submit_missing(r, order, after(stage))?
             return UNSUPPORTED
         }
-        _ => ?
     }
     let .Some(data) = found else { return DONE }
     // What was read while the file changed belongs to no content.
@@ -186,7 +212,8 @@ priv fn after(stage: ports.FactStage) -> Vec<ports.FactStage> {
     match stage { .Probe => [.Cuts, .Words, .Sounds], .Cuts => [.Faces, .Texts], .Words | .Sounds | .Faces | .Texts => [] }
 }
 
-/// Submits the stages that are not done, and what waits for those that are.
+/// Submits the stages that are not done, and what waits for those that are. The full hash comes after
+/// them: it reads the whole file, and the first facts are wanted at once.
 priv fn submit_missing(r: Run, order: Order, stages: Vec<ports.FactStage>) needs { jobs.Queue, sql.Db } fails { ports.Failure, sql.Error } {
     let done: Vec<ports.FactStage> = if facts(order.fingerprint)? is .Some(f) { f.done.clone() } else { [] }
     let waiting = std.VecDeque.new<ports.FactStage>()
@@ -194,9 +221,10 @@ priv fn submit_missing(r: Run, order: Order, stages: Vec<ports.FactStage>) needs
     while waiting.pop_front() is .Some(s) {
         if done.contains(s) { for next in after(s) { waiting.push_back(next) } } else { submit_once(r, "$KIND_PREFIX${stage_name(s)}", order)? }
     }
+    if done.contains(.Probe) && !is_confirmed(order.fingerprint)? { submit_once(r, HASH, order)? }
 }
 
-/// Not when the same is running for this content, or when the job that asks was cancelled.
+/// Not when the same is running for this file, or when the job that asks was cancelled.
 priv fn submit_once(r: Run, kind: str, order: Order) needs { jobs.Queue } fails { ports.Failure } {
     if jobs.Queue.is_cancelled(r.job) || running(kind, order) is .Some(_) { return }
     let gate: jobs.Gate = match kind { "ingest-words" | "ingest-sounds" | "ingest-faces" | "ingest-texts" => .Gpu, _ => .Cpu }

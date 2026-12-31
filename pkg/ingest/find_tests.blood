@@ -87,7 +87,11 @@ test "a file with new content gets new facts, and the old ones go" {
         write_big(a, 3, "one")?
         let first = found(a)?
         learn(first)?
-        write_big(a, 4, "one")?
+        // Written over, as a program does that saves into the same file.
+        let fd = std.sys.Fs.open(a, .Append)?
+        let grown = try std.sys.Fs.write_all(fd, [1, 2, 3])
+        std.sys.close_quiet(move fd)
+        grown?
         let second = found(a)?
         assert second.id == first.id && second.fingerprint != first.fingerprint
         assert !is_known(second)? && !is_known(first)?
@@ -106,6 +110,10 @@ test "stopping while a file is read leaves nothing behind" {
         write_big(b, 4, "two")?
         let _ = found(a)?
         assert find_asset(b) { done => done < 0.5 }? == .None
+        // Also while the other file is read, to compare: then it is not known yet that they differ.
+        let ends: u64 = 0
+        let stopped = find_asset(b) { done => if done == 1.0 { ends += 1 }; ends < 1 || done == 1.0 && ends < 2 }?
+        assert stopped == .None
         assert assets()?.len() == 1
         let missing: Option<Asset> = try found(tmp.join("missing")?)
         assert missing == .None
@@ -126,5 +134,43 @@ test "a file that changes while it is read is refused" {
         }
         assert got == changed().message
         assert assets()?.len() == 1
+    }
+}
+
+test "an id stays with its content when files take each other's place" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let (a, b, c) = (tmp.join("a")?, tmp.join("b")?, tmp.join("c")?)
+        write_big(a, 3, "one")?
+        write_big(b, 3, "other")?
+        let first = found(a)?
+        let second = found(b)?
+        learn(first)?
+
+        // They swap names.
+        rename(a, c)?
+        rename(b, a)?
+        rename(c, b)?
+        let at_a = found(a)?
+        assert at_a.id == second.id && at_a.fingerprint == second.fingerprint
+        assert !is_known(at_a)?
+        // Until it is imported, the first one is not where it was.
+        let .Some(gone) = asset(first.id)? else { assert false; return }
+        assert gone.lost && is_known(gone)?
+        let at_b = found(b)?
+        assert at_b.id == first.id && !at_b.lost && is_known(at_b)?
+
+        // One takes the place of the other for good, then a new file takes its place.
+        rename(b, a)?
+        assert found(a)?.id == first.id
+        let .Some(replaced) = asset(second.id)? else { assert false; return }
+        assert replaced.lost
+        write_big(c, 4, "third")?
+        rename(c, a)?
+        let third = found(a)?
+        assert third.id != first.id && third.id != second.id && !is_known(third)?
+        assert assets()?.len() == 3
     }
 }

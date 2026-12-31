@@ -13,13 +13,15 @@ pub fn facts_schema() -> store.Schema {
         "CREATE INDEX contents_quick ON contents (quick)",
         "CREATE TABLE assets (
             id TEXT PRIMARY KEY,
-            path TEXT NOT NULL UNIQUE,
+            path TEXT NOT NULL,
+            lost INTEGER NOT NULL,
             fingerprint TEXT NOT NULL REFERENCES contents (fingerprint),
             size INTEGER NOT NULL,
             modified_ns INTEGER NOT NULL,
             device INTEGER NOT NULL,
             inode INTEGER NOT NULL
         )",
+        "CREATE INDEX assets_path ON assets (path)",
         "CREATE INDEX assets_fingerprint ON assets (fingerprint)",
         "CREATE TABLE facts (
             fingerprint TEXT NOT NULL REFERENCES contents (fingerprint) ON DELETE CASCADE,
@@ -36,19 +38,21 @@ pub fn facts_schema() -> store.Schema {
 pub struct Asset {
     pub id: core.Id<core.Asset>
     pub path: str
+    /// Another file is at `path` now, so do not open it. The facts stay, for when the file turns up.
+    pub lost: bool
     pub fingerprint: str
     priv file: Identity
 }
 
 @derive(sql.Row)
-priv struct AssetRow { id: str, path: str, fingerprint: str, size: i64, modified_ns: i64, device: i64, inode: i64 }
+priv struct AssetRow { id: str, path: str, lost: bool, fingerprint: str, size: i64, modified_ns: i64, device: i64, inode: i64 }
 
 @derive(sql.Row)
 priv struct FactRow { stage: str, data: str }
 
-/// What the Cuts stage keeps.
+/// What the Cuts stage keeps. `end_us` is where the last picture ends.
 @derive(Eq, std.Json)
-priv struct CutsFound { cuts_us: Vec<u64> = [], picture: Option<ports.Area> = .None }
+priv struct CutsFound { cuts_us: Vec<u64> = [], picture: Option<ports.Area> = .None, end_us: u64 = 0 }
 
 /// Every imported file, oldest first.
 pub fn assets() -> Vec<Asset> needs { sql.Db } fails { sql.Error } { find_assets(sql"1 = 1")? }
@@ -57,17 +61,18 @@ pub fn asset(id: core.Id<core.Asset>) -> Option<Asset> needs { sql.Db } fails { 
     only(find_assets(sql"id = ${id.uuid.text()}")?)
 }
 
-priv fn asset_at(path: str) -> Option<Asset> needs { sql.Db } fails { sql.Error } { only(find_assets(sql"path = $path")?) }
+priv fn asset_at(path: str) -> Option<Asset> needs { sql.Db } fails { sql.Error } { only(find_assets(sql"path = $path AND lost = 0")?) }
 
 priv fn only(all: Vec<Asset>) -> Option<Asset> { if all.is_empty() { .None } else { .Some(all[0].clone()) } }
 
 priv fn find_assets(which: sql.Query) -> Vec<Asset> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT id, path, fingerprint, size, modified_ns, device, inode FROM assets WHERE $which ORDER BY id".query_as<AssetRow>()?
+    let rows = sql"SELECT id, path, lost, fingerprint, size, modified_ns, device, inode FROM assets WHERE $which ORDER BY id".query_as<AssetRow>()?
     let out: Vec<Asset> = []
     for r in rows {
         out.push(Asset {
             id: core.parse_id<core.Asset>(r.id) catch { std.Malformed { .. } => fail .Decode }
             path: r.path.clone()
+            lost: r.lost
             fingerprint: r.fingerprint.clone()
             // The database has signed numbers only; the bits are what counts.
             file: Identity { size: r.size.to_u64(), modified_ns: r.modified_ns, device: r.device.to_u64(), inode: r.inode.to_u64() }
@@ -81,6 +86,7 @@ priv fn find_assets(which: sql.Query) -> Vec<Asset> needs { sql.Db } fails { sql
 pub fn facts(fingerprint: str) -> Option<ports.Facts> needs { sql.Db } fails { sql.Error } {
     let rows = sql"SELECT stage, data FROM facts WHERE fingerprint = $fingerprint AND version = ${ports.FACTS_VERSION}".query_as<FactRow>()?
     let info: Option<ports.MediaInfo> = .None
+    let end_us: u64 = 0
     let f = ports.Facts {
         version: ports.FACTS_VERSION, fingerprint: fingerprint.clone(), done: []
         info: ports.MediaInfo { duration_us: 0, video: .None, audio: .None }
@@ -95,6 +101,7 @@ pub fn facts(fingerprint: str) -> Option<ports.Facts> needs { sql.Db } fails { s
                     let found = std.json.decode<CutsFound>(row.data)?
                     f.cuts_us = found.cuts_us.clone()
                     f.picture = found.picture
+                    end_us = found.end_us
                 }
                 .Words => f.words = std.json.decode<Vec<ports.Word>>(row.data)?,
                 .Sounds => f.sounds = std.json.decode<Vec<ports.SoundSpan>>(row.data)?,
@@ -106,6 +113,8 @@ pub fn facts(fingerprint: str) -> Option<ports.Facts> needs { sql.Db } fails { s
     }
     let .Some(known) = info else { return .None }
     f.info = known
+    // Some files do not say how long they are.
+    if f.info.duration_us == 0 { f.info.duration_us = end_us }
     f.done.sort_by({ (a: ports.FactStage, b: ports.FactStage) -> Ordering => place(a).cmp(place(b)) })
     .Some(f)
 }

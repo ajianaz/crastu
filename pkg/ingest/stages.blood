@@ -33,6 +33,7 @@ priv fn find_facts(r: Run, stage: ports.FactStage, path: str, known: Option<port
         .Cuts if f.info.video is .None => .Some(std.json.encode(CutsFound {})),
         .Faces | .Texts if f.info.video is .None => .Some("[]"),
         .Words | .Sounds if f.info.audio is .None => .Some("[]"),
+        .Faces | .Texts if f.info.duration_us == 0 => fail ports.Failure { kind: .Unsupported, message: "The length of the file is not known" },
         .Cuts => as_json<CutsFound>(find_cuts(r, path, f.info.duration_us)?),
         .Words => as_json<Vec<ports.Word>>(find_words(r, path, f.info.duration_us, language)?),
         .Sounds => as_json<Vec<ports.SoundSpan>>(find_sounds(r, path, f.info.duration_us)?),
@@ -56,14 +57,17 @@ priv fn find_cuts(r: Run, path: str, duration_us: u64) -> Option<CutsFound> need
     let bars = BarFinder {}
     let pixels: Vec<u8> = []
     let n: u64 = 0
+    let (last_us, end_us) = (0u64, 0u64)
     while ports.Media.next_frame(reader, mut pixels)? is .Some(frame) {
         finder.push(frame.at_us, pixels)
         watch_bars(mut bars, frame.width, frame.height, pixels)
+        end_us = frame.at_us + std.num.max(frame.at_us - std.num.min(last_us, frame.at_us), 1)
+        last_us = frame.at_us
         n += 1
         if n % 16 == 0 && !go_on(r, frame.at_us, duration_us) { return .None }
     }
-    let picture = find_picture(path, duration_us, bars)?
-    .Some(CutsFound { cuts_us: finder.finish(), picture })
+    let picture = find_picture(path, std.num.max(duration_us, end_us), bars)?
+    .Some(CutsFound { cuts_us: finder.finish(), picture, end_us })
 }
 
 /// The width of the pictures that show exactly where a bar ends, and how many are enough.

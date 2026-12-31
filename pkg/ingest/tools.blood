@@ -7,9 +7,9 @@ pub const ANSWER_ENTRIES: u64 = 500
 /// The longest text of one entry, in bytes.
 priv const ANSWER_TEXT: u64 = 300
 
-priv const ABOUT: str = "What Crastu knows about an imported video or audio file: format, cuts, words with their times, sounds, faces and texts in the picture. Without `asset` it lists the imported files and their ids. Entries are those that start from `start_us` on (microseconds); when there are more than one answer holds, `next_us` is where to go on. A list counts only when its stage is in `done`."
+priv const ABOUT: str = "What Crastu knows about an imported video or audio file: format, cuts, words with their times, sounds, faces and texts in the picture. Without `asset` it lists the imported files and their ids, newest first; when there are more than one answer holds, `next_before` is what to give as `before` for the older ones. Entries are those that start from `start_us` on (microseconds); when there are more than one answer holds, `next_us` is where to go on. A list counts only when its stage is in `done`."
 
-priv const ARGS: str = r#"{"type":"object","properties":{"asset":{"type":"string","description":"The id of an imported file"},"start_us":{"type":"integer","minimum":0},"end_us":{"type":"integer","minimum":0}}}"#
+priv const ARGS: str = r#"{"type":"object","properties":{"asset":{"type":"string","description":"The id of an imported file"},"start_us":{"type":"integer","minimum":0},"end_us":{"type":"integer","minimum":0},"before":{"type":"string","description":"Without asset: list files that were imported before this one"}}}"#
 
 /// The tools of this package. Provide it over the tools of the app.
 pub layer FactTools: agents.Toolbox needs { agents.Toolbox, sql.Db } {
@@ -26,17 +26,22 @@ pub layer FactTools: agents.Toolbox needs { agents.Toolbox, sql.Db } {
 priv fn asset_facts(args: std.json.Value) -> std.json.Value needs { sql.Db } fails { agents.ToolError } {
     let no_facts = agents.ToolError.Failed { message: "the facts could not be read" }
     let .Some(asked) = args.get_view("asset") else {
-        return listed(assets() catch { _ => fail no_facts })
+        let before: Option<core.Id<core.Asset>> = if args.get_view("before") is .Some(b) { .Some(id_arg(b, "before")?) } else { .None }
+        return listed(assets() catch { _ => fail no_facts }, before)
     }
-    let id = core.parse_id<core.Asset>(asked.as_str() ?? "") catch {
-        std.Malformed { .. } => fail .InvalidArgs { message: "`asset` is not a valid id" }
-    }
+    let id = id_arg(asked, "asset")?
     let start_us = time_arg(args, "start_us", 0)?
     let end_us = time_arg(args, "end_us", std.u64.MAX)?
     let .Some(a) = asset(id) catch { _ => fail no_facts } else { fail .Failed { message: "there is no such file" } }
     let known = facts(a.fingerprint) catch { _ => fail no_facts }
     let .Some(f) = known else { fail .Failed { message: "the file is not read yet" } }
     answer(f, start_us, end_us)
+}
+
+priv fn id_arg(v: std.json.Value, name: str) -> core.Id<core.Asset> fails { agents.ToolError } {
+    core.parse_id<core.Asset>(v.as_str() ?? "") catch {
+        std.Malformed { .. } => fail .InvalidArgs { message: "`$name` is not a valid id" }
+    }
 }
 
 priv fn time_arg(args: std.json.Value, name: str, otherwise: u64) -> u64 fails { agents.ToolError } {
@@ -49,15 +54,19 @@ priv struct Listed { asset: str, name: str }
 
 /// The newest files. The name of the file is enough to choose one: its folder says more about the user
 /// than an agent needs.
-priv fn listed(all: [Asset]) -> std.json.Value {
+priv fn listed(all: [Asset], before: Option<core.Id<core.Asset>>) -> std.json.Value {
     let out: Vec<Listed> = []
-    for i in 0..std.num.min(all.len(), ANSWER_ENTRIES) {
+    let more = false
+    for i in 0..all.len() {
         let a: view Asset = all[all.len() - 1 - i]
+        if before is .Some(b) { if a.id >= b { continue } }
+        if out.len() == ANSWER_ENTRIES { more = true; break }
         out.push(Listed { asset: a.id.uuid.text(), name: name_of(a.path) })
     }
     let answer = std.json.object()
     answer.push("assets", as_value(out))
     answer.push("total", as_value(all.len()))
+    if more { answer.push("next_before", as_value(out[out.len() - 1].asset)) }
     answer.finish()
 }
 

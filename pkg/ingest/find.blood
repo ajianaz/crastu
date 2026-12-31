@@ -57,45 +57,70 @@ priv fn named_by_all(path: str, file: Identity, quick: str, go_on: f32 -> bool) 
     let .Some(full) = full_hash(path, file.size, go_on)? else { return .None }
     let fingerprint = "$quick-${full[0..16]}"
     for c in sql"SELECT fingerprint, full_hash FROM contents WHERE quick = $quick".query_as<ContentRow>()? {
-        let theirs = if c.full_hash is .Some(_) { c.full_hash.clone() } else { confirm(c.fingerprint, go_on)? }
-        if theirs == .Some(full.clone()) { fingerprint = c.fingerprint.clone(); break }
+        let theirs = match c.full_hash {
+            .Some(h) => h.clone()
+            .None => match confirm(c.fingerprint, go_on)? {
+                .Same { full: h } => h
+                .Unknown => ""
+                // Not known to be another content, so it must not become one.
+                .Stopped => return .None
+            }
+        }
+        if theirs == full { fingerprint = c.fingerprint.clone(); break }
     }
     .Some(Name { fingerprint, quick: quick.clone(), claim: .Same { full } })
 }
 
-/// Reads one of the files with this content as a whole and keeps the hash. `.None` when it was
-/// stopped or when none of them is as it was: nobody can tell then what the facts belong to, so
-/// nothing else may use them.
-priv fn confirm(fingerprint: str, go_on: f32 -> bool) -> Option<str> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    for a in find_assets(sql"fingerprint = $fingerprint")? {
-        let full: Option<str> = try { unchanged_hash(a, go_on)? } catch { ports.Failure { .. } => .None }
-        if full is .Some(f) {
-            let _ = sql"UPDATE contents SET full_hash = $f WHERE fingerprint = $fingerprint".exec()?
-            return full
-        }
-    }
-    .None
+priv enum Read {
+    Same { full: str }
+    /// None of the files is as it was: nobody can tell what the facts belong to, so nothing else may
+    /// use them.
+    Unknown
+    Stopped
 }
 
-priv fn unchanged_hash(a: Asset, go_on: f32 -> bool) -> Option<str> needs { std.sys.Fs } fails { ports.Failure } {
-    if identity(a.path)? != a.file { return .None }
-    let full = full_hash(a.path, a.file.size, go_on)?
-    if identity(a.path)? != a.file { return .None }
-    full
+/// Reads one of the files with this content as a whole and keeps the hash.
+priv fn confirm(fingerprint: str, go_on: f32 -> bool) -> Read needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    for a in find_assets(sql"fingerprint = $fingerprint")? {
+        if a.lost { continue }
+        let read: Read = try { unchanged_hash(a, go_on)? } catch { ports.Failure { .. } => .Unknown }
+        match read {
+            .Same { full } => { let _ = sql"UPDATE contents SET full_hash = $full WHERE fingerprint = $fingerprint".exec()? }
+            .Unknown => continue
+            .Stopped => {}
+        }
+        return read
+    }
+    .Unknown
+}
+
+priv fn unchanged_hash(a: Asset, go_on: f32 -> bool) -> Read needs { std.sys.Fs } fails { ports.Failure } {
+    if identity(a.path)? != a.file { return .Unknown }
+    let .Some(full) = full_hash(a.path, a.file.size, go_on)? else { return .Stopped }
+    if identity(a.path)? != a.file { .Unknown } else { .Same { full } }
 }
 
 priv fn is_confirmed(fingerprint: str) -> bool needs { sql.Db } fails { sql.Error } {
     sql"SELECT count(*) FROM contents WHERE fingerprint = $fingerprint AND full_hash IS NOT NULL".scalar<i64>()? > 0
 }
 
-/// The asset at `path` from now on, in one step with its content. One with the same content whose
-/// file is gone was renamed or moved: it keeps its id. `.None` when the claim does not hold.
+/// The asset at `path` from now on, in one step with its content. An id stays with its content: one
+/// whose file is not where it was, and which has this content, was renamed or moved. A file that was
+/// written over keeps its id too, but one that was put in the place of another is a new asset, and
+/// the old one is lost until its file turns up again. `.None` when the claim does not hold.
 priv fn keep_asset(path: str, file: Identity, name: Name) -> Option<Asset>
     needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ports.Failure, sql.Error } {
     if identity(path)? != file { fail changed() }
     let here = asset_at(path)?
-    let id: core.Id<core.Asset> = if here is .Some(a) { a.id } else {
-        moved_from(name.fingerprint)? ?? core.new_id<core.Asset>() catch {
+    let stays: Option<core.Id<core.Asset>> = if here is .Some(a) {
+        if a.fingerprint == name.fingerprint { .Some(a.id) } else if moved_from(name.fingerprint)? is .Some(b) {
+            .Some(b)
+        } else if a.file.inode == file.inode && a.file.device == file.device { .Some(a.id) } else { .None }
+    } else {
+        moved_from(name.fingerprint)?
+    }
+    let id: core.Id<core.Asset> = if stays is .Some(known) { known } else {
+        core.new_id<core.Asset>() catch {
             std.os.Errno { .. } => fail ports.Failure { kind: .Internal, message: "No random numbers for an id" }
         }
     }
@@ -109,20 +134,27 @@ priv fn keep_asset(path: str, file: Identity, name: Name) -> Option<Asset>
             .Same { full: f } => full = .Some(f.clone()),
         }
         let _ = tx.exec(sql"INSERT INTO contents (fingerprint, quick, full_hash) VALUES ($fingerprint, ${name.quick}, $full) ON CONFLICT DO NOTHING")?
-        let _ = tx.exec(sql"INSERT INTO assets (id, path, fingerprint, size, modified_ns, device, inode)
-            VALUES ($text, $path, $fingerprint, ${file.size}, ${file.modified_ns}, ${file.device.to_i64()}, ${file.inode.to_i64()})
-            ON CONFLICT(id) DO UPDATE SET path = excluded.path, fingerprint = excluded.fingerprint, size = excluded.size,
+        let _ = tx.exec(sql"UPDATE assets SET lost = 1 WHERE path = $path AND id <> $text")?
+        let _ = tx.exec(sql"INSERT INTO assets (id, path, lost, fingerprint, size, modified_ns, device, inode)
+            VALUES ($text, $path, 0, $fingerprint, ${file.size}, ${file.modified_ns}, ${file.device.to_i64()}, ${file.inode.to_i64()})
+            ON CONFLICT(id) DO UPDATE SET path = excluded.path, lost = 0, fingerprint = excluded.fingerprint, size = excluded.size,
                 modified_ns = excluded.modified_ns, device = excluded.device, inode = excluded.inode")?
         // The file may have had another content before.
         drop_unused(tx)?
         true
     })?
-    if kept { .Some(Asset { id, path: path.clone(), fingerprint: name.fingerprint.clone(), file }) } else { .None }
+    if kept { .Some(Asset { id, path: path.clone(), fingerprint: name.fingerprint.clone(), lost: false, file }) } else { .None }
 }
 
 priv fn moved_from(fingerprint: str) -> Option<core.Id<core.Asset>> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
     for a in find_assets(sql"fingerprint = $fingerprint")? {
-        if !(std.sys.Fs.exists_os(std.path.OsPath.from_str(a.path)) ?? true) { return .Some(a.id) }
+        if a.lost || is_elsewhere(a) { return .Some(a.id) }
     }
     .None
+}
+
+/// Whether the file is not at its path any more. One that cannot be looked at counts as still there.
+priv fn is_elsewhere(a: Asset) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists_os(std.path.OsPath.from_str(a.path)) ?? true) { return true }
+    try { identity(a.path)? != a.file } catch { ports.Failure { .. } => false }
 }
