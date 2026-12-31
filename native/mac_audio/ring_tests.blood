@@ -1,0 +1,171 @@
+namespace mac_audio
+
+@repr(transparent) @derive(Copy)
+struct RingHandle { priv raw: u64 }
+
+/// The C ring on its own; it runs the same on every system.
+shareable extern service RingSys {
+    fn create(min_samples: u32) -> Option<RingHandle> = "crastu_ring_create"
+    fn destroy(ring: RingHandle) = "crastu_ring_destroy"
+    fn capacity(ring: RingHandle) -> u32 = "crastu_ring_capacity"
+    fn reset(ring: RingHandle) = "crastu_ring_reset"
+    fn set_rate(ring: RingHandle, rate: u32) -> bool = "crastu_ring_set_rate"
+    fn push(ring: RingHandle, data: [f32], channels: u32) -> u64 = "crastu_ring_push"
+    fn read(ring: RingHandle, mut out: [f32], mut rate: u32) -> u64 = "crastu_ring_read"
+    fn dropped(ring: RingHandle) -> u64 = "crastu_ring_dropped"
+    fn level(ring: RingHandle) -> f32 = "crastu_ring_level"
+}
+
+fn new_ring(min_samples: u32) -> RingHandle needs { RingSys } {
+    let ring = RingSys.create(min_samples)
+    assert ring.is_some()
+    ring ?? RingHandle { raw: 0 }
+}
+
+/// Everything one read gives, with its rate.
+fn read_some(ring: RingHandle, cap: u64) -> (Vec<f32>, u32) needs { RingSys } {
+    let out = Vec.filled(cap, 0.0f32)
+    let rate: u32 = 0
+    let count = RingSys.read(ring, mut out, mut rate)
+    out.truncate(count)
+    (move out, rate)
+}
+
+fn counting(from: u64, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in from..(from + count) { out.push((i % 1024).to_f32() / 1024.0f32) }
+    out
+}
+
+test "the ring rounds up and refuses an empty one" {
+    provide { RingSys } {
+        assert RingSys.create(0).is_none()
+        let ring = new_ring(480000)
+        defer RingSys.destroy(ring)
+        assert RingSys.capacity(ring) == 524288
+    }
+}
+
+test "samples keep their order across the wrap" {
+    provide { RingSys } {
+        let ring = new_ring(8)
+        defer RingSys.destroy(ring)
+        assert RingSys.set_rate(ring, 48000)
+        let next: u64 = 0
+        for _ in 0..50 {
+            assert RingSys.push(ring, counting(next, 5), 1) == 5
+            let (got, rate) = read_some(ring, 8)
+            assert got == counting(next, 5)
+            assert rate == 48000
+            next += 5
+        }
+        assert RingSys.dropped(ring) == 0
+    }
+}
+
+test "a full ring keeps the oldest samples and counts the rest" {
+    provide { RingSys } {
+        let ring = new_ring(8)
+        defer RingSys.destroy(ring)
+        assert RingSys.push(ring, counting(0, 6), 1) == 6
+        assert RingSys.push(ring, counting(6, 6), 1) == 2
+        assert RingSys.push(ring, counting(12, 3), 1) == 0
+        assert RingSys.dropped(ring) == 7
+        assert read_some(ring, 16).0 == counting(0, 8)
+        assert RingSys.push(ring, counting(20, 3), 1) == 3
+        assert read_some(ring, 16).0 == counting(20, 3)
+        RingSys.reset(ring)
+        assert RingSys.dropped(ring) == 0
+        assert read_some(ring, 16).0.is_empty()
+    }
+}
+
+test "channels are averaged, a partial frame is ignored and bad values become silence" {
+    provide { RingSys } {
+        let ring = new_ring(16)
+        defer RingSys.destroy(ring)
+        assert RingSys.push(ring, [1.0f32, 0.0f32, -0.5f32, -0.5f32, 0.25f32], 2) == 2
+        assert RingSys.push(ring, [std.f32.NAN, 0.5f32], 1) == 2
+        assert RingSys.push(ring, [1.0f32], 0) == 0
+        assert read_some(ring, 16).0 == [0.5f32, -0.5f32, 0.0f32, 0.5f32]
+    }
+}
+
+test "the level is the recent peak and falls back to silence" {
+    provide { RingSys } {
+        let ring = new_ring(48000)
+        defer RingSys.destroy(ring)
+        assert RingSys.set_rate(ring, 48000)
+        assert RingSys.level(ring) == 0.0f32
+        assert RingSys.push(ring, [0.1f32, -0.75f32, 0.2f32], 1) == 3
+        assert RingSys.level(ring) == 0.75f32
+        assert RingSys.push(ring, [3.0f32], 1) == 1
+        assert RingSys.level(ring) == 1.0f32
+        // More than two windows of 50 ms.
+        assert RingSys.push(ring, Vec.filled(5000, 0.0f32), 1) == 5000
+        assert RingSys.level(ring) == 0.0f32
+    }
+}
+
+test "a read stops at a rate change" {
+    provide { RingSys } {
+        let ring = new_ring(64)
+        defer RingSys.destroy(ring)
+        assert !RingSys.set_rate(ring, 0)
+        assert !RingSys.set_rate(ring, 384001)
+        assert RingSys.set_rate(ring, 44100)
+        assert RingSys.set_rate(ring, 48000)
+        let _ = RingSys.push(ring, counting(0, 10), 1)
+        assert RingSys.set_rate(ring, 24000)
+        let _ = RingSys.push(ring, counting(10, 5), 1)
+        let (first, rate) = read_some(ring, 7)
+        assert first == counting(0, 7)
+        assert rate == 48000
+        assert read_some(ring, 64).0 == counting(7, 3)
+        let (second, second_rate) = read_some(ring, 64)
+        assert second == counting(10, 5)
+        assert second_rate == 24000
+        // Only unread changes take room.
+        for _ in 0..16 { assert RingSys.set_rate(ring, 16000) }
+        assert !RingSys.set_rate(ring, 16000)
+        assert read_some(ring, 1).0.is_empty()
+        assert RingSys.set_rate(ring, 16000)
+    }
+}
+
+/// Pushes `total` samples in blocks of changing size, waiting for room so that nothing is lost.
+fn produce(ring: RingHandle, total: u64) needs { RingSys } {
+    let sent: u64 = 0
+    let size: u64 = 1
+    while sent < total {
+        let want = std.num.min(size, total - sent)
+        sent += RingSys.push(ring, counting(sent, want), 1)
+        size = size % 97 + 7
+    }
+}
+
+test "a producer thread races a consumer without losing order" {
+    provide { RingSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ring = new_ring(256)
+        defer RingSys.destroy(ring)
+        let total: u64 = 200_000
+        let wrong = scope {
+            let producer = fork { produce(ring, total) }
+            let got: u64 = 0
+            let bad: u64 = 0
+            while got < total {
+                let (part, _) = read_some(ring, 61)
+                for x in part {
+                    if x != (got % 1024).to_f32() / 1024.0f32 { bad += 1 }
+                    got += 1
+                }
+                let level = RingSys.level(ring)
+                if level < 0.0f32 || level > 1.0f32 { bad += 1 }
+            }
+            std.tasks.Task.join_ok(move producer)
+            bad
+        }
+        assert wrong == 0
+        assert read_some(ring, 8).0.is_empty()
+    }
+}
