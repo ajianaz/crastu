@@ -35,6 +35,8 @@ pub struct HistoryState {
     /// How many are kept in all; `.None` until that is known.
     pub kept: Option<u64> = .None
     pub wipe: WipeStatus = .Idle
+    /// How long the last recording is that got no text, while its sound is kept.
+    pub spare_seconds: Option<u32> = .None
     /// The run on its way is a deletion, not another try to clear the files.
     priv wiping: bool = false
 }
@@ -97,6 +99,8 @@ pub struct DictationPage {
     /// `.None` while there is nothing to delete.
     pub delete_all: Option<Button>
     pub notice: Option<Notice>
+    /// The last recording has no text, and can still get one.
+    pub spare: Option<Notice>
     /// Deleted words may still be in the files.
     pub words_left: Option<Notice>
     pub days: Vec<HistoryDay>
@@ -125,7 +129,15 @@ pub fn State.dictation_page(s: State) -> DictationPage {
             msgs: [.History(.ShowRaw(false)), .History(.ShowRaw(true))]
         }
         delete_all: if h.wipe is .Running { .Some(Button { label: if h.wiping { "Deleting" } else { "Clearing" }, kind: .QuietDanger, enabled: false, msg: .History(.AskDeleteAll) }) }
-            else if (h.kept ?? 0) > 0 { .Some(button(.QuietDanger, "Delete all", .History(.AskDeleteAll))) } else { .None }
+            else if h.has_any() { .Some(button(.QuietDanger, "Delete all", .History(.AskDeleteAll))) } else { .None }
+        spare: if h.spare_seconds is .Some(seconds) {
+            .Some(Notice {
+                tone: .Warn
+                title: "A recording of ${length_text(seconds)} has no text."
+                text: "Its sound is in memory for up to ten minutes. The text goes to this list, and ${AppAction.PasteLast.keys()} pastes it."
+                action: .Some(button(.Secondary, AppAction.TranscribeAgain.label(), .Do(.Perform(.TranscribeAgain))))
+            })
+        } else { .None }
         words_left: if h.wipe is .WordsLeft {
             .Some(Notice {
                 tone: .Warn
@@ -151,6 +163,19 @@ pub fn State.dictation_page(s: State) -> DictationPage {
         inspector: history_inspector(h)
         inspector_empty: "Nothing is selected."
     }
+}
+
+/// Whether there is a text or a sound to delete.
+priv fn HistoryState.has_any(h: HistoryState) -> bool { (h.kept ?? 0) > 0 || h.spare_seconds is .Some(_) }
+
+/// True from the user's yes to "Delete all" until it is done. The app forgets the sound without a text.
+pub fn HistoryState.is_deleting_all(h: HistoryState) -> bool { h.wiping }
+
+/// Tells the page about the last recording without a text. True when that is new.
+pub fn State.show_spare(mut s: State, seconds: Option<u32>) -> bool {
+    let changed = s.history.spare_seconds != seconds
+    s.history.spare_seconds = seconds
+    changed
 }
 
 priv fn HistoryState.shows(h: HistoryState, e: HistoryEntry) -> bool {
@@ -255,9 +280,9 @@ priv fn length_text(seconds: u32) -> str {
     if rest < 10 { "${seconds / 60}:0$rest" } else { "${seconds / 60}:$rest" }
 }
 
-/// Crastu is made for these two; any other language shows its code.
+/// The languages Settings offers; any other one shows its code.
 priv fn language_name(code: str) -> str {
-    match code { "id" => "Indonesian", "en" => "English", _ => code.clone() }
+    match code { "id" => "Indonesian", "en" => "English", "ms" => "Malay", "jv" => "Javanese", "su" => "Sundanese", _ => code.clone() }
 }
 
 priv fn update_history(mut s: State, move msg: HistoryMsg) needs { History, Desktop } {
@@ -271,7 +296,7 @@ priv fn update_history(mut s: State, move msg: HistoryMsg) needs { History, Desk
             copy_text(mut s, text, "Copied.")
         }
         .AskDelete { id } => if s.history.entries.any({ e => e.id == id }) { ask(mut s, .DeleteEntry(move id)) }
-        .AskDeleteAll => if (s.history.kept ?? 0) > 0 && !(s.history.wipe is .Running) { ask(mut s, .DeleteAll) }
+        .AskDeleteAll => if s.history.has_any() && !(s.history.wipe is .Running) { ask(mut s, .DeleteAll) }
         .ScrubWords => if s.history.wipe is .WordsLeft { s.history.wipe = .Running; s.wishes.push(.ScrubWords) }
         .Refresh => refresh_history(mut s)
     }

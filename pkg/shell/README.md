@@ -19,6 +19,8 @@ r.next(mut s,
 - **Services** are in `services.blood`, plus `ports.Permissions`. The app provides them over the real packages; `shell.Fake` provides them in memory, with `shell.FakeControl` to set the scene.
 - **`update` returns the focus** when it has to move: the palette field, a dialog, the token box, or the control that opened what just closed. For the last one a control names itself with `Msg.By`.
 - **`Desktop.about()` tells the window about the app**: `executable`, the full path for the command that adds Crastu to an agent, and `has_fonts`, true once every file of `design.font_files()` is registered. Until then no font choice is shown.
+- **A recording without a text**: pass its length to `State.show_spare` every turn. `Desktop.perform(.TranscribeAgain)` tries again, and `HistoryState.is_deleting_all` says when to forget the sound.
+- **`AboutInfo.posting`** is what this macOS calls the permission to insert text; the setup shows it.
 - **A finished dictation** is announced with `.History(.Refresh)`.
 - **Never log `State` text**: it holds dictations. The types that hold one have no `Show` for that reason, and `Secret` shows a placeholder.
 
@@ -57,6 +59,7 @@ Settings these pages write, through `Settings.put`:
 | Key | Value |
 |---|---|
 | `dictation.model` | The catalogue id of the speech model |
+| `dictation.language` | The BCP 47 code of the one language that is spoken, missing to detect it. The recogniser takes one or none, not a few |
 | `cleanup.rules` | `false`: paste the text as it was recognised, and ask no model either. Missing is on |
 | `cleanup.provider` | `openai` or `anthropic` while the language model is on, missing while it is off |
 | `cleanup.format` | The same word, kept while it is off. The test uses it; missing is `openai` |
