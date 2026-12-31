@@ -53,6 +53,10 @@ fn arguments(tool: str, file: str, job: str) -> Option<str> {
         "project_list" => .Some("{}")
         "job_status" | "job_cancel" => .Some("{\"job\":\"$job\"}")
         "dictation_history_search" => .Some(r#"{"words":"zanzibar"}"#)
+        "asset_facts" => .Some("{}")
+        "clip_list" | "clip_suggest" => .Some("{\"source\":\"$job\"}")
+        "clip_accept" | "clip_reject" => .Some(r#"{"clip":1}"#)
+        "clip_move" => .Some(r#"{"clip":1,"first_word":0,"last_word":1}"#)
         "transcribe_file" => .Some("{\"path\":\"$file\"}")
         _ => .None
     }
@@ -65,7 +69,7 @@ fn parsed(text: str) -> std.json.Value {
 
 /// The app with all its threads. Needs `NoNet` and `NoNames` over the machine. Returns what agents' activity log says was refused, and why the
 /// download and the test of the model failed.
-fn session(dir: str, offline: bool) -> (Vec<str>, str, str) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, tls.Tls } {
+fn session(dir: str, offline: bool) -> (Vec<str>, str, str) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, tls.Tls, sherpa.Stt, mac_vision.SenseSys } {
     let assert .Ok(catalogue) = try models.Catalogue.builtin()
     let folder: Option<str> = .Some(dir.clone())
     let (settings, readable) = crastu.prefs.load(folder)
@@ -74,6 +78,8 @@ fn session(dir: str, offline: bool) -> (Vec<str>, str, str) needs { std.sys.Host
         http.DnsLookup, crastu.text_model.Known, Remembered, http.ClientFetch(provider.client_config()),
         crastu.prefs.Stored(settings, readable), crastu.wired_tests.Outside,
         crastu.prefs.ShellOffline(false), crastu.downloads.ShellModels(catalogue, folder), crastu.front.Desktop(shell.AboutInfo {}),
+        media.Ffmpeg(crastu.media_programs.find()), proxy.Proxies.Off,
+        crastu.engines.Shared, crastu.engines.Whisper(catalogue, folder),
     } {
         let line = std.sync.Channel.new<dictation.Job>(0)
         let replies = std.sync.Channel.new<dictation.Reply>(0)
@@ -84,7 +90,7 @@ fn session(dir: str, offline: bool) -> (Vec<str>, str, str) needs { std.sys.Host
         scope {
             let desk = fork { crastu.desk_work.run(folder) }
             let speech = fork { crastu.composed_tests.listen(line, replies, script) }
-            let downloads = fork { crastu.downloads.run(catalogue, folder) }
+            let engines = fork { crastu.engines.run(catalogue, folder) }
             let addresses = fork { crastu.text_model.keep_warm(starts) }
             let keys = fork { crastu.keys.run() }
             let trials = fork { crastu.trials.run() }
@@ -109,14 +115,14 @@ fn session(dir: str, offline: bool) -> (Vec<str>, str, str) needs { std.sys.Host
             crastu.app.finish(mut r.app, line, replies, 5_000)
             dictation.hang_up(line)
             starts.close()
-            crastu.downloads.stop()
+            crastu.engines.stop()
             crastu.approvals.Board.close()
             crastu.host_switch.Switch.close()
             crastu.trials.Trials.close()
             crastu.keys.Keys.close()
             crastu.desk.Desk.close()
             std.tasks.Task.join_ok(move speech)
-            std.tasks.Task.join_ok(move downloads)
+            std.tasks.Task.join_ok(move engines)
             std.tasks.Task.join_ok(move addresses)
             std.tasks.Task.join_ok(move keys)
             std.tasks.Task.join_ok(move trials)
@@ -130,7 +136,7 @@ fn session(dir: str, offline: bool) -> (Vec<str>, str, str) needs { std.sys.Host
 }
 
 /// Calls every tool that the app offers, as its host does. Returns the refusals in the activity log.
-fn every_tool(dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, jobs.Queue, core.NetSwitch } {
+fn every_tool(dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, jobs.Queue, core.NetSwitch, crastu.prefs.Prefs } {
     let file = std.path.join(dir, "talk.wav")
     let assert .Ok(_) = try std.sys.write_text(file, "not a real sound")
     let assert .Ok(path) = try store.database_file(dir)
@@ -155,11 +161,12 @@ fn every_tool(dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.R
                     assert found.encode().contains("zanzibar")
                 }
                 if t.name == tools.TRANSCRIBE_FILE {
-                    // Until the app can read media.
-                    assert failure_of(tools.TRANSCRIBE_JOB).contains("cannot read sound")
+                    // It holds no sound, so the job ends with a reason.
+                    let why = failure_of(tools.TRANSCRIBE_JOB)
+                    assert !why.is_empty() && !why.contains(dir)
                     // The agent that started it is told, and no other.
                     let assert .Ok(of_mine) = answer
-                    assert (try host.call(caller, "job_status", of_mine)) is .Ok(told) && told.encode().contains("cannot read sound")
+                    assert (try host.call(caller, "job_status", of_mine)) is .Ok(told) && told.encode().contains(why)
                     assert (try host.call(.Paired { name: "other" }, "job_status", of_mine)) is .Err(e) && e.text() == "there is no such job"
                 }
             }
@@ -186,7 +193,7 @@ fn failure_of(kind: str) -> str needs { jobs.Queue, std.sys.Clock } {
 }
 
 test "with Offline on, a session and every tool open no connection, and each refusal has a name and a host" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, Tally } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, sherpa.Stt, mac_vision.SenseSys, Tally } {
         let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
         defer std.r#test.TempDir.close(move tmp)?
         let (refused, download, trial) = provide { NoNet, NoNames } { session(tmp.path(), true) }
@@ -201,7 +208,7 @@ test "with Offline on, a session and every tool open no connection, and each ref
 }
 
 test "the same session with Offline off does try, so the count above means something" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, Tally } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, sherpa.Stt, mac_vision.SenseSys, Tally } {
         let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
         defer std.r#test.TempDir.close(move tmp)?
         let (refused, _, _) = provide { NoNet, NoNames } { session(tmp.path(), false) }

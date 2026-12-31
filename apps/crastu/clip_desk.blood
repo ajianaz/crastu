@@ -1,0 +1,159 @@
+/// The place of the clipper in the app: everything of it that the app touches is in this file.
+///
+/// `apps/clips` takes it over. To join it:
+///
+/// 1. `schemas`: add `clips.kept_schema()`.
+/// 2. `Searches`: `clips.ClipJobs`, and `ForAgents`: `clips.AgentClips`. What they do here goes.
+/// 3. `Shared`: `clips.Board.Live` and the layers the app fills for it. `text_model.prepare_scoring` and
+///    `text_model.score` are `Choices.prepare` and `Choices.reply`.
+/// 4. `NoPage`: a layer over `clips.PageClips` and `clips.PageStorage` whose `exchange` is
+///    `shell.exchange_clips`. The Clip page and its settings appear with the first call.
+/// 5. `engines.run` forks `clips.work` and `clips.ask_files`, and `engines.stop` closes the board first.
+namespace crastu.clip_desk
+
+/// The tables of the clips, for `crastu.database`.
+pub fn schemas() -> Vec<store.Schema> { [clipper.clips_schema()] }
+
+/// Between the interface and the Clip page. Called once per turn of the loop.
+pub service Page {
+    /// True when the window has something new to show.
+    fn exchange(mut s: shell.State) -> bool;
+}
+
+/// The Clip page is not offered.
+pub layer NoPage: Page {
+    fn exchange(mut _s: shell.State) -> bool { false }
+}
+
+/// Looks for clips in a film. The input is a `Wanted`. It holds what the user is looking for, so such a
+/// job is not saved.
+pub const SEARCH: str = "clip-search"
+
+@derive(std.Json)
+struct Wanted { source: str, wish: str }
+
+/// Runs the searches and passes the other jobs on.
+pub layer Searches(dir: str): jobs.Worker needs {
+    jobs.Worker, jobs.Queue, crastu.prefs.Prefs, crastu.keys.Keys, crastu.text_model.Addresses, http.Client, ports.NetGate, core.NetSwitch,
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log
+} {
+    fn run(job: jobs.Job) -> str fails { ports.Failure } {
+        if job.kind != SEARCH { return jobs.Worker.run(job)? }
+        let wanted = std.json.decode<Wanted>(job.input) catch { _ => fail trouble("The job has no video") }
+        let count = try {
+            // A worker thread belongs to no part, so each search has its own connection.
+            let path = crastu.database.ready(dir)?
+            provide { sql.sqlite.Open(path, .{}) } { search(job.id, wanted)? }
+        } catch {
+            ports.Failure { kind, message } => fail ports.Failure { kind, message }
+            _ => fail trouble("The database cannot be used")
+        }
+        "{\"clips\":$count}"
+    }
+}
+
+/// Stores what it finds. Returns how many clips that was.
+fn search(job: core.Id<core.Job>, wanted: Wanted) -> u64 needs {
+    jobs.Queue, crastu.prefs.Prefs, crastu.keys.Keys, crastu.text_model.Addresses, http.Client, ports.NetGate, core.NetSwitch,
+    sql.Db, std.sys.Clock, std.Log
+} fails { ports.Failure, sql.Error } {
+    let facts = facts_for(wanted.source)?
+    let liked = clipper.preferences()?
+    let options = liked.applied(clipper.SuggestOptions { wish: wanted.wish.clone(), decided: clipper.decided_spans(facts.fingerprint)? })
+    let found = match scorer_now() {
+        .Heuristic => clipper.suggest(facts, options)?
+        .Model { name } => {
+            let of = (options.limit + options.extra).to_u64() + 1
+            let s = provide { Scoring(job, name, of) } { clipper.suggest_with_model(facts, options, liked)? }
+            if s.model_failure is .Some(f) {
+                let why = "${f.kind}"
+                std.Log.log(.Warn, "clips", "the rules scored: the model was not used", [.Str("why", why)])
+            }
+            s.candidates
+        }
+    }
+    if jobs.Queue.is_cancelled(job) { return 0 }
+    clipper.save_clips(facts.fingerprint, found, .Agent)?
+    found.len()
+}
+
+/// The user's model, until the user cancels.
+layer Scoring(job: core.Id<core.Job>, move name: str, of: u64): provider.TextModel needs {
+    jobs.Queue, crastu.prefs.Prefs, crastu.keys.Keys, crastu.text_model.Addresses, http.Client, ports.NetGate
+} {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn model() -> str { name.clone() }
+    fn reply(instructions: str, input: str) -> str fails { ports.Failure } {
+        if jobs.Queue.is_cancelled(job) { fail trouble("The search was cancelled") }
+        let n = asked.fetch_add(1, .Relaxed)
+        jobs.Queue.progress(job, std.num.min(n.to_f32() / of.to_f32(), 0.99), "Scoring")
+        crastu.text_model.score(instructions, input)?
+    }
+}
+
+/// Offline the rules score, and the gate is not even asked.
+fn scorer_now() -> clipper.Scorer needs { crastu.prefs.Prefs, core.NetSwitch } {
+    if core.NetSwitch.is_offline() { return .Heuristic }
+    if crastu.text_model.scoring() is .Some(s) { .Model { name: s.model.clone() } } else { .Heuristic }
+}
+
+/// The clips for agents, on the connection of their host.
+pub layer ForAgents: clipper.Clips needs { crastu.prefs.Prefs, core.NetSwitch, jobs.Queue, sql.Db, std.sys.Clock } {
+    fn suggest(source: str, wish: str) -> std.Uuid fails { ports.Failure } {
+        let facts = try { facts_for(source)? } catch { ports.Failure { kind, message } => fail ports.Failure { kind, message }, e => fail unread(e) }
+        if !facts.done.contains(.Words) { fail trouble("The words of this video are not known yet") }
+        jobs.Queue.submit(SEARCH, .Cpu, std.json.encode(Wanted { source: facts.fingerprint.clone(), wish: wish.clone() }))?.uuid
+    }
+    fn list(source: str, all: bool) -> clipper.ClipList fails { ports.Failure } {
+        try { clipper.list_clips(facts_for(source)?.fingerprint, scorer_now(), all)? } catch {
+            ports.Failure { kind, message } => fail ports.Failure { kind, message }
+            e => fail unread(e)
+        }
+    }
+    fn decide(clip: i64, accepted: bool, by: clipper.Decider) -> clipper.Outcome fails { ports.Failure } {
+        clipper.decide(clip, accepted, by) catch { e => fail unread(e) }
+    }
+    fn move_ends(clip: i64, first_word: u64, last_word: u64, by: clipper.Decider) -> clipper.Outcome fails { ports.Failure } {
+        try {
+            let .Some(source) = sql"SELECT source FROM clips WHERE id = $clip".scalar_opt<str>()? else { return .NoClip }
+            clipper.move_clip(clip, first_word, last_word, facts_for(source)?, by)?
+        } catch {
+            ports.Failure { kind, message } => fail ports.Failure { kind, message }
+            e => fail unread(e)
+        }
+    }
+}
+
+/// `source` is the id of an imported file, as `asset_facts` has it, or the name of its content.
+fn facts_for(source: str) -> ports.Facts needs { sql.Db } fails { ports.Failure, sql.Error } {
+    let content = source.clone()
+    if (try core.parse_id<core.Asset>(source)) is .Ok(id) {
+        if ingest.asset(id)? is .Some(a) { content = a.fingerprint.clone() }
+    }
+    ingest.facts(content)? ?? fail trouble("There is no such video, or it is not read yet")
+}
+
+fn unread(e: sql.Error) -> ports.Failure { trouble(if e is .Busy { "The database is busy" } else { "The database cannot be used" }) }
+
+fn trouble(message: str) -> ports.Failure { ports.Failure { kind: .Internal, message: message.clone() } }
+
+/// Says in the question which file it is about: nobody knows a file by its id.
+pub layer NamedFiles: agents.Toolbox needs { agents.Toolbox, sql.Db } {
+    fn prepare(name: str, args: std.json.Value) -> std.json.Value fails { agents.ToolError } {
+        let ready = agents.Toolbox.prepare(name, args)?
+        let field = match name { "asset_facts" => "asset", "clip_list" | "clip_suggest" => "source", _ => return ready }
+        let .Some(file) = file_name(ready, field) else { return ready }
+        let shown = std.json.object()
+        if ready is .Object { keys, values } { for i in 0..keys.len() { shown.push(keys[i], values[i]) } }
+        shown.push("file", .Str { value: file })
+        shown.finish()
+    }
+    ..
+}
+
+fn file_name(args: std.json.Value, field: str) -> Option<str> needs { sql.Db } {
+    let .Some(.Str { value }) = args.get_view(field) else { return .None }
+    let .Ok(id) = try core.parse_id<core.Asset>(value) else { return .None }
+    let .Ok(.Some(found)) = try ingest.asset(id) else { return .None }
+    if std.path.file_name_view(found.path) is .Some(n) { .Some(n.to_owned()) } else { .None }
+}

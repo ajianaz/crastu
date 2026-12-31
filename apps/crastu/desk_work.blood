@@ -19,18 +19,42 @@ const TIDY_MS: u64 = 3_600_000
 /// What the desk keeps between two openings of the database.
 struct State { book: crastu.history.Book, recovered: bool = false, saved: u64 = 0, chores_at: u64 = 0, tidy_at: u64 = 0 }
 
+/// `run_with` for the tests, with the right to the jobs for as long as it works.
+fn run(folder: Option<str>) needs { crastu.desk.Desk, jobs.Queue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let right = std.sync.Channel.new<jobs.Owner>(1)
+    if own_jobs(folder) is .Some(owner) { put_back(right, move owner) }
+    run_with(folder, right)
+    right.close_drain({ move owner => owner.release() })
+}
+
+/// The right to run and save jobs. Another process may have it: then this one saves none and makes no
+/// proxies.
+pub fn own_jobs(folder: Option<str>) -> Option<jobs.Owner> needs { std.sys.Fs, std.Log } {
+    let .Some(dir) = folder else { return .None }
+    jobs.own_jobs(dir) catch { std.sys.IoError { kind, .. } => no_owner(kind.message()) }
+}
+
+/// `right` has room for the one there is.
+pub fn put_back(right: std.sync.Channel<jobs.Owner>, move owner: jobs.Owner) needs { std.sys.Fs } {
+    match right.try_send(move owner) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => item.release()
+    }
+}
+
 /// Works until the desk is closed. What was dictated is in the database or in the side file by then.
-pub fn run(folder: Option<str>) needs { crastu.desk.Desk, jobs.Queue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+/// Takes the right to save jobs out of `right`, if it is there, and puts it back at the end.
+pub fn run_with(folder: Option<str>, right: std.sync.Channel<jobs.Owner>)
+    needs { crastu.desk.Desk, jobs.Queue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     let .Some(dir) = folder else {
         std.Log.log(.Warn, "desk", "there is no data folder, so nothing is stored", [])
         let book = crastu.history.Book.empty()
         while !wait_without(mut book, .None) {}
         return
     }
-    // Another process may have the right to save jobs. Then this one saves none.
-    let owner = jobs.own_jobs(dir) catch { std.sys.IoError { kind, .. } => no_owner(kind.message()) }
+    let owner: Option<jobs.Owner> = right.try_recv().ok()
     serve(dir, owner)
-    if move owner is .Some(o) { o.release() }
+    if move owner is .Some(o) { put_back(right, move o) }
 }
 
 fn no_owner(why: str) -> Option<jobs.Owner> needs { std.Log } {
@@ -46,9 +70,7 @@ fn serve(dir: str, owner: Option<jobs.Owner>)
         let ended = try {
             let path = crastu.database.ready(dir)?
             provide { sql.sqlite.Open(path, .{ busy_ms: BUSY_MS }) } {
-                let _ = store.migrate(store.history_schema())?
-                let _ = store.migrate(crastu.history.details_schema())?
-                let _ = store.migrate(jobs.jobs_schema())?
+                crastu.database.migrate()?
                 if trouble { std.Log.info("the database works again", []) }
                 trouble = false
                 work(mut s, owner, dir)?
@@ -188,8 +210,8 @@ priv fn chores(mut s: State, owner: Option<jobs.Owner>) needs { crastu.desk.Desk
     scrub()
     if owner is .Some(o) {
         let news = jobs.Queue.changes(s.saved)
-        // What is said in a file, and where it is, stays in memory.
-        jobs.save(o, [j.clone() for j in news.jobs if j.kind != tools.TRANSCRIBE_JOB])?
+        // What is said in a file, where it is, and what the user looks for stay in memory.
+        jobs.save(o, [j.clone() for j in news.jobs if j.kind != tools.TRANSCRIBE_JOB && j.kind != crastu.clip_desk.SEARCH])?
         s.saved = news.cursor
     }
 }

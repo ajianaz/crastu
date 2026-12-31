@@ -3,7 +3,7 @@
 ///
 /// - speech: loads the model, transcribes and cleans
 /// - desk: the database
-/// - downloads: the models
+/// - engines: downloads and every other job, the reading of films, speech in files (`engines.blood`)
 /// - addresses: looks up the host of the user's cleanup model when a recording starts
 /// - keys: the key of that model in the system's store
 /// - trials: the test of that model
@@ -30,8 +30,37 @@ pub struct Place {
 /// How long quitting waits for texts that are on their way to the database.
 const DESK_GRACE_MS: u64 = 5_000
 
-pub fn run(o: crastu.app.Settings, place: Place) -> u8 needs {
-    ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, ports.Secrets, sherpa.Stt, tls.Tls, std.os.Libc,
+/// The folder of the proxies inside the data folder.
+const PROXIES: str = "proxies"
+
+pub fn run(app: crastu.app.Settings, place: Place) -> u8 needs {
+    ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, ports.Secrets, ports.Media,
+    sherpa.Stt, mac_vision.SenseSys, tls.Tls, std.os.Libc,
+    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
+    std.Log, crastu.journal.Journal, jobs.Queue
+} {
+    // The desk saves the jobs with this right and puts it back. It is given up only when no thread makes
+    // proxies any more.
+    let right = std.sync.Channel.new<jobs.Owner>(1)
+    let folder: Option<proxy.OwnedFolder> = .None
+    if crastu.desk_work.own_jobs(place.dir) is .Some(owner) {
+        if place.dir is .Some(d) { folder = .Some(proxy.owned_folder(owner, std.path.join(d, PROXIES))) }
+        crastu.desk_work.put_back(right, move owner)
+    }
+    let status = if folder is .Some(f) {
+        let limit: Option<str> = if place.settings.value(crastu.prefs.PROXY_LIMIT_KEY) is .Some(.Str { value }) { .Some(value) } else { .None }
+        provide { proxy.Disk.Df, proxy.Proxies.Folder(f, crastu.engines.proxy_settings(limit)) } { run_threads(app, place, right) }
+    } else {
+        provide { proxy.Proxies.Off } { run_threads(app, place, right) }
+    }
+    right.close_drain({ move owner => owner.release() })
+    status
+}
+
+priv fn run_threads(o: crastu.app.Settings, place: Place, right: std.sync.Channel<jobs.Owner>) -> u8 needs {
+    ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, ports.Secrets, ports.Media,
+    sherpa.Stt, mac_vision.SenseSys, proxy.Proxies, tls.Tls, std.os.Libc,
     std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
     std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
     std.Log, crastu.journal.Journal, jobs.Queue
@@ -48,13 +77,14 @@ pub fn run(o: crastu.app.Settings, place: Place) -> u8 needs {
         crastu.prefs.Stored(place.settings, place.readable), core.NetGate(place.offline), crastu.keys.Live,
         crastu.desk.Live, crastu.speech.Ready, crastu.trials.Live, crastu.approvals.Live, crastu.host_switch.Live(agents_on),
         http.DnsLookup, crastu.text_model.Known, http.ClientFetch(provider.client_config()),
+        crastu.engines.Shared, crastu.engines.Whisper(catalogue, folder), crastu.clip_desk.NoPage,
     } {
         scope {
             let speech = fork {
                 provide { crastu.speech.Cleaner } { crastu.speech.run(line, replies, catalogue, folder) }
             }
-            let desk = fork { crastu.desk_work.run(place.dir) }
-            let downloads = fork { crastu.downloads.run(catalogue, folder) }
+            let desk = fork { crastu.desk_work.run_with(place.dir, right) }
+            let engines = fork { crastu.engines.run(catalogue, place.dir) }
             let addresses = fork { crastu.text_model.keep_warm(starts) }
             let keys = fork { crastu.keys.run() }
             let trials = fork { crastu.trials.run() }
@@ -74,7 +104,7 @@ pub fn run(o: crastu.app.Settings, place: Place) -> u8 needs {
             // stuck can be left behind.
             dictation.hang_up(line)
             starts.close()
-            crastu.downloads.stop()
+            crastu.engines.stop()
             crastu.approvals.Board.close()
             crastu.host_switch.Switch.close()
             crastu.trials.Trials.close()
@@ -84,7 +114,7 @@ pub fn run(o: crastu.app.Settings, place: Place) -> u8 needs {
             if !ended { std.Log.log(.Error, "app", "the database did not finish in time", []) }
             for ok in [
                 crastu.app.wind_down(keys, crastu.app.QUIT_GRACE_MS),
-                crastu.app.wind_down(speech, crastu.app.QUIT_GRACE_MS), crastu.app.wind_down(downloads, crastu.app.QUIT_GRACE_MS),
+                crastu.app.wind_down(speech, crastu.app.QUIT_GRACE_MS), crastu.app.wind_down(engines, crastu.app.QUIT_GRACE_MS),
                 crastu.app.wind_down(addresses, crastu.app.QUIT_GRACE_MS), crastu.app.wind_down(host, crastu.app.QUIT_GRACE_MS),
                 crastu.app.wind_down(trials, crastu.app.QUIT_GRACE_MS),
             ] { ended = ended && ok }
@@ -94,7 +124,7 @@ pub fn run(o: crastu.app.Settings, place: Place) -> u8 needs {
             }
             std.tasks.Task.join_ok(move speech)
             std.tasks.Task.join_ok(move desk)
-            std.tasks.Task.join_ok(move downloads)
+            std.tasks.Task.join_ok(move engines)
             std.tasks.Task.join_ok(move addresses)
             std.tasks.Task.join_ok(move host)
             std.tasks.Task.join_ok(move keys)

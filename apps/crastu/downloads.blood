@@ -8,10 +8,24 @@ pub const KIND: str = "model-download"
 /// The folder of the models inside the data folder.
 pub const FOLDER: str = "models"
 
-/// Runs the download jobs. Cancelling keeps what arrived for the next try.
+/// Runs the download jobs and passes the others on. Cancelling keeps what arrived for the next try.
 pub layer Downloader(catalogue: models.Catalogue, dir: str): jobs.Worker
-    needs { std.sys.Fs, http.Client, ports.NetGate, jobs.Queue } {
-    fn run(job: jobs.Job) -> str fails { ports.Failure } { fetch(catalogue, dir, job)? }
+    needs { jobs.Worker, std.sys.Fs, http.Client, ports.NetGate, jobs.Queue } {
+    fn run(job: jobs.Job) -> str fails { ports.Failure } { if job.kind == KIND { fetch(catalogue, dir, job)? } else { jobs.Worker.run(job)? } }
+}
+
+/// `Downloader` with a client of its own. That of the cleanup knows one address and does not wait.
+pub layer Downloading(catalogue: models.Catalogue, dir: str): jobs.Worker needs {
+    jobs.Worker, jobs.Queue, ports.NetGate, tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.tasks.Tasks
+} {
+    fn run(job: jobs.Job) -> str fails { ports.Failure } { if job.kind == KIND { alone(catalogue, dir, job)? } else { jobs.Worker.run(job)? } }
+}
+
+priv fn alone(catalogue: models.Catalogue, dir: str, job: jobs.Job) -> str needs {
+    jobs.Worker, jobs.Queue, ports.NetGate, tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
+} fails { ports.Failure } {
+    provide { http.DnsLookup, http.Client.Live, Downloader(catalogue, dir) } { jobs.Worker.run(job)? }
 }
 
 priv fn fetch(catalogue: models.Catalogue, dir: str, job: jobs.Job) -> str
@@ -84,23 +98,10 @@ priv fn running(id: str) -> Option<core.Id<core.Job>> needs { jobs.Queue } {
     .None
 }
 
-/// Runs the downloads and the files to transcribe until `stop`. The cleanup's lookup and client are not
-/// used: a download may wait.
-pub fn run(catalogue: models.Catalogue, dir: Option<str>) needs {
-    jobs.Queue, ports.NetGate, tls.Tls, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll,
-    std.sys.Random, std.sys.TlsRoots
-} {
-    let .Some(folder) = dir else { return }
-    // TODO: the app's media layer for `NoMedia`, and `tools.serve_speech` on the thread of the recogniser.
-    provide {
-        http.DnsLookup, http.Client.Live, Downloader(catalogue, folder), tools.NoMedia, tools.SpeechLine, tools.Transcribing,
-    } { jobs.run_jobs(jobs.Slots {}) }
-}
-
-/// Asks every download to stop and lets the queue end.
+/// Lets the queue end and asks every job to stop. Closed first, so that none begins in between.
 pub fn stop() needs { jobs.Queue } {
-    for job in jobs.Queue.active() { let _ = jobs.Queue.cancel(job.id) }
     jobs.Queue.close()
+    for job in jobs.Queue.active() { let _ = jobs.Queue.cancel(job.id) }
 }
 
 priv fn info(m: models.Model) -> shell.ModelInfo {
