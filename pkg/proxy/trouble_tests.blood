@@ -1,0 +1,245 @@
+/// What can go wrong while a proxy is made.
+namespace proxy
+
+test "a source replaced before or while it is copied leaves no proxy under the old name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        let old = std.sys.Fs.read(source.path)?
+        let other = std.bytes.of_str((std.sys.Fs.read_text(source.path)?).replace("hevc", "h264"))
+        assert old.len() == other.len()
+        provide { jobs.Queue.Live, Proxies.Folder(owned_folder(owner, folder), Settings {}), ProxyWorker } {
+            scope {
+                let running = fork { jobs.run_jobs(.{ cpu: 2 }) }
+                defer std.tasks.Task.join_ok(move running)
+                defer jobs.Queue.close()
+                // Another film of the same length, before the copy starts.
+                replace_file(source.path, other)?
+                let .Some(early) = request(source)? else { assert false; return }
+                assert wait_for(early) == .Failed { reason: "the video changed or is gone; add it again" }
+                assert Bench.copies().is_empty()
+
+                // And in the middle of it.
+                replace_file(source.path, old)?
+                let again = Source { stamp: stamp_of(source.path) ?? source.stamp, ..source.clone() }
+                Bench.hold(true)
+                let .Some(late) = request(again)? else { assert false; return }
+                wait_held()
+                replace_file(source.path, other)?
+                Bench.hold(false)
+                assert wait_for(late) == .Failed { reason: "the video changed or is gone; add it again" }
+                assert listed(folder).is_empty() && Bench.open() == 0
+            }
+        }
+    }
+}
+
+test "a copy whose frames come late is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { jobs.Queue.Live, Proxies.Folder(owned_folder(owner, folder), Settings {}), ProxyWorker } {
+            scope {
+                let running = fork { jobs.run_jobs(.{ cpu: 2 }) }
+                defer std.tasks.Task.join_ok(move running)
+                defer jobs.Queue.close()
+                Bench.set_fault(.Shifted)
+                let .Some(id) = request(source)? else { assert false; return }
+                assert wait_for(id) == .Failed { reason: "the proxy came out incomplete" }
+                assert Proxies.usage().files == 0 && Bench.open() == 0
+            }
+        }
+    }
+}
+
+test "a copy that grows without end fails before it pushes other proxies out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchLive, SkipClock, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
+        let folder = tmp.join("proxies")?
+        let source = film_of(tmp.path(), "short", ports.MediaInfo { duration_us: 100_000, ..phone(3840, 2160) })?
+        put_proxy(folder, film(tmp.path(), "old")?, 1000, 1)?
+        provide { jobs.Queue.Live, Proxies.Folder(owned_folder(owner, folder), Settings { folder_bytes: 1_000_000 }), ProxyWorker } {
+            scope {
+                let running = fork { jobs.run_jobs(.{ cpu: 2 }) }
+                defer std.tasks.Task.join_ok(move running)
+                defer jobs.Queue.close()
+                Bench.set_fault(.Grows)
+                Bench.hold(true)
+                let .Some(id) = request(source)? else { assert false; return }
+                wait_held()
+                Bench.skip(ROOM_EVERY_NS)
+                Bench.hold(false)
+                assert wait_for(id) == .Failed { reason: "the proxy grows larger than it should" }
+                assert Proxies.usage().files == 1
+            }
+        }
+    }
+}
+
+test "room is looked at once more when the copy is complete" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { jobs.Queue.Live, Proxies.Folder(owned_folder(owner, folder), Settings {}), ProxyWorker } {
+            scope {
+                let running = fork { jobs.run_jobs(.{ cpu: 2 }) }
+                defer std.tasks.Task.join_ok(move running)
+                defer jobs.Queue.close()
+                Bench.hold(true)
+                let .Some(id) = request(source)? else { assert false; return }
+                wait_held()
+                Bench.set_free(.Some(1000))
+                Bench.hold(false)
+                assert wait_for(id) == .Failed { reason: "there is no room for the proxy; see Settings, Storage" }
+                assert Bench.steps() == 4
+                assert listed(folder).is_empty()
+            }
+        }
+    }
+}
+
+test "a cancelled copy stops at its next step, and a waiting job stops while it waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { jobs.Queue.Live, Proxies.Folder(owned_folder(owner, folder), Settings {}), ProxyWorker } {
+            scope {
+                let running = fork { jobs.run_jobs(.{ cpu: 2 }) }
+                defer std.tasks.Task.join_ok(move running)
+                defer jobs.Queue.close()
+                let input = std.json.encode(source)
+                Bench.hold(true)
+                let copying = jobs.Queue.submit(KIND, .Cpu, input)?
+                wait_held()
+                let waiting = jobs.Queue.submit(KIND, .Cpu, input)?
+                wait_running(waiting)
+                assert jobs.Queue.cancel(waiting)
+                assert wait_for(waiting) is .Cancelled
+                assert jobs.Queue.job(copying) is .Some(jobs.Job { status: .Running, .. })
+                assert jobs.Queue.cancel(copying)
+                Bench.hold(false)
+                assert wait_for(copying) is .Cancelled
+                assert Bench.steps() == 2 && Bench.copies().len() == 1
+            }
+        }
+    }
+}
+
+test "the bytes are on the disk before the file gets its name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchLive, WatchFs, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { jobs.Queue.Live, Proxies.Folder(owned_folder(owner, folder), Settings {}), ProxyWorker } {
+            scope {
+                let running = fork { jobs.run_jobs(.{ cpu: 2 }) }
+                defer std.tasks.Task.join_ok(move running)
+                defer jobs.Queue.close()
+                let .Some(id) = request(source)? else { assert false; return }
+                assert wait_for(id) is .Done
+                assert Bench.logged() == ["sync", "rename"]
+                // Asking whether there is a proxy keeps none open.
+                assert request(source)? is .None
+                assert Proxies.clear() > 0 && listed(folder).is_empty()
+            }
+        }
+    }
+}
+
+test "a rejected proxy that others have open goes with the last of them, and its remake stays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { jobs.Queue.Live, Proxies.Folder(owned_folder(owner, folder), Settings {}), ProxyWorker } {
+            scope {
+                let running = fork { jobs.run_jobs(.{ cpu: 2 }) }
+                defer std.tasks.Task.join_ok(move running)
+                defer jobs.Queue.close()
+                put_proxy(folder, source, 1000, 1)?
+                let first = Proxies.place_for(source, .Scrub)
+                let second = Proxies.place_for(source, .Scrub)
+                Proxies.reject(first.hold)
+                assert !Proxies.place_for(source, .Scrub).is_proxy()
+                assert std.sys.Fs.exists(second.path)?
+                Proxies.let_go(second.hold)
+                assert listed(folder).is_empty()
+
+                put_proxy(folder, source, 1000, 1)?
+                let third = Proxies.place_for(source, .Scrub)
+                let fourth = Proxies.place_for(source, .Scrub)
+                Proxies.reject(third.hold)
+                let .Some(id) = request(source)? else { assert false; return }
+                assert wait_for(id) is .Done
+                // The other reader may open its path again, so the new file is not cleared under it.
+                assert Proxies.clear() == 0
+                Proxies.reject(fourth.hold)
+                assert Proxies.place_for(source, .Scrub).is_proxy()
+            }
+        }
+    }
+}
+
+test "a proxy folder deleted while Crastu runs is made again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { jobs.Queue.Live, Proxies.Folder(owned_folder(owner, folder), Settings {}), ProxyWorker } {
+            scope {
+                let running = fork { jobs.run_jobs(.{ cpu: 2 }) }
+                defer std.tasks.Task.join_ok(move running)
+                defer jobs.Queue.close()
+                std.sys.Fs.remove_tree(folder)?
+                let .Some(id) = request(source)? else { assert false; return }
+                assert wait_for(id) is .Done
+                assert Proxies.place_for(source, .Scrub).is_proxy()
+            }
+        }
+    }
+}
+
+test "a refusal outlives a restart, and ends when the film changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchLive, FakeDisk, FakeMedia } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { tmp.close() ?? () }
+        let .Some(owner) = jobs.own_jobs(tmp.path())? else { assert false; return }
+        defer owner.release()
+        let folder = tmp.join("proxies")?
+        let source = film(tmp.path(), "beach")?
+        provide { Proxies.Folder(owned_folder(owner, folder), Settings {}) } { Proxies.refuse(source) }
+        provide { Proxies.Folder(owned_folder(owner, folder), Settings {}), jobs.Queue.Live } {
+            assert request(source)? is .None
+            assert request(Source { stamp: Stamp { modified_ns: 1, ..source.stamp }, ..source.clone() })? is .Some(_)
+            assert Proxies.usage().files == 0
+        }
+    }
+}
