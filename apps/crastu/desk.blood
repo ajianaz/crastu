@@ -1,0 +1,182 @@
+/// The desk: one thread owns the database and does everything that touches it, so the interface
+/// never waits for a disk. The interface tells it what was dictated, reads the answers it left, and
+/// waits only for a click that needs a yes or no, for a bounded time.
+///
+/// `desk_work.blood` holds the thread, `history.blood` and `agents.blood` the work.
+namespace crastu.desk
+
+/// What a click asks for.
+pub enum Deed {
+    Delete { id: i64 }
+    Pair { name: str }
+    Rotate { name: str }
+    Revoke { name: str }
+    ResetPolicy
+    SetDefault { kind: shell.CallKind, level: shell.Level }
+    SetOverride { agent: str, kind: shell.CallKind, level: Option<shell.Level> }
+}
+
+pub enum Outcome {
+    Done
+    /// Whether there was something to do.
+    Answer { yes: bool }
+    Token { secret: shell.Secret }
+}
+
+pub enum Ask {
+    News { news: dictation.News }
+    /// Read the entries that `Notes.want` names.
+    History
+    Agents
+    Deed { ticket: u64, deed: Deed }
+}
+
+/// Which entries the page shows.
+@derive(Eq)
+pub struct Want { pub text: str, pub limit: u64 }
+
+/// The deed on the way: at most one, because the interface waits for it.
+priv enum Slip {
+    Open
+    Started
+    Done { result: Result<Outcome, ports.Failure> }
+}
+
+/// What the two threads share. Holds dictated text: no `Show`.
+priv struct Notes {
+    want: Option<Want> = .None
+    entries: Result<Vec<shell.HistoryEntry>, ports.Failure> = .Ok([])
+    history_changed: bool = false
+    agents: Result<shell.AgentsSnapshot, ports.Failure> = .Err(ports.Failure { kind: .Internal, message: "They are being read" })
+    agents_changed: bool = false
+    ticket: u64 = 0
+    slip: Option<Slip> = .None
+}
+
+/// What changed since the interface last looked.
+@derive(Copy, Eq, Show)
+pub struct Changed { pub history: bool = false, pub agents: bool = false }
+
+pub shareable service Desk {
+    // For the interface. Only `carry_out` waits.
+    fn tell(news: dictation.News);
+    /// The entries as last read. A new question is answered by `changed` when it has been read.
+    fn entries(want: Want) -> Vec<shell.HistoryEntry> fails { ports.Failure };
+    fn agents() -> shell.AgentsSnapshot fails { ports.Failure };
+    /// Waits for the answer. A failure with kind `Timeout` before the desk started means that
+    /// nothing was done and nothing will be.
+    fn carry_out(deed: Deed) -> Outcome fails { ports.Failure };
+    fn changed() -> Changed;
+    /// The desk finishes what it was told and ends.
+    fn close();
+
+    // For the desk's own thread.
+    /// The next thing to do, `.None` when nothing came in time.
+    fn next(wait_ms: u64) -> Option<Ask>;
+    fn is_closed() -> bool;
+    fn want() -> Option<Want>;
+    fn put_entries(entries: Result<Vec<shell.HistoryEntry>, ports.Failure>);
+    fn put_agents(agents: Result<shell.AgentsSnapshot, ports.Failure>);
+    /// False when the interface stopped waiting: then the deed must not be done.
+    fn begin(ticket: u64) -> bool;
+    fn finish(ticket: u64, result: Result<Outcome, ports.Failure>);
+}
+
+/// How long a click waits for the desk to start, and then to finish.
+pub const START_MS: u64 = 400
+pub const FINISH_MS: u64 = 1_500
+
+pub layer Live: Desk needs { std.sys.Clock } {
+    let asks: std.sync.Channel<Ask> = open_line()
+    defer release_line(move asks)
+    let notes: std.sync.Mutex<Notes> = blank()
+
+    fn tell(news: dictation.News) { let _ = asks.try_send(.News { news: news.clone() }) }
+    fn entries(want: Want) -> Vec<shell.HistoryEntry> fails { ports.Failure } {
+        let (read, now) = notes.with { mut n =>
+            // After a failure every look is a new try.
+            let read = n.want != Option.Some(want.clone()) || n.entries is .Err(_)
+            n.want = .Some(want.clone())
+            (read, n.entries.clone())
+        }
+        if read { let _ = asks.try_send(.History) }
+        now?
+    }
+    fn agents() -> shell.AgentsSnapshot fails { ports.Failure } {
+        let _ = asks.try_send(.Agents)
+        notes.with { mut n => n.agents.clone() }?
+    }
+    fn carry_out(deed: Deed) -> Outcome fails { ports.Failure } {
+        let ticket = notes.with { mut n =>
+            n.ticket += 1
+            n.slip = .Some(.Open)
+            n.ticket
+        }
+        let _ = asks.try_send(.Deed { ticket, deed: deed.clone() })
+        await(notes)?
+    }
+    fn changed() -> Changed {
+        notes.with { mut n =>
+            let c = Changed { history: n.history_changed, agents: n.agents_changed }
+            n.history_changed = false
+            n.agents_changed = false
+            c
+        }
+    }
+    fn close() { asks.close() }
+
+    fn next(wait_ms: u64) -> Option<Ask> { (asks.recv_timeout(wait_ms * 1_000_000)).ok() }
+    fn is_closed() -> bool { asks.is_closed() && asks.len() == 0 }
+    fn want() -> Option<Want> { notes.with { mut n => n.want.clone() } }
+    fn put_entries(entries: Result<Vec<shell.HistoryEntry>, ports.Failure>) {
+        notes.with { mut n =>
+            // The same failure again is no news; otherwise the page would ask for ever.
+            n.history_changed = n.history_changed || entries is .Ok(_) || n.entries != entries
+            n.entries = entries.clone()
+        }
+    }
+    fn put_agents(agents: Result<shell.AgentsSnapshot, ports.Failure>) {
+        notes.with { mut n =>
+            n.agents_changed = n.agents_changed || n.agents != agents
+            n.agents = agents.clone()
+        }
+    }
+    fn begin(ticket: u64) -> bool {
+        notes.with { mut n =>
+            let open = n.ticket == ticket && n.slip is .Some(.Open)
+            if open { n.slip = .Some(.Started) }
+            open
+        }
+    }
+    fn finish(ticket: u64, result: Result<Outcome, ports.Failure>) {
+        notes.with { mut n => if n.ticket == ticket { n.slip = .Some(.Done { result: result.clone() }) } }
+    }
+}
+
+priv fn open_line() -> std.sync.Channel<Ask> { std.sync.Channel.unbounded() }
+
+priv fn release_line(move line: std.sync.Channel<Ask>) { std.sync.Channel.release(move line) }
+
+priv fn blank() -> std.sync.Mutex<Notes> { std.sync.Mutex.new(Notes {}) }
+
+priv fn await(notes: std.sync.Mutex<Notes>) -> Outcome needs { std.sys.Clock } fails { ports.Failure } {
+    let start = std.sys.Clock.now()
+    while true {
+        let late = (std.sys.Clock.now() - start) / 1_000_000
+        let answer: Option<Result<Outcome, ports.Failure>> = notes.with { mut n =>
+            match n.slip {
+                .Some(.Done { result }) => .Some(result.clone())
+                .Some(.Open) if late >= START_MS => {
+                    n.slip = .None
+                    .Some(.Err(ports.Failure { kind: .Timeout, message: "The database is busy. Nothing was changed" }))
+                }
+                .Some(.Started) if late >= START_MS + FINISH_MS =>
+                    .Some(.Err(ports.Failure { kind: .Timeout, message: "The database did not answer in time" }))
+                _ => .None
+            }
+        }
+        if move answer is .Some(result) { return result? }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fail ports.Failure { kind: .Internal, message: "The database did not answer" }
+}

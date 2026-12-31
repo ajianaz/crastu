@@ -1,0 +1,99 @@
+/// The settings file, shared by the interface and the threads that work for it.
+namespace crastu.prefs
+
+/// The catalogue id of the model that dictation uses.
+pub const MODEL_KEY: str = "dictation.model"
+pub const DEFAULT_MODEL: str = "whisper-small"
+/// A BCP 47 code. Without it the model detects the language.
+pub const LANGUAGE_KEY: str = "dictation.language"
+/// Names and terms in the user's spelling, a list of strings.
+pub const VOCABULARY_KEY: str = "dictation.vocabulary"
+/// `anthropic`, or `openai` for any server that speaks OpenAI's Chat Completions API.
+pub const CLEANUP_PROVIDER_KEY: str = "cleanup.provider"
+pub const CLEANUP_URL_KEY: str = "cleanup.base_url"
+pub const CLEANUP_MODEL_KEY: str = "cleanup.model"
+/// Whether the app answers `crastu mcp` itself while it runs. Off by default.
+pub const HOST_KEY: str = "agents.host"
+
+pub shareable service Prefs {
+    /// False when the file could not be read. Nothing is saved then, so it stays as it is.
+    fn readable() -> bool;
+    fn value(key: str) -> Option<std.json.Value>;
+    /// Saves the file, or fails and changes nothing. `.None` removes the key.
+    fn put(key: str, value: Option<std.json.Value>) fails { ports.Failure };
+}
+
+pub layer Stored(settings: store.Settings, readable: bool): Prefs needs { std.sys.Fs } {
+    let kept: std.sync.Mutex<store.Settings> = guard(settings)
+
+    fn readable() -> bool { readable }
+    fn value(key: str) -> Option<std.json.Value> { kept.with { mut s => s.value(key) } }
+    fn put(key: str, value: Option<std.json.Value>) fails { ports.Failure } {
+        if !readable { fail ports.Failure { kind: .Internal, message: "settings.json could not be read" } }
+        kept.with { mut s =>
+            let next = s.clone()
+            match value { .Some(v) => next.set(key, v), .None => next.reset(key) }
+            next.save() catch { _ => fail ports.Failure { kind: .Internal, message: "settings.json could not be written" } }
+            s = move next
+        }
+    }
+}
+
+priv fn guard(settings: store.Settings) -> std.sync.Mutex<store.Settings> { std.sync.Mutex.new(settings.clone()) }
+
+/// The settings in `dir`, and whether they could be read. Without a folder nothing can be saved.
+pub fn load(dir: Option<str>) -> (store.Settings, bool) needs { std.sys.Fs } {
+    let .Some(folder) = dir else { return (store.Settings.in_memory(), false) }
+    match try store.Settings.load(std.path.join(folder, store.SETTINGS_FILE)) {
+        .Ok(s) => (s, true)
+        .Err(_) => (store.Settings.in_memory(), false)
+    }
+}
+
+/// Whether Offline starts on. Settings that cannot be read may have said so, so they count as yes.
+pub fn starts_offline(settings: store.Settings, readable: bool) -> bool needs { std.sys.Env } {
+    store.offline_from_env() ?? (!readable || store.offline_enabled(settings))
+}
+
+pub fn text(key: str) -> Option<str> needs { Prefs } {
+    if Prefs.value(key) is .Some(.Str { value }) && !value.trim().is_empty() { .Some(value.trim()) } else { .None }
+}
+
+/// Off unless the setting is `true`.
+pub fn is_on(key: str) -> bool needs { Prefs } {
+    let .Some(v) = Prefs.value(key) else { return false }
+    v.as_bool() ?? false
+}
+
+pub fn words(key: str) -> Vec<str> needs { Prefs } {
+    let .Some(v) = Prefs.value(key) else { return [] }
+    std.json.decode<Vec<str>>(v.encode()) ?? []
+}
+
+/// `shell.Settings` over the file. A boolean is stored as one.
+pub layer ShellSettings: shell.Settings needs { Prefs } {
+    fn readable() -> bool { Prefs.readable() }
+    fn get(key: str) -> Option<str> {
+        match Prefs.value(key) {
+            .Some(.Str { value }) => .Some(value)
+            .Some(.Null) | .None => .None
+            .Some(other) => .Some(other.encode())
+        }
+    }
+    fn put(key: str, value: Option<str>) fails { ports.Failure } {
+        let json: Option<std.json.Value> = match value {
+            .Some("true") => .Some(.Bool { value: true })
+            .Some("false") => .Some(.Bool { value: false })
+            .Some(word) => .Some(.Str { value: word.clone() })
+            .None => .None
+        }
+        Prefs.put(key, json)?
+    }
+}
+
+/// `shell.Offline` over the switch behind `ports.NetGate`.
+pub layer ShellOffline(locked: bool): shell.Offline needs { core.NetSwitch } {
+    fn is_on() -> bool { core.NetSwitch.is_offline() }
+    fn is_locked() -> bool { locked }
+    fn set(on: bool) { if !locked { core.NetSwitch.set_offline(on) } }
+}

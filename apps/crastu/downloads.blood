@@ -1,0 +1,114 @@
+/// Model downloads: `shell.Models` for the window, and the job that does the work on another
+/// thread.
+namespace crastu.downloads
+
+/// The kind of the job; its input is the model's id.
+pub const KIND: str = "model-download"
+
+/// The folder of the models inside the data folder.
+pub const FOLDER: str = "models"
+
+/// Runs the download jobs. Cancelling keeps what arrived for the next try.
+pub layer Downloader(catalogue: models.Catalogue, dir: str): jobs.Worker
+    needs { std.sys.Fs, http.Client, ports.NetGate, jobs.Queue } {
+    fn run(job: jobs.Job) -> str fails { ports.Failure } { fetch(catalogue, dir, job)? }
+}
+
+priv fn fetch(catalogue: models.Catalogue, dir: str, job: jobs.Job) -> str
+    needs { std.sys.Fs, http.Client, ports.NetGate, jobs.Queue } fails { ports.Failure } {
+    let m = catalogue.get(job.input) ?? fail unknown()
+    std.sys.Fs.make_dir_all(dir) catch { _ => fail ports.Failure { kind: .Internal, message: "the models folder cannot be made" } }
+    let _ = models.download(m, dir) { p =>
+        jobs.Queue.progress(job.id, (p.done.to_f64() / std.num.max(p.total, 1).to_f64()).to_f32(), "${p.done} ${p.total}")
+        if jobs.Queue.is_cancelled(job.id) { models.Step.Stop } else { .Continue }
+    } catch { e => fail e.failure() }
+    ""
+}
+
+priv fn unknown() -> ports.Failure { ports.Failure { kind: .Internal, message: "the catalogue has no such model" } }
+
+priv struct Feed { cursor: u64 = 0, events: std.VecDeque<shell.DownloadEvent> = std.VecDeque.new() }
+
+pub layer ShellModels(catalogue: models.Catalogue, dir: Option<str>): shell.Models needs { std.sys.Fs, jobs.Queue } {
+    let feed: std.sync.Mutex<Feed> = new_feed()
+
+    fn catalogue() -> Vec<shell.ModelInfo> { [info(m) for m in catalogue.all()] }
+    fn installed() -> Vec<str> fails { ports.Failure } {
+        let .Some(folder) = dir else { return [] }
+        [m.id.clone() for m in catalogue.all() if models.is_present(m, folder)]
+    }
+    fn download(id: str) fails { ports.Failure } {
+        if dir is .None { fail ports.Failure { kind: .Internal, message: "there is no data folder" } }
+        if running(id) is .Some(_) { return }
+        let _ = jobs.Queue.submit(KIND, .Cpu, id)?
+    }
+    fn cancel(id: str) { if running(id) is .Some(job) { let _ = jobs.Queue.cancel(job) } }
+    fn remove(id: str) fails { ports.Failure } {
+        let .Some(folder) = dir else { return }
+        let m = catalogue.get(id) ?? fail unknown()
+        models.remove(m, folder) catch { e => fail e.failure() }
+    }
+    fn poll() -> Option<shell.DownloadEvent> { feed.with { mut f => f.next() } }
+}
+
+priv fn new_feed() -> std.sync.Mutex<Feed> { std.sync.Mutex.new(Feed {}) }
+
+priv fn Feed.next(mut f: Feed) -> Option<shell.DownloadEvent> needs { jobs.Queue } {
+    if f.events.is_empty() {
+        let news = jobs.Queue.changes(f.cursor)
+        f.cursor = news.cursor
+        for job in news.jobs {
+            if job.kind == KIND { if event(job) is .Some(e) { f.events.push_back(move e) } }
+        }
+    }
+    f.events.pop_front()
+}
+
+priv fn event(job: jobs.Job) -> Option<shell.DownloadEvent> {
+    let id = job.input.clone()
+    match job.status {
+        .Queued => .None
+        .Running { message, .. } => {
+            let parts = message.split_whitespace()
+            if parts.len() != 2 { return .None }
+            .Some(.Progress { id, done: std.num.parse_u64(parts[0]) ?? 0, total: (try std.num.parse_u64(parts[1])).ok() })
+        }
+        .Done { .. } => .Some(.Done { id })
+        .Failed { reason } => .Some(.Failed { id, reason: reason.clone() })
+        .Cancelled | .Interrupted => .Some(.Cancelled { id })
+    }
+}
+
+priv fn running(id: str) -> Option<core.Id<core.Job>> needs { jobs.Queue } {
+    for job in jobs.Queue.active() { if job.kind == KIND && job.input == id { return .Some(job.id) } }
+    .None
+}
+
+/// Asks every download to stop and lets the queue end.
+pub fn stop() needs { jobs.Queue } {
+    for job in jobs.Queue.active() { let _ = jobs.Queue.cancel(job.id) }
+    jobs.Queue.close()
+}
+
+priv fn info(m: models.Model) -> shell.ModelInfo {
+    shell.ModelInfo {
+        id: m.id.clone()
+        name: m.name.clone()
+        task: match m.task {
+            .SpeechToText => .SpeechToText
+            .VoiceActivity => .VoiceActivity
+            .TextToSpeech => .TextToSpeech
+            .FaceDetection => .FaceDetection
+            .Embedding => .Embedding
+        }
+        licence: m.licence.clone()
+        licence_url: m.licence_url.clone()
+        terms: match m.commercial {
+            .Allowed => .Allowed
+            .Conditional { note } => .Conditional { note: note.clone() }
+            .Denied => .Denied
+        }
+        size: .Some(m.size_bytes())
+        attribution: m.attribution.clone()
+    }
+}

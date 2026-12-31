@@ -1,0 +1,126 @@
+/// The desk on its own thread over a real database in a temporary folder.
+namespace crastu.desk_tests
+
+fn notes_app() -> ports.FocusTarget { ports.FocusTarget { pid: 1, bundle_id: "com.apple.Notes", name: "Notes" } }
+
+fn spoken(id: u64, text: str) -> dictation.News {
+    .Spoken { id, text: text.clone(), raw: "um $text", target: notes_app(), language: .Some("en"), duration_ms: 2_600 }
+}
+
+fn all() -> crastu.desk.Want { crastu.desk.Want { text: "", limit: 200 } }
+
+/// Asks until the entries look as expected, for at most five seconds.
+fn entries_when(want: crastu.desk.Want, ready: |[shell.HistoryEntry]| -> bool) -> Vec<shell.HistoryEntry>
+    needs { crastu.desk.Desk, std.sys.Clock } {
+    for _ in 0..1_000 {
+        if (try crastu.desk.Desk.entries(want)) is .Ok(found) && ready(found) { return found }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    []
+}
+
+/// Runs `body` next to a desk that works in `dir`, and waits for the desk to end.
+@inline
+fn with_desk(dir: str, body: || -> ()) needs { crastu.desk.Desk, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    scope {
+        let worker = fork { crastu.desk_work.run(dir) }
+        body()
+        crastu.desk.Desk.close()
+        std.tasks.Task.join_ok(move worker)
+    }
+}
+
+test "a text is in the history with what was heard and how it landed, also after a restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-desk")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        provide { crastu.desk.Live } {
+            with_desk(dir) {
+                crastu.desk.Desk.tell(spoken(1, "hello world"))
+                crastu.desk.Desk.tell(.Placed { id: 1, how: .Type })
+                let found = entries_when(all()) { e => e.len() == 1 && e[0].how is .Some(_) }
+                assert found.len() == 1
+                assert found[0].text == "hello world" && found[0].raw == "um hello world" && found[0].app == "Notes"
+                assert found[0].seconds == 3 && found[0].how == .Some(.Type) && found[0].language == .Some("en")
+                assert crastu.desk.Desk.changed().history
+            }
+        }
+        provide { crastu.desk.Live } {
+            with_desk(dir) {
+                assert entries_when(crastu.desk.Want { text: "wor", limit: 5 }) { e => e.len() == 1 }.len() == 1
+                let id = entries_when(all()) { e => e.len() == 1 }[0].id.clone()
+                provide { crastu.history.ShellHistory } {
+                    assert (try shell.History.delete(id)).is_ok()
+                    let assert .Ok(left) = try shell.History.find("", 200)
+                    assert left.is_empty()
+                    assert (try shell.History.delete(id)) is .Err(_)
+                }
+            }
+        }
+    }
+}
+
+test "without a database the texts wait in a file, and are stored when it works again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-desk")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let database = std.path.join(dir, store.DATABASE_FILE)
+        let side = std.path.join(dir, crastu.history.WAITING_FILE)
+        std.sys.Fs.make_dir_all(database)?
+        provide { crastu.desk.Live } {
+            with_desk(dir) {
+                crastu.desk.Desk.tell(spoken(1, "one"))
+                crastu.desk.Desk.tell(spoken(2, "two"))
+                crastu.desk.Desk.tell(.Placed { id: 2, how: .Paste })
+                assert (try crastu.desk.Desk.carry_out(.Pair { name: "helper" })) is .Err(_)
+                assert (try crastu.desk.Desk.entries(all())) is .Err(_)
+            }
+        }
+        assert std.sys.Fs.read_text(side)?.contains("two")
+        std.sys.Fs.remove_tree(database)?
+        provide { crastu.desk.Live } {
+            with_desk(dir) {
+                let found = entries_when(all()) { e => e.len() == 2 }
+                assert found.len() == 2 && found[0].text == "two" && found[0].how == .Some(.Paste) && found[1].how is .None
+            }
+        }
+        assert !std.sys.Fs.exists(side)?
+    }
+}
+
+test "agents are paired, limited and revoked, and a damaged policy is reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-desk")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        provide { crastu.desk.Live, crastu.agents_desk.ShellAgents } {
+            with_desk(dir) {
+                let assert .Ok(secret) = try shell.Agents.pair("helper")
+                assert secret.reveal().starts_with(agents.TOKEN_PREFIX)
+                assert (try shell.Agents.pair("helper")) is .Err(_)
+                let assert .Ok(second) = try shell.Agents.rotate("helper")
+                assert second != secret
+                assert (try shell.Agents.set_default(.Delete, .Deny)).is_ok()
+                assert (try shell.Agents.set_override("helper", .Change, .Some(.Auto))).is_ok()
+                let assert .Ok(s) = try shell.Agents.snapshot()
+                assert s.defaults == shell.Defaults { change: .Ask, delete: .Deny } && !s.policy_damaged
+                assert s.agents.len() == 1 && s.agents[0].change == .Some(.Auto) && s.agents[0].delete is .None
+                assert (try shell.Agents.reset_policy()) == .Ok(false)
+                assert (try shell.Agents.revoke("helper")).is_ok()
+                let assert .Ok(after) = try shell.Agents.snapshot()
+                assert after.agents[0].revoked
+            }
+        }
+    }
+}
+
+test "a desk that never starts lets go of a click, and does not do it later" {
+    provide { std.sys.Clock.Live, crastu.desk.Live } {
+        let assert .Err(e) = try crastu.desk.Desk.carry_out(.Revoke { name: "helper" })
+        assert e.kind is .Timeout
+        let assert .Some(.Deed { ticket, .. }) = crastu.desk.Desk.next(0)
+        assert !crastu.desk.Desk.begin(ticket)
+    }
+}

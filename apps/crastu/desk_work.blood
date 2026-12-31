@@ -1,0 +1,131 @@
+/// The desk's own thread: opens the database, tries again when that fails, and answers.
+namespace crastu.desk_work
+
+/// How long a statement waits for another process's lock. A click waits for the desk, so it is short.
+const BUSY_MS: u64 = 250
+
+/// Between two tries to open a database that does not work.
+const RETRY_MS: u64 = 2_000
+
+/// How long the desk sleeps when there is nothing to do.
+const IDLE_MS: u64 = 500
+
+/// Works until the desk is closed. What was dictated is in the database or in the side file by then.
+pub fn run(dir: str) needs { crastu.desk.Desk, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let book = crastu.history.Book.open(dir)
+    let trouble = false
+    while true {
+        let ended = try {
+            let path = store.database_file(dir)?
+            provide { sql.sqlite.Open(path, .{ busy_ms: BUSY_MS }) } {
+                let _ = store.migrate(store.history_schema())?
+                let _ = store.migrate(crastu.history.details_schema())?
+                if trouble { std.Log.info("the database works again", []) }
+                trouble = false
+                work(mut book, dir)?
+            }
+        } catch {
+            // `sql.Error` may name the statement, so only its kind is told.
+            sql.Error.Busy => warn(mut trouble, "it is busy")
+            std.sys.IoError { kind, .. } => warn(mut trouble, kind.message())
+            store.NewerSchema { .. } => warn(mut trouble, "it is from a newer version of Crastu")
+            _ => warn(mut trouble, "a statement failed")
+        }
+        if ended { return }
+        let _ = book.save_waiting(dir)
+        if wait_without(mut book, dir) { return }
+    }
+}
+
+/// Says it once per outage. Always false: the desk goes on.
+priv fn warn(mut trouble: bool, why: str) -> bool needs { std.Log } {
+    if !trouble { std.Log.log(.Warn, "desk", "the database does not work", [.Str("why", why)]) }
+    trouble = true
+    false
+}
+
+/// True when the desk was closed.
+priv fn work(mut book: crastu.history.Book, dir: str) -> bool
+    needs { crastu.desk.Desk, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if book.store_all(dir)? > 0 || crastu.desk.Desk.want() is .Some(_) { read_history()? }
+    while true {
+        let .Some(ask) = crastu.desk.Desk.next(IDLE_MS) else {
+            if crastu.desk.Desk.is_closed() { return true }
+            continue
+        }
+        match move ask {
+            .News { news } => {
+                book.hear(news)
+                if book.store_all(dir)? > 0 { read_history()? }
+                if news is .Placed { id, how } {
+                    book.placed(id, how)?
+                    read_history()?
+                }
+            }
+            .History => read_history()?
+            .Agents => crastu.desk.Desk.put_agents(read_agents())
+            .Deed { ticket, deed } => if crastu.desk.Desk.begin(ticket) {
+                let result = carry_out(deed)
+                // The page reads the answers right after the click, so they come first.
+                let read = try { if deed is .Delete { .. } { read_history()? } else { crastu.desk.Desk.put_agents(read_agents()) } }
+                crastu.desk.Desk.finish(ticket, result)
+                read?
+            }
+        }
+    }
+    true
+}
+
+priv fn read_history() needs { crastu.desk.Desk, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(want) = crastu.desk.Desk.want() else { return }
+    crastu.desk.Desk.put_entries(.Ok(crastu.history.read(want)?))
+}
+
+priv fn read_agents() -> Result<shell.AgentsSnapshot, ports.Failure> needs { sql.Db } {
+    try { .Ok(provide { agents.SqlStore } { crastu.agents_desk.read()? }) } catch {
+        agents.StoreError { message } => return .Err(ports.Failure { kind: .Internal, message })
+        ports.Failure { kind, message } => return .Err(ports.Failure { kind, message })
+    }
+}
+
+priv fn carry_out(deed: crastu.desk.Deed) -> Result<crastu.desk.Outcome, ports.Failure> needs { sql.Db, std.sys.Random } {
+    try {
+        if deed is .Delete { id } {
+            if !store.history_delete(id)? { fail ports.Failure { kind: .Internal, message: "it was deleted already" } }
+            .Ok(.Done)
+        } else {
+            .Ok(provide { agents.SqlStore } { crastu.agents_desk.carry_out(deed)? })
+        }
+    } catch {
+        agents.StoreError { message } => return .Err(ports.Failure { kind: .Internal, message })
+        ports.Failure { kind, message } => return .Err(ports.Failure { kind, message })
+        _ => return .Err(no_database())
+    }
+}
+
+priv fn no_database() -> ports.Failure { ports.Failure { kind: .Internal, message: "the database cannot be used" } }
+
+/// Answers for a while without a database. True when the desk was closed.
+priv fn wait_without(mut book: crastu.history.Book, dir: str) -> bool
+    needs { crastu.desk.Desk, std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + RETRY_MS * 1_000_000
+    crastu.desk.Desk.put_entries(.Err(no_database()))
+    crastu.desk.Desk.put_agents(.Err(no_database()))
+    while std.sys.Clock.now() < until {
+        let .Some(ask) = crastu.desk.Desk.next(50) else {
+            if crastu.desk.Desk.is_closed() { return true }
+            continue
+        }
+        match move ask {
+            .News { news } => {
+                book.hear(news)
+                if news is .Placed { id, how } { book.placed_waiting(id, how) }
+                let _ = book.save_waiting(dir)
+            }
+            .History => crastu.desk.Desk.put_entries(.Err(no_database()))
+            .Agents => crastu.desk.Desk.put_agents(.Err(no_database()))
+            .Deed { ticket, .. } => if crastu.desk.Desk.begin(ticket) { crastu.desk.Desk.finish(ticket, .Err(no_database())) }
+        }
+    }
+    false
+}

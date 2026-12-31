@@ -1,0 +1,99 @@
+/// Agent pairings and the policy, between `shell` and `agents`. The desk's thread runs the first
+/// half, over the database; `ShellAgents` is the interface's side.
+namespace crastu.agents_desk
+
+/// How many calls the page lists.
+priv const RECENT: u64 = 50
+
+pub fn read() -> shell.AgentsSnapshot needs { agents.AgentStore } fails { ports.Failure } {
+    let records = agents.list_agents() catch { e => fail failed(e.text()) }
+    let damaged = false
+    let policy = agents.load_policy() catch {
+        e => {
+            if !(e is .Damaged { .. }) { fail failed(e.text()) }
+            damaged = true
+            agents.Policy.new()
+        }
+    }
+    let list: Vec<shell.Agent> = []
+    for r in records {
+        let last = agents.AgentStore.last_paired_call(r.name) catch { e => fail failed(e.message.clone()) }
+        list.push(shell.Agent {
+            name: r.name.clone()
+            created_at: r.created_at.clone()
+            revoked: r.revoked
+            change: own_level(policy, r.name, .Change)
+            delete: own_level(policy, r.name, .Delete)
+            last_call: if last is .Some(e) { .Some(call(e)) } else { .None }
+        })
+    }
+    let recent = agents.AgentStore.recent_activity(RECENT) catch { e => fail failed(e.message.clone()) }
+    shell.AgentsSnapshot {
+        agents: list
+        defaults: shell.Defaults { change: level(policy.default_for(.Change)), delete: level(policy.default_for(.Delete)) }
+        recent: [call(e) for e in recent]
+        policy_damaged: damaged
+    }
+}
+
+/// Does what a click asked for, unless it is about the history.
+pub fn carry_out(deed: crastu.desk.Deed) -> crastu.desk.Outcome
+    needs { agents.AgentStore, std.sys.Random } fails { ports.Failure } {
+    match deed {
+        .Pair { name } => return .Token { secret: secret(agents.pair_agent(name) catch { e => fail failed(e.text()) }) }
+        .Rotate { name } => return .Token { secret: secret(agents.rotate_token(name) catch { e => fail failed(e.text()) }) }
+        .Revoke { name } => agents.revoke_agent(name) catch { e => fail failed(e.text()) }
+        .ResetPolicy => return .Answer { yes: agents.reset_damaged_policy() catch { e => fail failed(e.text()) } }
+        .SetDefault { kind, level } => agents.set_policy_default(risk(kind), decision(level)) catch { e => fail failed(e.text()) }
+        .SetOverride { agent, kind, level } => {
+            let to: Option<agents.Decision> = match level { .Some(l) => .Some(decision(l)), .None => .None }
+            agents.set_policy_override(agent, risk(kind), to) catch { e => fail failed(e.text()) }
+        }
+        .Delete { .. } => {}
+    }
+    .Done
+}
+
+priv fn failed(move message: str) -> ports.Failure { ports.Failure { kind: .Internal, message } }
+
+priv fn secret(token: std.Redacted<str>) -> shell.Secret { shell.Secret.new(token.expose().to_owned()) }
+
+priv fn risk(kind: shell.CallKind) -> agents.Risk { match kind { .Change => .Change, .Delete => .Delete } }
+
+priv fn level(d: agents.Decision) -> shell.Level { match d { .Auto => .Auto, .Ask => .Ask, .Deny => .Deny } }
+
+priv fn decision(l: shell.Level) -> agents.Decision { match l { .Auto => .Auto, .Ask => .Ask, .Deny => .Deny } }
+
+priv fn own_level(p: agents.Policy, agent: str, risk: agents.Risk) -> Option<shell.Level> {
+    match p.override_for(agent, risk) { .Some(d) => .Some(level(d)), .None => .None }
+}
+
+priv fn call(e: agents.ActivityEntry) -> shell.Call {
+    let a = e.activity
+    shell.Call {
+        at: e.at.clone(), agent: a.agent.clone(), paired: a.paired, tool: a.tool.clone(),
+        decision: a.decision.clone(), outcome: a.outcome.clone(),
+    }
+}
+
+/// `shell.Agents` over the desk.
+pub layer ShellAgents: shell.Agents needs { crastu.desk.Desk } {
+    fn snapshot() -> shell.AgentsSnapshot fails { ports.Failure } { crastu.desk.Desk.agents()? }
+    fn pair(name: str) -> shell.Secret fails { ports.Failure } { token(.Pair { name: name.clone() })? }
+    fn rotate(name: str) -> shell.Secret fails { ports.Failure } { token(.Rotate { name: name.clone() })? }
+    fn revoke(name: str) fails { ports.Failure } { let _ = crastu.desk.Desk.carry_out(.Revoke { name: name.clone() })? }
+    fn reset_policy() -> bool fails { ports.Failure } { crastu.desk.Desk.carry_out(.ResetPolicy)? is .Answer { yes: true } }
+    fn set_default(kind: shell.CallKind, level: shell.Level) fails { ports.Failure } {
+        let _ = crastu.desk.Desk.carry_out(.SetDefault { kind, level })?
+    }
+    fn set_override(agent: str, kind: shell.CallKind, level: Option<shell.Level>) fails { ports.Failure } {
+        let _ = crastu.desk.Desk.carry_out(.SetOverride { agent: agent.clone(), kind, level })?
+    }
+}
+
+priv fn token(move deed: crastu.desk.Deed) -> shell.Secret needs { crastu.desk.Desk } fails { ports.Failure } {
+    match crastu.desk.Desk.carry_out(deed)? {
+        .Token { secret } => secret
+        _ => fail failed("there is no token")
+    }
+}
