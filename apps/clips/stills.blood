@@ -11,9 +11,10 @@ priv const STILL_SHORT: u32 = 216
 /// So many are kept, which is about 30 MB. Then those of sources that are not on screen go.
 priv const MOST_STILLS: u64 = 90
 
-/// What a picture shows. Another cut, layout or format needs another one.
+/// What a picture shows. Another cut, layout or format needs another one, and so does what the reading
+/// finds out later about where to crop: the shots with the black bars, and the faces.
 @derive(Copy, Eq)
-priv struct View { start_us: u64, end_us: u64, layout: shell.ClipLayout, format: shell.ClipFormat }
+priv struct View { start_us: u64, end_us: u64, layout: shell.ClipLayout, format: shell.ClipFormat, cuts: bool, faces: bool }
 
 /// `picture` is false for a clip of which none can be made.
 @derive(Copy)
@@ -21,7 +22,11 @@ priv struct Still { view: View, picture: bool }
 
 priv struct Drawing { job: core.Id<core.Job>, ticket: u64, clip: str, view: View }
 
-priv fn view_of_clip(l: Link, format: shell.ClipFormat) -> View { View { start_us: l.start_us, end_us: l.end_us, layout: l.layout, format } }
+priv fn view_of_clip(f: Film, l: Link, format: shell.ClipFormat) -> View {
+    let (cuts, faces) = if f.facts is .Some(known) { (known.done.contains(.Cuts), known.done.contains(.Faces)) } else { (false, false) }
+    // All of the picture is all of it, wherever the faces are.
+    View { start_us: l.start_us, end_us: l.end_us, layout: l.layout, format, cuts, faces: faces && !(l.layout is .Whole) }
+}
 
 /// Begins the next picture when there is time for it. Pictures that show something else by now go at once.
 priv fn next_still(mut b: Book) needs { Board, Choices, Films, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
@@ -31,7 +36,7 @@ priv fn next_still(mut b: Book) needs { Board, Choices, Films, jobs.Queue, sql.D
     if jobs.Queue.active().any({ j => j.status is .Queued }) { return }
     let .Some((at, clip)) = clip_without(b) else { return }
     let .Some(link) = b.films[at].links.lookup(clip) else { return }
-    let view = view_of_clip(link, format)
+    let view = view_of_clip(b.films[at], link, format)
     // The queue remembers only so many jobs, and nobody asks for these.
     let _ = jobs.Queue.forget(STILL, std.sys.Clock.wall().ns / 1_000_000)
     let begun: Result<Drawing, ports.Failure> = try {
@@ -46,34 +51,36 @@ priv fn next_still(mut b: Book) needs { Board, Choices, Films, jobs.Queue, sql.D
     }
 }
 
-/// The first clip in the order of the page that has no picture, in the source on screen and then in the
-/// newest ones as long as there is room.
-priv fn clip_without(b: Book) -> Option<(u64, str)> {
+/// The clips that are to have a picture, in the order in which they get it: the source on screen, then the
+/// newest ones, as long as there is room. Nothing can be drawn of a film that is away.
+priv fn wanted_stills(b: Book) -> Vec<(u64, str)> {
     let first: Option<u64> = if b.on_page.clone() is .Some(id) { film_at(b, id) } else { .None }
     let order: Vec<u64> = if first is .Some(i) { [i] } else { [] }
     for i in 0..b.films.len() { if first != .Some(i) { order.push(i) } }
-    let room = MOST_STILLS
+    let out: Vec<(u64, str)> = []
     for at in order {
         if b.films[at].gone { continue }
         for clip in b.films[at].shown {
-            if room == 0 { return .None }
-            room -= 1
-            if !b.stills.contains(clip) { return .Some((at, clip.clone())) }
+            if out.len() == MOST_STILLS { return out }
+            out.push((at, clip.clone()))
         }
     }
+    out
+}
+
+priv fn clip_without(b: Book) -> Option<(u64, str)> {
+    for (at, clip) in wanted_stills(b) { if !b.stills.contains(clip) { return .Some((at, clip.clone())) } }
     .None
 }
 
-/// Those that show something else, and those for which there is no room.
+/// Those that show something else, and those that are not wanted any more.
 priv fn drop_old_stills(mut b: Book, format: shell.ClipFormat) needs { Board } {
     let wanted: Set<str> = Set.new()
-    let first: Option<u64> = if b.on_page.clone() is .Some(id) { film_at(b, id) } else { .None }
-    if first is .Some(i) { for clip in b.films[i].shown { if wanted.len() < MOST_STILLS { let _ = wanted.insert(clip.clone()) } } }
-    for f in b.films { for clip in f.shown { if wanted.len() < MOST_STILLS { let _ = wanted.insert(clip.clone()) } } }
+    for (_, clip) in wanted_stills(b) { let _ = wanted.insert(clip.clone()) }
     let old: Vec<str> = []
     for clip in b.stills.keys_view() {
         let .Some(s) = b.stills.lookup(clip) else { continue }
-        let now: Option<View> = if film_of(b, clip) is .Some(at) { b.films[at].links.lookup(clip).map({ move l => view_of_clip(l, format) }) } else { .None }
+        let now: Option<View> = if film_of(b, clip) is .Some(at) { b.films[at].links.lookup(clip).map({ move l => view_of_clip(b.films[at], l, format) }) } else { .None }
         if now != .Some(s.view) || !wanted.contains(clip) { old.push(clip.clone()) }
     }
     for clip in old {
