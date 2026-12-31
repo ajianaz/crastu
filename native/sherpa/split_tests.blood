@@ -1,0 +1,65 @@
+namespace sherpa
+
+/// `seconds` of a steady 0.5 signal.
+fn tone(seconds: u64) -> Vec<f32> { Vec.filled(seconds * 16000, 0.5f32) }
+
+test "short speech stays whole" {
+    assert split_speech(tone(10)) == [Piece { start: 0, end: 160000 }]
+    assert split_speech(tone(28)) == [Piece { start: 0, end: MAX_PIECE }]
+}
+
+test "empty, too short and silent audio have no pieces" {
+    assert split_speech([]).len() == 0
+    assert split_speech(Vec.filled(1599, 0.5f32)).len() == 0
+    assert split_speech(Vec.filled(480000, 0.0f32)).len() == 0
+    assert split_speech(Vec.filled(16000, 0.00005f32)).len() == 0
+}
+
+test "long speech is cut in the pause before the limit" {
+    let samples = tone(40)
+    // 200 ms of near silence at 23.0 seconds, and a decoy at 12 seconds, before the search starts.
+    for i in 368000..371200 { samples[i] = 0.001 }
+    for i in 192000..195200 { samples[i] = 0.0 }
+    let pieces = split_speech(samples)
+    assert pieces.len() == 2
+    assert pieces[0].start == 0
+    assert pieces[0].end > 368000 && pieces[0].end < 371200
+    assert pieces[1] == Piece { start: pieces[0].end, end: 640000 }
+}
+
+test "a silent stretch is skipped, the speech after it is kept" {
+    let samples: Vec<f32> = Vec.filled(480000, 0.0f32)
+    samples.append_copy(tone(5))
+    let pieces = split_speech(samples)
+    assert pieces.len() == 1
+    assert pieces[0].end == samples.len()
+}
+
+test "pieces cover any speech in order, within the limits" (seed: u64) {
+    let len = MAX_PIECE + 1 + (seed * 7919777) % 2000000
+    let samples = Vec.filled(len, 0.5f32)
+    let state = seed + 1
+    for i in 0..len {
+        state = (state * 48271) % 2147483647
+        samples[i] = 0.1 + state.to_f32() / 4294967296.0
+    }
+    let at: u64 = 0
+    for p in split_speech(samples) {
+        assert p.start == at
+        assert p.end - p.start >= MIN_TAIL && p.end - p.start <= MAX_PIECE
+        at = p.end
+    }
+    assert at == len
+}
+
+test "languages map between BCP 47 and Whisper" {
+    assert whisper_language("id") == "id"
+    assert whisper_language("en-US") == "en"
+    assert whisper_language("ZH_hant") == "zh"
+    assert whisper_language("jv") == "jw"
+    assert whisper_language("fil-PH") == "tl"
+    assert bcp47("jw") == "jv"
+    assert bcp47("id") == "id"
+    assert piece_separator("ja") == ""
+    assert piece_separator("id") == " "
+}
