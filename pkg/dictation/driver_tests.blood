@@ -1,0 +1,233 @@
+/// The whole flow over the fakes: key events and a scripted clock in, inserted text out.
+namespace dictation.driver_tests
+
+priv fn failure(message: str) -> ports.Failure { ports.Failure { kind: .Device, message: message.clone() } }
+
+priv fn change(c: dictation.fakes.Change) needs { dictation.fakes.Control } { let _ = dictation.fakes.Control.apply(c) }
+
+priv fn key(event: ports.HotkeyEvent) needs { dictation.fakes.Control } { change(.Key { event }) }
+
+/// The driver and a recogniser that answers in the next round, both on the test's thread.
+priv struct Rig { d: dictation.Driver, now: u64, replies: Vec<dictation.Reply>, heard: Vec<u64> }
+
+priv fn rig() -> Rig { Rig { d: dictation.Driver.new(.RightOption), now: 0, replies: [], heard: [] } }
+
+priv fn Rig.turn(mut r: Rig, ms: u64) needs { ports.Hotkey, ports.Mic, ports.Inserter, ports.Transcriber } {
+    r.now += ms
+    let replies = std.mem.take(mut r.replies)
+    let jobs = r.d.turn(r.now, move replies)
+    for job in move jobs {
+        r.heard.push(job.samples.len())
+        let options = ports.SpeechOptions { language: .None }
+        let result: Result<ports.Transcript, ports.Failure> = try ports.Transcriber.transcribe(job.samples, options)
+        r.replies.push(.Transcribed { id: job.id, result: move result })
+    }
+}
+
+priv fn Rig.phase(r: Rig) -> ports.DictationPhase { r.d.phase(r.now) }
+
+/// Down, 1,600 samples over 100 ms, 300 more ms, 400 samples just before the key up.
+priv fn Rig.speak(mut r: Rig)
+    needs { ports.Hotkey, ports.Mic, ports.Inserter, ports.Transcriber, dictation.fakes.Control }
+{
+    key(.Down { at_ms: r.now })
+    r.turn(0)
+    change(.Hear { samples: 1_600, level: 0.4 })
+    r.turn(100)
+    r.turn(300)
+    change(.Hear { samples: 400, level: 0.4 })
+    key(.Up { at_ms: r.now })
+    r.turn(16)
+}
+
+priv fn landed(text: str) -> dictation.fakes.Inserted { dictation.fakes.Inserted { text: text.clone(), into: "Notes" } }
+
+priv fn one(text: str) -> Vec<Result<ports.Transcript, ports.Failure>> { [.Ok(dictation.fakes.transcript(text))] }
+
+test "from key down to text in the app, with the last samples kept" {
+    provide { dictation.fakes.Fakes, dictation.fakes.FakeTranscriber(one(" hello  world "), .None) } {
+        let r = rig()
+        r.turn(0)
+        assert r.phase() == .Idle && dictation.fakes.Control.seen().key_running
+        key(.Down { at_ms: 0 })
+        r.turn(16)
+        assert dictation.fakes.Control.seen().mic_running
+        change(.Hear { samples: 1_600, level: 0.4 })
+        r.turn(400)
+        assert r.phase() == .Listening { level: 0.4, elapsed_ms: 400 }
+        // The user moves on before letting go: the text still goes where the key went down.
+        change(.Focus { app: .None })
+        change(.Hear { samples: 400, level: 0.4 })
+        key(.Up { at_ms: 420 })
+        r.turn(16)
+        assert !dictation.fakes.Control.seen().mic_running
+        assert r.heard == [2_000]
+        assert r.phase() == .Transcribing
+        r.turn(16)
+        assert r.phase() == .Inserting
+        assert dictation.fakes.Control.inserted().is_empty()
+        r.turn(16)
+        assert dictation.fakes.Control.inserted() == [landed("hello world")]
+        assert r.phase() == .Done { characters: 11 }
+        r.turn(1_500)
+        assert r.d.is_idle()
+        r.d.stop()
+        assert !dictation.fakes.Control.seen().key_running
+    }
+}
+
+test "two dictations in a row do not share audio" {
+    let script: Vec<Result<ports.Transcript, ports.Failure>> = [.Ok(dictation.fakes.transcript("one")), .Ok(dictation.fakes.transcript("two"))]
+    provide { dictation.fakes.Fakes, dictation.fakes.FakeTranscriber(move script, .None) } {
+        let r = rig()
+        r.speak()
+        r.speak()
+        for _ in 0..6 { r.turn(16) }
+        assert r.heard == [2_000, 2_000]
+        assert dictation.fakes.Control.inserted() == [landed("one"), landed("two")]
+        assert dictation.fakes.Control.seen().mic_starts == 2
+    }
+}
+
+test "a cancelled recording leaves nothing behind" {
+    provide { dictation.fakes.Fakes, dictation.fakes.FakeTranscriber(one("only this"), .None) } {
+        let r = rig()
+        key(.Down { at_ms: 0 })
+        r.turn(0)
+        change(.Hear { samples: 9_000, level: 0.4 })
+        r.turn(500)
+        key(.Cancelled { at_ms: 500 })
+        r.turn(16)
+        assert r.d.is_idle() && !dictation.fakes.Control.seen().mic_running
+        r.speak()
+        r.turn(16)
+        r.turn(16)
+        assert r.heard == [2_000]
+        assert dictation.fakes.Control.inserted() == [landed("only this")]
+    }
+}
+
+test "a key down and up between two rounds still counts as held" {
+    provide { dictation.fakes.Fakes, dictation.fakes.FakeTranscriber([], .None) } {
+        let r = rig()
+        key(.Down { at_ms: 0 })
+        key(.Up { at_ms: 900 })
+        r.turn(1_000)
+        // Nothing was captured, so the user is told instead of waiting for text.
+        assert r.phase() is .Failed { .. }
+        assert r.heard.is_empty() && !dictation.fakes.Control.seen().mic_running
+    }
+}
+
+test "a microphone that does not start is reported and tried again at the next key down" {
+    provide { dictation.fakes.Fakes, dictation.fakes.FakeTranscriber(one("back"), .None) } {
+        let r = rig()
+        change(.BreakMic { reason: .Some(failure("No microphone")) })
+        key(.Down { at_ms: 0 })
+        r.turn(16)
+        assert r.phase() == .Failed { reason: failure("No microphone") }
+        r.turn(4_000)
+        assert r.d.is_idle()
+        change(.BreakMic { reason: .None })
+        r.speak()
+        r.turn(16)
+        r.turn(16)
+        assert dictation.fakes.Control.inserted() == [landed("back")]
+    }
+}
+
+test "a recogniser that fails and an app that takes no text are reported" {
+    let script: Vec<Result<ports.Transcript, ports.Failure>> = [.Err(failure("Model is damaged")), .Ok(dictation.fakes.transcript("secret words"))]
+    provide { dictation.fakes.Fakes, dictation.fakes.FakeTranscriber(move script, .None) } {
+        let r = rig()
+        r.speak()
+        r.turn(16)
+        assert r.phase() == .Failed { reason: failure("Model is damaged") }
+        r.turn(4_000)
+        assert r.d.is_idle()
+        change(.BreakInsert { reason: .Some(failure("Could not paste")) })
+        r.speak()
+        r.turn(16)
+        r.turn(16)
+        let shown = "${r.phase()}"
+        assert shown.contains("Could not paste") && !shown.contains("secret")
+        r.turn(4_000)
+        assert r.d.is_idle() && dictation.fakes.Control.inserted().is_empty()
+    }
+}
+
+test "a refused hotkey is said once and tried until the permission is there" {
+    provide { dictation.fakes.Fakes, dictation.fakes.FakeTranscriber([], .None) } {
+        let r = rig()
+        change(.BreakKey { reason: .Some(failure("Allow Input Monitoring")) })
+        r.turn(0)
+        assert r.phase() == .Failed { reason: failure("Allow Input Monitoring") }
+        r.turn(1_999)
+        assert dictation.fakes.Control.seen().key_starts == 1
+        r.turn(2_001)
+        assert dictation.fakes.Control.seen().key_starts == 2
+        assert r.phase() == .Idle && !r.d.is_key_ready()
+        change(.BreakKey { reason: .None })
+        r.turn(2_000)
+        assert r.d.is_key_ready()
+    }
+}
+
+test "lost samples are counted for the log" {
+    provide { dictation.fakes.Fakes, dictation.fakes.FakeTranscriber([], .None) } {
+        let r = rig()
+        change(.DropSamples { count: 12 })
+        r.speak()
+        assert r.d.lost_samples() == 12
+    }
+}
+
+/// Runs the flow with `serve` on another thread until `done` texts landed or two seconds passed.
+priv fn with_worker(done: u64, failure: Option<ports.Failure>)
+    -> (Vec<dictation.fakes.Inserted>, bool)
+    needs { ports.Hotkey, ports.Mic, ports.Inserter, dictation.fakes.Control, std.tasks.Tasks, std.sys.Clock }
+{
+    let jobs = std.sync.Channel.new<dictation.Job>(0)
+    let replies = std.sync.Channel.new<dictation.Reply>(0)
+    let warned = false
+    scope {
+        let worker = fork {
+            provide { dictation.fakes.FakeTranscriber(one("from the worker"), failure.clone()) } {
+                dictation.serve(jobs, replies, ports.SpeechOptions { language: .None })
+            }
+        }
+        let d = dictation.Driver.new(.RightOption)
+        let start = std.sys.Clock.now()
+        d.turn_with(0, jobs, replies)
+        key(.Down { at_ms: 0 })
+        d.turn_with(1, jobs, replies)
+        change(.Hear { samples: 800, level: 0.2 })
+        key(.Up { at_ms: 500 })
+        while dictation.fakes.Control.inserted().len() < done || (failure.is_some() && !warned) {
+            let now = (std.sys.Clock.now() - start) / 1_000_000
+            if now > 2_000 { break }
+            d.turn_with(now + 2, jobs, replies)
+            if d.phase(now + 2) is .Failed { .. } { warned = true }
+            try { std.tasks.sleep(std.time.millis(1))? } catch { std.tasks.Cancelled { .. } => break }
+        }
+        jobs.close()
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move replies)
+    (dictation.fakes.Control.inserted(), warned)
+}
+
+test "the worker transcribes on its own thread and stops when the jobs end" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, dictation.fakes.Fakes } {
+        let (texts, warned) = with_worker(1, .None)
+        assert texts == [landed("from the worker")] && !warned
+    }
+}
+
+test "a model that does not load is reported" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, dictation.fakes.Fakes } {
+        let (_, warned) = with_worker(0, .Some(failure("No speech model")))
+        assert warned
+    }
+}
