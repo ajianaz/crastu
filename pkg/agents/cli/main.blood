@@ -47,50 +47,59 @@ priv fn agent_label(args: [str]) -> str {
     "mcp-client"
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        let args = std.os.args()
-        let command: str = if args.is_empty() { "" } else { args[0].clone() }
-        try {
-            match command {
-                "host" => {
-                    let path = database()?
-                    provide {
-                        sql.sqlite.Open(path, .{}), agents.SqlStore, agents.NoJobs, agents.CoreTools,
-                        agents.DenyAsk, agents.NoRefusals,
-                    } {
-                        agents.run_host(socket_path()?, VERSION)?
-                    }
-                }
-                "stop" => agents.stop_host(socket_path()?)?,
-                "mcp" => {
-                    let socket = socket_path()?
-                    agents.ensure_host(std.sys.Process.self_path()?, socket)?
-                    provide { agents.SocketBackend(socket) } { agents.run_mcp(agent_label(args), VERSION)? }
-                }
-                "agents" => {
-                    let path = database()?
-                    provide { sql.sqlite.Open(path, .{}), agents.SqlStore } {
-                        std.sys.Stdio.write_out(agents.agents_command(PROGRAM, args[1..args.len()])?)?
-                    }
-                }
-                _ => {
-                    std.sys.Stdio.eprintln("usage: $PROGRAM <host | stop | mcp [--agent NAME] | agents>")
-                    return 2
-                }
+/// One command, with its failures as text.
+priv fn run(args: [str])
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random,
+        std.sys.Stdio, std.os.Libc, std.tasks.Tasks
+    } fails { agents.CommandError, agents.StoreError, agents.IpcError, sql.Error, std.sys.IoError } {
+    let command: str = if args.is_empty() { "" } else { args[0].clone() }
+    match command {
+        "host" => {
+            let path = database()?
+            provide {
+                sql.sqlite.Open(path, .{}), agents.SqlStore, agents.NoJobs, agents.CoreTools,
+                agents.DenyAsk, agents.NoRefusals,
+            } {
+                agents.run_host(socket_path()?, VERSION)?
             }
-            0
-        } catch {
-            agents.CommandError { message } => failed(message),
-            agents.StoreError { message } => failed(message),
-            std.sys.IoError { path, kind } => failed("$path: ${kind.message()}"),
-            sql.Error.Busy => failed("the database is busy"),
-            _ => failed("the database or the host cannot be opened"),
         }
+        "stop" => agents.stop_host(socket_path()?)?,
+        "mcp" => {
+            let socket = socket_path()?
+            agents.ensure_host(std.sys.Process.self_path()?, socket)?
+            provide { agents.SocketBackend(socket) } { agents.run_mcp(agent_label(args), VERSION)? }
+        }
+        "agents" => {
+            let path = database()?
+            provide { sql.sqlite.Open(path, .{}), agents.SqlStore } {
+                std.sys.Stdio.write_out(agents.agents_command(PROGRAM, args[1..args.len()])?)?
+            }
+        }
+        _ => fail agents.CommandError { message: "usage: $PROGRAM <host | stop | mcp [--agent NAME] | agents>" },
     }
 }
 
-priv fn failed(message: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("$PROGRAM: $message")
-    1
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let done: Result<(), str> = try {
+            run(std.os.args())?
+            .Ok(())
+        } catch {
+            agents.CommandError { message } => .Err(message),
+            agents.StoreError { message } => .Err(message),
+            std.sys.IoError { path, kind } => .Err("$path: ${kind.message()}"),
+            agents.IpcError.InUse { path } => .Err("a host is already running at $path"),
+            agents.IpcError.Io { message } | agents.IpcError.Protocol { message } | agents.IpcError.Remote { message } => .Err(message),
+            sql.Error.Busy => .Err("the database is busy"),
+            _ => .Err("the database cannot be opened"),
+        }
+        match done {
+            .Ok(_) => 0,
+            .Err(problem) => {
+                std.sys.Stdio.eprintln("$PROGRAM: $problem")
+                1
+            }
+        }
+    }
 }

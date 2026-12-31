@@ -19,10 +19,12 @@ priv fn host_at(host: Host, path: str) -> bool
         std.tasks.Tasks, std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc,
         Toolbox, AgentStore, Approver, Refusals
     } {
-    let l = listen(path) catch { _ => return false }
-    serve(host, "1.2.3", l)
-    l.close()
-    true
+    if (try listen(path)) is .Ok(l) {
+        serve(host, "1.2.3", l)
+        l.close()
+        return true
+    }
+    false
 }
 
 priv fn wait_for_host(path: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
@@ -33,20 +35,23 @@ priv fn wait_for_host(path: str) -> bool needs { std.sys.Unix, std.sys.Net, std.
     false
 }
 
-/// Sends `line` as it is and returns the answer, or `""` when the connection fails.
+/// Sends `line` as it is and returns the answer, or what broke.
 priv fn exchange_on(fd: std.os.Fd, line: str) -> str needs { std.sys.Net } {
-    try {
+    let answer: Result<str, str> = try {
         send_line(fd, line.clone())?
         let reader = new_line_reader()?
         let _ = next_line(mut reader, fd)?
-        reader.line.to_str()?
-    } catch { _ => "" }
+        .Ok(reader.line.to_str()?)
+    } catch { _ => .Err("the connection broke") }
+    match move answer { .Ok(text) | .Err(text) => text }
 }
 
 priv fn raw_exchange(path: str, line: str) -> str needs { std.sys.Unix, std.sys.Net } {
-    let fd = std.sys.Unix.connect(path) catch { _ => return "" }
-    defer std.sys.Net.close_quiet(move fd)
-    exchange_on(fd, line)
+    if (try std.sys.Unix.connect(path)) is .Ok(fd) {
+        defer std.sys.Net.close_quiet(move fd)
+        return exchange_on(fd, line)
+    }
+    "no connection"
 }
 
 priv const STOP_LINE: str = r#"{"id":9,"method":"host.shutdown"}"#
@@ -92,9 +97,9 @@ test "clients get answers and errors, and shutdown ends the host and removes the
         scope {
             let server = fork { host_at(host, path) }
             assert wait_for_host(path)
-            let talked = try { talk(path)?; true } catch { _ => false }
+            let talked: Result<(), str> = try { .Ok(talk(path)?) } catch { _ => .Err("a call failed") }
             assert server.join_ok()
-            assert talked
+            assert talked == .Ok(())
         }
         assert !std.sys.Fs.exists(path)?
         assert !host_answers(path)

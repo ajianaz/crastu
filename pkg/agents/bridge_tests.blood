@@ -112,21 +112,26 @@ test "from an MCP client to the database: paired, unpaired, wrong and revoked" {
         let token = provide { sql.sqlite.Open(db, .{}), SqlStore } { pair_agent("tole")?.into_inner() }
         scope {
             let server = fork {
-                try {
+                let served: Result<bool, str> = try {
                     provide { sql.sqlite.Open(db, .{}), SqlStore, NoJobs, CoreTools, DenyAsk, NoRefusals } {
-                        host_at(Host.new()?, path)
+                        .Ok(host_at(Host.new()?, path))
                     }
-                } catch { _ => false }
+                } catch { _ => .Err("the host did not start") }
+                served
             }
             assert wait_for_host(path)
-            let out = try { provide { SocketBackend(path) } { all_sessions(token, false)? } } catch { _ => Vec.new<str>() }
+            let first: Result<Vec<str>, str> = try {
+                provide { SocketBackend(path) } { .Ok(all_sessions(token, false)?) }
+            } catch { _ => .Err("the first sessions failed") }
             // Another process revokes the agent while the host runs: it acts on the next call.
-            let revoked = try {
+            let second: Result<Vec<str>, str> = try {
                 provide { sql.sqlite.Open(db, .{}), SqlStore } { revoke_agent("tole")? }
-                provide { SocketBackend(path) } { all_sessions(token, true)? }
-            } catch { _ => Vec.new<str>() }
+                provide { SocketBackend(path) } { .Ok(all_sessions(token, true)?) }
+            } catch { _ => .Err("the second sessions failed") }
             let _ = raw_exchange(path, STOP_LINE)
-            assert server.join_ok()
+            assert server.join_ok() == .Ok(true)
+            let .Ok(out) = move first else { assert false; return }
+            let .Ok(revoked) = move second else { assert false; return }
             assert out.len() == 9 && revoked.len() == 3
             assert !out[1].contains("isError") && out[2].contains("needs approval")
             assert !out[4].contains("isError") && out[5].contains("needs approval")
