@@ -1,8 +1,8 @@
 /// A clip as a project of the timeline editor, and a project as what the renderer and the mixer take.
 ///
-/// A project made from a clip gives the same picture and sound as the clip. What the renderer or the
-/// mixer cannot do yet is refused and never shown differently: another speed, a crop by hand, a frame of
-/// another size than a `Format`, and films of different frame rates.
+/// A project made from a clip gives the same picture and sound as the clip. Sources may differ in size,
+/// frame rate and speed: every frame of the project shows what its source shows at that moment. Sound at
+/// another speed also changes its pitch, see `mix`. What lies on a video track above covers what is below.
 namespace film
 
 /// In a project the clip begins and ends on frames of its source: `start_us` and `end_us` become the
@@ -50,32 +50,45 @@ pub fn project_of(order: FilmOrder) -> timeline.Project fails { ports.Failure } 
 }
 
 /// The picture of `p`. `known` has the facts of its sources, in any order.
-pub fn composition_of_project(p: timeline.Project, known: [ports.Facts]) -> render.Composition fails { ports.Failure } {
+pub fn composition_of_project(p: timeline.Project, known: [ports.Facts]) -> render.Composition fails { ports.Failure } { pictured(p, known)?.comp }
+
+/// A composition, and how much later than its frames each layer asks its source: see `Stretch.aim`.
+struct Pictured { comp: render.Composition, aims: Vec<f64> }
+
+priv fn pictured(p: timeline.Project, known: [ports.Facts]) -> Pictured fails { ports.Failure } {
     let sources = sources_of(p, known)
-    let beat = Beat { num: p.fps_num.to_u64(), den: p.fps_den.to_u64() }
-    let .Some(format) = format_of(p.width, p.height) else { fail cannot("A frame of this size cannot be drawn yet") }
-    let comp = render.Composition {
-        version: render.COMPOSITION_VERSION, width: p.width, height: p.height, fps: p.fps_num, fps_den: p.fps_den,
-        duration: beat.seconds(p.frame_at(p.length_us())), layers: [],
+    let beat = beat_in(p)
+    let out = Pictured {
+        comp: render.Composition {
+            version: render.COMPOSITION_VERSION, width: p.width, height: p.height, fps: p.fps_num, fps_den: p.fps_den,
+            duration: beat.seconds(p.frame_at(p.length_us())), layers: [],
+        },
+        aims: [],
     }
     for x in p.pictures() {
         let source = source_in(sources, x.source)?
-        if x.speed != 100 { fail cannot("Another speed than 100 percent cannot be shown yet") }
-        if beat_of(known[source.facts]) != beat { fail cannot("Films of different frame rates cannot be joined yet") }
-        let layout: Layout = match x.framing {
-            .OneFace => .OneFace, .TwoFaces => .TwoFaces, .Whole => .Whole,
-            .Crop { .. } => fail cannot("A crop by hand cannot be shown yet"),
+        let r = run_in(p, beat_within(known[source.facts], beat), x.start_us, x.length_us, x.from_us, x.speed)
+        if r.count == 0 { continue }
+        let order = FilmOrder { format: format_near(p.width, p.height), captions: .Off, ..order_for(source, known, r.part) }
+        let layers: Vec<render.Layer> = match x.framing {
+            .Crop { x: left, y: top, width, height } => cropped(order, r.part, share(left), share(top), share(width), share(height)),
+            .OneFace => drawn(order, r.part).layers,
+            .TwoFaces => drawn(FilmOrder { layout: .TwoFaces, ..order.clone() }, r.part).layers,
+            .Whole => drawn(FilmOrder { layout: .Whole, ..order.clone() }, r.part).layers,
         }
-        let (s, start) = stretch_in(p, beat, x.start_us, x.length_us, x.from_us)
-        let order = FilmOrder { format, layout, captions: .Off, ..order_for(source, known, s) }
-        for layer in drawn(order, s).layers { comp.layers.push(render.Layer { start: start + layer.start, ..layer.clone() }) }
+        for l in layers {
+            if r.placed(l) is .Some(at) {
+                out.comp.layers.push(at)
+                out.aims.push(r.aim)
+            }
+        }
     }
     let captions = p.captions()
-    if captions.is_empty() { return comp }
+    if captions.is_empty() { return out }
     let heard = words_heard(p, known, sources, beat)?
     for c in captions {
         let from = beat.seconds(p.frame_at(c.start_us))
-        let to = std.f64.min(beat.seconds(p.frame_at(c.start_us + c.length_us)), comp.duration)
+        let to = std.f64.min(beat.seconds(p.frame_at(c.start_us + c.length_us)), out.comp.duration)
         let all: [render.WordTiming] = heard.view_of()
         let words: Vec<render.WordTiming> = []
         for w in all[std.slice.partition_point(all) { w => w.start < from }..] {
@@ -84,9 +97,24 @@ pub fn composition_of_project(p: timeline.Project, known: [ports.Facts]) -> rend
         }
         if words.is_empty() { continue }
         let look: Captions = match c.look { .Bold => .Bold, .Highlight => .Highlight, .Karaoke => .Karaoke }
-        comp.layers.push(render.Layer.new(from, to - from, .Caption { words, style: caption_style(look, p.width, p.height) }))
+        out.comp.layers.push(render.Layer.new(from, to - from, .Caption { words, style: caption_style(look, p.width, p.height) }))
+        out.aims.push(0.0)
     }
-    comp
+    out
+}
+
+/// A film without pictures of its own, such as music, keeps to the frames it is put on.
+priv fn beat_within(facts: ports.Facts, beat: Beat) -> Beat { if facts.info.video is .Some(_) { beat_of(facts) } else { beat } }
+
+priv fn share(side: u32) -> f64 { side.to_f64() / timeline.FULL_SIDE.to_f64() }
+
+/// A part of the picture that stands still and fills the frame.
+priv fn cropped(order: FilmOrder, s: Stretch, x: f64, y: f64, w: f64, h: f64) -> Vec<render.Layer> {
+    if order.facts.info.video is .None { return drawn(order, s).layers }
+    [render.Layer.new(0.0, s.length(), .Video {
+        asset: order.facts.fingerprint.clone(), area: FULL, source_start: s.start() + s.aim(),
+        crop: [render.CropKey { at: 0.0, rect: render.Rect.new(x, y, w, h), ease: .Linear }],
+    })]
 }
 
 /// Every word that is said in `p`, by start, in seconds of the film.
@@ -94,9 +122,14 @@ priv fn words_heard(p: timeline.Project, known: [ports.Facts], sources: [Known],
     let out: Vec<render.WordTiming> = []
     for x in p.sounds() {
         if x.kind == .Music { continue }
-        let (s, start) = stretch_in(p, beat, x.start_us, x.length_us, x.from_us)
-        for w in caption_words(order_for(source_in(sources, x.source)?, known, s), s) {
-            out.push(render.WordTiming.new(w.text, start + w.start, start + w.end))
+        let source = source_in(sources, x.source)?
+        // A stretch of the source has whole frames of it, so that of a voice ends between two of the project.
+        let r = run_in(p, beat_within(known[source.facts], beat), x.start_us, x.length_us, x.from_us, x.speed)
+        let (begin, end) = (beat.seconds(r.first), r.end())
+        for w in caption_words(order_for(source, known, r.part), r.part) {
+            if r.is_even() { out.push(render.WordTiming.new(w.text, begin + w.start, begin + w.end)); continue }
+            let start = std.f64.max(r.time_of(r.part.start() + w.start), begin)
+            if start < end { out.push(render.WordTiming.new(w.text, start, std.f64.clamp(r.time_of(r.part.start() + w.end), start, end))) }
         }
     }
     out.sort_by({ (a: render.WordTiming, b: render.WordTiming) -> Ordering => if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal } })
@@ -110,68 +143,59 @@ pub fn mixer_of_project(p: timeline.Project, known: [ports.Facts]) -> mix.Mixer 
 
 priv fn heard_in(p: timeline.Project, known: [ports.Facts]) -> Heard fails { ports.Failure } {
     let all = sources_of(p, known)
-    let beat = Beat { num: p.fps_num.to_u64(), den: p.fps_den.to_u64() }
+    let beat = beat_in(p)
     let clips: Vec<mix.Clip> = []
     let sources: Vec<mix.Source> = []
     let places: Map<u64, u64> = Map.new()
     for x in p.sounds() {
-        if x.speed != 100 { fail cannot("Another speed than 100 percent cannot be heard yet") }
+        let source = source_in(all, x.source)?
         if !places.contains(x.source) {
-            let source = source_in(all, x.source)?
             places.insert(x.source, sources.len())
             sources.push(mix_source(known[source.facts], source.path))
         }
-        // The sound of a picture keeps to its frames, so that the two stay together.
         let end_us = x.start_us + x.length_us
-        let (start, end, ahead) = if x.kind == .Video {
+        let samples = Beat { num: RATE.to_u64(), den: 1 }
+        // The sound of a picture keeps to its frames, so that the two stay together.
+        let (start, end) = if x.kind == .Video {
+            (sample_of(beat.seconds(p.frame_at(x.start_us))), sample_of(beat.seconds(p.frame_at(end_us))))
+        } else {
+            (in_samples(x.start_us), in_samples(end_us))
+        }
+        let offset = if x.speed != 100 {
+            // Where the source is when the item begins, and a little on or back to the first frame.
+            let late = (start.to_f64() / RATE.to_f64() - x.start_us.to_f64() / 1.0e6) * x.speed.to_f64() / 100.0
+            std.f64.round(std.f64.max(x.from_us.to_f64() / 1.0e6 + late, 0.0) * RATE.to_f64()).to_u64()
+        } else if x.kind == .Video && beat_within(known[source.facts], beat) == beat {
             let frames = ahead_by(x.from_us, x.start_us, beat)
             // From sample 0 of the source on also when that is rounded down.
-            let samples = if frames < 0 { -sample_of(beat.seconds((-frames).to_u64())).to_i64() } else {
+            let ahead = if frames < 0 { -sample_of(beat.seconds((-frames).to_u64())).to_i64() } else {
                 std.f64.round(beat.seconds(frames.to_u64()) * RATE.to_f64()).to_i64()
             }
-            (sample_of(beat.seconds(p.frame_at(x.start_us))), sample_of(beat.seconds(p.frame_at(end_us))), samples)
+            (start.to_i64() + ahead).to_u64()
         } else {
-            (in_samples(x.start_us), in_samples(end_us), ahead_by(x.from_us, x.start_us, Beat { num: RATE.to_u64(), den: 1 }))
+            std.num.max(start.to_i64() + ahead_by(x.from_us, x.start_us, samples), 0).to_u64()
         }
         clips.push(mix.Clip {
             track: if x.kind == .Music { .Music } else { .Voice }, source: places.get(x.source) ?? 0, start, length: end - start,
-            source_offset: (start.to_i64() + ahead).to_u64(), gain: x.volume.to_f32() / 100.0,
+            source_offset: offset, speed: x.speed, gain: x.volume.to_f32() / 100.0,
             fade_in: in_samples(x.fade_in_us), fade_out: in_samples(x.fade_out_us),
         })
     }
     Heard { timeline: mix.Timeline { clips }, sources }
 }
 
-/// The frames of a source behind a part of the timeline, and where that begins there, in seconds.
-priv fn stretch_in(p: timeline.Project, beat: Beat, start_us: u64, length_us: u64, from_us: u64) -> (Stretch, f64) {
-    let first = p.frame_at(start_us)
-    let count = p.frame_at(start_us + length_us) - first
-    (Stretch { beat, first: (first.to_i64() + ahead_by(from_us, start_us, beat)).to_u64(), count }, beat.seconds(first))
+/// The format with the most similar shape: it says how halves and plain grounds are laid out. The renderer
+/// shows the middle of what is chosen for it.
+priv fn format_near(width: u32, height: u32) -> Format {
+    let best: Format = .Tall
+    let least = std.f64.INFINITY
+    for f in [Format.Tall, .Square, .Wide] {
+        let (w, h) = f.size()
+        let away = std.f64.ln((width.to_f64() / height.to_f64()) / (w.to_f64() / h.to_f64())).abs()
+        if away < least { best = f; least = away }
+    }
+    best
 }
-
-/// How many steps of `rate` the source is ahead of the timeline. This one number, and not the start of
-/// an item, decides what shows in every frame: it is the same for both halves of a cut, wherever that is.
-///
-/// Halves go down and the start of an item goes up (`frame_at`), so the sum is never before the source,
-/// and never past its end by a whole frame.
-priv fn ahead_by(from_us: u64, start_us: u64, rate: Beat) -> i64 {
-    let away = from_us.to_i64() - start_us.to_i64()
-    let den = (1_000_000 * rate.den).to_i64()
-    // In two parts, because a source may be very long.
-    let whole = if away >= 0 { away / den } else { -((den - 1 - away) / den) }
-    let rest = away - whole * den
-    whole * rate.num.to_i64() + (2 * rest * rate.num.to_i64() + den - 1) / (2 * den)
-}
-
-priv fn format_of(width: u32, height: u32) -> Option<Format> {
-    for f in [Format.Tall, .Square, .Wide] { if f.size() == (width, height) { return .Some(f) } }
-    .None
-}
-
-/// When a frame begins, in whole microseconds.
-priv fn Beat.time_us(b: Beat, frame: u64) -> u64 { (frame * 1_000_000 * b.den + b.num / 2) / b.num }
-
-priv fn Beat.seconds(b: Beat, frame: u64) -> f64 { frame.to_f64() * b.den.to_f64() / b.num.to_f64() }
 
 priv fn sample_of(seconds: f64) -> u64 { (seconds * RATE.to_f64()).to_u64() }
 

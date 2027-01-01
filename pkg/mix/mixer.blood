@@ -38,6 +38,9 @@ pub struct Mixer {
     priv sources: Vec<Source>
     /// What each clip has decoded of its file; unused for a clip from memory.
     priv streams: Vec<Stream>
+    /// One for each speed but the usual one, and which one a clip has.
+    priv kernels: Vec<Kernel>
+    priv kernel_of: Vec<Option<u64>>
     priv master_gain: f32
     priv events: Vec<Event>
     priv ducker: Ducker
@@ -68,6 +71,7 @@ pub fn Mixer.new(move timeline: Timeline, move sources: Vec<Source>, config: Con
         let c = timeline.clips[i]
         if c.source >= sources.len() { fail .UnknownSource { clip: i, source: c.source } }
         if !std.f32.is_finite(c.gain) { fail .Gain }
+        if c.speed < MIN_SPEED || c.speed > MAX_SPEED { fail .Speed { clip: i } }
     }
     if !timeline.music_gain.is_finite() || !std.f32.is_finite(config.master_gain) { fail .Gain }
     if !std.f64.is_finite(config.ceiling_db) || !std.f64.is_finite(config.duck_db) { fail .Gain }
@@ -79,9 +83,17 @@ pub fn Mixer.new(move timeline: Timeline, move sources: Vec<Source>, config: Con
         release: config.samples(config.duck_release_ms)
     }
     let streams: Vec<Stream> = []
-    for _ in timeline.clips { streams.push(Stream {}) }
+    let kernels: Vec<Kernel> = []
+    let kernel_of: Vec<Option<u64>> = []
+    for c in timeline.clips {
+        streams.push(Stream {})
+        if c.speed != 100 && !kernels.any({ k => k.speed == c.speed.to_u64() }) { kernels.push(Kernel.new(c.speed)) }
+        kernel_of.push(if c.speed == 100 { .None } else { kernels.find_index { k => k.speed == c.speed.to_u64() } })
+    }
     Mixer {
         streams
+        kernels
+        kernel_of
         sample_rate: config.sample_rate
         master_gain: config.master_gain
         events: timeline.events()
@@ -190,10 +202,11 @@ priv fn Mixer.load(mut m: Mixer, frames: u64) needs { ports.Media } fails { port
         // A clip that starts later loads its first frame, which reads a whole piece.
         let first = std.num.max(from, clip.start) - clip.start
         let last = if clip.start < to { std.num.min(to, clip.end()) - clip.start } else { 1 }
-        m.streams[i].load(
-            path, channels, m.sample_rate
-            clip.source_offset.saturating_add(first), clip.source_offset.saturating_add(last)
-        )?
+        let (need, until) = match m.kernel_of[i] {
+            .Some(k) => m.kernels[k].needs_of(clip.source_offset, first, last),
+            .None => (clip.source_offset.saturating_add(first), clip.source_offset.saturating_add(last)),
+        }
+        m.streams[i].load(path, channels, m.sample_rate, need, until)?
     }
 }
 
@@ -243,23 +256,15 @@ priv fn Mixer.render_segment(mut m: Mixer, pos: u64, at: u64, n: u64) {
     for i in 0..m.timeline.clips.len() {
         if !m.active[i] { continue }
         let clip = m.timeline.clips[i]
-        let voice = clip.track == .Voice
-        match m.sources[clip.source] {
-            .Memory { channels, samples } => {
-                if voice {
-                    add_clip(clip, samples, channels, 0, pos, mut m.voice[0..(n * 2)])
-                } else {
-                    add_clip(clip, samples, channels, 0, pos, mut m.music[0..(n * 2)])
-                }
-            }
-            .File { channels, .. } => {
-                let first = m.streams[i].first
-                if voice {
-                    add_clip(clip, m.streams[i].samples, channels, first, pos, mut m.voice[0..(n * 2)])
-                } else {
-                    add_clip(clip, m.streams[i].samples, channels, first, pos, mut m.music[0..(n * 2)])
-                }
-            }
+        // A file is read from somewhere on, memory from the beginning.
+        let (begins, channels, samples): (u64, u64, [f32]) = match m.sources[clip.source] {
+            .Memory { channels, samples } => (0, channels, samples),
+            .File { channels, .. } => (m.streams[i].first, channels, m.streams[i].samples),
+        }
+        if clip.track == .Voice {
+            add_clip(clip, m.kernel_of[i], m.kernels, samples, channels, begins, pos, mut m.voice[0..(n * 2)])
+        } else {
+            add_clip(clip, m.kernel_of[i], m.kernels, samples, channels, begins, pos, mut m.music[0..(n * 2)])
         }
     }
     for k in 0..n {
@@ -273,7 +278,10 @@ priv fn Mixer.render_segment(mut m: Mixer, pos: u64, at: u64, n: u64) {
 
 /// Adds the clip's sound from timeline sample `pos` to a stereo bus. `samples` begins with frame
 /// `begins` of the source; what it does not have is silent.
-priv fn add_clip(clip: Clip, samples: [f32], channels: u64, begins: u64, pos: u64, mut bus: [f32]) {
+priv fn add_clip(
+    clip: Clip, kernel: Option<u64>, kernels: [Kernel], samples: [f32], channels: u64, begins: u64, pos: u64, mut bus: [f32],
+) {
+    if kernel is .Some(k) { add_at_speed(clip, kernels[k], samples, channels, begins, pos, mut bus); return }
     let length = samples.len() / channels
     let wanted = clip.source_offset.saturating_add(pos - clip.start)
     if wanted < begins || wanted - begins >= length { return }

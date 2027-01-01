@@ -1,0 +1,176 @@
+/// Projects of items at other speeds, and of sources of other sizes and frame rates.
+namespace film
+
+/// Another minute, called "roll".
+priv fn roll(width: u32, height: u32, num: u32, den: u32) -> ports.Facts {
+    let f = facts()
+    f.fingerprint = "roll"
+    f.info = info(width, height, num, den)
+    f
+}
+
+/// The moment of each source that every frame of the project shows, from the bottom to the top.
+priv fn moments(c: render.Composition, frame: u64) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    for op in render.render_at(c, c.frame_time(frame), Plain {}).ops {
+        if op is .Asset { asset, source_time, .. } { out.push((asset.clone(), source_time)) }
+    }
+    out
+}
+
+@derive(Copy) struct Plain {}
+impl render.TextLayout for Plain {
+    fn cache_id(_l: Self) -> str { "plain" }
+    fn width(_l: Self, _font: Option<str>, text: str, size: f64) -> f64 { text.len().to_f64() * size * 0.5 }
+    fn line_height(_l: Self, _font: Option<str>, size: f64) -> f64 { size }
+}
+
+/// The frame of a source with this rate at a time.
+priv fn frame_shown(at: f64, num: u32, den: u32) -> u64 { (at * num.to_f64() / den.to_f64()).to_u64() }
+
+/// An item of `length_us` from `from_us` on, alone in a project.
+priv fn alone(f: ports.Facts, num: u32, den: u32, from_us: u64, length_us: u64, speed: u32, framing: timeline.Framing = .Whole) -> timeline.Project fails { timeline.Refused, timeline.EditError } {
+    timeline.apply(timeline.Project.new(num, den, 1080, 1920)?, [
+        .AddSource { fingerprint: f.fingerprint.clone(), path: "roll.mp4", length_us: 60_000_000 }, .AddTrack { kind: .Video },
+        .Add { track: 2, start_us: 0, length_us, content: .Media { source: 1, from_us, speed, framing } },
+    ])?.project
+}
+
+test "twice as fast shows every second frame, and half as fast every frame twice" {
+    let f = facts()
+    for (speed, want) in [(200u32, [300u64, 302, 304, 306, 308]), (50, [300, 300, 301, 301, 302]), (400, [300, 304, 308, 312, 316]), (150, [300, 301, 303, 304, 306])] {
+        let c = composition_of_project(alone(f, 30, 1, 10_000_000, 1_000_000, speed)?, [f.clone()])?
+        c.validate()?
+        assert c.frames() == 30
+        for n in 0..want.len() { assert frame_shown(moments(c, n)[0].1, 30, 1) == want[n] }
+    }
+}
+
+test "every frame shows what its source shows at that time, whatever the two frame rates are" {
+    let rates = [(24000u32, 1001u32), (24, 1), (25, 1), (30000, 1001), (30, 1), (50, 1), (60000, 1001), (60, 1)]
+    for own in rates {
+        let f = roll(1280, 720, own.0, own.1)
+        for (num, den) in rates {
+            for speed in [25u32, 90, 100, 110, 125, 200, 400] {
+                let c = composition_of_project(alone(f, num, den, 2_000_000, 3_000_000, speed)?, [f.clone()])?
+                let before = 0.0
+                for n in 0..c.frames() {
+                    let due = 2.0 + c.frame_time(n) * speed.to_f64() / 100.0
+                    let at = moments(c, n)[0].1
+                    // Later than due, so that rounding cannot give the frame before, by less than a frame.
+                    assert at > due - 1.0e-5 && at < due + den.to_f64() / num.to_f64() * speed.to_f64() / 100.0 && at < due + own.1.to_f64() / own.0.to_f64()
+                    assert at > before
+                    before = at
+                }
+            }
+        }
+    }
+}
+
+/// The project in pieces, each in another loudness so that none is put together again.
+test "a cut of a fast item, or of a source of another frame rate, changes no frame and no sound" {
+    let rates = [(24000u32, 1001u32), (25, 1), (30000, 1001), (30, 1), (60, 1)]
+    verify.property(seed: 7, trials: 120) { mut t =>
+        let (own, mine) = (rates[t.pick(rates.len())], rates[t.pick(rates.len())])
+        let speed = ([50u32, 80, 100, 125, 150, 200, 400])[t.pick(7)]
+        let f = roll(1280, 720, own.0, own.1)
+        let known = [f.clone()]
+        let p = alone(f, mine.0, mine.1, t.pick(5_000_000), 6_000_000, speed) ?? return false
+        let cut = p.clone()
+        for k in 0u64..3 {
+            let items = cut.tracks[0].items.clone()
+            let i = items[items.len() - 1]
+            if i.length_us < 400_000 { break }
+            let at_us = i.start_us + 100_000 + t.pick(i.length_us - 200_000)
+            cut = (timeline.apply(cut, [.Split { item: i.id, at_us }, .Set { item: i.id, volume: .Some(50 + k.to_u32()) }]) ?? return false).project
+        }
+        let (a, b) = (composition_of_project(p, known) ?? return false, composition_of_project(cut, known) ?? return false)
+        if a.frames() != b.frames() { return false }
+        for n in 0..a.frames() {
+            let (x, y) = (moments(a, n), moments(b, n))
+            // To a hundred-thousandth of a second, which is what a cut at a microsecond leaves.
+            if y.len() != 1 || (x[0].1 - y[0].1).abs() > 1.0e-5 { return false }
+        }
+        let clips = (heard_in(cut, known) ?? return false).timeline.clips
+        for k in 1..clips.len() {
+            if clips[k].start != clips[k - 1].end() { return false }
+            let want = clips[k - 1].source_offset.to_f64() + clips[k - 1].length.to_f64() * speed.to_f64() / 100.0
+            if (clips[k].source_offset.to_f64() - want).abs() > 1.6 * std.f64.max(speed.to_f64() / 100.0, 1.0) { return false }
+        }
+        true
+    }
+}
+
+test "captions and cuts of a fast item come at their time" {
+    let f = facts()
+    f.cuts_us = [11_000_000]
+    f.faces = [face(0.0, 11.0, 0.2), face(11.0, 60.0, 0.8)]
+    let p = timeline.apply(alone(f, 30, 1, 10_000_000, 2_000_000, 200, .OneFace)?, [
+        .AddTrack { kind: .Captions }, .Add { track: 4, start_us: 0, length_us: 2_000_000, content: .Captions { look: .Bold } },
+    ])?.project
+    let c = composition_of_project(p, [f.clone()])?
+    let all = videos(c)
+    assert all.len() == 2 && near(all[1].start, 0.5) && near(all[1].end, 2.0) && all[0].crop.x < all[1].crop.x
+    let words = spoken(c)
+    // "w20" begins at second 10, "w23" at 11.5.
+    assert words[0].text == "w20" && near(words[0].start, 0.0) && near(words[0].end, 0.2)
+    assert words[3].text == "w23" && near(words[3].start, 0.75) && words.len() == 8
+    let clip = heard_in(p, [f])?.timeline.clips[0]
+    assert clip.speed == 200 && clip.source_offset == 480_000 && clip.length == 96_000
+}
+
+test "a crop by hand fills the frame with that part" {
+    let f = facts()
+    let p = alone(f, 30, 1, 0, 1_000_000, 100, .Crop { x: 2500, y: 1000, width: 2500, height: 8000 })?
+    let c = composition_of_project(p, [f])?
+    c.validate()?
+    assert c.layers.len() == 1
+    assert c.layers[0].kind is .Video { area, crop, .. } && area == FULL && crop.len() == 1 && crop[0].rect == render.Rect.new(0.25, 0.1, 0.25, 0.8)
+}
+
+test "a second video track covers the first for as long as it lasts, and its sound joins in" {
+    let (talk, over) = (facts(), roll(3840, 2160, 25, 1))
+    let p = timeline.apply(project_of(order(talk))?, [
+        .AddSource { fingerprint: "roll", path: "roll.mp4", length_us: 60_000_000 }, .AddTrack { kind: .Video },
+        .Add { track: 7, start_us: 2_000_000, length_us: 3_000_000, content: .Media { source: 6, from_us: 0, volume: 20 } },
+    ])?.project
+    let known = [over, talk]
+    let c = composition_of_project(p, known)?
+    c.validate()?
+    assert moments(c, 59).map { a => a.0.clone() } == ["abc"]
+    assert moments(c, 60).map { a => a.0.clone() } == ["abc", "roll"]
+    assert moments(c, 150).map { a => a.0.clone() } == ["abc"]
+    let h = heard_in(p, known)?
+    assert h.sources.len() == 2 && h.timeline.clips[1].gain == 0.2 && h.timeline.clips[1].start == 96_000
+}
+
+test "a project of any size and shape is drawn, and the captions grow with it" {
+    let f = facts()
+    let p = project_of(order(f))?
+    for (width, height) in [(2160u32, 3840u32), (3840, 2160), (1000, 1100), (1080, 1350)] {
+        let q = timeline.Project { width, height, ..p.clone() }
+        let c = composition_of_project(q, [f.clone()])?
+        c.validate()?
+        assert c.width == width && c.height == height
+        // The crop has about the shape of the frame.
+        let .Some(part) = c.part_shown(c.layers[0], 0.0, 1920, 1080) else { assert false; return }
+        assert (part.w * 1920.0 / (part.h * 1080.0) - width.to_f64() / height.to_f64()).abs() < 1.0e-6
+    }
+    let .Caption { style: large, .. } = composition_of_project(timeline.Project { width: 2160, height: 3840, ..p.clone() }, [f.clone()])?.layers[1].kind else { assert false; return }
+    let .Caption { style: small, .. } = composition_of_project(p, [f])?.layers[1].kind else { assert false; return }
+    assert near(large.font_size, 2.0 * small.font_size)
+}
+
+test "music of another length unit and a voice without a picture keep to samples" {
+    let voice = facts()
+    voice.fingerprint = "voice"
+    voice.info = ports.MediaInfo { video: .None, ..voice.info.clone() }
+    let p = timeline.apply(timeline.Project.new(25, 1, 1920, 1080)?, [
+        .AddSource { fingerprint: "voice", path: "v.wav", length_us: 60_000_000 }, .AddTrack { kind: .Voice }, .AddTrack { kind: .Music },
+        .Add { track: 2, start_us: 12_345, length_us: 1_000_000, content: .Media { source: 1, from_us: 2_000_000 } },
+        .Add { track: 3, start_us: 0, length_us: 5_000_000, content: .Media { source: 1, from_us: 0, speed: 50 } },
+    ])?.project
+    let clips = heard_in(p, [voice])?.timeline.clips
+    assert clips[0].track == .Music && clips[0].speed == 50 && clips[0].length == 240_000
+    assert clips[1].track == .Voice && clips[1].start == 593 && clips[1].source_offset == 96_000
+}
