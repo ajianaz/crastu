@@ -27,7 +27,7 @@ fn captions() -> shell.CaptionLook needs { crastu.prefs.Prefs } {
 }
 
 @derive(Eq)
-pub enum Errand { Choose, Show { path: str } }
+pub enum Errand { Choose, ChooseMedia { missing: bool }, Show { path: str } }
 
 /// What came of an errand: the chosen files, or why it could not be done.
 @derive(Eq)
@@ -83,6 +83,9 @@ fn do_errand(e: Errand) -> Outcome needs { ui.desktop.Host } {
     try {
         match e {
             .Choose => .Done { paths: ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose videos"), allows_multiple: true })? ?? [] }
+            .ChooseMedia { missing } => .Done { paths: ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                title: .Some(if missing { "Where is the missing file now?" } else { "Choose videos and sound" }), allows_multiple: !missing,
+            })? ?? [] }
             .Show { path } => { ui.desktop.reveal_file(path)?; .Done { paths: [] } }
         }
     } catch {
@@ -167,7 +170,7 @@ fn Tail.echoes(mut t: Tail, now_ms: u64, sounding: bool) -> bool {
     t.in_air
 }
 
-/// The microphone, which would hear a clip that plays: the clip is paused before it opens.
+/// The microphone, which would hear a clip or a project that plays: it is paused before the microphone opens.
 /// What it heard before the key is forgotten then.
 pub layer HushingMic: ports.Mic, dictation.Standby needs { ports.Mic, dictation.Standby, Asked, film.Player } {
     let tail: std.sync.Mutex<Tail> = no_tail()
@@ -190,10 +193,12 @@ pub layer HushingMic: ports.Mic, dictation.Standby needs { ports.Mic, dictation.
     fn dropped() -> u64 { ports.Mic.dropped() }
 }
 
-/// Whether a clip plays now. `Asked` alone does not know that one has ended.
+/// Whether a clip or a project plays now. `Asked` alone does not know that a clip has ended, and nothing of
+/// projects.
 fn is_sounding() -> bool needs { Asked, film.Player } {
-    if !Asked.last().1 { return false }
     let s = film.Player.state()
+    if s.project is .Some(_) { return s.playing }
+    if !Asked.last().1 { return false }
     s.playing || s.loading
 }
 
@@ -232,6 +237,7 @@ pub layer SeenFilms(can_draw: bool): clips.Films needs { Asked, film.Player } {
     fn pause() {}
     fn now() -> clips.Playing {
         let s = film.Player.state()
+        if s.project is .Some(_) { return clips.Playing { elsewhere: true } }
         let (clip, wanted) = Asked.last()
         clips.Playing {
             clip, playing: wanted && s.problem is .None && (s.playing || s.loading), at_ms: s.position_us / 1000, picture: s.picture,

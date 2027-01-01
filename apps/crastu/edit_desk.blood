@@ -1,0 +1,116 @@
+/// The place of the editor in the app. `apps/editor` does the work, and here it meets the threads, the
+/// interface, the one player, the microphone and the dialogs of the system.
+namespace crastu.edit_desk
+
+/// How long quitting waits for the last edit to reach the disk. It is the user's work, so longer than for
+/// anything else, and before anything else may end the process.
+pub const GRACE_MS: u64 = 10_000
+
+/// Which file the dialog is for. The page says it, the thread that opens the dialog reads it.
+pub shareable service Search {
+    fn put(missing: bool);
+    /// For a file that is not where it was, and not for new ones.
+    fn is_for_missing() -> bool;
+}
+
+pub layer SearchLive: Search {
+    let missing: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn put(on: bool) { missing.store(on, .Release) }
+    fn is_for_missing() -> bool { missing.load(.Acquire) }
+}
+
+/// The dialog of the editor. That of the Clip page asks for videos only.
+layer MediaDialog: clips.FileDialog needs { crastu.clip_outside.Errands, Search } {
+    fn choose() -> Vec<str> fails { ports.Failure } { crastu.clip_outside.Errands.ask(.ChooseMedia { missing: Search.is_for_missing() })? }
+}
+
+/// The player for the editor's thread: nothing starts while the microphone is open.
+pub layer QuietPlayer: film.Player needs { film.Player, crastu.clip_outside.Asked } {
+    fn play() {
+        if crastu.clip_outside.Asked.is_hushed() { return }
+        film.Player.play()
+        // Asked last, so a microphone that opened in between is seen here or pauses the player itself.
+        if crastu.clip_outside.Asked.is_hushed() { film.Player.pause() }
+    }
+    ..
+}
+
+/// Without the fonts of the captions nothing can be drawn.
+pub layer NoMakes: editor.Makes {
+    fn make(_order: film.ProjectOrder, _folder: str, _name: str, _anyway: bool, _job: core.Id<core.Job>) -> clips.Made fails { ports.Failure } {
+        fail ports.Failure { kind: .Unsupported, message: NO_PICTURES }
+    }
+}
+
+const NO_PICTURES: str = "Nothing can be drawn here: this copy of Crastu has no fonts"
+
+/// For a host without the app: the projects belong to whoever has the window.
+pub layer NoProjects: editor.Timelines {
+    fn read(_project: str) -> std.json.Value fails { ports.Failure } { fail no_app() }
+    fn propose(_project: str, _version: str, _edits: str) -> editor.Proposal fails { ports.Failure } { fail no_app() }
+    fn apply(_p: editor.Proposal) -> str fails { ports.Failure } { fail no_app() }
+    fn about_export(_wish: editor.ExportWish) -> editor.ExportWish fails { ports.Failure } { fail no_app() }
+    fn export(_wish: editor.ExportWish) -> std.Uuid fails { ports.Failure } { fail no_app() }
+}
+
+fn no_app() -> ports.Failure { ports.Failure { kind: .Unsupported, message: "Open Crastu to work on a project" } }
+
+/// The editor as the page gets it in this app. Provide it over `editor.PageEditor`.
+pub layer AppEditor(can_draw: bool): shell.Editor needs { shell.Editor, Search } {
+    fn order(number: u64, o: shell.EditorOrder) {
+        match o { .FindMedia { .. } => Search.put(true), .ImportMedia => Search.put(false), _ => () }
+        shell.Editor.order(number, o)
+    }
+    fn snapshot() -> shell.EditorSnapshot {
+        let s = shell.Editor.snapshot()
+        if !can_draw && std.mem.take(mut s.open) is .Some(p) { p.no_preview = .Some(NO_PICTURES); s.open = .Some(move p) }
+        s
+    }
+    ..
+}
+
+/// What a page has for the player, in pixels.
+fn room_on(page: shell.Page) -> (u32, u32) {
+    let (w, h) = if page is .Edit { views.editor_room() } else { views.player_room() }
+    ((w * crastu.compose.SHARP).to_u32(), (h * crastu.compose.SHARP).to_u32())
+}
+
+/// Adds the Edit page to the pages below it. `on` as for `clip_desk.ClipPage`.
+pub layer EditPage(on: bool): crastu.clip_desk.Page needs { crastu.clip_desk.Page, shell.Editor, film.Player } {
+    let large: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn exchange(mut s: shell.State, window: u64) -> bool {
+        let moved = crastu.clip_desk.Page.exchange(mut s, window)
+        if !on { return moved }
+        // The editor's picture is larger. Drawing that much for the small one would cost a clip its frames.
+        let here = s.nav.page is .Edit
+        if large.swap(here, .Relaxed) != here {
+            let (w, h) = room_on(s.nav.page)
+            film.Player.fit(w, h)
+        }
+        shell.exchange_edit(mut s) || moved
+    }
+}
+
+/// The threads of the editor, until `stop`. It returns when everything the user did is stored.
+pub fn run(dir: Option<str>, exports: str) needs {
+    editor.Board, Search, clips.Choices, clips.FileShow, crastu.clip_outside.Errands, crastu.clip_outside.Asked, film.Player, proxy.Proxies, core.NetSwitch, jobs.Queue,
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log
+} {
+    let .Some(data) = dir else { return }
+    // A database that does not work is told on the page, by whatever needs it.
+    let made: Option<str> = try crastu.database.ready(data)
+    provide { editor.Library.In(made ?? std.path.join(data, store.DATABASE_FILE)), QuietPlayer } {
+        scope {
+            let dialogs = fork { provide { MediaDialog } { editor.ask_files() } }
+            editor.work(editor.Place { projects: editor.projects_folder(data), exports: exports.clone() })
+            dialogs.join_ok()
+        }
+    }
+}
+
+/// Asks them to end. Then wait for `run`, before anything that may end the process.
+pub fn stop() needs { editor.Board, crastu.clip_outside.Errands } {
+    editor.Board.close()
+    // The worker may wait for one.
+    crastu.clip_outside.Errands.close()
+}

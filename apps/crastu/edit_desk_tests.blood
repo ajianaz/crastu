@@ -1,0 +1,199 @@
+/// The editor in the app: the microphone and the one player, the dialogs, and the last edit when Crastu
+/// quits on a slow disk.
+namespace crastu.edit_desk_tests
+
+fn plays(project: Option<str>) needs { crastu.player_tests.Scene } { crastu.player_tests.Scene.put(film.PlayerState { playing: true, project: project.clone(), picture: 7 }) }
+
+test "a project is paused before the microphone opens, and nothing starts it while it is open" {
+    provide { std.sys.Host, crastu.player_tests.FakePlayer, crastu.clip_outside.AskedLive, crastu.player_tests.Listens } {
+        provide { dictation.WarmMic, crastu.clip_outside.HushingMic, crastu.edit_desk.QuietPlayer } {
+            plays(.Some("p"))
+            assert crastu.clip_outside.is_sounding()
+            assert (try ports.Mic.start()).is_ok()
+            assert !film.Player.state().playing && !crastu.clip_outside.is_sounding()
+            film.Player.play()
+            assert !film.Player.state().playing
+            ports.Mic.stop()
+            assert !film.Player.state().playing
+            film.Player.play()
+            assert film.Player.state().playing
+        }
+    }
+}
+
+test "the Clip page shows nothing of a project that has the player" {
+    provide { crastu.player_tests.FakePlayer, crastu.clip_outside.AskedLive, crastu.clip_outside.SeenFilms(true) } {
+        crastu.clip_outside.Asked.put("one")
+        plays(.None)
+        assert clips.Films.now().playing && !clips.Films.now().elsewhere
+        plays(.Some("p"))
+        assert clips.Films.now() == clips.Playing { elsewhere: true }
+    }
+}
+
+/// What the page tells the editor, and what the dialog is called then.
+test "the dialog says what it is for, and looks for one file when one is missing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, shell.FakeEditor, crastu.edit_desk.SearchLive, crastu.clip_outside.ErrandLine, ui.desktop.Host.Memory } {
+        provide { crastu.edit_desk.AppEditor(true), crastu.edit_desk.MediaDialog } {
+            for (order, many) in [(shell.EditorOrder.ImportMedia, true), (.FindMedia { media: "a" }, false), (.ImportMedia, true)] {
+                shell.Editor.order(1, order)
+                ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/a.mp4"]))
+                scope {
+                    let asked = fork { try clips.FileDialog.choose() }
+                    crastu.clip_page_tests.do_one()
+                    assert asked.join_ok() == .Ok(["/a.mp4"])
+                }
+                let calls = ui.desktop.MemoryDesktopCtrl.open_calls()
+                let last = calls[calls.len() - 1].clone()
+                assert last.allows_multiple == many && last.title == .Some(if many { "Choose videos and sound" } else { "Where is the missing file now?" })
+            }
+        }
+    }
+}
+
+test "without fonts the page says why there is no picture" {
+    provide { shell.FakeEditor, crastu.edit_desk.SearchLive } {
+        shell.Editor.order(1, .Create { name: shell.Private { text: "Trip" }, format: .Tall })
+        for can_draw in [true, false] {
+            provide { crastu.edit_desk.AppEditor(can_draw) } {
+                let .Some(p) = shell.Editor.snapshot().open else { assert false; return }
+                assert p.no_preview.is_some() != can_draw
+            }
+        }
+    }
+}
+
+test "a clip and a project are exported on a thread that lets a dictation go first" {
+    provide { std.sys.Host, jobs.Queue.Live, crastu.player_tests.OrderLive, crastu.player_tests.Works, crastu.engines.LowExports } {
+        assert (try jobs.Worker.run(crastu.player_tests.job_of(editor.EXPORT))).is_ok() && crastu.player_tests.Order.all() == [1, 7, 0]
+    }
+}
+
+// Quitting
+
+/// What happened, in its order.
+shareable service Diary { fn note(what: str); fn all() -> Vec<str>; }
+
+fn no_entries() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+
+layer DiaryLive: Diary {
+    let notes: std.sync.Mutex<Vec<str>> = no_entries()
+    fn note(what: str) { notes.with { mut n => n.push(what.clone()) } }
+    fn all() -> Vec<str> { notes.with { mut n => n.clone() } }
+}
+
+/// The process does not end, so that the test sees what is on the disk.
+layer NoExit: std.sys.Process needs { std.sys.Process, Diary } {
+    fn exit(_code: u8) { Diary.note("exit") }
+    ..
+}
+
+/// Longer than quitting waits for any other thread.
+const SLOW_MS: i64 = 4_000
+
+/// A disk that takes its time for projects, and never answers about one film.
+layer SlowDisk: std.sys.Fs needs { std.sys.Fs, std.sys.Clock, Diary } {
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        if !path.ends_with("project.json") { std.sys.Fs.write(path, bytes)?; return }
+        std.sys.Clock.sleep(std.time.millis(SLOW_MS))
+        std.sys.Fs.write(path, bytes)?
+        Diary.note("stored")
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == std.path.OsPath.from_str("/films/gone.mp4") {
+            Diary.note("stuck")
+            while !Diary.all().contains("exit") { std.sys.Clock.sleep(std.time.millis(5)) }
+        }
+        std.sys.Fs.stat_follow_os(path)?
+    }
+    ..
+}
+
+/// Makes a project with the editor as the app runs it.
+fn make_project(dir: str) needs { std.sys.Host, std.tasks.Tasks, std.Log } {
+    provide {
+        jobs.Queue.Live, editor.Board.Live, crastu.player_tests.FakePlayer, crastu.clip_outside.AskedLive, crastu.clip_outside.ErrandLine, crastu.edit_desk.SearchLive, ui.desktop.Host.Memory,
+        crastu.agent_host.NoModel, crastu.clip_outside.Dialogs, core.NetGate(true), proxy.Proxies.Off, crastu.clip_page_tests.Counted, crastu.clip_outside.Screen, editor.PageEditor,
+    } {
+        scope {
+            let editing = fork { crastu.edit_desk.run(.Some(dir.clone()), std.path.join(dir, "out")) }
+            shell.Editor.order(1, .Create { name: shell.Private { text: "Trip" }, format: .Tall })
+            assert crastu.engines_tests.wait_until({ => shell.Editor.snapshot().projects.len() == 1 })
+            crastu.edit_desk.stop()
+            editing.join_ok()
+        }
+    }
+}
+
+/// An agent changes the project, and the user quits at once.
+fn edit_and_leave(dir: str, socket: str) needs { crastu.engines_tests.Leaving, jobs.Queue, Diary, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    assert crastu.engines_tests.wait_until({ => (try std.sys.Fs.exists(socket)) == .Ok(true) })
+    let token = crastu.engines_tests.pair(dir)
+    let listed = crastu.engines_tests.call_tool(socket, token, "timeline_get", "{}")
+    let assert .Some(.List { items }) = listed.get_view("projects")
+    assert items.len() == 1
+    let id = crastu.engines_tests.text_of(items[0], "project")
+    let read = crastu.engines_tests.call_tool(socket, token, "timeline_get", "{\"project\":\"$id\"}")
+    let version = crastu.engines_tests.text_of(read, "version")
+    assert version != ""
+    // Something that never ends, so that the process has to be ended.
+    assert (try ingest.import("/films/gone.mp4", .None)).is_ok()
+    assert crastu.engines_tests.wait_until({ => Diary.all().contains("stuck") })
+    let _ = crastu.engines_tests.call_tool(socket, token, "timeline_apply_edits", "{\"project\":\"$id\",\"version\":\"$version\",\"edits\":[{\"do\":\"add_track\",\"kind\":\"music\"}]}")
+    crastu.engines_tests.Leaving.leave()
+}
+
+fn tracks_of(dir: str) -> u64 needs { std.sys.Fs } {
+    let folder = editor.projects_folder(dir)
+    for e in std.sys.Fs.list(folder) ?? [] {
+        let text = std.sys.Fs.read_text(std.path.join(std.path.join(folder, e.name), "project.json")) ?? continue
+        let .Some(.List { items }) = crastu.offline_tests.parsed(text).get_view("tracks") else { continue }
+        return items.len()
+    }
+    0
+}
+
+@timeout(ms: 240000)
+test "the last edit is on a slow disk before the process may end for a thread that is stuck" {
+    provide {
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, sherpa.Stt, mac_media.MediaSys, mac_vision.SenseSys,
+        ui.WindowHost, std.Log.Null, DiaryLive
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-quit")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path()
+        make_project(dir)
+        let before = tracks_of(dir)
+        let settings = store.Settings.in_memory()
+        settings.set(crastu.prefs.HOST_KEY, std.json.Value.Bool { value: true })
+        let socket = std.path.join(dir, "s/c.sock")
+        let place = crastu.compose.Place {
+            dir: .Some(dir.clone()), settings, socket: .Some(socket.clone()), readable: true, offline: true, locked: false,
+            about: shell.AboutInfo {}, fonts: .Some("apps/crastu/fonts"), exports: std.path.join(dir, "out"),
+        }
+        provide {
+            jobs.Queue.Live, crastu.compose.Outer, crastu.engines_tests.MadeUp, crastu.composed_tests.Paper, crastu.composed_tests.LogBook, crastu.journal.Live, store.Secrets.Memory,
+            crastu.engines_tests.LeavingMenu, crastu.clip_page_tests.Quietly, ui.desktop.Host.Memory,
+            crastu.demo.DemoHotkey([]), crastu.demo.DemoMic, crastu.demo.DemoInserter, crastu.composed_tests.Granted,
+            media.Ffmpeg(crastu.media_programs.find()), crastu.prefs.Stored(place.settings, true), core.NetGate(true), NoExit,
+        } { provide { SlowDisk } {
+            crastu.journal.Journal.put_ended()
+            scope {
+                let driver = fork { edit_and_leave(dir, socket) }
+                let person = fork {
+                    while !crastu.engines.Ending.is_set() {
+                        for id in crastu.approvals.Board.waiting() { crastu.approvals.Board.answer(id, true) }
+                        std.sys.Clock.sleep(std.time.millis(5))
+                    }
+                }
+                assert crastu.compose.run_with(crastu.app.Settings { headless: true, until: .Elapsed { ms: 200_000 } }, place) == crastu.app.EXIT_OK
+                driver.join_ok()
+                person.join_ok()
+            }
+            let log = crastu.composed_tests.Logged.text()
+            assert !log.contains("the editor did not store")
+        } }
+        assert Diary.all() == ["stuck", "stored", "exit"]
+        assert tracks_of(dir) == before + 1
+    }
+}
