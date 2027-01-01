@@ -13,6 +13,8 @@ A personal voice and video studio for macOS, then Windows.
 
 Built in [Blood](https://github.com/anomalyco/blood). Runs locally, sends no telemetry, and language models are bring-your-own-key.
 
+[Quick start](docs/QUICK-START.md): install, permissions, first dictation. [Known issues](docs/KNOWN-ISSUES.md): what does not work yet.
+
 ## Status
 
 Not released. Crastu moved from Rust and GPUI to Blood, a young language that is still pre-alpha, so the compiler version is pinned. The app is assembled with dictation and the auto-clipper. On Linux it was tried by hand in its real window, from a video to a finished clip, without sound and without finding faces, which need a Mac. On a Mac with macOS 15 every automatic test passes, but nobody has used it there yet; that test is described in [docs/MAC-TEST.md](docs/MAC-TEST.md). The plan is in [docs/BLOOD-PLAN.md](docs/BLOOD-PLAN.md) and what is being worked on is in [docs/LANES.md](docs/LANES.md).
@@ -33,6 +35,9 @@ Two parts stay outside Blood because nothing else exists: thin Objective-C shims
 
 | Document | Content |
 |---|---|
+| [docs/QUICK-START.md](docs/QUICK-START.md) | Install, permissions, first dictation, offline, language model, agents |
+| [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md) | What does not work yet |
+| [docs/RELEASING.md](docs/RELEASING.md) | How a release is signed, notarised and published |
 | [docs/DESIGN.md](docs/DESIGN.md) | Design system v1: principles, tokens, components, screens |
 | [docs/design/](docs/design/README.md) | Design boards as HTML and screenshots, tokens as JSON |
 | [docs/BLOOD-PLAN.md](docs/BLOOD-PLAN.md) | The move to Blood: layout, module map, phases, risks |

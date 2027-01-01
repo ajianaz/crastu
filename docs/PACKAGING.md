@@ -23,7 +23,7 @@ What is in `Contents`:
 - `Frameworks`: the two libraries of the speech part.
 - `Resources/Fonts` and `Resources/Licences`.
 
-The script signs the libraries, then the app, and checks the signature. It does not notarise.
+The script signs the libraries, then the app, and checks the signature. It does not notarise; `scripts/release-mac.sh` does, for a release ([RELEASING.md](RELEASING.md)).
 
 The macOS job in CI (started by hand, or by a `mac-*` tag) builds the same bundle and keeps it for 14 days as `crastu-mac`, with a picture of every screen.
 
