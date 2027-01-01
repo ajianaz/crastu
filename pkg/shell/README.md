@@ -76,6 +76,15 @@ Send `.History(.Refresh)` after a deletion too: a text may have come in meanwhil
 - **The model of the built-in voices** is the catalogue's `supertonic-3`. While it is missing the page shows its card, which downloads it through `Models` like any other.
 - **A typed key** is in the form only until it is saved, or until the page or the window is left.
 
+### Voice and Settings, Voice engines
+
+`voice_data.blood` has one more service, `Voices`, and `shell.exchange_voice(mut s)` to call once per turn of the loop, like `exchange_clips` below. Until the first call there is no Voice page. `apps/studio` has the real one and `shell.FakeVoice` one in memory.
+
+- Every order has a number. The page ignores snapshots from before its last one, so publish with `orders_seen` after every order, also when it did nothing.
+- Call `shell.leave_voice(mut s)` once when the app ends: it passes on the last orders, and adds the paragraph that was typed and not added.
+- Text is passed on with every key. A paragraph that is empty or over `LONGEST_PARAGRAPH` is not; the page says so.
+- `Fit` marks a take of older words, or of another voice or speed. Both stay playable. Only a take of the words of now can be exported.
+
 ### The Clipper and Settings, Storage
 
 `clips_data.blood` has two more services, `Clips` and `Storage`, with a function of their own:

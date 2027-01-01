@@ -76,7 +76,8 @@ On Linux the pictures need clang 19, wgpu-native v29 in `/usr/local` and a Vulka
 ## Good to know
 
 - The words of a clip are one control and one stop for Tab. `clip_words.blood` places them itself, because `ui` has no text with words that can be clicked.
-- The Clip page reads the width of the window for its columns and its source line, so it is built again on every step of a resize. The other pages only move.
+- The Clip page reads the width of the window for its columns and its source line, and the Voice page for its buttons and rows, so they are built again on every step of a resize. The other pages only move.
+- The Voice page draws the 40 paragraphs of the part on screen, never the whole script.
 - The focus returns to the control that opened the palette or a question. When that control is gone, for example after deleting an entry, nothing has the focus until the next Tab.
 - The list shows the first 160 characters of a dictation; the inspector shows all of it.
 - The one-time token lies above the scrolling part of the Agents page, so it is always in view.
