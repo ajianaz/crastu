@@ -1,0 +1,132 @@
+/// Numbers in words, in Indonesian and English.
+namespace utterance
+
+/// The languages in which a text is written out. The others go to the model as they are.
+@derive(Copy, Eq, Show)
+enum Tongue { Indonesian, English }
+
+fn Tongue.of(language: str) -> Option<Tongue> {
+    match std.text.lower(language.split("-")[0].split("_")[0]) { "id" => .Some(.Indonesian), "en" => .Some(.English), _ => .None }
+}
+
+/// One of two words, by language.
+fn Tongue.say(t: Tongue, indonesian: str, english: str) -> str { if t is .Indonesian { indonesian.clone() } else { english.clone() } }
+
+priv const ID_ONES: [str; 12] = [
+    "nol", "satu", "dua", "tiga", "empat", "lima", "enam", "tujuh", "delapan", "sembilan", "sepuluh", "sebelas",
+]
+priv const EN_ONES: [str; 20] = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen",
+    "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+]
+priv const EN_TENS: [str; 10] = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+
+/// Above this a number is read digit by digit.
+const MOST_DIGITS: u64 = 15
+
+/// The steps of a thousand, from the largest.
+priv const STEPS: [(u64, str, str); 4] = [
+    (1_000_000_000_000, "triliun", "trillion"), (1_000_000_000, "miliar", "billion"), (1_000_000, "juta", "million"),
+    (1_000, "ribu", "thousand"),
+]
+
+fn cardinal(n: u64, t: Tongue) -> str {
+    if n == 0 { return t.say("nol", "zero") }
+    let words: Vec<str> = []
+    let rest = n
+    for (size, indonesian, english) in STEPS {
+        let count = rest / size
+        rest = rest % size
+        if count == 0 { continue }
+        if size == 1_000 && count == 1 && t is .Indonesian { words.push("seribu") } else {
+            words.push("${cardinal(count, t)} ${t.say(indonesian, english)}")
+        }
+    }
+    if rest > 0 { words.push(if t is .Indonesian { below_thousand_id(rest) } else { below_thousand_en(rest) }) }
+    std.text.join(words, " ")
+}
+
+priv fn below_thousand_id(n: u64) -> str {
+    let hundreds = n / 100
+    let rest = n % 100
+    let words: Vec<str> = []
+    if hundreds == 1 { words.push("seratus") }
+    if hundreds > 1 { words.push("${ID_ONES[hundreds]} ratus") }
+    if rest > 0 && rest < 12 { words.push(ID_ONES[rest].clone()) }
+    if rest >= 12 && rest < 20 { words.push("${ID_ONES[rest - 10]} belas") }
+    if rest >= 20 {
+        words.push("${ID_ONES[rest / 10]} puluh")
+        if rest % 10 > 0 { words.push(ID_ONES[rest % 10].clone()) }
+    }
+    std.text.join(words, " ")
+}
+
+priv fn below_thousand_en(n: u64) -> str {
+    let hundreds = n / 100
+    let rest = n % 100
+    let words: Vec<str> = []
+    if hundreds > 0 { words.push("${EN_ONES[hundreds]} hundred") }
+    if rest > 0 { words.push(below_hundred_en(rest)) }
+    std.text.join(words, " ")
+}
+
+priv fn below_hundred_en(n: u64) -> str {
+    if n < 20 { return EN_ONES[n].clone() }
+    if n % 10 == 0 { EN_TENS[n / 10].clone() } else { "${EN_TENS[n / 10]}-${EN_ONES[n % 10]}" }
+}
+
+/// `0812` as "nol delapan satu dua".
+fn digit_by_digit(digits: str, t: Tongue) -> str {
+    let words: Vec<str> = []
+    for i in 0..digits.len() {
+        let d = (digits.byte(i) - '0').to_u64()
+        words.push(if t is .Indonesian { ID_ONES[d].clone() } else { EN_ONES[d].clone() })
+    }
+    std.text.join(words, " ")
+}
+
+/// A number as it was written, without the signs between thousands: `25000` and, after the comma, `50`.
+fn amount(whole: str, fraction: str, t: Tongue) -> str {
+    let long = whole.len() > MOST_DIGITS || (whole.len() > 1 && whole.byte(0) == '0')
+    let said = if long { digit_by_digit(whole, t) } else { cardinal(std.text.parse_u64(whole) ?? 0, t) }
+    if fraction != "" {
+        said.push(t.say(" koma ", " point "))
+        said.push(digit_by_digit(fraction, t))
+    }
+    said
+}
+
+/// English says most years in pairs: `1998` and `2026`, but not `2005`.
+fn year_en(n: u64) -> str {
+    if n >= 2000 && n < 2010 { return cardinal(n, .English) }
+    let rest = n % 100
+    let second = if rest == 0 { "hundred" } else if rest < 10 { "oh ${EN_ONES[rest]}" } else { below_hundred_en(rest) }
+    "${below_hundred_en(n / 100)} $second"
+}
+
+priv const EN_ORDINAL: [(str, str); 12] = [
+    ("one", "first"), ("two", "second"), ("three", "third"), ("five", "fifth"), ("eight", "eighth"), ("nine", "ninth"),
+    ("twelve", "twelfth"), ("twenty", "twentieth"), ("thirty", "thirtieth"), ("forty", "fortieth"), ("fifty", "fiftieth"),
+    ("sixty", "sixtieth"),
+]
+
+fn ordinal_en(n: u64) -> str {
+    let said = cardinal(n, .English)
+    for (ends, becomes) in EN_ORDINAL {
+        if said.ends_with(ends) { return "${said[0..said.len() - ends.len()]}$becomes" }
+    }
+    if said.ends_with("y") { return "${said[0..said.len() - 1]}ieth" }
+    "${said}th"
+}
+
+/// The time of day, without what goes in front of it.
+fn clock(hours: u64, minutes: u64, t: Tongue) -> str {
+    if t is .Indonesian { return if minutes == 0 { cardinal(hours, t) } else { "${cardinal(hours, t)} ${two_digits(minutes, t)}" } }
+    if minutes == 0 { return if hours >= 1 && hours <= 12 { cardinal(hours, t) } else { "${cardinal(hours, t)} hundred" } }
+    "${cardinal(hours, t)} ${two_digits(minutes, t)}"
+}
+
+priv fn two_digits(n: u64, t: Tongue) -> str {
+    if n >= 10 { return cardinal(n, t) }
+    "${t.say("nol", "oh")} ${cardinal(n, t)}"
+}

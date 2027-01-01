@@ -1,0 +1,111 @@
+/// The files of Supertonic 3. The catalogue downloads the official ones; sherpa-onnx wants the voices and
+/// the character table as binary files, which are made from them here, next to them.
+namespace sherpa
+
+/// In the order of sherpa-onnx's speaker numbers.
+const VOICE_FILES: [str; 10] = ["F1", "F2", "F3", "F4", "F5", "M1", "M2", "M3", "M4", "M5"]
+
+const MADE_VOICES: str = "voices.bin"
+const MADE_INDEXER: str = "unicode_indexer.bin"
+
+/// Larger than any of the JSON files is.
+priv const MOST_JSON: u64 = 4_000_000
+
+@derive(std.Json)
+priv struct StyleTable { data: Vec<Vec<Vec<f32>>>, dims: Vec<u64> }
+
+@derive(std.Json)
+priv struct VoiceStyle { style_ttl: StyleTable, style_dp: StyleTable }
+
+/// What sherpa-onnx reads of `tts.json`, and ends the process over when it is not there.
+@derive(Copy, std.Json)
+priv struct AudioPart { sample_rate: i32, base_chunk_size: i32 }
+
+@derive(Copy, std.Json)
+priv struct TextPart { chunk_compress_factor: i32, latent_dim: i32 }
+
+@derive(Copy, std.Json)
+priv struct VoiceSettings { ae: AudioPart, ttl: TextPart }
+
+/// Checks the settings and makes the two binary files when they are not there yet.
+fn prepare_voice_files(dir: str) needs { std.sys.Fs } fails { ports.Failure } {
+    let text = json_file(dir, "tts.json")?
+    let settings = std.json.decode<VoiceSettings>(text) catch { _ => fail damaged_voice() }
+    let (ae, ttl) = (settings.ae, settings.ttl)
+    if ae.sample_rate < 8000 || ae.sample_rate > 192000 || ae.base_chunk_size < 1 || ttl.chunk_compress_factor < 1 || ttl.latent_dim < 1 {
+        fail damaged_voice()
+    }
+    if !is_made(dir, MADE_INDEXER, ["unicode_indexer.json"]) {
+        let table = json_file(dir, "unicode_indexer.json")?
+        write_made(dir, MADE_INDEXER, indexer_bytes(table)?)?
+    }
+    let sources: Vec<str> = ["$name.json" for name in VOICE_FILES]
+    if !is_made(dir, MADE_VOICES, sources) {
+        let texts: Vec<str> = []
+        for source in sources { texts.push(json_file(dir, source)?) }
+        write_made(dir, MADE_VOICES, voices_bytes(texts)?)?
+    }
+}
+
+fn damaged_voice() -> ports.Failure {
+    ports.Failure { kind: .Model, message: "The voice model could not be loaded. Its files may be damaged" }
+}
+
+fn missing_voice() -> ports.Failure { ports.Failure { kind: .Model, message: "A file of the voice model is missing" } }
+
+priv fn json_file(dir: str, name: str) -> str needs { std.sys.Fs } fails { ports.Failure } {
+    let path = std.path.join(dir, name)
+    if !(std.sys.Fs.exists(path) ?? false) { fail missing_voice() }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MOST_JSON) catch { _ => fail damaged_voice() }
+    bytes.to_str() catch { _ => fail damaged_voice() }
+}
+
+/// Whether `name` is there and no older than what it was made from. The C shim checks its size.
+priv fn is_made(dir: str, name: str, sources: [str]) -> bool needs { std.sys.Fs } {
+    let .Ok(made) = try std.sys.Fs.stat(std.path.join(dir, name)) else { return false }
+    for source in sources {
+        let .Ok(from) = try std.sys.Fs.stat(std.path.join(dir, source)) else { return false }
+        if from.modified > made.modified { return false }
+    }
+    true
+}
+
+priv fn write_made(dir: str, name: str, bytes: [u8]) needs { std.sys.Fs } fails { ports.Failure } {
+    std.sys.Fs.write_atomic(std.path.join(dir, name), bytes) catch {
+        _ => fail ports.Failure { kind: .Internal, message: "The voice model could not be prepared. The disk may be full" }
+    }
+}
+
+/// The token of each UTF-16 unit, as 32-bit numbers.
+fn indexer_bytes(json: str) -> Vec<u8> fails { ports.Failure } {
+    let tokens = std.json.decode<Vec<i32>>(json) catch { _ => fail damaged_voice() }
+    if tokens.len() != 65536 { fail damaged_voice() }
+    let out: Vec<u8> = []
+    for t in tokens { out.push_u32_le(bits(t)) }
+    out
+}
+
+/// Two's complement. Characters without a token have -1.
+priv fn bits(x: i32) -> u32 { (x.to_i64() + if x < 0 { 0x1_0000_0000 } else { 0 }).to_u32() }
+
+/// Six sizes, then the first table of every voice, then the second one.
+fn voices_bytes(jsons: [str]) -> Vec<u8> fails { ports.Failure } {
+    let out: Vec<u8> = []
+    for n in [jsons.len(), 50, 256, jsons.len(), 8, 16] { out.push_u64_le(n) }
+    let second: Vec<u8> = []
+    for json in jsons {
+        let style = std.json.decode<VoiceStyle>(json) catch { _ => fail damaged_voice() }
+        if !push_table(mut out, style.style_ttl, 50, 256) || !push_table(mut second, style.style_dp, 8, 16) { fail damaged_voice() }
+    }
+    out.append_move(second)
+    out
+}
+
+priv fn push_table(mut out: Vec<u8>, table: StyleTable, rows: u64, columns: u64) -> bool {
+    if table.data.len() != 1 || table.data[0].len() != rows { return false }
+    for row in table.data[0] {
+        if row.len() != columns { return false }
+        for x in row { out.push_u32_le(std.f32.to_bits(x)) }
+    }
+    true
+}

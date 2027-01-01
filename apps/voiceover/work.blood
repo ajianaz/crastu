@@ -1,0 +1,118 @@
+/// The jobs of the voice projects.
+namespace voiceover
+
+/// The kinds of the jobs here.
+pub const SPEAK: str = "voice-speak"
+pub const EXPORT: str = "voice-export"
+
+/// Runs the jobs of this package and passes the others on. Provide it over the worker of the app. Each job
+/// opens the database for itself. `Turns` lets the built-in voice wait while the user dictates.
+pub layer VoiceJobs(place: Place): jobs.Worker needs {
+    Exports, jobs.Worker, jobs.Queue, sherpa.VoiceModel, Turns, provider.SpeechServers, ports.Secrets, ports.Media, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random
+} {
+    fn run(job: jobs.Job) -> str fails { ports.Failure } {
+        drop_cancelled()
+        if job.kind == SPEAK { run_speak(place, job)? } else if job.kind == EXPORT { run_export(place, job)? } else { jobs.Worker.run(job)? }
+    }
+}
+
+/// The input of a job: ids, and never the text.
+@derive(std.Json)
+priv struct SpeakOrder { paragraphs: Vec<i64>, own: voice.Own, by_agent: bool, again: bool }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Spoken { pub paragraph: i64, pub take: i64, pub ms: u64 }
+
+/// A paragraph that could not be spoken, and why.
+@derive(Eq, Show, std.Json)
+pub struct Unspoken { pub paragraph: i64, pub message: str }
+
+/// The result of a job of kind `SPEAK`, as JSON. The job itself fails only when there is no take at all.
+@derive(Eq, Show, std.Json)
+pub struct SpeakResult { pub takes: Vec<Spoken>, pub failed: Vec<Unspoken> = [] }
+
+/// After so many paragraphs in a row that a server failed, or that took too long, the others are not tried.
+/// Without its key, or when it cannot be reached, one is enough.
+priv const MOST_IN_A_ROW: u64 = 3
+
+priv const NOT_TRIED: str = "Not tried, because the voice engine did not work for the paragraphs before"
+
+/// What a job knows of an engine that it uses. The key is read once: macOS may ask the user each time.
+struct Known { key: provider.Key, key_of: Option<str> = .None, server: bool = false, in_a_row: u64 = 0, given_up: bool = false }
+
+/// The user can change the address while the job runs, and a key goes only to the server that it was saved for.
+fn Known.read_key(mut k: Known, engine: voice.OwnEngine, address: str) needs { ports.Secrets } fails { ports.Failure } {
+    k.server = true
+    if k.key_of == .Some(address.clone()) { return }
+    k.key = key_for(engine, address)?
+    k.key_of = .Some(address.clone())
+}
+
+/// Starts a job that makes a take of each paragraph, in the voice of the paragraph, or with what `own` changes
+/// in it. Without `again`, a paragraph that has its take already keeps it.
+pub fn speak(paragraphs: Vec<i64>, own: voice.Own, by: voice.Maker, again: bool) -> core.Id<core.Job> needs { jobs.Queue } fails { ports.Failure } {
+    jobs.Queue.submit(SPEAK, .Cpu, std.json.encode(SpeakOrder { paragraphs: paragraphs.clone(), own: own.clone(), by_agent: by == .Agent, again }))?
+}
+
+/// The part of a job that one paragraph is.
+priv layer JobPace(job: core.Id<core.Job>, done: u64, of: u64): ports.SpeechPace needs { jobs.Queue } {
+    fn go_on(part: f32) -> bool {
+        jobs.Queue.progress(job, (done.to_f32() + std.f32.clamp(part, 0.0, 1.0)) / of.to_f32(), "Speaking ${done + 1} of $of")
+        !jobs.Queue.is_cancelled(job)
+    }
+}
+
+priv fn database_trouble(e: sql.Error) -> ports.Failure {
+    ports.Failure { kind: if e is .Busy { .Timeout } else { .Internal }, message: if e is .Busy { "The database is in use" } else { "The voice projects could not be read or kept" } }
+}
+
+priv fn order_in<T: std.Json>(job: jobs.Job) -> T fails { ports.Failure } {
+    std.json.decode<T>(job.input) catch { _ => fail ports.Failure { kind: .Internal, message: "This job cannot be read" } }
+}
+
+priv fn run_speak(place: Place, job: jobs.Job) -> str needs {
+    jobs.Queue, sherpa.VoiceModel, Turns, provider.SpeechServers, ports.Secrets, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random
+} fails { ports.Failure } {
+    let order = order_in<SpeakOrder>(job)?
+    try {
+        provide { sql.sqlite.Open(place.database, .{}) } {
+            let result = SpeakResult { takes: [] }
+            let first: Option<ports.Failure> = .None
+            let engines: Map<str, Known> = Map.new()
+            for i in 0..order.paragraphs.len() {
+                // One that was deleted meanwhile is left out.
+                let .Some(p) = voice.paragraph(order.paragraphs[i])? else { continue }
+                let by: voice.Maker = if order.by_agent { .Agent } else { .User }
+                let choice = order.own.over(voice.choice_for(p)?)
+                let known = engines.remove(choice.engine) ?? Known { key: provider.Key.new("") }
+                if known.given_up {
+                    engines.insert(choice.engine, known)
+                    result.failed.push(Unspoken { paragraph: p.id, message: NOT_TRIED.clone() })
+                    continue
+                }
+                let tried: Result<i64, ports.Failure> = try {
+                    let engine = engine_named(choice.engine, by)?
+                    if server_of(engine) is .Some((own, address)) { known.read_key(own, address)? }
+                    .Ok(provide { JobPace(job.id, i, order.paragraphs.len()) } { render_with(engine, known.key, place, p, choice, by, order.again)? })
+                } catch { ports.Failure { kind, message } => .Err(ports.Failure { kind, message }), e => fail e }
+                match tried {
+                    .Ok(id) => {
+                        known.in_a_row = 0
+                        if voice.take(id)? is .Some(t) { result.takes.push(Spoken { paragraph: p.id, take: id, ms: t.length * 1000 / voice.RATE.to_u64() }) }
+                    }
+                    .Err(f) => {
+                        // This one is no reason to leave out the others, unless the job is to stop.
+                        if jobs.Queue.is_cancelled(job.id) || f == ports.speech_stopped() { fail ports.Failure { kind: f.kind, message: f.message.clone() } }
+                        known.in_a_row = if known.server || f.kind == .Timeout { known.in_a_row + 1 } else { 0 }
+                        known.given_up = f.kind == .Permission || f.kind == .Offline || known.in_a_row >= MOST_IN_A_ROW
+                        result.failed.push(Unspoken { paragraph: p.id, message: f.message.clone() })
+                        if first is .None { first = .Some(ports.Failure { kind: f.kind, message: f.message.clone() }) }
+                    }
+                }
+                engines.insert(choice.engine, known)
+            }
+            if result.takes.is_empty() && first is .Some(f) { fail f }
+            std.json.encode(result)
+        }
+    } catch { ports.Failure { kind, message } => fail ports.Failure { kind, message }, e => fail database_trouble(e) }
+}

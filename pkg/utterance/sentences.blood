@@ -1,0 +1,183 @@
+/// Cuts a text into sentences, for the voice models and for captions.
+namespace utterance
+
+/// What is heard after a piece.
+@derive(Copy, Eq, Show)
+pub enum Pause {
+    /// The text ends here.
+    End
+    /// A long sentence goes on.
+    Clause
+    Sentence
+    Paragraph
+}
+
+/// Bytes `start..end` of the text, without space around them.
+@derive(Copy, Eq, Show)
+pub struct Sentence { pub start: u64, pub end: u64, pub after: Pause }
+
+/// Characters that a voice model speaks at once: about 15 seconds. It cannot be stopped in between, and
+/// swallows words when a piece is much longer.
+pub const LONGEST: u64 = 220
+
+/// Short for a title or a place: a sentence does not end there.
+priv const OPEN_SHORT: [str; 38] = [
+    "dr", "drs", "dra", "ir", "prof", "mr", "mrs", "ms", "st", "jl", "jln", "gg", "tn", "ny", "nn", "sdr", "sdri", "bpk", "hj", "kh",
+    "pt", "cv", "ust", "kab", "kec", "kel", "tgl", "hal", "hlm", "vol", "fig", "art", "vs", "approx", "gen", "sen", "rep", "gov",
+]
+
+/// Short for a word that often ends a sentence. It did when a capital follows.
+priv const CLOSING_SHORT: [str; 13] = ["dll", "dsb", "dst", "etc", "tbk", "inc", "ltd", "co", "corp", "jr", "sr", "dkk", "a.m"]
+
+/// Short for the word in front of a number.
+priv const NUMBERED_SHORT: [str; 4] = ["no", "nos", "nr", "ps"]
+
+/// The sentences of `text` in order, each at most `longest` characters. A longer one is cut at a comma,
+/// else at a space. A piece without a letter or a digit is left out.
+pub fn sentences(text: str, longest: u64 = LONGEST) -> Vec<Sentence> {
+    let found: Vec<Sentence> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if ends_at(text, start, at) is .Some((end, after)) {
+            add(mut found, text, start, end, after, std.num.max(longest, 1))
+            start = end
+            at = end
+        } else {
+            at += char_len(text, at)
+        }
+    }
+    add(mut found, text, start, text.len(), .End, std.num.max(longest, 1))
+    let last = found.len()
+    if last > 0 { found[last - 1].after = .End }
+    found
+}
+
+/// When the piece that began at `start` ends with the character at `at`: the byte after it, and what
+/// follows.
+priv fn ends_at(text: str, start: u64, at: u64) -> Option<(u64, Pause)> {
+    let c: u32 = std.text.decode_char(text, at).c
+    if c == '\n' { return line_end(text, start, at) }
+    if !is_stop(c) { return .None }
+    let end = at + char_len(text, at)
+    while end < text.len() && is_closing(text, end) { end += char_len(text, end) }
+    if end >= text.len() { return .None }
+    if is_wide_stop(c) { return .Some((end, .Sentence)) }
+    if !is_space(text.byte(end)) { return .None }
+    let next = std.text.skip_bytes(text, end, { b => is_space(b) && b != '\n' })
+    // The end of the line decides then.
+    if next >= text.len() || text.byte(next) == '\n' { return .None }
+    if begins_lower(text, next) { return .None }
+    if c == '.' && is_short(text, start, at, next) { return .None }
+    .Some((end, .Sentence))
+}
+
+/// A line that goes on in lower case without a stop was only wrapped.
+priv fn line_end(text: str, start: u64, at: u64) -> Option<(u64, Pause)> {
+    let next = std.text.skip_bytes(text, at, is_space)
+    if text[at..next].count("\n") > 1 { return .Some((next, .Paragraph)) }
+    let before = text[start..at].trim_end()
+    if before == "" { return .None }
+    let stopped = is_stop(last_char(before)) || before.ends_with("\"") || before.ends_with("”")
+    if !stopped && next < text.len() && begins_lower(text, next) { return .None }
+    .Some((next, .Sentence))
+}
+
+/// Whether the full stop at `dot` belongs to a short form, an initial or the number of a list.
+priv fn is_short(text: str, start: u64, dot: u64, next: u64) -> bool {
+    let from = std.text.rskip_bytes(text, dot, { b => !is_space(b) && b != '(' && b != '"' })
+    let word = std.text.lower(text[std.num.max(from, start)..dot])
+    if word == "" { return false }
+    if listed(OPEN_SHORT, word) { return true }
+    if listed(NUMBERED_SHORT, word) { return std.text.is_ascii_digit(text.byte(next)) }
+    if listed(CLOSING_SHORT, word) || word == "p.m" { return false }
+    // `J. Smith`, and `e.g. Anna`.
+    if word.len() == 1 && std.text.is_ascii_alpha(word.byte(0)) { return true }
+    if word == "e.g" || word == "i.e" { return true }
+    // `1. Buy bread`
+    word.len() <= 2 && std.text.is_ascii_digit(word.byte(0)) && std.text.is_ascii_digit(word.byte(word.len() - 1))
+        && text[start..std.num.max(from, start)].trim() == ""
+}
+
+fn listed(words: [str], word: str) -> bool { std.slice.any(words, { w => w == word }) }
+
+priv fn add(mut found: Vec<Sentence>, text: str, from: u64, to: u64, after: Pause, longest: u64) {
+    let start = std.text.skip_bytes(text, from, is_space)
+    if start >= to { return paragraph(mut found, after) }
+    let end = std.text.rskip_bytes(text, to, is_space)
+    if end <= start || !has_words(text[start..end]) { return paragraph(mut found, after) }
+    while true {
+        let cut = cut_point(text, start, end, longest) ?? break
+        found.push(Sentence { start, end: std.text.rskip_bytes(text, cut, is_space), after: .Clause })
+        start = std.text.skip_bytes(text, cut, is_space)
+    }
+    found.push(Sentence { start, end, after })
+}
+
+/// What was left out can still end a paragraph.
+priv fn paragraph(mut found: Vec<Sentence>, after: Pause) {
+    let n = found.len()
+    if after == .Paragraph && n > 0 { found[n - 1].after = .Paragraph }
+}
+
+/// Where to cut `start..end` so that the first piece has at most `longest` characters, or `.None` when it
+/// fits.
+priv fn cut_point(text: str, start: u64, end: u64, longest: u64) -> Option<u64> {
+    let comma: Option<u64> = .None
+    let space: Option<u64> = .None
+    let count: u64 = 0
+    let at = start
+    while at < end && count < longest {
+        let next = at + char_len(text, at)
+        if next < end && is_space(text.byte(next)) {
+            space = .Some(next)
+            // One right at the front would leave a scrap.
+            if is_comma(text, at) && count * 3 > longest { comma = .Some(next) }
+        }
+        at = next
+        count += 1
+    }
+    if at >= end { return .None }
+    .Some(comma ?? space ?? at)
+}
+
+fn has_words(text: str) -> bool {
+    for c in text.chars() {
+        let u: u32 = c
+        if (u >= '0' && u <= '9') || (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') { return true }
+        // Letters of other scripts, without the signs, arrows and pictures between them.
+        if u >= 0xC0 && !(u >= 0x2000 && u < 0x2E80) && !(u >= 0x3000 && u < 0x3040) && u < 0xFE00 { return true }
+    }
+    false
+}
+
+priv fn is_stop(c: u32) -> bool { c == '.' || c == '!' || c == '?' || c == 0x2026 || is_wide_stop(c) }
+
+/// The full stops of scripts that put no space after them, and of Hindi.
+priv fn is_wide_stop(c: u32) -> bool { c == 0x3002 || c == 0xFF01 || c == 0xFF1F || c == 0x0964 }
+
+priv fn is_closing(text: str, at: u64) -> bool {
+    let c: u32 = std.text.decode_char(text, at).c
+    is_stop(c) || c == '"' || c == '\'' || c == ')' || c == ']' || c == 0x201D || c == 0x2019 || c == 0xBB || c == 0x300D
+}
+
+priv fn is_comma(text: str, at: u64) -> bool {
+    let c: u32 = std.text.decode_char(text, at).c
+    c == ',' || c == ';' || c == ':' || c == 0x2013 || c == 0x2014 || c == ')'
+}
+
+priv fn begins_lower(text: str, at: u64) -> bool {
+    let c = std.text.decode_char(text, at).c
+    let one = std.text.from_scalar(c)
+    std.text.upper(one) != one
+}
+
+priv fn last_char(text: str) -> u32 {
+    if text == "" { return 0 }
+    let c: u32 = std.text.decode_char(text, text.floor_char_boundary(text.len() - 1)).c
+    c
+}
+
+fn char_len(text: str, at: u64) -> u64 { std.text.decode_char(text, at).len }
+
+fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }

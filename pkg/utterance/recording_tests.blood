@@ -1,0 +1,54 @@
+namespace utterance
+
+fn second(rate: u32) -> Vec<u8> { audio.encode_wav_mono_i16(Vec.filled(rate.to_u64(), 0.5f32), rate) ?? [] }
+
+fn samples_of(data: [u8]) -> Vec<f32> { if recording(data) is .Some(c) { c.samples.clone() } else { [] } }
+
+test "a recording that claims more sound than there is, as sox and espeak-ng write to a pipe" {
+    let whole = samples_of(second(8000))
+    assert whole.len() == 8000
+    for claimed in [0x7FFF_F000u32, 0xFFFF_FFFF, 0x7FFF_FFFF, 20_000] {
+        let data = second(8000)
+        data.put_u32_le(4, std.num.min(claimed, 0xFFFF_FFDB) + 36)
+        data.put_u32_le(40, claimed)
+        assert samples_of(data) == whole
+        // Cut inside of a sample.
+        data.push(1)
+        assert samples_of(data) == whole
+    }
+}
+
+test "a rate that no voice has is refused before anybody converts it" {
+    for (rate, good) in [(7999u32, false), (8000, true), (192_000, true), (192_001, false), (200_000_000, false), (4_000_000_000, false)] {
+        let data = second(8000)
+        data.put_u32_le(24, rate)
+        data.put_u32_le(28, (rate.to_u64() * 2 & 0xFFFF_FFFF).to_u32())
+        assert recording(data) is .Some == good
+    }
+    assert recording(b"RIFF") is .None && recording(b"") is .None && recording(second(8000)[0..30]) is .None
+}
+
+test "a length of the whole file that is wrong does no harm when the sound is there" {
+    for claimed in [0xFFFF_FFFFu32, 0x7FFF_FFFF, 0] {
+        let data = second(8000)
+        data.put_u32_le(4, claimed)
+        assert samples_of(data).len() == 8000
+        // What comes behind the sound is left out.
+        for b in b"LIST\x04\x00\x00\x00abcd" { data.push(b) }
+        assert samples_of(data).len() == 8000
+    }
+}
+
+test "an answer that would play for hours is refused before it is converted" {
+    for (seconds, good) in [(LONGEST_RECORDING_S, true), (LONGEST_RECORDING_S + 1, false)] {
+        // A byte for each sample, as little as there can be.
+        let data = audio.encode_wav_mono_i16([0.0f32, 0.0], 8000)?[0..44].to_vec()
+        data[32] = 1
+        data[34] = 8
+        data.put_u32_le(28, 8000)
+        data.append_move(Vec.filled(seconds * 8000, 128u8))
+        data.put_u32_le(40, (data.len() - 44).to_u32())
+        data.put_u32_le(4, (data.len() - 8).to_u32())
+        assert recording(data) is .Some == good
+    }
+}

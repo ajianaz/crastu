@@ -10,7 +10,7 @@ A desktop app for macOS, written in [Blood](https://github.com/anomalyco/blood) 
 - **Auto-clipper**: find good moments in a long video and export them as short clips with captions.
 - **Agents**: an MCP server, so that an AI agent can use parts of Crastu within limits the user sets.
 
-It also builds and runs on Linux x64, mainly for tests. There the macOS shims are stubs that answer "unsupported". Voice is not built. Of the timeline editor everything but the page exists (`pkg/timeline`, `apps/film/project.blood`, `apps/editor`, `shell.Editor`); the app does not use it yet.
+It also builds and runs on Linux x64, mainly for tests. There the macOS shims are stubs that answer "unsupported". Voice has its engine (`apps/voiceover`) but no page, and the app does not use it yet. Of the timeline editor everything but the page exists (`pkg/timeline`, `apps/film/project.blood`, `apps/editor`, `shell.Editor`); the app does not use it yet.
 
 A Blood `service` is an interface, a `layer` is one implementation, and `provide { Layer } { .. }` makes it available to the code inside. Parts ask for services with `needs`. Tests provide fakes.
 
@@ -20,6 +20,7 @@ A Blood `service` is an interface, a `layer` is one implementation, and `provide
 apps/crastu            composition root: windows, threads, settings, database, agents
 apps/clips             joins ingest, clipper, proxy, jobs and apps/film
 apps/editor            projects: undo, autosave, media, exports, tools for agents
+apps/voiceover         joins voice, the speech engines, mix, media and jobs
 apps/film              joins render, mix and check: preview and finished file
 pkg/views  pkg/design  what is drawn          pkg/shell  state of the pages, no ui
 pkg/<feature>          dictation, ingest, proxy, clipper, mix, render, check, ...
@@ -30,14 +31,15 @@ pkg/ports              contracts
 
 | Part | What it holds |
 |---|---|
-| `pkg/ports` | The contracts: `NetGate`, `Hotkey`, `Mic`, `Inserter`, `Permissions`, `Transcriber` (`ports.blood`), `Media` (`media.blood`), `WordFinder`, `PictureSense`, `SoundSense` and the `Facts` about a source (`facts.blood`), `MenuBar`, `Secrets` |
+| `pkg/ports` | The contracts: `NetGate`, `Hotkey`, `Mic`, `Inserter`, `Permissions`, `Transcriber` (`ports.blood`), `Media` (`media.blood`), `WordFinder`, `PictureSense`, `SoundSense` and the `Facts` about a source (`facts.blood`), `MenuBar`, `Secrets`, `Synthesizer` and `SpeechPace` (`voice.blood`) |
 | `pkg/core` | Ids, media time, asset kinds, and the offline gate (`net.blood`) |
 | `pkg/store`, `pkg/jobs`, `pkg/logs` | Data folder, settings, schema and history; the job queue; the log folder of each run |
-| `pkg/dictation`, `pkg/cleanup`, `pkg/provider` | The dictation state machine; cleanup rules; the user's own language model over HTTP |
+| `pkg/dictation`, `pkg/cleanup`, `pkg/provider` | The dictation state machine; cleanup rules; the user's own language model and voice server over HTTP |
+| `pkg/utterance`, `pkg/voice` | Sentences, numbers in words and joining of speech; voice projects, takes, captions, voice programs of the user, tools |
 | `pkg/models` | The model catalogue and the verified download |
 | `pkg/update` | Asks GitHub which release is the newest |
 | `pkg/ingest`, `pkg/proxy`, `pkg/clipper` | Facts about a video; smaller copies for the preview; suggestions and decisions |
-| `pkg/media`, `pkg/media_base` | `ports.Media` over an FFmpeg program; rules shared with `native/mac_media` |
+| `pkg/media`, `pkg/media_base` | `ports.Media` over an FFmpeg program, and a WAV as MP3 or M4A; rules shared with `native/mac_media` |
 | `pkg/render`, `pkg/mix`, `pkg/check` | Picture, sound, and the check of a clip |
 | `pkg/timeline` | The core of the editor: project, edits, undo, project file |
 | `pkg/agents`, `pkg/tools` | MCP, pairing, policy, activity log; two of the tools |
@@ -45,7 +47,7 @@ pkg/ports              contracts
 | `native/mac_audio` | Microphone (`ports.Mic`) and sound output (`mix.Speaker`) |
 | `native/mac_media`, `native/mac_vision` | AVFoundation; Vision and SoundAnalysis |
 | `native/mac_shell` | Menu bar item, reopening the app, Keychain |
-| `native/sherpa` | Speech to text: a C shim over sherpa-onnx |
+| `native/sherpa` | Speech to text (Whisper) and text to speech (Supertonic 3): C shims over sherpa-onnx |
 
 C and Objective-C live in `native/` only. `apps/crastu/main.blood` provides the layers that call them.
 
@@ -138,6 +140,8 @@ Exports run one after the other. After a restart nothing goes on by itself.
 | `clip_export` | Change | yes | `pkg/clipper/export_tool.blood` |
 | `export_check` | Read | no | `pkg/check/tool.blood` |
 
+`voice_list` (Read), `tts_generate` and `voice_take_pick` (Change) are in `pkg/voice/tools.blood`, with what they need in `apps/voiceover/agents.blood`. The app does not provide them yet.
+
 An agent sees only the jobs it started. What `transcribe_file` heard stays in memory and is never stored.
 
 An import and an export are orders to the worker of the Clip page (`apps/clips/errands.blood`), not jobs of their own beside it: same line, same check, shown on the page. Each gets an id of its own for `job_status` and `job_cancel`, because a film is read in several jobs and an export that waits has none yet.
@@ -178,10 +182,11 @@ Faces, text in pictures and named sounds come from macOS only. Elsewhere sounds 
 
 ## Models and licences
 
-- The catalogue (`pkg/models/builtin.blood`) has two models, both MIT: Whisper Small (376 MB, the default) and Whisper Large v3 Turbo (about 1 GB), as int8 builds. Every file is pinned by size and SHA-256.
+- The catalogue (`pkg/models/builtin.blood`) has three models. Whisper Small (376 MB, the default) and Whisper Large v3 Turbo (about 1 GB) are int8 builds under MIT. Supertonic 3 (about 400 MB) is under OpenRAIL-M, so it is Conditional: its restrictions are shown before the download, and the licence text comes with the files. Every file is pinned by size and SHA-256.
 - An entry must name its licence and whether it allows commercial use. A catalogue with a `Denied` entry does not load (`catalogue.blood`).
 - Downloads resume, and a file gets its final name only after its checksum matched (`download.blood`).
-- The model is loaded once and shared by dictation and files (`native/sherpa/engines.blood`).
+- The speech model is loaded once and shared by dictation and files (`native/sherpa/engines.blood`). The voice model is another one, with two threads of a low priority, and is freed when nobody has spoken for two minutes (`sherpa.VoiceModel`).
+- A take keeps the licence of the engine that made it, and an export lists them (`apps/voiceover/exporting.blood`).
 - `native/sherpa/pins.json` pins sherpa-onnx 2.0.1 (Apache-2.0) and ONNX Runtime 1.28.2 (MIT) with SHA-256. `scripts/bundle-mac.sh` puts the libraries, the fonts (OFL) and the licence texts into the app.
 
 ## Known limits

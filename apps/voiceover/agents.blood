@@ -1,0 +1,73 @@
+/// The voice projects for agents, on the agent's own connection to the database.
+namespace voiceover
+
+pub layer AgentVoice(place: Place): voice.VoiceDesk needs {
+    sql.Db, jobs.Queue, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random
+} {
+    fn offers() -> (Vec<voice.Offer>, voice.Choice) fails { ports.Failure } {
+        try { (voiceover.offers(place, .Agent)?, voice.last_choice()?) } catch { e => fail database_trouble(e) }
+    }
+    fn generate(words: voice.Words, how: voice.Wanted) -> voice.Begun fails { ports.Failure } {
+        try { begin(place, words, how)? } catch { ports.Failure { kind, message } => fail ports.Failure { kind, message }, e => fail database_trouble(e) }
+    }
+    fn pick(take: i64, by: voice.Maker) -> voice.Picked fails { ports.Failure } {
+        voice.pick(take, by) catch { e => fail database_trouble(e) }
+    }
+}
+
+/// The name of a project that an agent makes.
+pub const AGENTS_PROJECT: str = "From an agent"
+
+priv fn begin(place: Place, words: voice.Words, how: voice.Wanted) -> voice.Begun
+    needs { sql.Db, jobs.Queue, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, ports.Failure } {
+    let own = voice.Own { engine: how.engine.clone(), voice: how.voice.clone(), language: how.language.clone(), speed: how.speed }
+    match words {
+        .Again { paragraph } => {
+            let p = voice.paragraph(paragraph)? ?? fail cannot("There is no such paragraph")
+            let now = voice.choice_for(p)?
+            let fitting = fit_speed(place, own, now)?
+            check_choice(place, fitting.over(now))?
+            let job = speak([paragraph], fitting, .Agent, true)?
+            voice.Begun { job: job.uuid, project: p.project, paragraphs: [paragraph] }
+        }
+        .New { text, project: .Some(id) } => {
+            let to = voice.project(id)? ?? fail cannot("There is no such project")
+            let fitting = fit_speed(place, own, to.choice)?
+            check_choice(place, fitting.over(to.choice))?
+            let ids = voice.add_paragraphs(id, voice.split_script(text), fitting)? ?? fail cannot("There is no such project")
+            if ids.is_empty() { fail cannot("There is nothing to say in this text") }
+            voice.Begun { job: speak(ids, .{}, .Agent, false)?.uuid, project: id, paragraphs: ids }
+        }
+        .New { text, project: .None } => {
+            let last = voice.last_choice()?
+            let choice = fit_speed(place, own, last)?.over(last)
+            if voice.split_script(text).is_empty() { fail cannot("There is nothing to say in this text") }
+            check_choice(place, choice)?
+            let id = voice.add_project(AGENTS_PROJECT, text, choice, .Agent)?
+            let ids = [p.id for p in voice.paragraphs(id)?]
+            voice.Begun { job: speak(ids, .{}, .Agent, false)?.uuid, project: id, paragraphs: ids }
+        }
+    }
+}
+
+/// `own` with a speed that its engine can do, when the agent named none: the user's speed can be for another
+/// engine.
+priv fn fit_speed(place: Place, own: voice.Own, under: voice.Choice) -> voice.Own
+    needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, ports.Failure } {
+    if own.speed is .Some { return own.clone() }
+    let choice = own.over(under)
+    let can = features_of(engine_named(choice.engine, .Agent)?, place)
+    let speed = std.f32.clamp(choice.speed, can.slowest, can.fastest)
+    if speed == choice.speed { own.clone() } else { voice.Own { speed: .Some(speed), ..own.clone() } }
+}
+
+/// Before anything is stored: a wrong name would only come out in the job.
+priv fn check_choice(place: Place, choice: voice.Choice)
+    needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, ports.Failure } {
+    let engine = engine_named(choice.engine, .Agent)?
+    if problem_of(engine, place) is .Some(message) { fail cannot(message) }
+    let can = features_of(engine, place)
+    if !can.voices.is_empty() && !can.voices.any({ v => v.id == choice.voice }) { fail cannot("This engine has no such voice. voice_list has the names") }
+    if choice.language is .Some(l) && !can.languages.is_empty() && !can.languages.contains(l) { fail cannot("This engine does not speak this language. voice_list has the codes") }
+    if choice.speed < can.slowest || choice.speed > can.fastest { fail cannot("This engine speaks at a speed from ${can.slowest} to ${can.fastest}") }
+}

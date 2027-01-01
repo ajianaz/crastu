@@ -1,0 +1,201 @@
+/// The engines a paragraph can be spoken with, and speaking with the one that was chosen.
+namespace voiceover
+
+/// Where things are.
+@derive(Eq)
+pub struct Place {
+    /// The data folder. The sounds are in it.
+    pub data: str
+    /// The database, ready to be opened: every job opens it for itself.
+    pub database: str
+    /// The folder of the models.
+    pub models: str
+    /// The user's FFmpeg, for MP3 and M4A. It need not be there.
+    pub ffmpeg: str
+}
+
+/// The built-in model and this way of using it. Another text here makes everything anew, so change it only
+/// when the sound changes: with the pinned files, or with how `native/sherpa` splits and joins.
+priv const BUILT_IN_STATE: str = "3cadd1ee-3"
+
+priv enum Engine {
+    BuiltIn
+    Own { engine: voice.OwnEngine }
+}
+
+/// Fails for an engine that was deleted, and for one of the user that agents may not use.
+priv fn engine_named(key: str, by: voice.Maker) -> Engine needs { sql.Db } fails { sql.Error, ports.Failure } {
+    if key == voice.BUILT_IN { return .BuiltIn }
+    let found: Option<voice.OwnEngine> = if voice.own_engine_id(key) is .Some(id) { voice.own_engine(id)? } else { .None }
+    let .Some(engine) = found else { fail cannot("This voice engine is not there any more. Choose another voice") }
+    if by == .Agent && !engine.for_agents { fail cannot("The user has not allowed agents to use this voice engine") }
+    .Own { engine }
+}
+
+priv fn cannot(message: str) -> ports.Failure { ports.Failure { kind: .Unsupported, message: message.clone() } }
+
+/// The engine and its address, when it is a server.
+priv fn server_of(e: Engine) -> Option<(voice.OwnEngine, str)> {
+    let .Own { engine } = e else { return .None }
+    let .Server { base_url, .. } = engine.spec else { return .None }
+    .Some((engine.clone(), base_url.clone()))
+}
+
+/// What a take says about its engine.
+priv fn facts_of(e: Engine) -> voice.EngineFacts {
+    match e {
+        .BuiltIn => voice.EngineFacts { name: "Supertonic 3", version: BUILT_IN_STATE.clone(), licence: built_in_licence() }
+        .Own { engine } => voice.EngineFacts { name: engine.name.clone(), version: "${engine.version}", licence: engine.licence.clone() }
+    }
+}
+
+/// As the model catalogue has it.
+pub fn built_in_licence() -> voice.Licence {
+    let unread = voice.Licence { name: "OpenRAIL-M", commercial: .Conditional }
+    let .Ok(catalogue) = try models.Catalogue.builtin() else { return unread }
+    let .Some(m) = catalogue.get(voice.BUILT_IN) else { return unread }
+    let (commercial, note): (voice.Commercial, str) = match m.commercial {
+        .Allowed => (.Allowed, "")
+        .Conditional { note } => (.Conditional, note.clone())
+        .Denied => (.Denied, "")
+    }
+    voice.Licence { name: m.licence.clone(), url: m.licence_url.clone(), commercial, note }
+}
+
+/// What `e` can do. Nothing is loaded or asked for this.
+priv fn features_of(e: Engine, place: Place) -> ports.VoiceFeatures
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match e {
+        .BuiltIn => sherpa.supertonic_features()
+        .Own { engine } => match engine.spec {
+            .Server { voices, languages, .. } => ports.VoiceFeatures {
+                voices: [ports.Voice { id: v.clone(), name: v.clone() } for v in voices], languages: languages.clone(), slowest: 0.25, fastest: 4.0, varies: true,
+            }
+            .Command { spec } => provide { ports.SpeechPace.Always, voice.CommandVoice(spec.clone(), voice.sound_folder(place.data)) } { ports.Synthesizer.features() }
+        }
+    }
+}
+
+/// Why `e` cannot be used now. Nothing is loaded or asked for this.
+priv fn problem_of(e: Engine, place: Place) -> Option<str> needs { std.sys.Fs } {
+    match e {
+        .BuiltIn => {
+            let here = match try models.Catalogue.builtin() {
+                .Ok(c) => if c.get(voice.BUILT_IN) is .Some(m) { models.is_present(m, place.models) } else { false }
+                .Err(_) => false
+            }
+            if here { .None } else { .Some("The voice model is not downloaded yet") }
+        }
+        .Own { engine } => match engine.spec {
+            .Server { base_url, .. } => if shell.server_origin(base_url) is .None { .Some("The address of this voice server cannot be used") } else { .None }
+            .Command { spec } => if spec.problem() is .Some(p) { .Some(p) } else if std.sys.Fs.exists(spec.program) ?? false { .None } else { .Some("The program of this voice is not there") }
+        }
+    }
+}
+
+/// Every engine for the page, the built-in one first. Agents get those that they may use.
+pub fn offers(place: Place, by: voice.Maker) -> Vec<voice.Offer>
+    needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let all: Vec<Engine> = [.BuiltIn]
+    for engine in voice.own_engines()? { if by == .User || engine.for_agents { all.push(.Own { engine: engine.clone() }) } }
+    let out: Vec<voice.Offer> = []
+    for e in all {
+        let facts = facts_of(e)
+        let key = match e { .BuiltIn => voice.BUILT_IN.clone(), .Own { engine } => engine.key() }
+        out.push(voice.Offer { engine: key, name: facts.name, licence: facts.licence, features: features_of(e, place), problem: problem_of(e, place) })
+    }
+    out
+}
+
+/// A server of the user behind `ports.Synthesizer`.
+priv layer OnServer(move to: provider.Endpoint): ports.Synthesizer needs { provider.SpeechServers, ports.SpeechPace } {
+    fn features() -> ports.VoiceFeatures { ports.VoiceFeatures { voices: [], languages: [], varies: true } }
+    fn warm_up() {}
+    fn synthesize(want: ports.SpeechWant) -> ports.Speech fails { ports.Failure } {
+        provider.SpeechServers.speak(to, want) { part => ports.SpeechPace.go_on(part) }?
+    }
+}
+
+/// What the work in this process may do now.
+@derive(Copy, Eq, Show)
+pub enum Turn {
+    Go
+    /// The user dictates, which goes first.
+    Wait
+    /// The app ends.
+    End
+}
+
+/// The app says it. It answers at once and knows nothing of jobs: several can speak at a time, and each asks for
+/// itself whether it was cancelled, also while it waits.
+pub shareable service Turns { fn now() -> Turn; }
+
+/// For an app where nobody dictates, and for tests.
+pub layer Turns.Free: Turns { fn now() -> Turn { .Go } }
+
+/// For the model in this process: a piece waits for its turn.
+priv layer GivingWay: ports.SpeechPace needs { ports.SpeechPace, Turns, std.sys.Clock } {
+    fn go_on(part: f32) -> bool { take_turn(part) }
+}
+
+priv fn take_turn(part: f32) -> bool needs { ports.SpeechPace, Turns, std.sys.Clock } {
+    while true {
+        if !ports.SpeechPace.go_on(part) { return false }
+        match Turns.now() { .Go => return true, .End => return false, .Wait => std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    false
+}
+
+/// `voice.render` with the engine `e`. `key` is for a server, from `key_for`.
+priv fn render_with(e: Engine, key: provider.Key, place: Place, p: voice.Paragraph, choice: voice.Choice, by: voice.Maker, again: bool) -> i64 needs {
+    sql.Db, sherpa.VoiceModel, Turns, provider.SpeechServers, ports.SpeechPace, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random
+} fails { sql.Error, ports.Failure } {
+    if problem_of(e, place) is .Some(message) { fail cannot(message) }
+    let facts = facts_of(e)
+    match e {
+        .BuiltIn => provide { GivingWay, sherpa.Supertonic } { voice.render(place.data, p, choice, facts, by, again)? }
+        .Own { engine } => match engine.spec {
+            .Server { base_url, model, .. } => {
+                let to = provider.Endpoint {
+                    base_url: base_url.clone(), model: model.clone(), key: key.clone(), purpose: "voiceover", timeout_ms: provider.SPEECH_TIMEOUT_MS,
+                }
+                provide { OnServer(to) } { voice.render(place.data, p, choice, facts, by, again)? }
+            }
+            .Command { spec } => {
+                let folder = voice.sound_folder(place.data)
+                std.sys.Fs.make_dir_all(folder) catch { _ => fail cannot("The folder of the recordings cannot be made") }
+                provide { voice.CommandVoice(spec.clone(), folder) } { voice.render(place.data, p, choice, facts, by, again)? }
+            }
+        }
+    }
+}
+
+// Keys of the user's servers
+
+/// The key for the server at `address`, empty when there is none. A key that was saved for another server is
+/// never sent. macOS may ask the user, so this is for the thread of a job.
+priv fn key_for(engine: voice.OwnEngine, address: str) -> provider.Key needs { ports.Secrets } fails { ports.Failure } {
+    let entry = ports.Secrets.get(engine.secret_name()) catch { f => {
+        // Where there is no store, there is no key.
+        if f.kind is .Unsupported { return provider.Key.new("") }
+        fail f
+    } }
+    let .Some(text) = entry else { return provider.Key.new("") }
+    let at = text.find("\n") ?? return provider.Key.new("")
+    if shell.server_origin(address) != .Some(text[0..at].clone()) { fail cannot("The saved key is for another server. Enter the key of this one") }
+    provider.Key.new(text[at + 1..text.len()].clone())
+}
+
+/// Saves the key of a server of the user, for that server only. Not on the thread of the interface.
+pub fn save_key(engine: voice.OwnEngine, key: shell.Secret) needs { ports.Secrets } fails { ports.Failure } {
+    let .Server { base_url, .. } = engine.spec else { fail cannot("Only a server has a key") }
+    let .Some(origin) = shell.server_origin(base_url) else { fail cannot("The address of this voice server cannot be used") }
+    let text = key.reveal()
+    ports.Secrets.set(engine.secret_name(), "$origin\n$text")?
+}
+
+/// Deletes an engine of the user and its key, the key first. Its takes stay.
+pub fn remove_engine(engine: voice.OwnEngine) -> bool needs { sql.Db, ports.Secrets } fails { sql.Error, ports.Failure } {
+    ports.Secrets.delete(engine.secret_name()) catch { f => if !(f.kind is .Unsupported) { fail f } }
+    voice.delete_engine(engine.id)?
+}

@@ -1,0 +1,53 @@
+/// WAV files from programs and servers that Crastu does not know.
+namespace utterance
+
+/// Sample rates that a voice can have. A header can claim any other, which would take hours to convert.
+pub const LOWEST_RATE: u32 = 8000
+pub const HIGHEST_RATE: u32 = 192_000
+
+/// Twenty minutes in one piece: the longest paragraph at a quarter of the speed. Bytes alone are no limit,
+/// because a small file with a low rate becomes more than a gigabyte.
+pub const LONGEST_RECORDING_S: u64 = 1200
+
+/// `data` as mono sound. `.None` when it is no WAV, has a sample rate that no voice has, or is too long. A
+/// program that writes to a pipe cannot know the lengths yet and puts very large ones; then all that came is
+/// the sound.
+pub fn recording(data: [u8]) -> Option<audio.WavClip> {
+    let sound = sound_in(data) ?? return .None
+    if sound.rate < LOWEST_RATE || sound.rate > HIGHEST_RATE || sound.length / sound.frame > LONGEST_RECORDING_S * sound.rate.to_u64() { return .None }
+    let end = sound.start + sound.length
+    let whole = std.bytes.load_u32_le(data, 4).to_u64() + 8
+    let good = sound.length == sound.claimed && whole >= end && whole <= data.len()
+    let clip = if good { try audio.decode_wav_mono(data) } else {
+        let fixed = data[0..end].to_vec()
+        fixed.put_u32_le(4, (end - 8).to_u32())
+        fixed.put_u32_le(sound.start - 4, sound.length.to_u32())
+        try audio.decode_wav_mono(fixed)
+    }
+    if clip is .Ok(c) { .Some(c) } else { .None }
+}
+
+/// Where the sound is, by the header. `length` is what there is of the `claimed` bytes, in whole frames.
+@derive(Copy)
+priv struct Sound { rate: u32, frame: u64, start: u64, length: u64, claimed: u64 }
+
+priv fn sound_in(data: [u8]) -> Option<Sound> {
+    if data.len() < 12 || data[0..4] != b"RIFF" || data[8..12] != b"WAVE" { return .None }
+    let at: u64 = 12
+    let (rate, frame): (u32, u64) = (0, 0)
+    while at + 8 <= data.len() {
+        let claimed = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let left = data.len() - at - 8
+        if data[at..at + 4] == b"data" {
+            if frame == 0 { return .None }
+            return .Some(Sound { rate, frame, start: at + 8, length: if claimed <= left { claimed } else { left - left % frame }, claimed })
+        }
+        if data[at..at + 4] == b"fmt " && left >= 16 {
+            rate = std.bytes.load_u32_le(data, at + 12)
+            frame = data[at + 20].to_u64() + data[at + 21].to_u64() * 256
+        }
+        if claimed > left { return .None }
+        at += 8 + claimed + claimed % 2
+    }
+    .None
+}

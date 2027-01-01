@@ -1,0 +1,279 @@
+namespace voice
+
+layer Fresh = { std.sys.Host, sql.sqlite.Memory }
+
+/// Speaks a tenth of a second per character, at another rate than the takes have.
+layer Fake(asked: std.sync.Shared<std.sync.Mutex<Vec<ports.SpeechWant>>>): ports.Synthesizer {
+    fn features() -> ports.VoiceFeatures { ports.VoiceFeatures { voices: [], languages: [] } }
+    fn warm_up() {}
+    fn synthesize(want: ports.SpeechWant) -> ports.Speech {
+        asked.with_mutex { mut list => list.push(want.clone()) }
+        let n = want.text.len() * 2400
+        ports.Speech {
+            samples: Vec.filled(n, 0.25f32), rate: 24000,
+            parts: [ports.SpokenPart { text_start: 0, text_end: want.text.len(), start: 0, end: n }],
+        }
+    }
+}
+
+layer Broken: ports.Synthesizer {
+    fn features() -> ports.VoiceFeatures { ports.VoiceFeatures { voices: [], languages: [] } }
+    fn warm_up() {}
+    fn synthesize(_want: ports.SpeechWant) -> ports.Speech fails { ports.Failure } { fail ports.speech_stopped() }
+}
+
+fn facts() -> EngineFacts { EngineFacts { name: "Supertonic 3", version: "1", licence: Licence { name: "OpenRAIL-M", commercial: .Conditional } } }
+
+fn speak(data: str, id: i64, by: Maker, again: bool) -> i64
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, ports.Synthesizer } fails { sql.Error, ports.Failure } {
+    let p = paragraph(id)? ?? fail no("gone")
+    render(data, p, choice_for(p)?, facts(), by, again)?
+}
+
+fn files(data: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.list(sound_folder(data)) ?? []).len() }
+
+test "a script becomes paragraphs, and a very long one is cut between sentences" {
+    assert split_script("Satu.\r\nMasih satu.\n\n \nDua.\n") == ["Satu.\nMasih satu.", "Dua."]
+    assert split_script(" \n").is_empty()
+    assert split_script("Satu.\n\n***\n\n---\n\n🎉 🎉\n\n2") == ["Satu.", "2"]
+    let long = "Ini satu kalimat yang cukup panjang. ".repeat(300)
+    let cut = split_script(long)
+    assert cut.len() == 3
+    for c in cut { assert c.len() <= LONGEST_PARAGRAPH && c.ends_with("panjang.") }
+    assert std.text.join(cut, " ") == long.trim()
+}
+
+test "projects keep their voice, and a new one begins with the last one" {
+    provide { Fresh } {
+        let _ = store.migrate(voice_schema())?
+        assert last_choice()? == Choice {}
+        let mine = Choice { voice: "M3", speed: 0.9, language: .None }
+        let a = add_project("Satu", "Halo.\n\nDunia.", mine)?
+        assert last_choice()? == mine
+        let b = add_project("Dua", "", Choice {})?
+        assert set_choice(a, Choice { quality: .Best, ..mine.clone() })? && last_choice()?.quality == .Best
+        assert project(b)? is .Some(p) && p.choice == Choice {}
+        assert projects()?.len() == 2 && rename_project(b, "Tiga")? && !rename_project(99, "x")? && !set_choice(99, mine)?
+        assert last_choice()?.quality == .Best
+    }
+}
+
+fn order(id: i64) -> str needs { sql.Db } fails { sql.Error } { std.text.join([p.text.clone() for p in paragraphs(id)?], "") }
+
+test "paragraphs are added, moved and changed in their order" {
+    provide { Fresh } {
+        let _ = store.migrate(voice_schema())?
+        let id = add_project("Satu", "a\n\nb\n\nc", Choice {})?
+        let all = paragraphs(id)?
+        let d = add_paragraph(id, "d", .Some(all[0].id))? ?? 0
+        assert order(id)? == "adbc"
+        assert move_paragraph(d, 99)? && order(id)? == "abcd"
+        assert move_paragraph(d, 0)? && order(id)? == "dabc"
+        assert edit_paragraph(d, "e")? && order(id)? == "eabc"
+        assert add_paragraph(99, "x")? is .None && !move_paragraph(99, 0)?
+        for bad in ["  ", "***", "🎉", "a".repeat(LONGEST_PARAGRAPH + 1)] {
+            let done: Option<bool> = try edit_paragraph(d, bad)
+            assert done is .None
+        }
+        assert add_paragraphs(id, ["f", "g"], Own { voice: .Some("M2") })? is .Some(new) && new.len() == 2
+        assert order(id)? == "eabcfg" && paragraphs(id)?[5].own.voice == .Some("M2") && add_paragraphs(99, ["x"], .{})? is .None
+        // All or nothing.
+        let wrong: Vec<Vec<str>> = [["h", "***"].to_vec(), Vec.filled(MOST_PARAGRAPHS - 5, "h")]
+        for bad in wrong {
+            let done: Option<Option<Vec<i64>>> = try add_paragraphs(id, bad, .{})
+            assert done is .None && order(id)? == "eabcfg"
+        }
+        assert set_own(d, Own { voice: .Some("M1"), speed: .Some(1.3) })?
+        let now = choice_for(paragraph(d)? ?? fail std.NotFound {})?
+        assert now.voice == "M1" && now.speed == 1.3 && now.language == .Some("id")
+    }
+}
+
+test "the same words in the same voice are spoken once, and again only when asked" {
+    let asked = std.sync.Shared.new_mutex<Vec<ports.SpeechWant>>([])
+    defer { let _ = std.sync.Shared.release_mutex(move asked) }
+    provide { Fresh, Fake(asked) } {
+        let _ = store.migrate(voice_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-voice")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let data = tmp.path().clone()
+        let id = add_project("Satu", "Halo.\n\nHalo.", Choice {})?
+        let (a, b) = (paragraphs(id)?[0].id, paragraphs(id)?[1].id)
+        let first = speak(data, a, .User, false)?
+        assert speak(data, a, .User, false)? == first
+        let other = speak(data, b, .User, false)?
+        assert other != first && files(data) == 1
+        let again = speak(data, a, .User, true)?
+        let all = takes(a)?
+        assert all.len() == 2 && all[1].id == again && all[1].number == 1 && all[0].sound != all[1].sound && files(data) == 2
+        // The first one stays the picked one: the user compares them.
+        assert paragraph(a)? is .Some(p) && p.picked == .Some(first) && p.picked_by is .None
+        let wants = asked.with_mutex { mut list => std.mem.take(mut list) }
+        assert wants.len() == 2 && wants[0].take == 0 && wants[1].take == 1 && wants[0].speed == 1.05
+        // Half a second of sound, at the rate of all takes.
+        assert all[0].length > 23900 && all[0].length < 24100 && read_sound(data, all[0].sound)?.len() == all[0].length
+        assert all[0].parts == [ports.SpokenPart { text_start: 0, text_end: 5, start: 0, end: 24000 }]
+        assert all[0].licence.name == "OpenRAIL-M" && all[0].made_by == .User
+    }
+}
+
+test "words that come back have their take again" {
+    let asked = std.sync.Shared.new_mutex<Vec<ports.SpeechWant>>([])
+    defer { let _ = std.sync.Shared.release_mutex(move asked) }
+    provide { Fresh, Fake(asked) } {
+        let _ = store.migrate(voice_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-voice")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let data = tmp.path().clone()
+        let project = add_project("Satu", "Halo.", Choice {})?
+        let a = paragraphs(project)?[0].id
+        assert paragraph(a)? is .Some(p) && p.heard == .Nothing
+        let one = speak(data, a, .User, false)?
+        assert edit_paragraph(a, "Hai.")? && paragraph(a)? is .Some(p) && p.heard == .OldWords && p.picked == .Some(one)
+        let two = speak(data, a, .User, false)?
+        assert paragraph(a)? is .Some(p) && p.picked == .Some(two) && p.heard == .Current
+        assert edit_paragraph(a, "Halo.")? && paragraph(a)? is .Some(p) && p.picked == .Some(one) && p.heard == .Current
+        assert reading(project)?.takes[0].take.id == one
+        // And when only generating can bring it back.
+        for lost in [false, true] {
+            let _ = sql"UPDATE voice_paragraphs SET picked = $two".exec()?
+            if lost { std.sys.Fs.remove(sound_file(data, take(one)?.map { move t => t.sound.clone() } ?? ""))? }
+            assert speak(data, a, .User, false)? == one && reading(project)?.takes[0].take.id == one
+        }
+        // The page has to say that the take is of another voice than the chosen one.
+        for other in [Own { voice: .Some("M1") }, Own { speed: .Some(1.5) }] {
+            assert set_own(a, other)? && paragraph(a)? is .Some(p) && p.heard == .OtherVoice
+        }
+        assert set_own(a, .{})? && paragraphs(project)?[0].heard == .Current
+        assert set_choice(project, Choice { voice: "M5" })? && paragraphs(project)?[0].heard == .OtherVoice
+    }
+}
+
+test "the user's pick comes back with the words, and not the take of an agent" {
+    let asked = std.sync.Shared.new_mutex<Vec<ports.SpeechWant>>([])
+    defer { let _ = std.sync.Shared.release_mutex(move asked) }
+    provide { Fresh, Fake(asked) } {
+        let _ = store.migrate(voice_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-voice")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let data = tmp.path().clone()
+        let a = paragraphs(add_project("Satu", "Halo.", Choice {})?)?[0].id
+        let (one, two) = (speak(data, a, .User, false)?, speak(data, a, .User, true)?)
+        // Changed their mind.
+        assert pick(two, .User)? == .Done && pick(one, .User)? == .Done
+        let of_agent = speak(data, a, .Agent, true)?
+        assert edit_paragraph(a, "Hai.")?
+        let hai = speak(data, a, .Agent, false)?
+        assert paragraph(a)? is .Some(p) && p.picked == .Some(hai) && p.picked_by is .None
+        assert edit_paragraph(a, "Halo.")?
+        assert paragraph(a)? is .Some(p) && p.picked == .Some(one) && p.picked_by == .Some(.User)
+        assert pick(of_agent, .Agent)? == .UsersPick
+        // It was picked for other words, so it is none for these.
+        assert edit_paragraph(a, "Hai.")? && paragraph(a)? is .Some(p) && p.picked == .Some(hai) && p.picked_by is .None
+        assert pick(hai, .Agent)? == .Done
+    }
+}
+
+test "what an agent may pick" {
+    let asked = std.sync.Shared.new_mutex<Vec<ports.SpeechWant>>([])
+    defer { let _ = std.sync.Shared.release_mutex(move asked) }
+    provide { Fresh, Fake(asked) } {
+        let _ = store.migrate(voice_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-voice")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let data = tmp.path().clone()
+        let a = paragraphs(add_project("Satu", "Halo.", Choice {})?)?[0].id
+        let (one, two) = (speak(data, a, .Agent, false)?, speak(data, a, .Agent, true)?)
+        assert pick(two, .Agent)? == .Done && pick(one, .User)? == .Done
+        assert pick(two, .Agent)? == .UsersPick && pick(99, .User)? == .NoTake
+        assert paragraph(a)? is .Some(p) && p.picked == .Some(one) && p.picked_by == .Some(.User)
+        // With other words, what the user picked says nothing any more, and the next take is heard.
+        assert edit_paragraph(a, "Hai.")?
+        assert pick(one, .User)? == .OldWords
+        let three = speak(data, a, .Agent, false)?
+        assert paragraph(a)? is .Some(p) && p.picked == .Some(three) && p.picked_by is .None
+    }
+}
+
+test "deleting takes the sound from the disk, unless another take has it" {
+    let asked = std.sync.Shared.new_mutex<Vec<ports.SpeechWant>>([])
+    defer { let _ = std.sync.Shared.release_mutex(move asked) }
+    provide { Fresh, Fake(asked) } {
+        let _ = store.migrate(voice_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-voice")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let data = tmp.path().clone()
+        let id = add_project("Satu", "Halo.\n\nHalo.\n\nDunia.", Choice {})?
+        let all = paragraphs(id)?
+        let one = speak(data, all[0].id, .User, false)?
+        let more = speak(data, all[0].id, .User, true)?
+        let _ = speak(data, all[1].id, .User, false)?
+        let _ = speak(data, all[2].id, .User, false)?
+        assert files(data) == 3
+        assert delete_take(data, one)? && !delete_take(data, one)? && files(data) == 3
+        assert paragraph(all[0].id)? is .Some(p) && p.picked == .Some(more)
+        assert delete_paragraph(data, all[1].id)? && files(data) == 2
+        // What a crash leaves.
+        std.sys.Fs.write(sound_file(data, "left"), b"x")?
+        assert sweep_sounds(data)? == 1 && files(data) == 2
+        assert delete_project(data, id)? && !delete_project(data, id)? && files(data) == 0
+        assert sql"SELECT (SELECT count(*) FROM voice_takes) + (SELECT count(*) FROM voice_sounds) + (SELECT count(*) FROM voice_paragraphs)".scalar<i64>()? == 0
+    }
+}
+
+test "a voice that stops leaves nothing, and a lost file is made again" {
+    let asked = std.sync.Shared.new_mutex<Vec<ports.SpeechWant>>([])
+    defer { let _ = std.sync.Shared.release_mutex(move asked) }
+    provide { Fresh } {
+        let _ = store.migrate(voice_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-voice")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let data = tmp.path().clone()
+        let a = paragraphs(add_project("Satu", "Halo.", Choice {})?)?[0].id
+        provide { Broken } {
+            let made: Option<i64> = try speak(data, a, .User, false)
+            assert made is .None
+        }
+        assert takes(a)?.is_empty() && files(data) == 0
+        provide { Fake(asked) } {
+            let t = take(speak(data, a, .User, false)?)? ?? fail std.NotFound {}
+            std.sys.Fs.remove(sound_file(data, t.sound))?
+            assert speak(data, a, .User, false)? == t.id && takes(a)?.len() == 1
+            assert read_sound(data, t.sound)?.len() == t.length
+            // A reading that the user threw away does not come back.
+            let bad = take(speak(data, a, .User, true)?)? ?? fail std.NotFound {}
+            assert delete_take(data, bad.id)?
+            assert take(speak(data, a, .User, true)?)? is .Some(next) && next.sound != bad.sound
+            // The paragraph goes while it is spoken.
+            let p = paragraph(a)? ?? fail std.NotFound {}
+            assert delete_paragraph(data, a)?
+            let made: Option<i64> = try render(data, p, Choice {}, facts(), .User, false)
+            assert made is .None
+            assert files(data) == 0
+        }
+    }
+}
+
+test "engines of the user" {
+    provide { Fresh } {
+        let _ = store.migrate(voice_schema())?
+        let server = NewEngine {
+            name: "Kokoro", spec: .Server { base_url: "http://localhost:8880/v1", model: "kokoro", voices: ["af_sky"], languages: [] },
+            licence: Licence { name: "Apache-2.0", commercial: .Allowed },
+        }
+        assert server.problem() is .None
+        assert NewEngine { licence: Licence { name: " " }, ..server.clone() }.problem() is .Some(m) && m.contains("licence")
+        assert NewEngine { spec: .Command { spec: CommandSpec { program: "say", args: [] } }, ..server.clone() }.problem() is .Some
+        let id = add_engine(server)?
+        let e = own_engine(id)? ?? fail std.NotFound {}
+        assert e.name == "Kokoro" && e.spec == server.spec && e.licence == server.licence && !e.for_agents && e.version == 1
+        assert own_engine_id(e.key()) == .Some(id) && own_engine_id(BUILT_IN) is .None && own_engine_id("own-x") is .None
+        assert let_agents_use(id, true)?
+        // Another name changes nothing. Another server is another engine, which agents may not use yet.
+        assert change_engine(id, NewEngine { name: "K", ..server.clone() })?
+        assert own_engine(id)? is .Some(x) && x.for_agents && x.version == 1 && x.name == "K"
+        assert change_engine(id, NewEngine { spec: .Command { spec: CommandSpec { program: "/bin/voice", args: ["{voice}"] } }, ..server.clone() })?
+        assert own_engine(id)? is .Some(x) && !x.for_agents && x.version == 2
+        assert own_engines()?.len() == 1 && delete_engine(id)? && own_engine(id)? is .None
+    }
+}

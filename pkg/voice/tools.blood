@@ -1,0 +1,178 @@
+/// The voice tools for agents. None of them gives an agent words that the user wrote.
+namespace voice
+
+/// An engine with what it can do, for a list.
+@derive(Eq)
+pub struct Offer {
+    /// As `Choice.engine` has it.
+    pub engine: str
+    pub name: str
+    pub licence: Licence
+    pub features: ports.VoiceFeatures
+    /// Why it cannot be used now, such as a model that is not there.
+    pub problem: Option<str> = .None
+}
+
+/// What an agent wants to be spoken.
+@derive(Eq)
+pub enum Words {
+    /// New paragraphs, at the end of `project` or in a new one.
+    New { text: str, project: Option<i64> }
+    /// Another take of a paragraph that is there.
+    Again { paragraph: i64 }
+}
+
+/// What an agent can choose. Without `voice` it is the one of the project, or the last one of the user.
+@derive(Eq)
+pub struct Wanted {
+    pub engine: Option<str> = .None
+    pub voice: Option<str> = .None
+    pub language: Option<str> = .None
+    pub speed: Option<f32> = .None
+}
+
+pub struct Begun { pub job: std.Uuid, pub project: i64, pub paragraphs: Vec<i64> }
+
+/// What the tools need from the app. A failure's message goes to the agent.
+pub service VoiceDesk {
+    /// The engines that agents may use, and the choice that `generate` begins with.
+    fn offers() -> (Vec<Offer>, Choice) fails { ports.Failure };
+    /// Starts a job that speaks with `render(.., .Agent, ..)`. Its result has the takes.
+    fn generate(words: Words, how: Wanted) -> Begun fails { ports.Failure };
+    /// As `pick`.
+    fn pick(take: i64, by: Maker) -> Picked fails { ports.Failure };
+}
+
+priv const GENERATE_ARGS: str = r#"{"type":"object","properties":{"text":{"type":"string","maxLength":20000,"description":"What to say. An empty line begins a new paragraph, and each paragraph gets a take. Leave it out to make another take of `paragraph`."},"project":{"type":"integer","description":"The voice project that the text is added to. Without it a new one is made."},"paragraph":{"type":"integer","description":"The paragraph that gets another take."},"engine":{"type":"string","description":"From voice_list. Give `voice` too."},"voice":{"type":"string","description":"From voice_list."},"language":{"type":"string","description":"The language of the text, such as id or en."},"speed":{"type":"number","minimum":0.25,"maximum":4,"description":"1 is normal."}}}"#
+priv const PICK_ARGS: str = r#"{"type":"object","properties":{"take":{"type":"integer","description":"The id of the take, from the result of tts_generate."}},"required":["take"]}"#
+
+/// Adds the voice tools to the ones below it.
+pub layer VoiceTools: agents.Toolbox needs { agents.Toolbox, VoiceDesk } {
+    fn specs() -> Vec<agents.ToolSpec> {
+        let all = agents.Toolbox.specs()
+        all.push(tool("voice_list", "List the voices that can speak a text, with their languages and the licence of what they make. Speech made with them has to be disclosed as machine generated where the licence says so.", .Read, r#"{"type":"object","properties":{}}"#))
+        all.push(agents.ToolSpec {
+            jobs: .Starts
+            ..tool("tts_generate", "Speak a text as a voiceover. Makes takes in a voice project of the user and replaces none. Returns a job: ask job_status, whose result has the takes.", .Change, GENERATE_ARGS)
+        })
+        all.push(tool("voice_take_pick", "Choose which take of a paragraph is heard in the whole. What the user chose stays.", .Change, PICK_ARGS))
+        all
+    }
+    fn prepare(name: str, args: std.json.Value) -> std.json.Value fails { agents.ToolError } {
+        match name {
+            "voice_list" => agents.only_args(args, [])?
+            "tts_generate" => { let _ = order_of(args)? }
+            "voice_take_pick" => agents.only_args(args, ["take"])?
+            _ => return agents.Toolbox.prepare(name, args)?
+        }
+        args.clone()
+    }
+    fn call(name: str, args: std.json.Value) -> std.json.Value fails { agents.ToolError } {
+        match name {
+            "voice_list" => {
+                let (offers, choice) = VoiceDesk.offers() catch { f => fail .Failed { message: f.message } }
+                value_of(std.json.encode(VoiceListing { engines: [listed(o) for o in offers], last_used: LastUsed { engine: choice.engine, voice: choice.voice } }))
+            }
+            "tts_generate" => {
+                let (words, how) = order_of(args)?
+                let begun = VoiceDesk.generate(words, how) catch { f => fail .Failed { message: f.message } }
+                value_of(std.json.encode(Started { job: begun.job.text(), project: begun.project, paragraphs: begun.paragraphs }))
+            }
+            "voice_take_pick" => {
+                let take = number_arg(args, "take")? ?? fail .InvalidArgs { message: "`take` (whole number) is required" }
+                let done = VoiceDesk.pick(take, .Agent) catch { f => fail .Failed { message: f.message } }
+                let problem = match done {
+                    .Done => return value_of("{\"picked\":$take}")
+                    .NoTake => "there is no such take"
+                    .OldWords => "the paragraph was changed after this take was made"
+                    .UsersPick => "the user has chosen a take of this paragraph; only they can change it, in the window"
+                }
+                fail .Failed { message: problem }
+            }
+            _ => agents.Toolbox.call(name, args)?
+        }
+    }
+}
+
+priv fn tool(name: str, description: str, risk: agents.Risk, schema: str) -> agents.ToolSpec {
+    agents.ToolSpec { name: name.clone(), description: description.clone(), risk, input_schema: value_of(schema) }
+}
+
+/// For JSON that this file wrote.
+priv fn value_of(json: str) -> std.json.Value { std.json.decode<std.json.Value>(json) ?? std.json.Value.Null }
+
+priv fn order_of(args: std.json.Value) -> (Words, Wanted) fails { agents.ToolError } {
+    agents.only_args(args, ["text", "project", "paragraph", "engine", "voice", "language", "speed"])?
+    let (text, project, paragraph) = (text_arg(args, "text")?, number_arg(args, "project")?, number_arg(args, "paragraph")?)
+    let words: Words = match paragraph {
+        .Some(p) => {
+            if text is .Some || project is .Some { fail .InvalidArgs { message: "give `text`, or `paragraph` alone for another take of it" } }
+            .Again { paragraph: p }
+        }
+        .None => {
+            let said = text ?? fail .InvalidArgs { message: "`text` is required" }
+            if said.len() > ports.LONGEST_SPEECH_TEXT { fail .InvalidArgs { message: "`text` can have at most ${ports.LONGEST_SPEECH_TEXT} bytes" } }
+            .New { text: said, project }
+        }
+    }
+    let how = Wanted { engine: text_arg(args, "engine")?, voice: text_arg(args, "voice")?, language: text_arg(args, "language")?, speed: speed_arg(args)? }
+    if how.engine is .Some && how.voice is .None { fail .InvalidArgs { message: "`engine` needs a `voice`" } }
+    (words, how)
+}
+
+priv fn text_arg(args: std.json.Value, name: str) -> Option<str> fails { agents.ToolError } {
+    let .Some(v) = args.get_view(name) else { return .None }
+    let .Some(text) = v.as_str() else { fail .InvalidArgs { message: "`$name` is text" } }
+    if text.trim() == "" { fail .InvalidArgs { message: "`$name` is empty" } }
+    .Some(text)
+}
+
+priv fn number_arg(args: std.json.Value, name: str) -> Option<i64> fails { agents.ToolError } {
+    let .Some(v) = args.get_view(name) else { return .None }
+    .Some(v.as_i64() ?? fail .InvalidArgs { message: "`$name` is a whole number" })
+}
+
+priv fn speed_arg(args: std.json.Value) -> Option<f32> fails { agents.ToolError } {
+    let .Some(v) = args.get_view("speed") else { return .None }
+    let speed = v.as_f64() ?? fail .InvalidArgs { message: "`speed` is a number" }
+    if !(speed >= 0.25 && speed <= 4.0) { fail .InvalidArgs { message: "`speed` is between 0.25 and 4" } }
+    .Some(speed.to_f32())
+}
+
+@derive(std.Json)
+priv struct Started { job: str, project: i64, paragraphs: Vec<i64> }
+
+@derive(std.Json)
+priv struct ListedVoice { voice: str, name: str, kind: str }
+
+@derive(std.Json)
+priv struct ListedEngine {
+    engine: str
+    name: str
+    licence: str
+    /// `allowed`, `conditional`, `denied` or `unknown`, as far as the user knows.
+    commercial_use: str
+    conditions: str
+    languages: Vec<str>
+    slowest: f32
+    fastest: f32
+    voices: Vec<ListedVoice>
+    problem: Option<str>
+}
+
+@derive(std.Json)
+priv struct LastUsed { engine: str, voice: str }
+
+@derive(std.Json)
+priv struct VoiceListing { engines: Vec<ListedEngine>, last_used: LastUsed }
+
+priv fn listed(o: Offer) -> ListedEngine {
+    ListedEngine {
+        engine: o.engine.clone(), name: o.name.clone(), licence: o.licence.name.clone(), conditions: o.licence.note.clone(),
+        commercial_use: match o.licence.commercial { .Allowed => "allowed", .Conditional => "conditional", .Denied => "denied", .Unknown => "unknown" }
+        languages: o.features.languages.clone(), slowest: o.features.slowest, fastest: o.features.fastest, problem: o.problem.clone(),
+        voices: [ListedVoice {
+            voice: v.id.clone(), name: v.name.clone(), kind: match v.kind { .Female => "female", .Male => "male", .Unknown => "unknown" }
+        } for v in o.features.voices]
+    }
+}
