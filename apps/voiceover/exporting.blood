@@ -4,7 +4,7 @@ namespace voiceover
 @derive(Copy, Eq, Show, std.Json)
 pub enum SoundFile { Wav, Mp3, M4a }
 
-@derive(Eq, std.Json)
+@derive(Eq)
 pub struct ExportOrder {
     pub project: i64
     /// Where the files go.
@@ -16,11 +16,12 @@ pub struct ExportOrder {
     pub vtt: bool = false
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show)
 pub struct UsedLicence { pub engine: str, pub licence: voice.Licence }
 
-/// The result of a job of kind `EXPORT`, as JSON. The page shows the licences with it.
-@derive(Eq, Show, std.Json)
+/// What an export made, from `exported`. The page shows the licences with it. No `Show`: the files have the
+/// name of the project.
+@derive(Eq)
 pub struct ExportResult {
     /// The sound first, then the captions.
     pub files: Vec<str>
@@ -30,20 +31,74 @@ pub struct ExportResult {
     pub licences: Vec<UsedLicence>
 }
 
-/// Starts the export. Fails at once when nothing here can write that kind of file.
-pub fn export(order: ExportOrder, place: Place) -> core.Id<core.Job> needs { jobs.Queue, std.sys.Fs } fails { ports.Failure } {
+/// What the exports of this run work on and made. The queue keeps its jobs in the database longer than a project
+/// lives, so a job has only the number of its order, and never a folder or a name. The app provides `Exports.Live`
+/// once, outside its threads.
+pub shareable service Exports {
+    priv fn deposit(order: ExportOrder) -> u64;
+    priv fn withdraw(ticket: u64) -> Option<ExportOrder>;
+    priv fn put_made(job: core.Id<core.Job>, made: ExportResult);
+    priv fn made(job: core.Id<core.Job>) -> Option<ExportResult>;
+}
+
+/// So many results are kept, the last ones.
+priv const MOST_RESULTS: u64 = 50
+
+priv struct Counter { ticket: u64 = 0, orders: Map<u64, ExportOrder> = Map.new(), results: Vec<(core.Id<core.Job>, ExportResult)> = [] }
+
+pub layer Exports.Live: Exports {
+    let all: std.sync.Mutex<Counter> = no_exports()
+
+    fn deposit(order: ExportOrder) -> u64 {
+        all.with { mut c =>
+            c.ticket += 1
+            c.orders.insert(c.ticket, order.clone())
+            c.ticket
+        }
+    }
+    fn withdraw(ticket: u64) -> Option<ExportOrder> { all.with { mut c => c.orders.remove(ticket) } }
+    fn put_made(job: core.Id<core.Job>, made: ExportResult) {
+        all.with { mut c =>
+            let kept: Vec<(core.Id<core.Job>, ExportResult)> = [(job, made.clone())]
+            for r in c.results { if kept.len() < MOST_RESULTS { kept.push((r.0, r.1.clone())) } }
+            c.results = kept
+        }
+    }
+    fn made(job: core.Id<core.Job>) -> Option<ExportResult> {
+        all.with { mut c =>
+            for r in c.results { if r.0 == job { return .Some(r.1.clone()) } }
+            .None
+        }
+    }
+}
+
+priv fn no_exports() -> std.sync.Mutex<Counter> { std.sync.Mutex.new(Counter {}) }
+
+/// The input of a job.
+@derive(Copy, std.Json)
+priv struct Ticket { ticket: u64 }
+
+/// What a job that is done has made. `.None` before that, and after Crastu was started again.
+pub fn exported(job: core.Id<core.Job>) -> Option<ExportResult> needs { Exports } { Exports.made(job) }
+
+/// Starts the export, whose result is in `exported` when the job is done. Fails at once when nothing here can write that kind of file.
+pub fn export(order: ExportOrder, place: Place) -> core.Id<core.Job> needs { Exports, jobs.Queue, std.sys.Fs } fails { ports.Failure } {
     if format_of(order.sound) is .Some(f) && !media.can_save_sound(place.ffmpeg, f) {
         fail cannot(if f == .Mp3 { "MP3 needs FFmpeg on this computer. WAV always works" } else { "M4A needs macOS or FFmpeg. WAV always works" })
     }
     if order.loudness is .Some(l) && !(l >= -40.0 && l <= -5.0) { fail cannot("The loudness is between -40 and -5 LUFS") }
-    jobs.Queue.submit(EXPORT, .Cpu, std.json.encode(order))?
+    let ticket = Exports.deposit(order)
+    jobs.Queue.submit(EXPORT, .Cpu, std.json.encode(Ticket { ticket })) catch { f => {
+        let _ = Exports.withdraw(ticket)
+        fail f
+    } }
 }
 
 priv fn format_of(s: SoundFile) -> Option<media.SoundFormat> { match s { .Wav => .None, .Mp3 => .Some(.Mp3), .M4a => .Some(.M4a) } }
 
 priv fn run_export(place: Place, job: jobs.Job) -> str
-    needs { jobs.Queue, ports.Media, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ports.Failure } {
-    let order = order_in<ExportOrder>(job)?
+    needs { Exports, jobs.Queue, ports.Media, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ports.Failure } {
+    let order = Exports.withdraw(order_in<Ticket>(job)?.ticket) ?? fail cannot("This export did not end before Crastu was closed. Start it again")
     let (r, name) = try {
         provide { sql.sqlite.Open(place.database, .{}) } {
             let p = voice.project(order.project)? ?? fail cannot("There is no such project")
@@ -74,9 +129,10 @@ priv fn run_export(place: Place, job: jobs.Job) -> str
         std.sys.Fs.write(other, std.bytes.of_str(text)) catch { e => fail no_room(e) }
         files.push(put(other, order.folder, stem, kind)?)
     }
-    std.json.encode(ExportResult {
+    Exports.put_made(job.id, ExportResult {
         files, ms: r.length * 1000 / voice.RATE.to_u64(), lufs: level, licences: [UsedLicence { engine: l.0.clone(), licence: l.1.clone() } for l in r.licences()],
     })
+    r#"{"state":"done"}"#
 }
 
 priv fn stopped() -> ports.Failure { ports.Failure { kind: .Internal, message: "The export was stopped" } }
@@ -139,19 +195,20 @@ priv fn put(made: str, folder: str, stem: str, ending: str) -> str needs { std.s
     fail cannot("There are too many files of that name")
 }
 
-/// The name of the project without what a file name cannot have on some system.
+/// Bytes in a file name: 255 on every system, with room for a number and an ending.
+priv const LONGEST_STEM: u64 = 240
+
+/// The name of the project without what a file name cannot have on some system, and at most `LONGEST_STEM` bytes.
 priv fn file_stem(name: str) -> str {
     let out = ""
-    let n: u64 = 0
     for c in name.chars() {
         let code: u32 = c
-        if n >= 80 { break }
         if code < 0x20 || code == 0x7f || code >= 0x200b && code <= 0x200f || code >= 0x202a && code <= 0x202e || code >= 0x2060 && code <= 0x206f { continue }
         let one = ""
         std.text.push_char(mut one, c)
         if "/\\:*?\"<>|".contains(one) { continue }
+        if out.len() + one.len() > LONGEST_STEM { break }
         out.push(one)
-        n += 1
     }
     let stem = std.text.trim_bytes(out, { b => b == ' ' || b == '.' })
     if stem == "" { "Voiceover" } else { stem }

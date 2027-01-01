@@ -184,7 +184,7 @@ Faces, text in pictures and named sounds come from macOS only. Elsewhere sounds 
 - The catalogue (`pkg/models/builtin.blood`) has three models. Whisper Small (376 MB, the default) and Whisper Large v3 Turbo (about 1 GB) are int8 builds under MIT. Supertonic 3 (about 400 MB) is under OpenRAIL-M, so it is Conditional: its restrictions are shown before the download, and the licence text comes with the files. Every file is pinned by size and SHA-256.
 - An entry must name its licence and whether it allows commercial use. A catalogue with a `Denied` entry does not load (`catalogue.blood`).
 - Downloads resume, and a file gets its final name only after its checksum matched (`download.blood`).
-- The speech model is loaded once and shared by dictation and files (`native/sherpa/engines.blood`). The voice model is another one, with two threads, and can be freed (`sherpa.VoiceModel`).
+- The speech model is loaded once and shared by dictation and files (`native/sherpa/engines.blood`). The voice model is another one, with two threads of a low priority, and is freed when nobody has spoken for two minutes (`sherpa.VoiceModel`).
 - A take keeps the licence of the engine that made it, and an export lists them (`apps/voiceover/exporting.blood`).
 - `native/sherpa/pins.json` pins sherpa-onnx 2.0.1 (Apache-2.0) and ONNX Runtime 1.28.2 (MIT) with SHA-256. `scripts/bundle-mac.sh` puts the libraries, the fonts (OFL) and the licence texts into the app.
 

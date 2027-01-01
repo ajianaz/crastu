@@ -54,8 +54,11 @@ test "a text goes to the speech API and its WAV comes back" {
 test "a WAV that was streamed, with no length in its header, is read" {
     provide { Local, ports.SpeechPace.Always, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(client_config()) } {
         let sound = recording(24000)
-        for at in [4u64, 40] { for i in 0..4u64 { sound[at + i] = 255 } }
-        assert say("Halo.", [sound])?.answer?.samples.len() == 24000
+        // As FFmpeg writes it, and as sox does.
+        for size in [0xFFFF_FFFFu32, 0x7FFF_F000] {
+            for at in [4u64, 40] { sound.put_u32_le(at, size) }
+            assert say("Halo.", [sound.clone()])?.answer?.samples.len() == 24000
+        }
     }
 }
 
@@ -77,6 +80,13 @@ test "what is no recording, and a server that may not be asked" {
     provide { Local, ports.SpeechPace.Always, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(client_config()) } {
         let spoke = say("Halo.", [[73u8, 68, 51]])?
         assert spoke.answer is .Err(f) && f.message.contains("did not send a WAV") && !f.message.contains("Halo")
+        // A rate that would take minutes to convert, in the second answer too.
+        let fast = recording(24000)
+        fast.put_u32_le(24, 200_000_000)
+        fast.put_u32_le(28, 400_000_000)
+        for answers in [[fast.clone()].to_vec(), [recording(24000), fast.clone()].to_vec()] {
+            assert say(if answers.len() == 1 { "Halo." } else { "Satu.\n\nDua." }, answers)?.answer is .Err(f) && f.message.contains("did not send a WAV")
+        }
         let want = ports.SpeechWant { text: "Halo.", voice: "nova" }
         // Plain http leaves this machine unencrypted, with the key.
         assert why(endpoint("http://voice.example/v1"), want) is .Some(f) && f.kind == .Unsupported && f.message.contains("https")

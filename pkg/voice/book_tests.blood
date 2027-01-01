@@ -35,6 +35,7 @@ fn files(data: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.list(sound_folder(
 test "a script becomes paragraphs, and a very long one is cut between sentences" {
     assert split_script("Satu.\r\nMasih satu.\n\n \nDua.\n") == ["Satu.\nMasih satu.", "Dua."]
     assert split_script(" \n").is_empty()
+    assert split_script("Satu.\n\n***\n\n---\n\n🎉 🎉\n\n2") == ["Satu.", "2"]
     let long = "Ini satu kalimat yang cukup panjang. ".repeat(300)
     let cut = split_script(long)
     assert cut.len() == 3
@@ -70,9 +71,17 @@ test "paragraphs are added, moved and changed in their order" {
         assert move_paragraph(d, 0)? && order(id)? == "dabc"
         assert edit_paragraph(d, "e")? && order(id)? == "eabc"
         assert add_paragraph(99, "x")? is .None && !move_paragraph(99, 0)?
-        for bad in ["  ", "a".repeat(LONGEST_PARAGRAPH + 1)] {
+        for bad in ["  ", "***", "🎉", "a".repeat(LONGEST_PARAGRAPH + 1)] {
             let done: Option<bool> = try edit_paragraph(d, bad)
             assert done is .None
+        }
+        assert add_paragraphs(id, ["f", "g"], Own { voice: .Some("M2") })? is .Some(new) && new.len() == 2
+        assert order(id)? == "eabcfg" && paragraphs(id)?[5].own.voice == .Some("M2") && add_paragraphs(99, ["x"], .{})? is .None
+        // All or nothing.
+        let wrong: Vec<Vec<str>> = [["h", "***"].to_vec(), Vec.filled(MOST_PARAGRAPHS - 5, "h")]
+        for bad in wrong {
+            let done: Option<Option<Vec<i64>>> = try add_paragraphs(id, bad, .{})
+            assert done is .None && order(id)? == "eabcfg"
         }
         assert set_own(d, Own { voice: .Some("M1"), speed: .Some(1.3) })?
         let now = choice_for(paragraph(d)? ?? fail std.NotFound {})?
@@ -105,6 +114,38 @@ test "the same words in the same voice are spoken once, and again only when aske
         assert all[0].length > 23900 && all[0].length < 24100 && read_sound(data, all[0].sound)?.len() == all[0].length
         assert all[0].parts == [ports.SpokenPart { text_start: 0, text_end: 5, start: 0, end: 24000 }]
         assert all[0].licence.name == "OpenRAIL-M" && all[0].made_by == .User
+    }
+}
+
+test "words that come back have their take again" {
+    let asked = std.sync.Shared.new_mutex<Vec<ports.SpeechWant>>([])
+    defer { let _ = std.sync.Shared.release_mutex(move asked) }
+    provide { Fresh, Fake(asked) } {
+        let _ = store.migrate(voice_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-voice")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let data = tmp.path().clone()
+        let project = add_project("Satu", "Halo.", Choice {})?
+        let a = paragraphs(project)?[0].id
+        assert paragraph(a)? is .Some(p) && p.heard == .Nothing
+        let one = speak(data, a, .User, false)?
+        assert edit_paragraph(a, "Hai.")? && paragraph(a)? is .Some(p) && p.heard == .OldWords && p.picked == .Some(one)
+        let two = speak(data, a, .User, false)?
+        assert paragraph(a)? is .Some(p) && p.picked == .Some(two) && p.heard == .Current
+        assert edit_paragraph(a, "Halo.")? && paragraph(a)? is .Some(p) && p.picked == .Some(one) && p.heard == .Current
+        assert reading(project)?.takes[0].take.id == one
+        // And when only generating can bring it back.
+        for lost in [false, true] {
+            let _ = sql"UPDATE voice_paragraphs SET picked = $two".exec()?
+            if lost { std.sys.Fs.remove(sound_file(data, take(one)?.map { move t => t.sound.clone() } ?? ""))? }
+            assert speak(data, a, .User, false)? == one && reading(project)?.takes[0].take.id == one
+        }
+        // The page has to say that the take is of another voice than the chosen one.
+        for other in [Own { voice: .Some("M1") }, Own { speed: .Some(1.5) }] {
+            assert set_own(a, other)? && paragraph(a)? is .Some(p) && p.heard == .OtherVoice
+        }
+        assert set_own(a, .{})? && paragraphs(project)?[0].heard == .Current
+        assert set_choice(project, Choice { voice: "M5" })? && paragraphs(project)?[0].heard == .OtherVoice
     }
 }
 

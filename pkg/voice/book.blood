@@ -108,6 +108,21 @@ pub struct Paragraph {
     pub picked: Option<i64>
     /// `.None` when nobody picked it: it was the first one.
     pub picked_by: Option<Maker>
+    /// What the picked take is to the words and the voice of now.
+    pub heard: Heard
+}
+
+/// Whether the picked take is what the paragraph would sound like now.
+@derive(Copy, Eq, Show)
+pub enum Heard {
+    /// There is no take.
+    Nothing
+    Current
+    /// The words are the same, but another voice, speed, language or engine is chosen now. It is exported as
+    /// it is.
+    OtherVoice
+    /// The words changed since, so it is not exported.
+    OldWords
 }
 
 /// Paragraphs in one project: more than an hour of speech.
@@ -116,7 +131,7 @@ pub const MOST_PARAGRAPHS: u64 = 2000
 fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
 /// The paragraphs of a script: what is between empty lines. One that is too long for a voice is cut between
-/// sentences.
+/// sentences. What nobody can say, as `***` or a smiley alone, is left out.
 pub fn split_script(script: str) -> Vec<str> {
     let out: Vec<str> = []
     let open = ""
@@ -135,7 +150,7 @@ pub fn split_script(script: str) -> Vec<str> {
 }
 
 priv fn add_cut(mut out: Vec<str>, text: str) {
-    if text == "" { return }
+    if !can_be_said(text) { return }
     if text.len() <= LONGEST_PARAGRAPH { return out.push(text.clone()) }
     let from: u64 = 0
     let to: u64 = 0
@@ -148,6 +163,9 @@ priv fn add_cut(mut out: Vec<str>, text: str) {
     }
     if to > from { out.push(text[from..to].trim().clone()) }
 }
+
+/// Whether there is a letter or a digit in it.
+priv fn can_be_said(text: str) -> bool { !utterance.sentences(text).is_empty() }
 
 /// Bytes in one paragraph: about five minutes.
 pub const LONGEST_PARAGRAPH: u64 = 5000
@@ -166,7 +184,8 @@ priv fn remember(mut tx: sql.Tx, choice: str) needs { sql.Db } fails { sql.Error
     let _ = tx.exec(sql"INSERT INTO voice_last (id, choice) VALUES (1, $choice) ON CONFLICT (id) DO UPDATE SET choice = excluded.choice")?
 }
 
-/// Makes a project of `script`. An agent's does not change `last_choice`. Fails with `.Unsupported` when there is nothing in it, or too much.
+/// Makes a project of `script`. An empty one is fine: paragraphs can be added later. An agent's does
+/// not change `last_choice`. Fails with `.Unsupported` when it has more than `MOST_PARAGRAPHS`.
 pub fn add_project(name: str, script: str, choice: Choice, by: Maker = .User) -> i64
     needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
     let texts = split_script(script)
@@ -218,26 +237,66 @@ pub fn set_choice(id: i64, choice: Choice) -> bool needs { sql.Db, std.sys.Clock
 // Paragraphs
 
 @derive(sql.Row)
-priv struct ParagraphRow { id: i64, project: i64, text: str, own: str, picked: Option<i64>, picked_by: str }
+priv struct ParagraphRow {
+    id: i64
+    project: i64
+    text: str
+    own: str
+    picked: Option<i64>
+    picked_by: str
+    project_choice: str
+    take_text: Option<str>
+    take_choice: Option<str>
+}
+
+priv const PARAGRAPH: str = "SELECT p.id, p.project, p.text, p.own, p.picked, p.picked_by, j.choice AS project_choice, t.text AS take_text, t.choice AS take_choice
+    FROM voice_paragraphs p JOIN voice_projects j ON j.id = p.project LEFT JOIN voice_takes t ON t.id = p.picked"
 
 priv fn paragraph_of(r: ParagraphRow) -> Paragraph fails { sql.Error } {
+    let own = std.json.decode<Own>(r.own) catch { _ => fail sql.Error.Decode }
+    let heard: Heard = match (r.take_text.clone(), r.take_choice.clone()) {
+        (.Some(text), .Some(choice)) => {
+            if text != r.text { .OldWords } else if choice_from(choice)? == own.over(choice_from(r.project_choice)?) { .Current } else { .OtherVoice }
+        }
+        _ => .Nothing
+    }
     Paragraph {
-        id: r.id, project: r.project, text: r.text.clone(), own: std.json.decode<Own>(r.own) catch { _ => fail sql.Error.Decode },
+        id: r.id, project: r.project, text: r.text.clone(), own, heard,
         picked: r.picked, picked_by: match r.picked_by { "" => .None, by => .Some(Maker.named(by)) },
     }
 }
 
 pub fn paragraphs(project: i64) -> Vec<Paragraph> needs { sql.Db } fails { sql.Error } {
     let out: Vec<Paragraph> = []
-    for r in sql"SELECT id, project, text, own, picked, picked_by FROM voice_paragraphs WHERE project = $project ORDER BY position, id".query_as<ParagraphRow>()? {
+    for r in sql"${sql.frag(PARAGRAPH)} WHERE p.project = $project ORDER BY p.position, p.id".query_as<ParagraphRow>()? {
         out.push(paragraph_of(r)?)
     }
     out
 }
 
 pub fn paragraph(id: i64) -> Option<Paragraph> needs { sql.Db } fails { sql.Error } {
-    let .Some(r) = sql"SELECT id, project, text, own, picked, picked_by FROM voice_paragraphs WHERE id = $id".query_opt<ParagraphRow>()? else { return .None }
+    let .Some(r) = sql"${sql.frag(PARAGRAPH)} WHERE p.id = $id".query_opt<ParagraphRow>()? else { return .None }
     .Some(paragraph_of(r)?)
+}
+
+/// Adds all of `texts` at the end, spoken as `own` says, or nothing. `.None` when there is no such project.
+pub fn add_paragraphs(project: i64, texts: [str], own: Own) -> Option<Vec<i64>> needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    for text in texts { check_text(text)? }
+    let (now, json) = (now_ms(), std.json.encode(own))
+    let (there, ids) = sql.tx_write(|mut tx: sql.Tx| -> (bool, Vec<i64>) {
+        let ids: Vec<i64> = []
+        if tx.exec(sql"UPDATE voice_projects SET changed_ms = $now WHERE id = $project")? == 0 { return (false, ids) }
+        let count = tx.scalar<i64>(sql"SELECT count(*) FROM voice_paragraphs WHERE project = $project")?
+        if count.to_u64() + texts.len() > MOST_PARAGRAPHS { return (true, ids) }
+        let place = tx.scalar<i64>(sql"SELECT coalesce(max(position) + 1, 0) FROM voice_paragraphs WHERE project = $project")?
+        for i in 0..texts.len() {
+            ids.push(tx.scalar<i64>(sql"INSERT INTO voice_paragraphs (project, position, text, own) VALUES ($project, ${place + i.to_i64()}, ${texts[i]}, $json) RETURNING id")?)
+        }
+        (true, ids)
+    })?
+    if !there { return .None }
+    if ids.len() < texts.len() { fail no("A project has at most $MOST_PARAGRAPHS paragraphs") }
+    .Some(ids)
 }
 
 /// Adds a paragraph behind `after`, or at the end. `.None` when there is no such project.
@@ -261,14 +320,16 @@ pub fn add_paragraph(project: i64, text: str, after: Option<i64> = .None) -> Opt
 }
 
 priv fn check_text(text: str) fails { ports.Failure } {
-    if text.trim() == "" { fail no("There is nothing to say in this text") }
+    if !can_be_said(text) { fail no("There is nothing to say in this text") }
     if text.len() > LONGEST_PARAGRAPH { fail no("A paragraph has at most $LONGEST_PARAGRAPH bytes. Make two of it") }
 }
 
-/// Takes of the old words stay, but are not heard in the whole until the words are the same again.
+/// Takes of the old words stay, but are not heard in the whole until the words are the same again: then the
+/// last take of them is picked.
 pub fn edit_paragraph(id: i64, text: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
     check_text(text)?
-    change(id, sql"text = $text")?
+    let same = sql"SELECT t.id FROM voice_takes t WHERE t.paragraph = voice_paragraphs.id AND t.text = $text ORDER BY t.id = picked DESC, t.id DESC LIMIT 1"
+    change(id, sql"text = $text, picked = coalesce(($same), picked), picked_by = CASE WHEN coalesce(($same), picked) IS picked THEN picked_by ELSE '' END")?
 }
 
 pub fn set_own(id: i64, own: Own) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {

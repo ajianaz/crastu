@@ -2,13 +2,27 @@
 //
 // sherpa-onnx ends the process on a file it cannot use, so each one is checked here first, as in
 // sherpa_shim.c. The calls on one handle take turns.
+//
+// Everything that is done with the model happens on one thread of the handle. It has a low priority, which
+// the threads that the library starts on it take over, so a dictation goes first. And it gives the memory of
+// the model back when nobody has spoken for a while.
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#else
+#include <sys/resource.h>
+#endif
 #include "library.h"
 #include "sherpa-onnx/c-api/c-api.h"
 
@@ -44,32 +58,52 @@ typedef struct {
 } Api;
 
 typedef struct {
-  char *library_dir, *files[FILES];
-  int32_t threads;
-  pthread_mutex_t turn; // everything below belongs to its holder
-  Api api;
-  const SherpaOnnxOfflineTts *model; // NULL until loaded
-} Tts;
-
-typedef struct {
   float *samples;
   size_t count;
   int32_t rate;
 } Spoken;
 
+enum { NOTHING, LOAD, UNLOAD, SPEAK, STOP };
+
+typedef struct {
+  char *library_dir, *files[FILES];
+  int32_t threads;
+  uint64_t idle_ms;     // 0 keeps the model
+  pthread_mutex_t turn; // one caller at a time
+  pthread_t worker;     // belongs to the holder of the turn, as has_worker
+  int has_worker;
+  // Everything below belongs to the holder of the lock. The worker has it while it works.
+  pthread_mutex_t lock;
+  pthread_cond_t asked, answered;
+  int wish;
+  int32_t code;                     // what LOAD came to
+  const char *text;                 // what SPEAK is to say
+  const SherpaOnnxGenerationConfig *how;
+  Spoken *out;
+  Api api;
+  const SherpaOnnxOfflineTts *model; // NULL until loaded
+} Tts;
+
 static void free_tts(Tts *h) {
   free(h->library_dir);
   for (int i = 0; i < FILES; i++) free(h->files[i]);
   pthread_mutex_destroy(&h->turn);
+  pthread_mutex_destroy(&h->lock);
+  pthread_cond_destroy(&h->asked);
+  pthread_cond_destroy(&h->answered);
   free(h);
 }
 
 // Remembers the configuration and loads nothing. Returns 0 only when memory runs out.
 uint64_t crastu_tts_open(const uint8_t *library_dir, size_t library_dir_len, const uint8_t *model_dir,
-                         size_t model_dir_len, int32_t threads) {
+                         size_t model_dir_len, int32_t threads, uint64_t idle_ms) {
   Tts *h = calloc(1, sizeof *h);
   if (!h) return 0;
   pthread_mutex_init(&h->turn, NULL);
+  pthread_mutex_init(&h->lock, NULL);
+  pthread_cond_init(&h->asked, NULL);
+  pthread_cond_init(&h->answered, NULL);
+  h->idle_ms = idle_ms;
   h->threads = threads > 0 ? threads : DEFAULT_THREADS;
   h->library_dir = library_text(library_dir, library_dir_len);
   int ok = h->library_dir != NULL;
@@ -86,23 +120,6 @@ uint64_t crastu_tts_open(const uint8_t *library_dir, size_t library_dir_len, con
 static void unload(Tts *h) {
   if (h->model) h->api.destroy(h->model);
   h->model = NULL;
-}
-
-// Gives the memory of the model back. It is loaded again when it is needed.
-void crastu_tts_unload(uint64_t handle) {
-  Tts *h = (Tts *)(uintptr_t)handle;
-  if (!h) return;
-  pthread_mutex_lock(&h->turn);
-  unload(h);
-  pthread_mutex_unlock(&h->turn);
-}
-
-// Nobody may use the handle any more.
-void crastu_tts_close(uint64_t handle) {
-  Tts *h = (Tts *)(uintptr_t)handle;
-  if (!h) return;
-  unload(h);
-  free_tts(h);
 }
 
 static int read_varint(FILE *f, uint64_t *out) {
@@ -193,13 +210,89 @@ static int32_t load(Tts *h) {
   return h->model ? LOAD_OK : LOAD_REJECTED;
 }
 
+static void speak(Tts *h) {
+  if (!h->model) return;
+  const SherpaOnnxGeneratedAudio *audio = h->api.generate(h->model, h->text, h->how, NULL, NULL);
+  if (!audio) return;
+  if (audio->n > 0 && audio->sample_rate > 0 && (h->out->samples = malloc(audio->n * sizeof(float)))) {
+    memcpy(h->out->samples, audio->samples, audio->n * sizeof(float));
+    h->out->count = audio->n;
+    h->out->rate = audio->sample_rate;
+  }
+  h->api.destroy_audio(audio);
+}
+
+// Waits for a wish and returns it, or UNLOAD when none came in the idle time.
+static int next_wish(Tts *h) {
+  struct timespec until;
+  clock_gettime(CLOCK_REALTIME, &until);
+  until.tv_sec += (time_t)(h->idle_ms / 1000);
+  until.tv_nsec += (long)(h->idle_ms % 1000) * 1000000;
+  if (until.tv_nsec >= 1000000000) {
+    until.tv_sec++;
+    until.tv_nsec -= 1000000000;
+  }
+  while (h->wish == NOTHING) {
+    if (!h->model || !h->idle_ms) pthread_cond_wait(&h->asked, &h->lock);
+    else if (pthread_cond_timedwait(&h->asked, &h->lock, &until) == ETIMEDOUT && h->wish == NOTHING) return UNLOAD;
+  }
+  return h->wish;
+}
+
+static void *work(void *handle) {
+  Tts *h = handle;
+#ifdef __APPLE__
+  pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#else
+  setpriority(PRIO_PROCESS, 0, 10); // On Linux this is the thread alone.
+#endif
+  pthread_mutex_lock(&h->lock);
+  for (int wish = NOTHING; wish != STOP;) {
+    wish = next_wish(h);
+    if (wish == LOAD) h->code = load(h);
+    if (wish == SPEAK) speak(h);
+    if (wish == UNLOAD || wish == STOP) unload(h);
+    if (h->wish != NOTHING) {
+      h->wish = NOTHING;
+      pthread_cond_signal(&h->answered);
+    }
+  }
+  pthread_mutex_unlock(&h->lock);
+  return NULL;
+}
+
+// Starts the worker with the first wish. The turn has to be held.
+static int has_worker(Tts *h) {
+  if (h->has_worker) return 1;
+  pthread_attr_t attributes;
+  if (pthread_attr_init(&attributes) != 0) return 0;
+  // ONNX Runtime goes deep into a graph, and a thread of macOS has half a megabyte otherwise.
+  pthread_attr_setstacksize(&attributes, 8 << 20);
+  h->has_worker = pthread_create(&h->worker, &attributes, work, h) == 0;
+  pthread_attr_destroy(&attributes);
+  return h->has_worker;
+}
+
+// Has the worker do `wish` and waits for it. The lock has to be held, and the turn.
+static void ask(Tts *h, int wish) {
+  h->wish = wish;
+  pthread_cond_signal(&h->asked);
+  while (h->wish != NOTHING) pthread_cond_wait(&h->answered, &h->lock);
+}
+
 // Loads the model once; later calls return at once. Returns one of the LOAD codes. The caller has to
 // have checked tts.json.
 int32_t crastu_tts_load(uint64_t handle) {
   Tts *h = (Tts *)(uintptr_t)handle;
-  if (!h) return LOAD_MEMORY;
+  int32_t code = LOAD_MEMORY;
+  if (!h) return code;
   pthread_mutex_lock(&h->turn);
-  int32_t code = load(h);
+  if (has_worker(h)) {
+    pthread_mutex_lock(&h->lock);
+    ask(h, LOAD);
+    code = h->code;
+    pthread_mutex_unlock(&h->lock);
+  }
   pthread_mutex_unlock(&h->turn);
   return code;
 }
@@ -207,10 +300,36 @@ int32_t crastu_tts_load(uint64_t handle) {
 int32_t crastu_tts_is_loaded(uint64_t handle) {
   Tts *h = (Tts *)(uintptr_t)handle;
   if (!h) return 0;
-  pthread_mutex_lock(&h->turn);
+  pthread_mutex_lock(&h->lock);
   int32_t is = h->model != NULL;
-  pthread_mutex_unlock(&h->turn);
+  pthread_mutex_unlock(&h->lock);
   return is;
+}
+
+// Gives the memory of the model back. It is loaded again when it is needed.
+void crastu_tts_unload(uint64_t handle) {
+  Tts *h = (Tts *)(uintptr_t)handle;
+  if (!h) return;
+  pthread_mutex_lock(&h->turn);
+  if (h->has_worker) {
+    pthread_mutex_lock(&h->lock);
+    ask(h, UNLOAD);
+    pthread_mutex_unlock(&h->lock);
+  }
+  pthread_mutex_unlock(&h->turn);
+}
+
+// Nobody may use the handle any more.
+void crastu_tts_close(uint64_t handle) {
+  Tts *h = (Tts *)(uintptr_t)handle;
+  if (!h) return;
+  if (h->has_worker) {
+    pthread_mutex_lock(&h->lock);
+    ask(h, STOP);
+    pthread_mutex_unlock(&h->lock);
+    pthread_join(h->worker, NULL);
+  }
+  free_tts(h);
 }
 
 // Speaks one sentence with the loaded model and returns the sound, or 0. `language` is one of the
@@ -224,8 +343,10 @@ uint64_t crastu_tts_speak(uint64_t handle, const uint8_t *text, size_t text_len,
     if (language[i] < 'a' || language[i] > 'z') return 0;
   char *copy = library_text(text, text_len);
   Spoken *out = calloc(1, sizeof *out);
-  const SherpaOnnxGeneratedAudio *audio = NULL;
   if (copy && out) {
+    // The library stops at a zero, so the rest would be missing without a word.
+    for (size_t i = 0; i < text_len; i++)
+      if ((unsigned char)copy[i] < 0x20) copy[i] = ' ';
     // The text is cut into sentences before, so the model shall not cut it again.
     char extra[96];
     snprintf(extra, sizeof extra, "{\"lang\":\"%.*s\",\"seed\":%d,\"max_len\":100000}", (int)language_len,
@@ -237,13 +358,14 @@ uint64_t crastu_tts_speak(uint64_t handle, const uint8_t *text, size_t text_len,
     c.num_steps = steps;
     c.extra = extra;
     pthread_mutex_lock(&h->turn);
-    if (h->model) audio = h->api.generate(h->model, copy, &c, NULL, NULL);
-    if (audio && audio->n > 0 && audio->sample_rate > 0 && (out->samples = malloc(audio->n * sizeof(float)))) {
-      memcpy(out->samples, audio->samples, audio->n * sizeof(float));
-      out->count = audio->n;
-      out->rate = audio->sample_rate;
+    if (h->has_worker) {
+      pthread_mutex_lock(&h->lock);
+      h->text = copy;
+      h->how = &c;
+      h->out = out;
+      ask(h, SPEAK);
+      pthread_mutex_unlock(&h->lock);
     }
-    if (audio) h->api.destroy_audio(audio);
     pthread_mutex_unlock(&h->turn);
   }
   free(copy);

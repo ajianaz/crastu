@@ -110,13 +110,13 @@ fn run_program(spec: CommandSpec, folder: str, want: ports.SpeechWant) -> ports.
     let sound = if spec.sound is .Stdout { printed } else {
         std.sys.Fs.read_regular_bounded_nofollow(out, MOST_SOUND) catch { _ => fail broke("The program of this voice wrote no file, or a very large one") }
     }
-    let clip = audio.decode_wav_mono(sound.view_of()) catch { _ => fail broke("The program of this voice did not make a WAV recording") }
+    let clip = utterance.recording(sound.view_of()) ?? fail broke("The program of this voice did not make a WAV recording that Crastu can use")
     let (from, to) = utterance.heard(clip.samples, clip.sample_rate)
     if from == to { fail broke("The program of this voice made only silence") }
     ports.Speech { samples: clip.samples[from..to].to_vec(), rate: clip.sample_rate, parts: [] }
 }
 
-/// Runs it to its end and gives what it printed.
+/// Runs it to its end and gives what it printed. Whatever it started ends with it.
 priv fn run_for(spec: CommandSpec, args: Vec<str>, text: str, most: u64) -> std.bytes.Bytes
     needs { std.sys.Process, std.sys.Clock, ports.SpeechPace } fails { ports.Failure } {
     let command = std.sys.command(spec.program)
@@ -130,22 +130,28 @@ priv fn run_for(spec: CommandSpec, args: Vec<str>, text: str, most: u64) -> std.
     child.close_stdin()
     let got = std.bytes.Bytes.new()
     let problem: Option<ports.Failure> = .None
-    while problem is .None {
-        match try child.read_stdout_within(mut got, LOOK_NS) {
-            .Ok(n) => {
-                if n == 0 { break }
-                if got.len() > most { problem = .Some(broke("The program of this voice sent more than a recording can have")) }
+    let open = true
+    let exit: Option<std.sys.Exit> = .None
+    // A program can close its output and go on working.
+    while problem is .None && exit is .None {
+        if !open {
+            match try child.wait_within(LOOK_NS) {
+                .Ok(e) => exit = e
+                .Err(e) => if !(e.kind is .TimedOut) { problem = .Some(broke("The program of this voice was ended")) }
             }
-            .Err(e) => if !(e.kind is .TimedOut) { problem = .Some(broke("The program of this voice could not be read")) }
+        } else {
+            match try child.read_stdout_within(mut got, LOOK_NS) {
+                .Ok(n) => open = n > 0
+                .Err(e) => if !(e.kind is .TimedOut) { problem = .Some(broke("The program of this voice could not be read")) }
+            }
+            if got.len() > most { problem = .Some(broke("The program of this voice sent more than a recording can have")) }
         }
+        if exit is .Some { break }
         if problem is .None && !ports.SpeechPace.go_on(0.0) { problem = .Some(ports.speech_stopped()) }
         if problem is .None && std.sys.Clock.now() > until { problem = .Some(ports.Failure { kind: .Timeout, message: "The program of this voice took too long" }) }
     }
-    if problem is .Some(f) {
-        child.abort()
-        fail f
-    }
-    let exit = child.close_exit() catch { _ => fail broke("The program of this voice took too long or was ended") }
-    if exit != (.Code { code: 0 }) { fail broke("The program of this voice ended with an error") }
+    child.abort()
+    if problem is .Some(f) { fail f }
+    if exit != .Some(.Code { code: 0 }) { fail broke("The program of this voice ended with an error") }
     got
 }

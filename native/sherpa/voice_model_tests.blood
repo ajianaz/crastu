@@ -98,3 +98,49 @@ test "the voice model speaks the same twice, another take differently, and loads
         assert fast.samples.len() * 5 < first.samples.len() * 4
     }
 }
+
+/// Whether the model is given back within half a minute.
+fn is_given_back(h: u64) -> bool needs { Tts, std.sys.Clock } {
+    for _ in 0..600u64 {
+        if Tts.is_loaded(h) == 0 { return true }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+/// How many threads of this process have given way. The nineteenth field of `stat` in Linux is the priority.
+fn low_threads() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for t in std.sys.Fs.list("/proc/self/task")? {
+        // One that has ended meanwhile.
+        let .Ok(bytes) = try std.sys.Fs.read("/proc/self/task/${t.name}/stat") else { continue }
+        let line = (bytes.to_str() ?? "").clone()
+        let from = line.find(")") ?? continue
+        let fields = line[from..line.len()].clone()
+        let after = fields.split(" ")
+        if after.len() > 17 && after[17] == "10" { n += 1 }
+    }
+    n
+}
+
+@tag("model") @timeout(ms: 300000)
+test "the voice model works on threads that give way, and is given back when nobody speaks" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, Tts } {
+        if !voice_is_here() { return }
+        let h = open_voice(VoiceConfig { idle_ms: 400, ..voice_config() })
+        defer close_voice(h)
+        let line = Line { text: "Satu dua tiga empat lima.", language: "id", voice: 1, steps: 5, speed: 1.0, seed: 0 }
+        load_voice(h, "$VOICES_AT/supertonic-3")?
+        let whole = speak_line(h, line) ?? fail std.NotFound {}
+        // The one that works, and the other one of the library.
+        if std.os.target() is .Linux { assert low_threads()? >= 2 }
+        assert is_given_back(h)
+        assert speak_line(h, line) is .None
+        load_voice(h, "$VOICES_AT/supertonic-3")?
+        // The words behind a zero are spoken too.
+        let cut = speak_line(h, Line { text: "Satu dua\0 tiga empat lima.", ..line.clone() }) ?? fail std.NotFound {}
+        assert cut.0.len() * 10 > whole.0.len() * 8
+        Tts.unload(h)
+        assert Tts.is_loaded(h) == 0
+    }
+}
