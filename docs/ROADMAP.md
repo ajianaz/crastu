@@ -8,13 +8,13 @@ Progress lives in the GitHub [milestones](https://github.com/ajianaz/crastu/mile
 
 | State | Meaning |
 |---|---|
-| Built | The code is in the app and its automatic tests pass, on Linux and in the full macOS run of 2027-01-01 (commit `0c87ab45`, 1507 tests) |
+| Built | The code is in the app and its automatic tests pass, on Linux and in the full macOS run of 2027-01-01 (commit `46c106e5`, 1864 tests) |
 | Partly | Some of it is built. The row says what is missing |
 | Parts only | Packages exist and are tested, but the app does not offer the feature |
 | Not started | No Blood code |
 | Paused, Cut | Left out on purpose, for now or for good |
 
-**Nothing has been tried by hand on a Mac yet**, whatever its state. "Built" says that the tests pass, not that it works in daily use. The steps for a person are in [MAC-TEST.md](MAC-TEST.md). On Linux the auto-clipper was tried by hand in its real window, from a video to a finished clip, without sound and without finding faces.
+**Nothing has been tried by hand on a Mac yet**, whatever its state. "Built" says that the tests pass, not that it works in daily use. The steps for a person are in [MAC-TEST.md](MAC-TEST.md). On Linux the auto-clipper was tried by hand in its real window, from a video to a finished clip, without sound and without finding faces. The Voice and Edit pages were tried the same way, from empty data to a WAV with subtitles and to a finished film, without sound and without the file dialogs, which Linux does not have.
 
 ## How the plan works
 
