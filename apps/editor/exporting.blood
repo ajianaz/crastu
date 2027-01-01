@@ -31,16 +31,16 @@ pub layer RealMakes(move fonts: render.Fonts): Makes needs { jobs.Queue, ports.M
 }
 
 /// Runs the exports of this package and passes the other jobs on. Provide it over the worker of the app.
-pub layer EditorJobs: jobs.Worker needs { jobs.Worker, jobs.Queue, Board, Makes, std.sys.Fs } {
+pub layer EditorJobs: jobs.Worker needs { jobs.Worker, jobs.Queue, Board, Library, Makes, std.sys.Fs } {
     fn run(job: jobs.Job) -> str fails { ports.Failure } { if job.kind == EXPORT { run_export(job) } else { jobs.Worker.run(job)? } }
 }
 
-priv fn run_export(job: jobs.Job) -> str needs { Board, Makes, jobs.Queue, std.sys.Fs } {
+priv fn run_export(job: jobs.Job) -> str needs { Board, Library, Makes, jobs.Queue, std.sys.Fs } {
     let done = r#"{"state":"done"}"#
     let .Ok(t) = try std.json.decode<Ticket>(job.input) else { return done }
     let .Some(l) = Board.take_load(t.ticket) else { return done }
     let result: Result<clips.Made, ports.Failure> = try {
-        match same_files(l.files, job.id)? {
+        match same_files(l.order.project, l.files, job.id)? {
             .None => .Ok(.Cancelled)
             .Some(files) => {
                 let made = try Makes.make(l.order, files, l.work, l.name, l.anyway, job.id)
@@ -59,11 +59,20 @@ priv fn run_export(job: jobs.Job) -> str needs { Board, Makes, jobs.Queue, std.s
 }
 
 /// The files as they are now, each with the content that it had when the export was ordered. One that was only
-/// touched is read as a whole for that. `.None` when the job was cancelled meanwhile.
-priv fn same_files(files: Vec<ingest.Pinned>, job: core.Id<core.Job>) -> Option<Vec<ingest.Pinned>> needs { jobs.Queue, std.sys.Fs } fails { ports.Failure } {
+/// touched is read as a whole and compared. Its hash may have been found since the order; while nobody knows it,
+/// its size, beginning and end decide, as they did when it was ordered. `.None` when the job was cancelled meanwhile.
+priv fn same_files(p: timeline.Project, files: Vec<ingest.Pinned>, job: core.Id<core.Job>) -> Option<Vec<ingest.Pinned>> needs { Library, jobs.Queue, std.sys.Fs } fails { ports.Failure } {
     let out: Vec<ingest.Pinned> = []
     for f in files {
-        let now = ingest.same_content(f, { _ => !jobs.Queue.is_cancelled(job) }) catch { _ => fail file_changed(f) }
+        let known = f.clone()
+        if !f.has_hash() && !ingest.is_unchanged(f) {
+            let .Some(at) = p.sources.find_index({ s => s.path == f.path }) else { fail file_changed(f) }
+            let again = Library.pin(f.path, p.sources[at].fingerprint) catch { ports.Failure { kind, message } => { if is_file(f.path) { fail ports.Failure { kind, message } }; fail file_changed(f) } }
+            let .Some(now) = again else { fail file_changed(f) }
+            if !now.has_hash() { out.push(now); continue }
+            known = f.with_hash_of(now)
+        }
+        let now = ingest.same_content(known, { _ => !jobs.Queue.is_cancelled(job) }) catch { _ => fail file_changed(f) }
         let .Some(same) = now else { return .None }
         out.push(same)
     }
