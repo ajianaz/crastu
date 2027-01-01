@@ -10,6 +10,8 @@ priv enum Typed {
     Edit { paragraph: i64, text: str }
     Add { text: str }
     Split { paragraph: i64, second: str }
+    /// `first` and `second` are the two as they were.
+    Join { paragraph: i64, next: i64, first: str, second: str }
 }
 
 /// An order whose text is nowhere else until the app has answered.
@@ -19,6 +21,7 @@ priv struct Unanswered { number: u64, project: i64, what: Typed }
 /// Why `text` cannot be a paragraph. The app has the same rule.
 priv fn text_problem(text: str) -> Option<str> {
     if text.trim() == "" { return .Some("An empty paragraph is not kept. Delete it instead, or type something.") }
+    if text.len() > LONGEST_DRAFT { return .Some("This is too long, and is not kept when Crastu closes. Save it as a text file and use Import.") }
     if text.len() > LONGEST_PARAGRAPH { return .Some("This is too long for one paragraph. Make two of it.") }
     if !utterance.has_words(text) { return .Some("There is nothing to say in this yet. Type a letter or a digit.") }
     .None
@@ -39,12 +42,22 @@ priv fn type_paragraph(mut c: VoiceState, text: str) {
     let project = x.id
     c.comes = .None
     c.splitting = false
+    type_into(mut c, project, paragraph, text)
+}
+
+/// A blank text is no draft.
+priv fn order_draft(mut c: VoiceState, project: i64, paragraph: Option<i64>, text: str) {
+    if text.len() > LONGEST_DRAFT { return }
+    voice_order(mut c, .KeepDraft { project, paragraph, text: Private { text: if text.trim() == "" { "" } else { text.clone() } } })
+}
+
+priv fn type_into(mut c: VoiceState, project: i64, paragraph: i64, text: str) {
     c.unanswered.retain { u => !(u.what is .Edit { paragraph: of, .. } && of == paragraph) }
     if text_problem(text) is .Some(_) {
         let before = c.drafts.lookup(paragraph) ?? ""
         c.drafts.insert(paragraph, text.clone())
         // An empty one is only in the field.
-        if before.trim() != "" || text.trim() != "" { voice_order(mut c, .KeepDraft { project, paragraph: .Some(paragraph), text: Private { text: text.clone() } }) }
+        if before.trim() != "" || text.trim() != "" { order_draft(mut c, project, .Some(paragraph), text) }
         return
     }
     let _ = c.drafts.remove(paragraph)
@@ -59,7 +72,7 @@ priv fn drop_draft(mut c: VoiceState) {
 
 priv fn type_fresh(mut c: VoiceState, project: i64, text: str) {
     c.fresh.insert(project, text.clone())
-    voice_order(mut c, .KeepDraft { project, paragraph: .None, text: Private { text: text.clone() } })
+    order_draft(mut c, project, .None, text)
 }
 
 /// Adds the paragraph that was typed, when it can be one.
@@ -105,6 +118,8 @@ priv fn next_to_join(c: VoiceState) -> Option<i64> {
     let .Some(x) = open_voice(c) else { return .None }
     let .Some(i) = place_on_screen(c) else { return .None }
     if i + 1 >= x.paragraphs.len() { return .None }
+    // Another one may be on its way to the place behind it.
+    if c.unanswered.any({ u => u.project == x.id && !(u.what is .Edit { .. }) }) { return .None }
     let (first, next) = (x.paragraphs[i].id, x.paragraphs[i + 1].id)
     if c.drafts.contains(first) || c.drafts.contains(next) || x.paragraphs[i].text.len() + x.paragraphs[i + 1].text.len() >= LONGEST_PARAGRAPH { return .None }
     .Some(next)
@@ -115,7 +130,15 @@ priv fn join_next_one(mut s: State) {
     let .Some(next) = next_to_join(s.voice) else { return }
     let .Some(paragraph) = s.voice.paragraph else { return }
     let .Some(x) = open_voice(s.voice) else { return }
-    if x.paragraphs.any({ p => p.id == next && p.takes > 0 }) { ask(mut s, .JoinParagraphs { paragraph, next }) } else { voice_order(mut s.voice, .Merge { paragraph, next }) }
+    if x.paragraphs.any({ p => p.id == next && p.takes > 0 }) { ask(mut s, .JoinParagraphs { paragraph, next }) } else { join(mut s.voice, paragraph, next) }
+}
+
+priv fn join(mut c: VoiceState, paragraph: i64, next: i64) {
+    let .Some(first) = text_in_script(c, paragraph) else { return }
+    let .Some(second) = text_in_script(c, next) else { return }
+    let project = c.project ?? 0
+    voice_order(mut c, .Merge { paragraph, next })
+    c.unanswered.push(Unanswered { number: c.last_order, project, what: .Join { paragraph, next, first, second } })
 }
 
 /// What the app kept from before. What is typed here is newer.
@@ -156,7 +179,16 @@ priv fn give_back(mut c: VoiceState, u: Unanswered) {
             // The field had only the first half since, and may have been changed.
             let now = c.drafts.lookup(paragraph) ?? text_in_script(c, paragraph) ?? ""
             if now.contains(second) { return }
-            if now != "" && c.paragraph == Option.Some(paragraph) { type_paragraph(mut c, "$now $second") } else { add_to_fresh(mut c, u.project, second) }
+            if now != "" { type_into(mut c, u.project, paragraph, "$now $second") } else { add_to_fresh(mut c, u.project, second) }
+        }
+        .Join { paragraph, next, first, second } => {
+            // What was typed since has the words of the second one, which is still there.
+            let now = c.drafts.lookup(paragraph) ?? text_in_script(c, paragraph) ?? ""
+            if now == first || text_in_script(c, next) is .None { return }
+            let tail = " ${second.trim()}"
+            // Once only: the same words elsewhere are the user's own.
+            let parts: Option<std.text.Pair> = try now.split_once(tail)
+            if parts is .Some(p) { type_into(mut c, u.project, paragraph, "${p.before}${p.after}") }
         }
     }
 }

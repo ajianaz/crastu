@@ -76,7 +76,7 @@ Send `.History(.Refresh)` after a deletion too: a text may have come in meanwhil
 - **The model of the built-in voices** is the catalogue's `supertonic-3`. While it is missing the page shows its card, which downloads it through `Models` like any other.
 - **A typed key** is in the form only until it is saved, or until the page or the window is left. The rest of the form stays until the app says that the engine is saved.
 - **Publish after every order**, also when it did nothing. While the database does not take an order, leave `orders_seen` before it.
-- **What is typed is never lost** (`voice_text.blood`). A text that can be a paragraph is ordered with every key. Any other one (empty, over `LONGEST_PARAGRAPH`, or without a letter or a digit, the rule of `utterance.has_words`) stays in its field and goes to the app as `KeepDraft`, which gives it back in `OpenVoice.drafts` and `fresh`. An order that is refused gives its text back to the field.
+- **What is typed is never lost** (`voice_text.blood`). A text that can be a paragraph is ordered with every key. Any other one (empty, over `LONGEST_PARAGRAPH`, or without a letter or a digit, the rule of `utterance.has_words`) stays in its field and goes to the app as `KeepDraft`, which gives it back in `OpenVoice.drafts` and `fresh`. One over `LONGEST_DRAFT` stays in the field only, and the page says that it is not kept. An order that is refused gives its text back to the field.
 - **When the app ends**, call `shell.leave_voice(mut s)` once: it passes on the last orders, and adds the paragraph that was typed and not added.
 - `Fit` marks a take of older words, or of another voice or speed. Both stay playable. Only a take of the words of now can be exported.
 

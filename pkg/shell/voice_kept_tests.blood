@@ -246,3 +246,54 @@ test "the palette over the export window leaves the focus in that window" {
         assert update(mut s, .Voice(.Form(.Close))) == Option<Focus>.Some(.Control(7))
     }
 }
+
+test "a paragraph that is added right after a split comes behind both halves" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        pick(mut s, 1)
+        let _ = update(mut s, .Voice(.SplitAfter(0)))
+        let _ = update(mut s, .Voice(.FreshTyped(private("Last."))))
+        let _ = update(mut s, .Voice(.Add))
+        settle(mut s)
+        assert texts(s) == ["The first paragraph of the file.", "The second one.", "It has two sentences.", "Last."]
+    }
+}
+
+test "words are not there twice when a join is refused and the field was used since" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        let second = "The second one. It has two sentences."
+        // While one is on its way, nobody knows what stands behind.
+        edit_voice() { mut w => w.is_slow = true }
+        tell_voice(mut s, .FreshTyped(private("New.")))
+        tell_voice(mut s, .Add)
+        assert !named(editor_of(s).buttons, "Join with next").enabled
+        edit_voice() { mut w => w.is_slow = false }
+        settle(mut s)
+        pick(mut s, 1)
+        edit_voice() { mut w => w.is_slow = true }
+        press(mut s, named(editor_of(s).buttons, "Join with next"))
+        tell_voice(mut s, .Typed(private("Newer. $second")))
+        // An agent put one in between.
+        edit_voice() { mut w => w.next += 1; let id = w.next; put_at(mut w.scripts[0].paragraphs, 2, VoiceParagraph { id, text: "Agent." }); w.is_slow = false }
+        settle(mut s)
+        assert texts(s) == ["The first paragraph of the file.", "Newer.", "Agent.", second]
+    }
+}
+
+test "blank text is no draft, and one that is far too long says that it is not kept" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        tell_voice(mut s, .Typed(private("***")))
+        tell_voice(mut s, .Typed(private("  ")))
+        assert FakeVoiceControl.voice_world().scripts[0].drafts.is_empty()
+        tell_voice(mut s, .Typed(private("***")))
+        let count = voice_orders().len()
+        let book = "kata ".repeat(30_000)
+        tell_voice(mut s, .Typed(private(book)))
+        let assert .Some(why) = editor_of(s).problem
+        assert editor_of(s).field.text == book && why.contains("Import") && voice_orders().len() == count
+        tell_voice(mut s, .FreshTyped(private(book)))
+        assert fresh_of(s).error is .Some(why) && why.contains("Import") && voice_orders().len() == count
+    }
+}

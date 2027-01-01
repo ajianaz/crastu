@@ -29,12 +29,12 @@ priv fn do_order(mut b: Book, place: voiceover.Place, number: u64, o: shell.Voic
 } {
     b.orders_seen = std.num.max(b.orders_seen, number)
     if has_to_be_stored(o) {
-        b.waiting.push((number, o.clone()))
+        wait(mut b, number, o)
         if b.waiting.len() == 1 { store_waiting(mut b, place) }
         return
     }
-    // What waits comes first.
-    if is_change(o) && !b.waiting.is_empty() { return refuse(mut b, number, BUSY) }
+    // What waits comes first, and nothing is spoken or exported in the old words.
+    if (is_change(o) || o is .Speak { .. } | .Export { .. }) && !b.waiting.is_empty() { return refuse(mut b, number, BUSY) }
     try {
         let made = carry_out(mut b, place, number, o)?
         // This one is answered by the dialog.
@@ -42,8 +42,37 @@ priv fn do_order(mut b: Book, place: voiceover.Place, number: u64, o: shell.Voic
     } catch { ports.Failure { message, .. } => refuse(mut b, number, sentence(message)), e => refuse(mut b, number, unkept(e)) }
 }
 
+/// Puts an order behind those that wait. A newer text of the same paragraph takes the place of the last one, so
+/// that a long wait does not keep a copy for every key.
+priv fn wait(mut b: Book, number: u64, o: shell.VoiceOrder) {
+    if !b.waiting.is_empty() && replaces(o, b.waiting[b.waiting.len() - 1].1) {
+        let last = b.waiting.len() - 1
+        let old = b.waiting[last].0
+        let _ = b.waiting.try_remove(last)
+        done(mut b, old, .None)
+    }
+    b.waiting.push((number, o.clone()))
+}
+
+priv fn replaces(new: shell.VoiceOrder, old: shell.VoiceOrder) -> bool {
+    match new {
+        .Edit { paragraph, .. } => old is .Edit { paragraph: p, .. } && p == paragraph || old is .KeepDraft { paragraph: p, .. } && p == .Some(paragraph)
+        .KeepDraft { project, paragraph, .. } => old is .KeepDraft { project: q, paragraph: p, .. } && q == project && p == paragraph
+        _ => false
+    }
+}
+
+/// How long a locked database is waited for. False when that could not be set: then it only takes longer.
+priv fn patience(ms: u64) -> bool needs { sql.Db } {
+    let set = try sql"PRAGMA busy_timeout = ${sql.unsafe_raw("$ms")}".exec()
+    set.is_ok()
+}
+
 /// Stores what waits, until the database does not take one.
 priv fn store_waiting(mut b: Book, place: voiceover.Place) needs { Board, Listen, sql.Db, std.sys.Fs, std.sys.Clock } {
+    if b.waiting.is_empty() { return }
+    let _ = patience(TYPED_BUSY_MS)
+    defer { let _ = patience(BUSY_MS) }
     while !b.waiting.is_empty() {
         let (number, o) = (b.waiting[0].0, b.waiting[0].1.clone())
         try { let made = change(mut b, place, number, o)?; done(mut b, number, made) } catch {
@@ -97,6 +126,7 @@ priv fn carry_out(mut b: Book, place: voiceover.Place, number: u64, o: shell.Voi
 /// The orders that change the database. Returns the id of what is new.
 priv fn change(mut b: Book, place: voiceover.Place, number: u64, o: shell.VoiceOrder) -> Option<i64> needs { Board, Listen, sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, ports.Failure } {
     if o is .KeepDraft { project, paragraph, text } {
+        if text.text.len() > shell.LONGEST_DRAFT { fail cannot("This text is too long to be kept") }
         keep_draft(project, paragraph ?? NEW_ONE, text.text)?
         // Reading everything again at every key would be a waste.
         if paragraph is .Some(id) && b.read.open.clone() is .Some(x) && x.id == project {
@@ -107,6 +137,8 @@ priv fn change(mut b: Book, place: voiceover.Place, number: u64, o: shell.VoiceO
         return .None
     }
     b.is_stale = true
+    // Also when it fails: a part may be done.
+    if b.unread is .None { b.unread = .Some(number) }
     match o {
         .NewProject { name } => return .Some(voice.add_project(name.text, "", voice.last_choice()?)?)
         .Duplicate { project } => return .Some(duplicate(project)?)
@@ -139,7 +171,7 @@ priv fn change(mut b: Book, place: voiceover.Place, number: u64, o: shell.VoiceO
             let _ = voice.set_own(paragraph, own_kept(own))?
         }
         .Move { paragraph, to } => { let _ = voice.move_paragraph(paragraph, to)? }
-        .Split { paragraph, first, second } => return split(mut b, place, paragraph, first.text, second.text)?
+        .Split { paragraph, first, second } => return split(mut b, place, number, paragraph, first.text, second.text)?
         .Merge { paragraph, next } => { owe(mut b)?; merge(mut b, place, paragraph, next)? }
         .Delete { paragraph } => {
             Listen.pause()
@@ -238,7 +270,7 @@ priv fn duplicate(project: i64) -> i64 needs { sql.Db, std.sys.Clock } fails { s
 }
 
 /// The second half first: when it cannot be a paragraph, nothing is changed.
-priv fn split(mut b: Book, place: voiceover.Place, paragraph: i64, first: str, second: str) -> Option<i64> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, ports.Failure } {
+priv fn split(mut b: Book, place: voiceover.Place, number: u64, paragraph: i64, first: str, second: str) -> Option<i64> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, ports.Failure } {
     let .Some(p) = voice.paragraph(paragraph)? else { fail cannot("This paragraph was deleted") }
     if b.half is .None { b.half = voice.add_paragraph(p.project, second, .Some(paragraph))? }
     let .Some(new) = b.half else { fail cannot("This project was deleted") }
@@ -248,6 +280,7 @@ priv fn split(mut b: Book, place: voiceover.Place, paragraph: i64, first: str, s
         // The rest is done when the database works again.
         e => fail e
     }
+    b.added.insert(number, new)
     .Some(new)
 }
 

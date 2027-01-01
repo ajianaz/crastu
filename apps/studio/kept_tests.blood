@@ -154,6 +154,113 @@ test "an import is answered by its dialog, and a deleted engine does not come ba
     }
 }
 
+/// A book at work on a project with one paragraph, which was read.
+fn book_with(text: str, place: voiceover.Place) -> Book needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, ports.Failure, store.NewerSchema } {
+    let _ = store.migrate(voice.voice_schema())?
+    let _ = store.migrate(studio_schema())?
+    let b = Book { looked_at: (.Some(voice.add_project("Dana", text, voice.Choice {})?), .None) }
+    read_all(mut b, place)?
+    b.is_stale = false
+    b
+}
+
+fn edit(paragraph: i64, text: str) -> shell.VoiceOrder { .Edit { paragraph, text: note(text) } }
+
+@timeout(ms: 60000)
+test "a change that is stored and not read again is not claimed by the old script" {
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("studio")? }
+    provide { World, PageVoices } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        provide { sql.sqlite.Open(place.database, .{}) } {
+            let b = book_with("Satu.", place)?
+            let id = line(b.read, 0).id
+            keep_draft(b.looked_at.0 ?? 0, id, "***")?
+            read_all(mut b, place)?
+            do_order(mut b, place, 1, edit(id, "Dua."))
+            do_order(mut b, place, 2, .Play { take: 99 })
+            assert b.waiting.is_empty()
+            // The database goes away here.
+            let _ = without_database(mut b)
+            assert shell.Voices.snapshot().orders_seen == 0
+            read_all(mut b, place)?
+            b.is_stale = false
+            b.has_news = true
+            publish(mut b)
+            let s = shell.Voices.snapshot()
+            let assert .Some(x) = s.open
+            assert s.orders_seen == 2 && script(s) == ["Dua."] && x.drafts.is_empty()
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "while typed text waits, nothing is spoken, the rest goes on, and only the last text of a paragraph waits" {
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("studio")? }
+    provide { World, PageVoices } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        provide { sql.sqlite.Open(place.database, .{ busy_ms: BUSY_MS }) } {
+            let b = book_with("Satu.\n\nDua.", place)?
+            let project = b.looked_at.0 ?? 0
+            let (one, two) = (line(b.read, 0).id, line(b.read, 1).id)
+            let locked = std.sync.Atomic.new<u8>(0)
+            let over = std.sync.Atomic.new<u8>(0)
+            scope {
+                let other = fork { lock_until(place.database, locked, over) }
+                defer std.tasks.Task.join_ok(move other)
+                defer over.store(1, .Release)
+                wait_for(locked)
+                let from = std.sys.Clock.now()
+                do_order(mut b, place, 1, edit(one, "S"))
+                // Not the five seconds that other work waits.
+                assert std.sys.Clock.now() - from < 2_500_000_000
+                do_order(mut b, place, 2, edit(one, "Sa"))
+                do_order(mut b, place, 3, .KeepDraft { project, paragraph: .Some(two), text: note("*") })
+                do_order(mut b, place, 4, .KeepDraft { project, paragraph: .Some(two), text: note("**") })
+                do_order(mut b, place, 5, edit(two, "Dua lagi."))
+                do_order(mut b, place, 6, edit(one, "Satu lagi."))
+                assert [w.0 for w in b.waiting] == [2, 5, 6]
+                do_order(mut b, place, 7, .Speak { project, paragraphs: [one], again: false })
+                do_order(mut b, place, 8, .Export { project, file: .Wav, even_loudness: true, srt: false, vtt: false })
+                assert b.talk is .None && b.wants_folder is .None
+                assert b.answers.any({ a => a.number == 7 && a.refused == .Some(BUSY) }) && b.answers.any({ a => a.number == 8 && a.refused == .Some(BUSY) })
+            }
+            store_waiting(mut b, place)
+            assert b.waiting.is_empty() && [p.text.clone() for p in voice.paragraphs(project)?] == ["Satu lagi.", "Dua lagi."]
+            // One answer each, also for those that were replaced.
+            let numbers = [a.number for a in b.answers]
+            numbers.sort()
+            assert numbers == [1, 2, 3, 4, 5, 6, 7, 8]
+            do_order(mut b, place, 9, .Split { paragraph: two, first: note("Dua"), second: note("lagi.") })
+            do_order(mut b, place, 10, .Add { project, after: .Some(two), behind: .Some(9), text: note("Tiga.") })
+            assert [p.text.clone() for p in voice.paragraphs(project)?] == ["Satu lagi.", "Dua", "lagi.", "Tiga."]
+            do_order(mut b, place, 11, .KeepDraft { project, paragraph: .None, text: note("kata ".repeat(30_000)) })
+            do_order(mut b, place, 12, .KeepDraft { project, paragraph: .Some(one), text: note("  ") })
+            assert drafts(project)?.is_empty() && b.answers.any({ a => a.number == 11 && a.refused is .Some(_) })
+        }
+    }
+}
+
+fn wait_for(flag: std.sync.Atomic<u8>) needs { std.sys.Clock } {
+    while flag.load(.Acquire) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+/// Another program that writes until `over`.
+fn lock_until(database: str, locked: std.sync.Atomic<u8>, over: std.sync.Atomic<u8>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.r#test.Asserts } {
+    let went: Option<()> = try {
+        provide { sql.sqlite.Open(database, .{ busy_ms: 5000 }) } {
+            sql.tx_write(|mut tx: sql.Tx| {
+                let _ = tx.exec(sql"UPDATE voice_projects SET changed_ms = changed_ms")?
+                locked.store(1, .Release)
+                wait_for(over)
+            })?
+        }
+    }
+    locked.store(1, .Release)
+    assert went is .Some(_)
+}
+
 test "a database from before the drafts gets their table and keeps the rest" {
     let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("studio")? }
     provide { World } {

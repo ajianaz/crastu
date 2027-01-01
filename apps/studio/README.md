@@ -26,9 +26,9 @@ Add `studio_schema()` and `voice.voice_schema()` to the tables of the app. Fork 
 - **A key** goes to the Keychain with the server's origin. `studio_keys` notes only that there is one, so nothing asks the Keychain to draw a page. A key is never sent to another server.
 - **What was deleted** is cleaned out of the files of the database ten seconds after the last deletion, and not while something speaks or is exported. `studio_scrub` keeps what is owed over a restart.
 - **The end**: jobs are stopped first, then the orders that wait are stored, then the keys. A test of an engine is given up.
-- **Without a database**, or while another program locks it, what was typed waits in its order and is stored when the database works again. The page is told once, and shows its own text until then. Every other change is refused, and the page says that nothing was changed. When the app ends, every change waits, for ten seconds at most.
+- **Without a database**, or while another program locks it, what was typed waits in its order and is stored when the database works again. The page is told once, and shows its own text until then. Of one paragraph only the last text waits. Every other change is refused, and so are `Speak` and `Export`, which would use the old words, and the page says that nothing was changed. When the app ends, every change waits, for ten seconds at most.
 - **Every order has one answer**, with the id of what it made or why it was refused. It is handed over with the snapshot that has the change.
-- **A text that cannot be a paragraph** is in `studio_drafts` until it can, or until its paragraph or project is deleted.
+- **A text that cannot be a paragraph** is in `studio_drafts` until it can, or until its paragraph or project is deleted. One over `shell.LONGEST_DRAFT` is not kept, and the page says so.
 
 ## Tests
 
