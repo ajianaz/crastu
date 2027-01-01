@@ -1,5 +1,6 @@
 /// Films that exist only as a line of text in their file: `film SECONDS [silent] [blind] [unreadable] [boxed]
-/// [endless]`, the last for a file that does not say how long it is.
+/// [endless] [walker]`, `endless` for a file that does not say how long it is and `walker` for one in which
+/// somebody goes from the left to the right from second 23 to 27.
 /// The picture changes every 10 seconds, and somebody says a word every half second.
 namespace ingest
 
@@ -17,6 +18,7 @@ priv struct Reel {
     luma: bool
     width: u32
     boxed: bool
+    walker: bool = false
 }
 
 priv struct Projector {
@@ -68,7 +70,7 @@ priv layer Cinema: ports.Media, Booth needs { std.sys.Fs, std.sys.Clock } {
     }
     fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } {
         state.with { mut p => p.log.push(if want.format is .Luma { "luma" } else { "rgba" }) }
-        load(state, Reel { seconds: seconds_of(script_of(path)?), at: want.start_us / PICTURE_US, luma: want.format is .Luma, width: want.width, boxed: script_of(path)?.contains("boxed") })
+        load(state, Reel { seconds: seconds_of(script_of(path)?), at: want.start_us / PICTURE_US, luma: want.format is .Luma, width: want.width, boxed: script_of(path)?.contains("boxed"), walker: script_of(path)?.contains("walker") })
     }
     fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
         let r = turn(state, reader, 1)?
@@ -86,6 +88,12 @@ priv layer Cinema: ports.Media, Booth needs { std.sys.Fs, std.sys.Clock } {
             return .Some(ports.FrameInfo { at_us, width: 960, height: 540 })
         }
         pixels = Vec.filled(4 * 4, (shot % 250).to_u8())
+        if r.walker {
+            state.with { mut p => p.pictures += 1 }
+            // The walker's sign, and where in the picture, in hundredths.
+            pixels[0] = 255
+            pixels[1] = (10 + std.num.min(std.num.max(at_us, 23_000_000) - 23_000_000, 4_000_000) * 60 / 4_000_000).to_u8()
+        }
         .Some(ports.FrameInfo { at_us, width: 2, height: 2 })
     }
     fn open_audio(path: str, rate: u32, channels: u32, start_us: u64) -> u64 fails { ports.Failure } {
@@ -182,6 +190,7 @@ priv layer Senses: ports.SoundSense, ports.PictureSense {
     }
     /// One face, on the left in even shots and on the right in odd ones.
     fn faces(_width: u32, _height: u32, rgba: [u8]) -> Vec<ports.Area> fails { ports.Failure } {
+        if rgba[0] == 255 { return [.{ x: rgba[1].to_f32() / 100.0, y: 0.2, width: 0.1, height: 0.2 }] }
         [.{ x: if rgba[0] % 2 == 0 { 0.1 } else { 0.6 }, y: 0.2, width: 0.2, height: 0.3 }]
     }
     fn texts(_width: u32, _height: u32, _rgba: [u8]) -> Vec<ports.TextBox> fails { ports.Failure } {

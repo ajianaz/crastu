@@ -1,0 +1,67 @@
+/// Where the faces are. A look every two seconds does for somebody who sits. Where somebody has moved
+/// between two looks, the time around is looked at five times as often, so that a crop can follow them.
+namespace ingest
+
+/// Into so many parts a look is divided. It is odd, so the picture in the middle is used again.
+priv const PARTS: u64 = 5
+/// A face that is further from where it was, in its own sizes, has moved.
+priv const MOVES: f32 = 0.5
+
+/// A look whose faces are known, and whether somebody moved since the look before.
+priv struct Glance { look: Look, boxes: Vec<ports.TextBox>, moved: bool }
+
+/// False when the job was cancelled.
+priv fn look_for_faces(r: Run, path: str, f: ports.Facts, mut tracks: Tracks, mut pictures: Pictures) -> bool
+    needs { jobs.Queue, ports.Media, ports.PictureSense } fails { ports.Failure } {
+    let last: Option<Glance> = .None
+    // A shot of more than one look's length is looked at twice: once says nothing about movement.
+    for look in looks_by(f.cuts_us, f.info.duration_us, { long => (long + FACE_EVERY_US - 1) / FACE_EVERY_US }) {
+        if !go_on(r, look.from_us, f.info.duration_us) { return false }
+        let next = Glance { look, boxes: faces_at(path, look.at_us, mut pictures)?, moved: false }
+        if last is .Some(g) {
+            next.moved = !look.first_of_shot && somebody_moved(g.boxes, next.boxes)
+            if !take_in(r, path, g, g.moved || next.moved, mut tracks, mut pictures)? { return false }
+        }
+        last = .Some(move next)
+    }
+    if last is .Some(g) { if !take_in(r, path, g, g.moved, mut tracks, mut pictures)? { return false } }
+    go_on(r, 1, 1)
+}
+
+/// Adds a look, in parts when it is to be looked at `closely`. False when the job was cancelled.
+priv fn take_in(r: Run, path: str, g: Glance, closely: bool, mut tracks: Tracks, mut pictures: Pictures) -> bool
+    needs { jobs.Queue, ports.Media, ports.PictureSense } fails { ports.Failure } {
+    if !closely {
+        follow(mut tracks, g.look, g.boxes)
+        return true
+    }
+    let long = g.look.to_us - g.look.from_us
+    for k in 0..PARTS {
+        if jobs.Queue.is_cancelled(r.job) { return false }
+        let (from_us, to_us) = (g.look.from_us + long * k / PARTS, g.look.from_us + long * (k + 1) / PARTS)
+        let part = Look { at_us: middle_us(from_us, to_us), from_us, to_us, first_of_shot: g.look.first_of_shot && k == 0 }
+        if k == PARTS / 2 { follow(mut tracks, part, g.boxes) } else { follow(mut tracks, part, faces_at(path, part.at_us, mut pictures)?) }
+    }
+    true
+}
+
+/// The length of a file can be a little more than its last picture; nobody is seen there.
+priv fn faces_at(path: str, at_us: u64, mut pictures: Pictures) -> Vec<ports.TextBox>
+    needs { ports.Media, ports.PictureSense } fails { ports.Failure } {
+    let .Some(frame) = picture_at(mut pictures, path, at_us)? else { return [] }
+    [ports.TextBox { text: "", area: a } for a in ports.PictureSense.faces(frame.width, frame.height, pictures.pixels)?]
+}
+
+/// Whether a face of the one look may have become one of the other: both have somebody who is not in the
+/// other. Small faces in the background do not count, and neither does a face that is only missed.
+priv fn somebody_moved(a: [ports.TextBox], b: [ports.TextBox]) -> bool {
+    let largest: f32 = 0.0
+    for x in a { largest = std.num.max(largest, x.area.width) }
+    for x in b { largest = std.num.max(largest, x.area.width) }
+    alone(a, b, largest / 2.0) && alone(b, a, largest / 2.0)
+}
+
+/// Whether a face of `a`, at least `least` wide, has none of `b` in its place.
+priv fn alone(a: [ports.TextBox], b: [ports.TextBox], least: f32) -> bool {
+    a.any { x => x.area.width >= least && !b.any({ y => stays(x.area, y.area, MOVES) }) }
+}
