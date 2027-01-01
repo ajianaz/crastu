@@ -59,7 +59,14 @@ pub layer Live: Checks needs { std.sys.Clock } {
         }
     }
     fn close() { line.close() }
-    fn next() -> Option<u64> { (try line.recv()).ok() }
+    fn next() -> Option<u64> {
+        while (try line.recv()) is .Ok(run) {
+            let now = now_ms()
+            // Nobody waits for one that took too long, so it is not sent any more.
+            if notes.with({ mut n => n.waiting is .Some(w) && w.run == run && now - w.since_ms < LIMIT_MS }) { return .Some(run) }
+        }
+        .None
+    }
     fn finish(run: u64, outcome: shell.UpdateOutcome) {
         let now = now_ms()
         // One that took too long has its outcome already.
@@ -102,24 +109,32 @@ fn judge(found: Result<Option<update.Version>, ports.Failure>, version: str) -> 
 }
 
 pub layer ShellUpdates: shell.Updates needs { Checks, crastu.prefs.Prefs, core.NetSwitch, std.sys.Clock } {
+    /// The last answer of this run, also when it could not be saved.
+    let answered: std.sync.Mutex<Option<u64>> = no_answer()
     fn check_updates() { Checks.start(true) }
     fn consider_updates(daily: bool) {
-        if daily && !core.NetSwitch.is_offline() && Checks.is_free() && is_due() { Checks.start(false) }
+        if daily && !core.NetSwitch.is_offline() && Checks.is_free() && is_due(answered.with({ mut a => a })) { Checks.start(false) }
     }
     fn take_update() -> Option<shell.UpdateResult> {
         let result = Checks.take()?
+        // `Checks` itself waits after a failure.
+        if result.outcome is .Failed { .. } { return .Some(result) }
+        let now = wall_ms()
+        answered.with { mut a => a = .Some(now) }
         // Not saved: then the next start of the app asks again.
-        if !(result.outcome is .Failed { .. }) { crastu.prefs.Prefs.put(CHECKED_KEY, .Some(std.json.Value.from_u64(wall_ms()))) ?? () }
+        crastu.prefs.Prefs.put(CHECKED_KEY, .Some(std.json.Value.from_u64(now))) ?? ()
         .Some(result)
     }
 }
 
+fn no_answer() -> std.sync.Mutex<Option<u64>> { std.sync.Mutex.new(.None) }
+
 fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64() }
 
 /// Whether the last answer is a day old. One from the future was noted under a wrong clock.
-fn is_due() -> bool needs { crastu.prefs.Prefs, std.sys.Clock } {
-    let .Some(v) = crastu.prefs.Prefs.value(CHECKED_KEY) else { return true }
-    let .Some(then) = v.as_u64() else { return true }
+fn is_due(answered: Option<u64>) -> bool needs { crastu.prefs.Prefs, std.sys.Clock } {
+    let saved: Option<u64> = if crastu.prefs.Prefs.value(CHECKED_KEY) is .Some(v) { v.as_u64() } else { .None }
+    let .Some(then) = (if answered is .Some(_) { answered } else { saved }) else { return true }
     let now = wall_ms()
     then > now || now - then >= DAY_MS
 }

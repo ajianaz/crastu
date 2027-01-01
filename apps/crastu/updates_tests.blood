@@ -65,6 +65,43 @@ test "a check that hangs ends by itself, and its late answer counts for nothing"
     } }
 }
 
+/// Settings on a full disk.
+layer Full: crastu.prefs.Prefs {
+    fn readable() -> bool { true }
+    fn value(_key: str) -> Option<std.json.Value> { .None }
+    fn put(_key: str, _value: Option<std.json.Value>) fails { ports.Failure } { fail ports.Failure { kind: .Internal, message: "the disk is full" } }
+}
+
+test "an answer that cannot be saved still counts for the day" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, Full, core.NetGate(false), crastu.updates.Live, crastu.updates.ShellUpdates } {
+        for outcome in [shell.UpdateOutcome.Newest, .NoRelease, .Newer { version: "9.0.0" }] {
+            shell.Updates.consider_updates(true)
+            assert answer(outcome) is .Some(_)
+            for _ in 0..50u64 {
+                shell.Updates.consider_updates(true)
+                assert crastu.updates.Checks.is_free()
+                pass(60)
+            }
+            pass(DAY)
+        }
+    } }
+}
+
+test "a check that nobody waits for is not sent" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, crastu.updates.Live } {
+        // The thread was busy with something that hung.
+        crastu.updates.Checks.start(true)
+        pass(20)
+        assert crastu.updates.Checks.take() is .Some(_)
+        crastu.updates.Checks.start(true)
+        assert crastu.updates.Checks.next() == .Some(2)
+        pass(20)
+        crastu.updates.Checks.start(true)
+        crastu.updates.Checks.close()
+        assert crastu.updates.Checks.next() is .None
+    } }
+}
+
 test "a click while the app asks by itself gets that answer" {
     provide { std.sys.Host } { provide { std.sys.Clock.Test, crastu.updates.Live } {
         crastu.updates.Checks.start(false)
