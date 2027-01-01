@@ -84,6 +84,23 @@ Two lanes joined the parts, both merged:
 | Export | `perf/export` | `pkg/render/line.blood`: decode, draw and encode side by side, with the same pictures as before |
 | Agent tools | `feat/agent-export` | `asset_import` and `clip_export`, which ask the user first |
 
+## Finishing P1 to P4
+
+The owner asked on 2027-01-01 to finish P1 to P4, tested without a Mac as far as that goes. So the voice studio is no longer paused.
+
+Wave 8, at the same time:
+
+| Lane | Branch | Owns | Delivers |
+|---|---|---|---|
+| Dictation | `feat/dictation-v01` | `pkg/dictation`, `native/mac_audio`, the dictation settings, `pkg/update` | A style per app, a microphone that is ready before the key, the update check, a quick start and known issues |
+| Voice engine | `feat/voice-engine` | `pkg/ports/voice.blood`, `native/sherpa`, `pkg/voice`, the catalogue entry | Supertonic 3 with its ten voices, engines of the user, a script with takes, WAV and SRT |
+| Crop | `feat/follow-crop` | `apps/film` (framing) | A crop that follows a face |
+| Editor session | `feat/editor-session` | `pkg/timeline`, `apps/editor`, `apps/film/project.blood` | A clip saved as a project, autosave, export, and the tools `timeline_get`, `timeline_apply_edits`, `export_render` |
+
+Wave 9, on top of it: the Voice page and the Editor page from the design boards (Screen 3 and Screen 5), the wiring in `apps/crastu`, and the voice tools. Then the whole is tried in its real window on Linux, and one macOS run ends it.
+
+**What stays for the owner:** the hands-on test on a Mac, the Apple certificate with the signed and notarised release, and the judgement of voices by ear. A phase is only closed when its exit criteria in [ROADMAP.md](ROADMAP.md) are met, those included.
+
 ## Paused until something needs it
 
-Windows, mobile, and the voice studio (B3).
+Windows and mobile.

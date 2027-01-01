@@ -32,7 +32,7 @@ Progress lives in the GitHub [milestones](https://github.com/ajianaz/crastu/mile
 |---|---|---|---|---|
 | [P0 Foundation](#p0-foundation) | Workspace, core, agents, design system, shell | none | Built | Hands-on test on a Mac (#4, #7, #56) |
 | [P1 Dictation](#p1-dictation-macos--v01) | Hold a key, talk, text lands in any app | v0.1 | Partly | Hands-on test, latency, signed release, update check |
-| [P2 Voice](#p2-voice--v02) | Script to voiceover with presets and user engines | v0.2 | Not started, paused | Everything |
+| [P2 Voice](#p2-voice--v02) | Script to voiceover with presets and user engines | v0.2 | Started | Everything |
 | [P3 Auto-clipper](#p3-auto-clipper--v03) | Long video to short captioned clips | v0.3 | Partly | Hands-on test, moving crop, clips as timeline projects |
 | [P4 Editor](#p4-editor--v04) | Timeline editing, render and export | v0.4 | Parts only | Editor pages, autosave, tools |
 | [P5 Windows](#p5-windows--v05) | Everything above on Windows | v0.5 | Not started, paused | Everything |
@@ -103,9 +103,9 @@ The spikes of this phase are in `docs/spikes/`: ONNX Runtime, video in the UI, m
 
 **Goal:** turn a script into a voiceover with built-in presets or an engine the user brings.
 
-**State:** not started in Blood, and paused until something needs it ([LANES.md](LANES.md)).
+**State:** started on 2027-01-01 ([LANES.md](LANES.md)). Nothing is in the app yet.
 
-**Before starting:** settle the licence question on the Supertonic weights (upstream is archived: confirm they can be pinned and redistributed).
+**Licence of the Supertonic weights**, read on 2027-01-01: OpenRAIL-M. Commercial use and redistribution are allowed (section 4) when its use restrictions are passed on, a copy of the licence comes along, and notices stay. Crastu downloads the files at a pinned revision, and shows the licence and its restrictions before the download. One restriction matters to users: generated speech must be disclosed as machine generated.
 
 | Area | Scope |
 |---|---|
