@@ -1,0 +1,158 @@
+/// The whole project as a file at a loudness, with captions next to it.
+namespace voiceover
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SoundFile { Wav, Mp3, M4a }
+
+@derive(Eq, std.Json)
+pub struct ExportOrder {
+    pub project: i64
+    /// Where the files go.
+    pub folder: str
+    pub sound: SoundFile = .Wav
+    /// Integrated loudness in LUFS. `.None` leaves it as it was spoken.
+    pub loudness: Option<f64> = .Some(-14.0)
+    pub srt: bool = true
+    pub vtt: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UsedLicence { pub engine: str, pub licence: voice.Licence }
+
+/// The result of a job of kind `EXPORT`, as JSON. The page shows the licences with it.
+@derive(Eq, Show, std.Json)
+pub struct ExportResult {
+    /// The sound first, then the captions.
+    pub files: Vec<str>
+    pub ms: u64
+    /// As measured. Off target when there was no room left.
+    pub lufs: Option<f64>
+    pub licences: Vec<UsedLicence>
+}
+
+/// Starts the export. Fails at once when nothing here can write that kind of file.
+pub fn export(order: ExportOrder, place: Place) -> core.Id<core.Job> needs { jobs.Queue, std.sys.Fs } fails { ports.Failure } {
+    if format_of(order.sound) is .Some(f) && !media.can_save_sound(place.ffmpeg, f) {
+        fail cannot(if f == .Mp3 { "MP3 needs FFmpeg on this computer. WAV always works" } else { "M4A needs macOS or FFmpeg. WAV always works" })
+    }
+    if order.loudness is .Some(l) && !(l >= -40.0 && l <= -5.0) { fail cannot("The loudness is between -40 and -5 LUFS") }
+    jobs.Queue.submit(EXPORT, .Cpu, std.json.encode(order))?
+}
+
+priv fn format_of(s: SoundFile) -> Option<media.SoundFormat> { match s { .Wav => .None, .Mp3 => .Some(.Mp3), .M4a => .Some(.M4a) } }
+
+priv fn run_export(place: Place, job: jobs.Job) -> str
+    needs { jobs.Queue, ports.Media, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ports.Failure } {
+    let order = order_in<ExportOrder>(job)?
+    let (r, name) = try {
+        provide { sql.sqlite.Open(place.database, .{}) } {
+            let p = voice.project(order.project)? ?? fail cannot("There is no such project")
+            (voice.reading(order.project)?, file_stem(p.name))
+        }
+    } catch { ports.Failure { kind, message } => fail ports.Failure { kind, message }, e => fail database_trouble(e) }
+    jobs.Queue.progress(job.id, 0.0, "Exporting")
+    // Work files stay out of sight, next to where the finished ones go.
+    let work = std.path.join(order.folder, ".crastu-${job.id.uuid.text()}")
+    let (wav, other) = ("$work.wav", "$work.part")
+    defer { std.sys.Fs.remove(wav) ?? () }
+    defer { std.sys.Fs.remove(other) ?? () }
+    let level = write_mix(place, r, order.loudness, wav, job.id)?
+    let made = if format_of(order.sound) is .Some(f) {
+        media.save_sound(place.ffmpeg, wav, other, f)?
+        other.clone()
+    } else { wav.clone() }
+    if jobs.Queue.is_cancelled(job.id) { fail stopped() }
+    let ending = if format_of(order.sound) is .Some(f) { f.extension() } else { "wav" }
+    let sound = put(made, order.folder, name, ending)?
+    let files: Vec<str> = [sound.clone()]
+    // The captions have the name that the sound got.
+    let stem = stem_of(sound, ending)
+    let cues = r.cues()
+    for (wanted, kind) in [(order.srt, "srt"), (order.vtt, "vtt")] {
+        if !wanted { continue }
+        let text = if kind == "srt" { voice.srt(cues) } else { voice.vtt(cues) }
+        std.sys.Fs.write(other, std.bytes.of_str(text)) catch { e => fail no_room(e) }
+        files.push(put(other, order.folder, stem, kind)?)
+    }
+    std.json.encode(ExportResult {
+        files, ms: r.length * 1000 / voice.RATE.to_u64(), lufs: level, licences: [UsedLicence { engine: l.0.clone(), licence: l.1.clone() } for l in r.licences()],
+    })
+}
+
+priv fn stopped() -> ports.Failure { ports.Failure { kind: .Internal, message: "The export was stopped" } }
+
+priv fn no_room(e: std.sys.IoError) -> ports.Failure { ports.Failure { kind: .Internal, message: "The file could not be written: ${e.kind.message()}" } }
+
+/// Mixes the takes into a WAV and returns its loudness.
+priv fn write_mix(place: Place, r: voice.Reading, loudness: Option<f64>, to: str, job: core.Id<core.Job>) -> Option<f64>
+    needs { jobs.Queue, ports.Media, std.sys.Fs } fails { ports.Failure } {
+    let sources: Vec<mix.Source> = []
+    let clips: Vec<mix.Clip> = []
+    for p in r.takes {
+        if jobs.Queue.is_cancelled(job) { fail stopped() }
+        let samples = voice.read_sound(place.data, p.take.sound)?
+        clips.push(mix.Clip { track: .Voice, source: sources.len(), start: p.start, length: std.num.min(samples.len(), p.take.length) })
+        sources.push(.Memory { channels: 1, samples })
+    }
+    let fd = std.sys.Fs.open(to, .CreateNew) catch { e => fail no_room(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        let mixer = mix.Mixer.new(mix.Timeline { clips }, sources, mix.Config { sample_rate: voice.RATE })?
+        defer mixer.close()
+        let whole = std.num.max(r.length * 6, 1).to_f32()
+        let done: u64 = 0
+        let level = mixer.export_wav(0, r.length, loudness) { bytes =>
+            if jobs.Queue.is_cancelled(job) { fail stopped() }
+            std.sys.Fs.write_all(fd, bytes) catch { e => fail no_room(e) }
+            done += bytes.len()
+            jobs.Queue.progress(job, std.num.min(done.to_f32() / whole, 0.95), "Exporting")
+        }?
+        std.sys.Fs.sync(fd, .Stable) catch { e => fail no_room(e) }
+        level.lufs
+    } catch {
+        ports.Failure { kind, message } => fail ports.Failure { kind, message }
+        _ => fail ports.Failure { kind: .Internal, message: "The takes could not be mixed" }
+    }
+}
+
+priv fn stem_of(path: str, ending: str) -> str {
+    let name = std.path.file_name_view(path) ?? path
+    name[0..name.len() - ending.len() - 1].clone()
+}
+
+/// Gives the finished file its name in `folder`, with a number when somebody has that name.
+priv fn put(made: str, folder: str, stem: str, ending: str) -> str needs { std.sys.Fs } fails { ports.Failure } {
+    for n in 1..10_000u64 {
+        let to = std.path.join(folder, if n == 1 { "$stem.$ending" } else { "$stem $n.$ending" })
+        // An empty file holds the name, and fails when it is taken.
+        let fd = std.sys.Fs.open(to, .CreateNew) catch { e => {
+            if e.kind is .Exists { continue }
+            fail no_room(e)
+        } }
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.rename(made, to) catch { e => {
+            std.sys.Fs.remove(to) ?? ()
+            fail no_room(e)
+        } }
+        return to
+    }
+    fail cannot("There are too many files of that name")
+}
+
+/// The name of the project without what a file name cannot have on some system.
+priv fn file_stem(name: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in name.chars() {
+        let code: u32 = c
+        if n >= 80 { break }
+        if code < 0x20 || code == 0x7f || code >= 0x200b && code <= 0x200f || code >= 0x202a && code <= 0x202e || code >= 0x2060 && code <= 0x206f { continue }
+        let one = ""
+        std.text.push_char(mut one, c)
+        if "/\\:*?\"<>|".contains(one) { continue }
+        out.push(one)
+        n += 1
+    }
+    let stem = std.text.trim_bytes(out, { b => b == ' ' || b == '.' })
+    if stem == "" { "Voiceover" } else { stem }
+}

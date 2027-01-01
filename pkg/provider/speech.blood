@@ -22,11 +22,11 @@ pub layer SpeechServer(move endpoint: Endpoint, voices: Vec<str>): ports.Synthes
         }
     }
     fn warm_up() fails { ports.Failure } { let _ = address_of(endpoint, "/audio/speech")? }
-    fn synthesize(want: ports.SpeechWant) -> ports.Speech fails { ports.Failure } { speak(endpoint, want)? }
+    fn synthesize(want: ports.SpeechWant) -> ports.Speech fails { ports.Failure } { speak(endpoint, want) { part => ports.SpeechPace.go_on(part) }? }
 }
 
-priv fn speak(endpoint: Endpoint, want: ports.SpeechWant) -> ports.Speech
-    needs { http.Client, ports.NetGate, ports.SpeechPace } fails { ports.Failure } {
+priv fn speak(endpoint: Endpoint, want: ports.SpeechWant, go_on: f32 -> bool) -> ports.Speech
+    needs { http.Client, ports.NetGate } fails { ports.Failure } {
     if want.text.len() > ports.LONGEST_SPEECH_TEXT { fail refused("This text is too long for one piece of speech") }
     let to = address_of(endpoint, "/audio/speech")?
     if want.voice.trim() == "" { fail refused("No voice is set for ${to.host}") }
@@ -34,7 +34,7 @@ priv fn speak(endpoint: Endpoint, want: ports.SpeechWant) -> ports.Speech
     let joined: Option<utterance.Joined> = .None
     let parts: Vec<ports.SpokenPart> = []
     for piece in pieces(want.text) {
-        if !ports.SpeechPace.go_on(piece.start.to_f32() / want.text.len().to_f32()) { fail ports.speech_stopped() }
+        if !go_on(piece.start.to_f32() / want.text.len().to_f32()) { fail ports.speech_stopped() }
         let sound = ask_for_speech(endpoint, to, want.text[piece.start..piece.end].clone(), want.voice, speed)?
         // All of it at the rate of the first piece.
         let j = joined ?? utterance.Joined.new(sound.sample_rate)
@@ -74,4 +74,15 @@ priv fn ask_for_speech(endpoint: Endpoint, to: Address, move text: str, voice: s
     audio.decode_wav_mono(response.bytes()) catch {
         _ => fail ports.Failure { kind: .Model, message: "${to.host} did not send a WAV recording. Crastu cannot use this server" }
     }
+}
+
+/// `SpeechServer` for packages that may not open connections themselves, and for servers that are only known
+/// when they are asked. An app provides `SpeechServers.Live` once for all threads.
+pub shareable service SpeechServers {
+    /// `go_on` is asked between pieces, as `ports.SpeechPace.go_on`.
+    fn speak(to: Endpoint, want: ports.SpeechWant, go_on: f32 -> bool) -> ports.Speech fails { ports.Failure };
+}
+
+pub layer SpeechServers.Live: SpeechServers needs { http.Client, ports.NetGate } {
+    fn speak(to: Endpoint, want: ports.SpeechWant, go_on: f32 -> bool) -> ports.Speech fails { ports.Failure } { speak(to, want, go_on)? }
 }
