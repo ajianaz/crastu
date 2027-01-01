@@ -1,0 +1,468 @@
+/// What the Edit page keeps besides `EditorState`: the open form, the tab, what the mouse holds and which
+/// part of the timeline is on screen. None of it is part of a project.
+///
+/// Every message ends as an `EditorOrder` or changes what is shown. Nothing here knows the rules of a
+/// project: an order that cannot be carried out changes nothing, and the service says why.
+namespace shell
+
+@derive(Copy, Eq, Show)
+pub enum EditTab { Media, Captions }
+
+/// The page's own state. It holds names and words of the user: no `Show`.
+pub struct EditPart {
+    pub tab: EditTab = .Media
+    /// The track that takes what is added, and that can be removed.
+    pub track: Option<u64> = .None
+    /// The look of captions that are added.
+    pub look: CaptionLook = .Bold
+    priv form: Option<ProjectForm> = .None
+    priv held: Option<Held> = .None
+    /// Where the visible part of the timeline begins.
+    priv left_us: u64 = 0
+    /// The visible part goes along with the playhead. Scrolling by hand ends that.
+    priv follows: bool = true
+    /// A slider or a key that goes on is one step of undo.
+    priv going_on: Option<GoingOn> = .None
+    /// The word under the cursor in the captions, with its place in `EditorState.words`.
+    priv cursor: Option<SaidPlace> = .None
+    priv typed_word: Option<str> = .None
+    priv export: Option<EditExportForm> = .None
+    /// The project that was open at the last exchange.
+    priv project: Option<str> = .None
+}
+
+/// A new project, or another name for an old one.
+@derive(Eq)
+priv struct ProjectForm {
+    id: Option<str> = .None
+    name: str = ""
+    format: ClipFormat = .Tall
+    /// The order that carries it, and the project that was open then. The form stays until that is done, so
+    /// that a name is still there when it was refused.
+    sent: Option<(u64, Option<str>)> = .None
+    /// A problem was told since then. The page can hear of it before the order counts as seen.
+    refused: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct SaidPlace { index: u64, source: u64, word: u64 }
+
+@derive(Copy)
+priv struct EditExportForm { format: ClipFormat, quality: ExportQuality = .P1080, rate: u64 = 0, rates_open: bool = false, rate_at: u64 = 0 }
+
+/// What the mouse holds on the timeline. The scale stays as it was when it went down: a project that
+/// becomes longer under the mouse would otherwise run away from it.
+@derive(Copy)
+priv struct Held { what: HeldWhat, from_us: u64, scale: f64, moved: bool = false }
+
+@derive(Copy)
+priv enum HeldWhat {
+    Playhead
+    /// `ahead_us`: how far into the item the mouse went down.
+    Item { item: u64, ahead_us: u64 }
+    Edge { item: u64, edge: EditEdge }
+}
+
+/// The last change of its kind to an item, and where it was told to go. Until the service has answered,
+/// the next one counts on from there.
+@derive(Copy, Eq)
+priv struct GoingOn { item: u64, what: ChangeKind, to_us: u64 = 0 }
+
+@derive(Copy, Eq)
+priv enum ChangeKind { Place, Slide { kind: SlideKind } }
+
+/// A point of the timeline, and how much of it is on screen: the view measures, the page decides.
+@derive(Copy, Eq, Show)
+pub struct Spot {
+    pub at_us: u64
+    pub track: Option<u64> = .None
+    pub item: Option<u64> = .None
+    /// Near this edge of `item`.
+    pub edge: Option<EditEdge> = .None
+    /// Points of the visible part, and where it begins.
+    pub width: f32
+    pub left_us: u64
+}
+
+/// Which item the arrow keys go to.
+@derive(Copy, Eq, Show)
+pub enum PickStep { Before, After, Above, Below }
+
+/// A value of the inspector that a slider changes.
+@derive(Copy, Eq, Show)
+pub enum SlideKind { Speed, Volume, FadeIn, FadeOut, Across, Down, Size }
+
+/// What buttons, keys and the palette do, always to the open project and the selected item.
+@derive(Copy, Eq, Show)
+pub enum EditAction {
+    NewProject
+    Projects
+    Import
+    AddCaptions
+    Undo
+    Redo
+    PlayPause
+    Split
+    Remove
+    /// The gap closes.
+    RemoveAndClose
+    StartHere
+    EndHere
+    MoveHere
+    TrackUp
+    TrackDown
+    Export
+    CancelExport
+}
+
+priv const EDIT_ACTIONS: [EditAction; 17] = [
+    .NewProject, .Projects, .Import, .AddCaptions, .Undo, .Redo, .PlayPause, .Split, .Remove, .RemoveAndClose, .StartHere, .EndHere, .MoveHere, .TrackUp, .TrackDown, .Export, .CancelExport
+]
+
+@derive(Eq, Show)
+pub enum EditMsg {
+    Act { action: EditAction }
+
+    // Projects
+
+    Open { id: str }
+    StartRename { id: str }
+    NameTyped { text: Private }
+    SetShape { format: ClipFormat }
+    /// Creates the project or gives it its new name.
+    SaveForm
+    CloseForm
+    Duplicate { id: str }
+    /// Into the trash.
+    Delete { id: str }
+    Restore { id: str }
+    AskDeleteForever { id: str }
+    /// The clip on screen of the Clip page as a project.
+    FromClip
+
+    // The library
+
+    ShowTab { tab: EditTab }
+    AddMedia { id: str }
+    ForgetMedia { id: str }
+    FindMedia { id: str }
+    SetLook { look: CaptionLook }
+    /// A word of `EditorState.words`.
+    PointAt { index: u64 }
+    StepWord { on: bool }
+    WordTyped { text: Private }
+    SaveWord
+    /// The captions show what was heard.
+    HeardWord
+
+    // The timeline
+
+    SetTool { tool: EditorTool }
+    SetSnapping { on: bool }
+    Zoom { zoom: u32, width: f32 }
+    Scroll { left_us: u64 }
+    Down { spot: Spot }
+    Drag { spot: Spot }
+    Up
+    Pick { step: PickStep }
+    PickTrack { track: u64 }
+    /// The selected item goes a little to one side.
+    Nudge { by_us: i64 }
+    Step { frames: i64 }
+    Seek { us: u64 }
+    AddTrack { kind: TrackSort }
+    RemoveTrack { track: u64 }
+
+    // The inspector
+
+    Slide { kind: SlideKind, value: f32, starts: bool, by_key: bool = false }
+    SetFraming { framing: ItemFraming }
+    SetItemLook { look: CaptionLook }
+
+    // The export
+
+    CloseExport
+    SetExportShape { format: ClipFormat }
+    SetQuality { quality: ExportQuality }
+    OpenRates { on: bool }
+    MarkRate { index: u64 }
+    PickRate { index: u64 }
+    StartExport { anyway: bool }
+    ShowExport
+}
+
+priv const PROJECT_NAME_MAX: u64 = 100
+/// The mouse has to go this far before something moves, in points.
+priv const DRAG_START: f64 = 3.0
+
+/// Passes on what the user asked for and reads the news. Once per turn of the loop, on every page, so that
+/// leaving the page pauses the player. True when the window has something new to show.
+pub fn exchange_edit(mut s: State) -> bool needs { Editor } {
+    let moved = exchange_editor(mut s.editor)
+    let problems = std.mem.take(mut s.editor.problems)
+    answer_form(mut s, !problems.is_empty())
+    for why in problems {
+        // A key that is held down is refused every time.
+        if !s.toasts.items.any({ t => t.kind is .Error && t.text == why }) { complain(mut s, why) }
+    }
+    let now: Option<str> = match s.editor.known.open { .Some(p) => .Some(p.id.clone()), .None => .None }
+    if now != s.edit.project {
+        if now is .Some(_) {
+            s.edit = EditPart { look: s.edit.look, form: s.edit.form.clone() }
+            s.editor.zoom = 0
+        }
+        s.edit.project = now
+        s.edit.export = .None
+    }
+    if s.edit.track is .Some(t) && track_at(s.editor, t) is .None { s.edit.track = .None }
+    // An undo or an agent took the word away.
+    if s.edit.typed_word is .Some(_) && typed_place(s) is .None && std.mem.take(mut s.edit.typed_word) is .Some(text) {
+        complain(mut s, clean("The word that you were changing is not in the project any more. You had typed: $text", DETAIL_MAX))
+        moved = true
+    }
+    moved
+}
+
+/// The app ends: what was typed and not saved goes along. Once, after the last turn of the loop.
+pub fn leave_editor(mut s: State) needs { Editor } {
+    keep_word(mut s)
+    let _ = exchange_edit(mut s)
+}
+
+/// Closes the form once its order is done. One that was refused stays, with what was typed.
+priv fn answer_form(mut s: State, refused: bool) {
+    let .Some(f) = s.edit.form.clone() else { return }
+    let .Some((number, before)) = f.sent.clone() else { return }
+    f.refused = f.refused || refused
+    if s.editor.known.orders_seen < number { s.edit.form = .Some(move f); return }
+    let wanted = clean(f.name.trim(), PROJECT_NAME_MAX)
+    let done = match f.id {
+        .Some(id) => s.editor.known.projects.any({ p => p.id == id && p.name == wanted })
+        .None => open_id(s) is .Some(_) && open_id(s) != before
+    }
+    s.edit.form = if f.refused && !done { .Some(ProjectForm { sent: .None, refused: false, ..f }) } else { .None }
+}
+
+/// The player belongs to the page on screen. Coming back loads the project again, because another page may
+/// have used the player.
+priv fn enter_edit(mut s: State) {
+    if s.editor.known.open is .Some(p) { let id = p.id.clone(); s.editor.ask(.Open { project: id }) }
+}
+
+priv fn leave_edit(mut s: State) {
+    keep_word(mut s)
+    s.edit.held = .None
+    s.edit.export = .None
+    // Always: the service may still have an order to play before it.
+    if s.editor.known.open is .Some(_) { s.editor.ask(.Pause) }
+    s.editor.playback.playing = false
+}
+
+priv fn open_id(s: State) -> Option<str> { match s.editor.known.open { .Some(p) => .Some(p.id.clone()), .None => .None } }
+
+priv fn track_at(e: EditorState, id: u64) -> Option<u64> {
+    match e.known.open { .Some(p) => p.tracks.find_index({ t => t.id == id }), .None => .None }
+}
+
+priv fn is_running(x: ProjectExport) -> bool { x.state is .Waiting | .Running { .. } | .Checking }
+
+/// One frame, rounded up, so that a step is never lost.
+priv fn frame_us(p: OpenProject) -> u64 {
+    let num = std.num.max(p.fps_num, 1).to_u64()
+    (p.fps_den.to_u64() * 1_000_000 + num - 1) / num
+}
+
+/// Whether an action does something now. The page, its keys and the palette all ask here.
+priv fn can_edit(s: State, action: EditAction) -> bool {
+    let e = s.editor
+    if !e.connected || e.known.elsewhere { return false }
+    if action is .NewProject { return true }
+    let .Some(p) = e.known.open else { return false }
+    let chosen = e.selection()
+    match action {
+        .NewProject | .Projects => true
+        .Import => !e.known.choosing
+        .AddCaptions => !p.tracks.any({ t => t.kind is .Captions && !t.items.is_empty() }) && p.length_us > 0
+        .Undo => p.can_undo
+        .Redo => p.can_redo
+        // With a file missing the rest still plays. When nothing is left, the service says why.
+        .PlayPause => p.length_us > 0
+        .Export => p.length_us > 0
+        .CancelExport => match p.export { .Some(x) => is_running(x), .None => false }
+        .Remove | .RemoveAndClose => chosen is .Some(_)
+        .Split | .StartHere | .EndHere => if chosen is .Some((_, i)) { e.playback.at_us > i.start_us && e.playback.at_us < i.start_us + i.length_us } else { false }
+        .MoveHere => if chosen is .Some((_, i)) { e.playback.at_us != i.start_us } else { false }
+        .TrackUp => other_track(e, true) is .Some(_)
+        .TrackDown => other_track(e, false) is .Some(_)
+    }
+}
+
+/// The next track above or below that takes the same things as the one of the selected item.
+priv fn other_track(e: EditorState, up: bool) -> Option<u64> {
+    let .Some((t, _)) = e.selection() else { return .None }
+    let .Some(p) = e.known.open else { return .None }
+    let .Some(at) = p.tracks.find_index({ x => x.id == t.id }) else { return .None }
+    let found: Option<u64> = .None
+    for i in 0..p.tracks.len() {
+        if p.tracks[i].kind is .Captions || takes_sound(p.tracks[i].kind) != takes_sound(t.kind) || t.kind is .Captions { continue }
+        if up && i < at { found = .Some(p.tracks[i].id) }
+        if !up && i > at && found is .None { found = .Some(p.tracks[i].id) }
+    }
+    found
+}
+
+priv fn takes_sound(k: TrackSort) -> bool { k is .Voice | .Music }
+
+priv fn do_edit_action(mut s: State, action: EditAction) {
+    if !can_edit(s, action) { return }
+    s.edit.going_on = .None
+    let at = s.editor.playback.at_us
+    match action {
+        .NewProject => {
+            s.edit.form = .Some(ProjectForm {})
+            s.focus = .Some(.ProjectName)
+        }
+        .Projects => { keep_word(mut s); s.editor.ask(.Close); s.edit.form = .None }
+        .Import => s.editor.ask(.ImportMedia)
+        .AddCaptions => { let look = s.edit.look; s.editor.ask(.AddCaptions { look }) }
+        // A word that is being typed is the newest step.
+        .Undo => { keep_word(mut s); s.editor.ask(.Undo) }
+        .Redo => { keep_word(mut s); s.editor.ask(.Redo) }
+        .PlayPause => {
+            s.edit.follows = true
+            let playing = s.editor.playback.playing
+            s.editor.ask(if playing { .Pause } else { .Play })
+        }
+        .Remove => s.editor.remove_selected()
+        .RemoveAndClose => if s.editor.selected is .Some(item) { s.editor.ask(.Remove { item, ripple: .Track }) }
+        .Split => if s.editor.selected is .Some(item) { s.editor.ask(.Split { item, at_us: at }) }
+        .StartHere => trim_to(mut s.editor, .Start, at)
+        .EndHere => trim_to(mut s.editor, .End, at)
+        .MoveHere => if s.editor.selected is .Some(item) { s.editor.grab(); put_item(mut s.editor, item, at, .None) }
+        .TrackUp | .TrackDown => if s.editor.selection() is .Some((_, i)) {
+            let to = other_track(s.editor, action is .TrackUp)
+            s.editor.grab()
+            put_item(mut s.editor, i.id, i.start_us, to)
+        }
+        .Export => if s.edit.export is .None {
+            keep_word(mut s)
+            s.edit.export = .Some(export_form(s))
+            s.focus = .Some(.ExportShape)
+        }
+        .CancelExport => s.editor.ask(.CancelExport)
+    }
+}
+
+/// From the keyboard nothing jumps to an edge near by: it goes exactly where it was told to.
+priv fn put_item(mut e: EditorState, item: u64, to_us: u64, track: Option<u64>) {
+    let o = EditorOrder.Move { drag: e.last_drag, item, to_us, track, reach_us: 0, by_key: true }
+    e.ask(o)
+}
+
+priv fn trim_to(mut e: EditorState, edge: EditEdge, to_us: u64) {
+    e.grab()
+    if e.selected is .Some(item) { let o = EditorOrder.Trim { drag: e.last_drag, item, edge, to_us, ripple: ripple(e), reach_us: 0, by_key: true }; e.ask(o) }
+}
+
+priv fn update_edit(mut s: State, move msg: EditMsg) {
+    let slides = msg is .Slide { .. } | .Nudge { .. }
+    if !slides { s.edit.going_on = .None }
+    match move msg {
+        .Act { action } => do_edit_action(mut s, action)
+        .FromClip => edit_clip(mut s)
+        .AskDeleteForever { id } => ask(mut s, .DeleteProject { id })
+        .Down { spot } => hold(mut s, spot)
+        .Drag { spot } => drag(mut s, spot)
+        .Up => s.edit.held = .None
+        .Zoom { zoom, width } => zoom_to(mut s, zoom, width)
+        .Scroll { left_us } => { s.edit.left_us = left_us; s.edit.follows = false }
+        .Pick { step } => pick_item(mut s, step)
+        .Nudge { by_us } => nudge(mut s, by_us)
+        .Slide { kind, value, starts, by_key } => slide(mut s, kind, value, starts, by_key)
+        .PointAt { index } => point_at(mut s, index)
+        .StepWord { on } => if word_cursor(s) is .Some(at) { point_at(mut s, if on { at + 1 } else { at.saturating_sub(1) }) }
+        .WordTyped { text } => type_word(mut s, text.text)
+        .SaveWord => save_said(mut s, false)
+        .HeardWord => save_said(mut s, true)
+        other => if !update_projects(mut s, other) && !update_edit_export(mut s, other) { update_rest(mut s, other) }
+    }
+}
+
+priv fn update_projects(mut s: State, msg: EditMsg) -> bool {
+    match msg {
+        .Open { id } => { keep_word(mut s); s.edit.form = .None; s.editor.ask(.Open { project: id.clone() }) }
+        .StartRename { id } => {
+            let known = s.editor.known
+            let at = known.projects.find_index({ p => p.id == id })
+            if at is .Some(i) && known.projects[i].problem is .Some(_) { return true }
+            let name = match at { .Some(i) => known.projects[i].name.clone(), .None => "" }
+            s.edit.form = .Some(ProjectForm { id: .Some(id.clone()), name })
+            s.focus = .Some(.ProjectName)
+        }
+        .NameTyped { text } => if s.edit.form is .Some(f) { s.edit.form = .Some(ProjectForm { name: text.text.clone(), ..f.clone() }) }
+        .SetShape { format } => if s.edit.form is .Some(f) { s.edit.form = .Some(ProjectForm { format, ..f.clone() }) }
+        .SaveForm => if s.edit.form.clone() is .Some(f) && f.sent is .None {
+            let name = clean(f.name.trim(), PROJECT_NAME_MAX)
+            if f.id is .Some(_) && name.is_empty() { s.edit.form = .None; return true }
+            keep_word(mut s)
+            let before = open_id(s)
+            match f.id.clone() {
+                .Some(id) => s.editor.ask(.Rename { project: id, name: Private { text: name } })
+                .None => s.editor.ask(.Create { name: Private { text: if name.is_empty() { "New project" } else { name } }, format: f.format })
+            }
+            s.edit.form = .Some(ProjectForm { sent: .Some((s.editor.last_order, before)), ..f })
+        }
+        .CloseForm => s.edit.form = .None
+        .Duplicate { id } => s.editor.ask(.Duplicate { project: id.clone() })
+        .Delete { id } => s.editor.ask(.Delete { project: id.clone() })
+        .Restore { id } => s.editor.ask(.Restore { project: id.clone() })
+        _ => return false
+    }
+    true
+}
+
+priv fn update_rest(mut s: State, msg: EditMsg) {
+    match msg {
+        .ShowTab { tab } => { keep_word(mut s); s.edit.tab = tab }
+        .AddMedia { id } => { let track = s.edit.track; s.editor.ask(.AddMedia { media: id.clone(), track: fitting(s, id, track), at_us: .None, ripple: .Off }) }
+        .ForgetMedia { id } => s.editor.ask(.ForgetMedia { media: id.clone() })
+        .FindMedia { id } => if !s.editor.known.choosing { s.editor.ask(.FindMedia { media: id.clone() }) }
+        .SetLook { look } => s.edit.look = look
+        .SetTool { tool } => s.editor.tool = tool
+        .SetSnapping { on } => s.editor.snapping = on
+        .PickTrack { track } => { s.edit.track = .Some(track); s.editor.selected = .None }
+        .Step { frames } => { s.edit.follows = true; s.editor.ask(.Step { frames }) }
+        .Seek { us } => { s.edit.follows = true; seek(mut s.editor, us) }
+        .AddTrack { kind } => s.editor.ask(.AddTrack { kind })
+        .RemoveTrack { track } => s.editor.ask(.RemoveTrack { track })
+        .SetFraming { framing } => if s.editor.selected is .Some(item) { s.editor.ask(.Set { drag: .None, item, value: .Framing(framing) }) }
+        .SetItemLook { look } => if s.editor.selected is .Some(item) { s.editor.ask(.Set { drag: .None, item, value: .Look(look) }) }
+        _ => ()
+    }
+}
+
+/// The chosen track, when it can take the medium: one with a picture goes on a track for pictures.
+priv fn fitting(s: State, media: str, track: Option<u64>) -> Option<u64> {
+    let .Some(p) = s.editor.known.open else { return .None }
+    let .Some(id) = track else { return .None }
+    let .Some(t) = p.tracks.find_index({ t => t.id == id }) else { return .None }
+    let .Some(m) = p.media.find_index({ m => m.id == media }) else { return .None }
+    let fits = if p.tracks[t].kind is .Video { p.media[m].size is .Some(_) } else { takes_sound(p.tracks[t].kind) && p.media[m].sound_rate is .Some(_) }
+    if fits { .Some(id) } else { .None }
+}
+
+/// Shown at once, so that the playhead does not lag behind the mouse.
+priv fn seek(mut e: EditorState, us: u64) {
+    let end = match e.known.open { .Some(p) => p.length_us, .None => 0 }
+    let to = std.num.min(us, end)
+    e.playback.at_us = to
+    e.ask(.Seek { us: to })
+}
+
+priv fn edit_clip(mut s: State) {
+    let .Some(x) = selected_clip(s.clips) else { return }
+    let (format, captions) = (s.clips.format, s.clips.captions)
+    keep_word(mut s)
+    s.edit.form = .None
+    s.editor.ask(.FromClip { clip: x.id.clone(), format, captions })
+}

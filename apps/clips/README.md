@@ -44,6 +44,7 @@ Threads: get the file from `database.ready` first and give it to `Place.database
 - **A clip keeps its name** when another search finds it again. The clipper deletes clips nobody touched and gives new numbers, so `clip_names` maps them.
 - **What the user worked on stays.** The clipper keeps clips that were decided or moved. A layout, a corrected word or an export counts here too: such a clip is moved to its own words, which says that to the clipper.
 - **After a restart** nothing goes on by itself: a reading shows what is missing as cancelled and can be read again, a search is as if it had not begun, exports that waited or ran are cancelled.
+- **`FacesAgain`** takes the faces of a film away and reads only them again, for films from before the closer look at people who move. Old facts look like new ones, so the page always offers it. Clips and decisions stay.
 - **Offline, or without a model**, fixed rules score and `text_model` is `.None`. The gate is not even asked, so its log has no refusals for it. When a model is set but cannot be asked, the rules score and the page says why.
 - **Exports** run one after the other. A change to a clip stops its export or makes the last one out of date.
 

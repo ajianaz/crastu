@@ -95,6 +95,53 @@ test "a reading that was cut off goes on when the user wants it" {
     provide { Machine, StageLive } { check_film("film 170", false, { film => .StopReading { film: film.clone() } }, [.ReadOn]) }
 }
 
+/// Only the faces are read once more, what the user did stays, and the old faces do until the new ones are there.
+priv fn looks_again(film: str) needs { Stage, shell.Clips, std.sys.Clock, std.sys.Fs } {
+    let p = Page {}
+    let found = searched(mut p, film)
+    let source = found.sources[0].id.clone()
+    let clip = found.sources[0].clips[0].id.clone()
+    ask(mut p, .Decide { clip: clip.clone(), decision: .Accepted })
+    Stage.set(.HoldReading { on: true })
+    ask(mut p, .FacesAgain { source: source.clone() })
+    let busy = until(p) { x => stage_state(x.sources[0], .Faces) is .Running { .. } }
+    for kind in [ports.FactStage.Probe, .Cuts, .Words, .Sounds] { assert stage_state(busy.sources[0], kind) is .Done }
+    // Not twice at once.
+    ask(mut p, .FacesAgain { source: source.clone() })
+    let _ = until(p) { _ => shell.Clips.take_problem() == .Some("This video is being read. Try again when that is done.") }
+    // The clip would be cut by faces that are about to change.
+    let export = shell.ClipOrder.Export { clips: [clip.clone()], format: .Tall, captions: .Bold, anyway: false }
+    ask(mut p, export.clone())
+    let _ = until(p) { _ => shell.Clips.take_problem() == .Some("talk.mp4 is still being read. Try again in a moment.") }
+    assert export_state(settle(p), clip) is .None
+    // Nothing is lost when the user has enough of it.
+    ask(mut p, .CancelReading { source: source.clone() })
+    Stage.set(.HoldReading { on: false })
+    let kept = until(p) { x => stage_state(x.sources[0], .Faces) is .Done }
+    assert !kept.sources[0].stages.any({ t => t.state is .Waiting | .Running { .. } | .Cancelled }) && shell.Clips.take_problem() is .None
+
+    ask(mut p, .FacesAgain { source: source.clone() })
+    let done = until(p) { x => stage_state(x.sources[0], .Faces) is .Done }
+    assert done.sources[0].clips.len() == found.sources[0].clips.len() && done.sources[0].clips[0].decision is .Accepted
+    ask(mut p, export.clone())
+    let _ = until(p) { x => export_state(x, clip) is .Some(.Done { .. }) }
+
+    // Nor when it cannot be read.
+    let assert .Ok(_) = try std.sys.write_text(film, "film 30")
+    ask(mut p, .FacesAgain { source: source.clone() })
+    let told = ""
+    let _ = until(p) { _ =>
+        if shell.Clips.take_problem() is .Some(x) { told = x }
+        told != ""
+    }
+    assert told.starts_with("The faces could not be looked for again, so the old ones stay. ")
+    let _ = until(p) { x => stage_state(x.sources[0], .Faces) is .Done }
+}
+
+test "the faces of a film are looked for again, and the rest stays" {
+    provide { Machine, StageLive } { check_film("film 170", false, { film => .LooksAgain { film: film.clone() } }, []) }
+}
+
 /// The model takes its time.
 priv fn stop_finding(film: str) needs { Stage, shell.Clips, std.sys.Clock } {
     let p = Page {}

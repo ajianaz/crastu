@@ -1,0 +1,162 @@
+/// The right sidebar of the Edit page: the selected item, or the project and its tracks.
+namespace shell
+
+@derive(Eq)
+pub struct EditSlide { pub kind: SlideKind, pub label: str, pub shown: str, pub value: f32, pub min: f32, pub max: f32, pub step: f32 }
+
+/// Sliders under one title.
+@derive(Eq)
+pub struct SlideGroup { pub title: str, pub slides: Vec<EditSlide> }
+
+@derive(Eq)
+pub struct EditInspector {
+    /// Another one for every item, so that each starts at its top.
+    pub key: str
+    pub title: str
+    pub detail: str
+    pub notice: Option<Notice>
+    pub framing: Option<Choices>
+    pub look: Option<Choices>
+    pub groups: Vec<SlideGroup>
+    /// What dragging does, as buttons.
+    pub place_title: str
+    pub place: Vec<Button>
+    pub remove: Vec<Button>
+    /// Without a selected item.
+    pub about: Option<str>
+}
+
+priv const FADE_MAX_US: u64 = 5_000_000
+/// Tenths of a decibel; the lowest one is silence.
+priv const QUIETEST: f32 = -400.0
+priv const LOUDEST: f32 = 120.0
+
+/// `00:14.00`, with the hours when there are some.
+priv fn short_code(us: u64, p: OpenProject) -> str {
+    let t = timecode(us, p.fps_num, p.fps_den)
+    if t.starts_with("00:") { t[3..t.len()].clone() } else { t }
+}
+
+priv fn edit_inspector(s: State, p: OpenProject) -> EditInspector {
+    let .Some((t, i)) = s.editor.selection() else { return project_inspector(s, p) }
+    let out = EditInspector {
+        key: "item-${i.id}", title: i.label.clone()
+        detail: "${short_code(i.start_us, p)} – ${short_code(i.start_us + i.length_us, p)}, track ${t.label}"
+        notice: .None, framing: .None, look: .None, groups: [], about: .None
+        place_title: "Place"
+        place: [edit_button(s, .Secondary, a) for a in [EditAction.StartHere, .EndHere, .MoveHere, .Split, .TrackUp, .TrackDown] if !(t.kind is .Captions && a is .TrackUp | .TrackDown)]
+        remove: [edit_button(s, .QuietDanger, .Remove), edit_button(s, .QuietDanger, .RemoveAndClose)]
+    }
+    match i.content {
+        .Captions { look } => {
+            out.look = .Some(Choices {
+                title: "Look", about: "", labels: [x.label() for x in EDIT_LOOKS], selected: position(EDIT_LOOKS, look), msgs: [Msg.Edit(.SetItemLook(x)) for x in EDIT_LOOKS]
+            })
+            out.about = .Some("The words of captions are on the left, under Captions.")
+        }
+        .Media { media, speed, volume, fade_in_us, fade_out_us, framing, missing, .. } => {
+            let entry = match p.media.find_index({ m => m.id == media }) { .Some(at) => Option.Some(p.media[at].clone()), .None => Option<MediaEntry>.None }
+            if missing {
+                out.notice = .Some(Notice {
+                    tone: .Warn, title: "The file is not where it was.", text: "Put it back, or find it. Only a file with the same content is taken."
+                    action: .Some(Button { enabled: !s.editor.known.choosing, ..button(.Secondary, "Find the file", .Edit(.FindMedia(media.clone()))) })
+                })
+            }
+            if framing is .Some(f) {
+                out.framing = .Some(framing_choice(f))
+                if f is .ByHand { x, y, scale } {
+                    out.groups.push(SlideGroup { title: "By hand", slides: [
+                        slide_of(.Size, "Size", "$scale%", scale.to_f32(), 100.0, 400.0, 1.0)
+                        slide_of(.Across, "Left to right", "${x / 100}%", x.to_f32() / 100.0, 0.0, 100.0, 1.0)
+                        slide_of(.Down, "Top to bottom", "${y / 100}%", y.to_f32() / 100.0, 0.0, 100.0, 1.0)
+                    ] })
+                }
+            }
+            let has_sound = match entry { .Some(m) => m.sound_rate is .Some(_), .None => true }
+            let slides: Vec<EditSlide> = [slide_of(.Speed, "Speed", "${speed / 100}.${two(speed.to_u64() % 100)}×", speed.to_f32(), 25.0, 400.0, 5.0)]
+            if has_sound { slides.push(slide_of(.Volume, "Volume", volume_text(volume), volume_tenths(volume), QUIETEST, LOUDEST, 5.0)) }
+            out.groups.push(SlideGroup { title: if has_sound { "Speed and volume" } else { "Speed" }, slides })
+            let most = std.num.min(i.length_us, FADE_MAX_US)
+            out.groups.push(SlideGroup { title: "Fades", slides: [
+                fade_slide(.FadeIn, "Fade in", fade_in_us, std.num.min(most, i.length_us.saturating_sub(fade_out_us)))
+                fade_slide(.FadeOut, "Fade out", fade_out_us, std.num.min(most, i.length_us.saturating_sub(fade_in_us)))
+            ] })
+        }
+    }
+    out
+}
+
+priv fn slide_of(kind: SlideKind, label: str, shown: str, value: f32, min: f32, max: f32, step: f32) -> EditSlide {
+    EditSlide { kind, label: label.clone(), shown: shown.clone(), value, min, max, step }
+}
+
+/// In tenths of a second.
+priv fn fade_slide(kind: SlideKind, label: str, us: u64, most: u64) -> EditSlide {
+    let n = (us + 50_000) / 100_000
+    slide_of(kind, label, if us == 0 { "None" } else { "${n / 10}.${n % 10} s" }, n.to_f32(), 0.0, std.num.max(std.num.max(most, us) / 100_000, 1).to_f32(), 1.0)
+}
+
+priv fn volume_tenths(percent: u32) -> f32 {
+    if percent == 0 { return QUIETEST }
+    std.num.max((std.f64.ln(percent.to_f64() / 100.0) / std.f64.ln(10.0) * 200.0).round().to_f32(), QUIETEST + 5.0)
+}
+
+priv fn framing_choice(f: ItemFraming) -> Choices {
+    // By hand begins with the whole frame filled, from the middle.
+    let hand = match f { .ByHand { .. } => f, _ => ItemFraming.ByHand { x: 5000, y: 5000, scale: 100 } }
+    Choices {
+        title: "Framing"
+        about: match f {
+            .OneFace => "Follows the person who matters most in each shot."
+            .TwoFaces => "Shows two people, one above the other."
+            .Whole => "Shows the whole picture, with a plain ground around it."
+            .ByHand { .. } => "Stands still where you put it."
+        }
+        labels: ["One face", "Two", "Whole", "By hand"]
+        selected: match f { .OneFace => 0, .TwoFaces => 1, .Whole => 2, .ByHand { .. } => 3 }
+        msgs: [Msg.Edit(.SetFraming(x)) for x in [ItemFraming.OneFace, .TwoFaces, .Whole, hand]]
+    }
+}
+
+priv fn project_inspector(s: State, p: OpenProject) -> EditInspector {
+    let rate = (p.fps_num.to_u64() * 100 + p.fps_den.to_u64() / 2) / std.num.max(p.fps_den, 1).to_u64()
+    let out = EditInspector {
+        key: "project", title: p.name.clone()
+        detail: "${short_code(p.length_us, p)}, ${shape_text(p.width, p.height)}, ${rate / 100}${if rate % 100 == 0 { "" } else { ".${two(rate % 100)}" }} fps"
+        notice: .None, framing: .None, look: .None, groups: []
+        about: .Some("Select something on the timeline to change it.")
+        place_title: "Tracks"
+        place: [
+            button(.Secondary, "Add a video track", .Edit(.AddTrack(.Video)))
+            button(.Secondary, "Add a voice track", .Edit(.AddTrack(.Voice)))
+            button(.Secondary, "Add a music track", .Edit(.AddTrack(.Music)))
+        ]
+        remove: []
+    }
+    if s.edit.track is .Some(id) && p.tracks.find_index({ t => t.id == id }) is .Some(at) {
+        let t = p.tracks[at]
+        out.remove.push(button(.QuietDanger, if t.items.is_empty() { "Delete track ${t.label}" } else { "Delete track ${t.label} with everything on it" }, .Edit(.RemoveTrack(id))))
+    }
+    out
+}
+
+/// A slider of the selected item. Until it is let go everything is one step of undo.
+priv fn slide(mut s: State, kind: SlideKind, value: f32, starts: bool, by_key: bool) {
+    let .Some((_, i)) = s.editor.selection() else { return }
+    let goes_on = s.edit.going_on is .Some(g) && g.item == i.id && g.what == ChangeKind.Slide(kind)
+    if starts || !goes_on { s.editor.grab() }
+    s.edit.going_on = .Some(GoingOn { item: i.id, what: .Slide(kind) })
+    let .Media { framing, .. } = i.content else { return }
+    let hand = match framing { .Some(.ByHand { x, y, scale }) => (x, y, scale), _ => (5000u32, 5000u32, 100u32) }
+    let (x, y, scale) = hand
+    let n = std.num.max(value, 0.0).round().to_u32()
+    s.editor.slide(match kind {
+        .Speed => .Speed { percent: n, ripple: ripple(s.editor) }
+        .Volume => .Volume { percent: if value <= QUIETEST { 0 } else { volume_percent(value.round().to_i64()) } }
+        .FadeIn => .FadeIn { us: n.to_u64() * 100_000 }
+        .FadeOut => .FadeOut { us: n.to_u64() * 100_000 }
+        .Across => .Framing(.ByHand { x: n * 100, y, scale })
+        .Down => .Framing(.ByHand { x, y: n * 100, scale })
+        .Size => .Framing(.ByHand { x, y, scale: std.num.max(n, 100) })
+    }, by_key)
+}

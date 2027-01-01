@@ -11,28 +11,51 @@ pub struct Slider { pub label: str, pub shown: str, pub value: f32, pub min: f32
 /// The pointer sets the value directly. Arrows move it by a step, Page Up and Page Down by ten,
 /// Home and End to the ends.
 pub fn slider(mut v: ui.View<shell.Msg>, key: str, s: Slider, l: Look, send: |f32| -> shell.Msg) {
-    let spec = ui.kit.SliderSpec { min: s.min, max: s.max, step: s.step }
-    let part = ui.kit.slider_ratio(s.value, spec)
     v.col(key, ui.Box { gap: design.SPACE_4 }) { mut v =>
         slider_text(mut v, s.label, s.shown, s.enabled, l)
-        let owner = v.scope_id().child("bar")
-        let bar = v.style(ui.Style { opacity: if s.enabled { 1.0 } else { DISABLED } })
-        v.row("bar", ui.Box { h: .Fixed(l.hit), align: .Center, style: bar }) { mut v =>
-            if s.enabled {
-                // Space and Enter keep the value.
-                clickable(mut v, send(s.value))
-                v.on_drag { e: ui.DragEvent => dragged(e, s, spec, send) }
-                for (k, steps) in [(ui.KeyIn.Left, -1i64), (.Down, -1), (.Right, 1), (.Up, 1), (.PageDown, -PAGE_STEPS), (.PageUp, PAGE_STEPS)] {
-                    v.on_key(k, ui.Mods {}, send(ui.kit.slider_step_by(s.value, steps, spec)))
-                }
-                v.on_key(.Home, ui.Mods {}, send(s.min))
-                v.on_key(.End, ui.Mods {}, send(s.max))
-            } else { v.describe(ui.DISABLED, "") }
-            v.describe_label(s.label)
-            v.describe(if s.enabled { 0 } else { ui.DISABLED }, s.shown)
-            v.describe_range(s.value, s.min, s.max, s.enabled, true)
-            slider_parts(mut v, part, owner, l)
-        }
+        slider_bar(mut v, s, false, l) { x, _grip => send(x) }
+    }
+}
+
+/// What moves a slider.
+@derive(Copy, Eq)
+priv enum Grip {
+    Key
+    /// The pointer took hold of it.
+    Taken
+    Held
+}
+
+/// `slider`, where `send` also hears what moved it: everything from `.Taken` to the next one is one
+/// change. That comes even when the value is still the same.
+priv fn held_slider(mut v: ui.View<shell.Msg>, key: str, s: Slider, l: Look, send: |f32, Grip| -> shell.Msg) {
+    v.col(key, ui.Box { gap: design.SPACE_4 }) { mut v =>
+        slider_text(mut v, s.label, s.shown, s.enabled, l)
+        slider_bar(mut v, s, true, l, send)
+    }
+}
+
+/// A slider without its text.
+priv fn slider_bar(mut v: ui.View<shell.Msg>, s: Slider, tells_start: bool, l: Look, send: |f32, Grip| -> shell.Msg) {
+    let spec = ui.kit.SliderSpec { min: s.min, max: s.max, step: s.step }
+    let part = ui.kit.slider_ratio(s.value, spec)
+    let owner = v.scope_id().child("bar")
+    let bar = v.style(ui.Style { opacity: if s.enabled { 1.0 } else { DISABLED } })
+    v.row("bar", ui.Box { h: .Fixed(l.hit), align: .Center, style: bar }) { mut v =>
+        if s.enabled {
+            // Space and Enter keep the value.
+            clickable(mut v, send(s.value, .Key))
+            v.on_drag { e: ui.DragEvent => dragged(e, s, spec, tells_start, send) }
+            for (k, steps) in [(ui.KeyIn.Left, -1i64), (.Down, -1), (.Right, 1), (.Up, 1), (.PageDown, -PAGE_STEPS), (.PageUp, PAGE_STEPS)] {
+                v.on_key(k, ui.Mods {}, send(ui.kit.slider_step_by(s.value, steps, spec), .Key))
+            }
+            v.on_key(.Home, ui.Mods {}, send(s.min, .Key))
+            v.on_key(.End, ui.Mods {}, send(s.max, .Key))
+        } else { v.describe(ui.DISABLED, "") }
+        v.describe_label(s.label)
+        v.describe(if s.enabled { 0 } else { ui.DISABLED }, s.shown)
+        v.describe_range(s.value, s.min, s.max, s.enabled, true)
+        slider_parts(mut v, part, owner, l)
     }
 }
 
@@ -50,11 +73,12 @@ priv fn thumb(mut v: ui.View<shell.Msg>, w: ui.Sizing, owner: ui.Id, l: Look) {
     v.col("thumb", ui.Box { w, h: .Fixed(SMALL_ICON), style: st }) { mut _v => }
 }
 
-priv fn dragged(e: ui.DragEvent, s: Slider, spec: ui.kit.SliderSpec, send: |f32| -> shell.Msg) -> Option<shell.Msg> {
+priv fn dragged(e: ui.DragEvent, s: Slider, spec: ui.kit.SliderSpec, tells_start: bool, send: |f32, Grip| -> shell.Msg) -> Option<shell.Msg> {
     let room = e.rect.w - SMALL_ICON
     if e.kind is .Cancel || room <= 0.0 { return .None }
     let next = ui.kit.slider_from_ratio((e.x - e.rect.x - SMALL_ICON * 0.5) / room, spec)
-    if next == s.value { .None } else { .Some(send(next)) }
+    let starts = tells_start && e.kind is .Start
+    if next == s.value && !starts { .None } else { .Some(send(next, if starts { .Taken } else { .Held })) }
 }
 
 /// The line lies behind the thumb and changes its colour in the middle of it.

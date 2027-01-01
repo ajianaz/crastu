@@ -57,8 +57,11 @@ An AI agent reaches Crastu only while "Let agents connect to this app" is on. `p
 - `clip_list` and `clip_suggest`: the clips found in such a file, with what is said in them. `clip_suggest` starts a new search, and only a paired agent can use it. The window names the file.
 - `asset_import`: imports a video file, as if you had chosen it on the Clip page. The window shows the path the file really has, after links, and another file put in its place is refused (but see the gap below). Files that are not named like a video, folders and everything in Crastu's own data folder are refused, and whether a file is there is only said after your yes. The agent gets the id of the film and can ask how far the reading is, not what is in it: for that it asks again.
 - `clip_export`: writes an accepted clip into your clips folder, as the Clip page does. The window names the clip and its film. If another file lies where the film was, nothing is exported, and `export_check` refuses it too. The agent can choose the format and the captions, never the folder or the name. A serious problem that the check finds stops it, and only you can export anyway. The agent gets the name of the file and what the check found.
+- `timeline_get`: one project of the editor, or the list of them: tracks, items and the names of its files, never their paths.
+- `timeline_apply_edits`: changes a project in one step that you can undo. The window lists the changes, what is removed first. If the project was changed since the agent read it, nothing happens.
+- `export_render`: writes a project into your clips folder. As with `clip_export`, only you can export in spite of a serious problem.
 
-Only a paired agent can use these two, and only the agent that started an import or an export can follow or cancel it. You can stop both on the Clip page.
+Only a paired agent can import or export, and only the one that started it can follow or cancel it. You can stop it on the page it belongs to.
 
 A search for clips asks the language model you set up for the text cleanup, so what is said in the video goes to that server. Without one, with "Clean up dictations" off, or with Offline on, rules on this computer choose the clips.
 

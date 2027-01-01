@@ -34,7 +34,7 @@ What does not work yet, or works differently than you may expect. [ARCHITECTURE.
 
 ## Clips
 
-- The crop of a shot stands still. It does not follow a moving face.
+- A video that an earlier version read has its faces only coarsely, so the crop does not follow somebody who walks. "Look for faces again" on the Clip page reads them anew. Crastu cannot tell which videos need it.
 - HDR videos above 30 frames a second play at 30 in the preview until their smaller copy is made. Exports have every frame.
 
 ## Voice
@@ -46,6 +46,17 @@ What does not work yet, or works differently than you may expect. [ARCHITECTURE.
 - A paragraph has at most 5,000 bytes and a project at most 2,000 paragraphs.
 - One export has at most half an hour of sound. The page says so when a script gets longer. A project cannot be divided with one click: duplicate it, and delete one half in each.
 - Import reads plain text only, in UTF-8.
+
+## Edit
+
+- Images, titles and turning the picture are not there yet.
+- The timeline shows names, no small pictures and no sound levels.
+- Faster or slower sound changes its pitch.
+- The preview plays at the level of the tracks. The exported file is brought to the level of social media.
+- Captions keep the length the project had when they were added.
+- Undo goes back to when Crastu was started, not further.
+- Sound that was imported for a project is listed on the Clip page too, where nothing can be done with it.
+- A dictation, or the file dialog, pauses the preview. It does not go on by itself.
 
 ## Agents
 

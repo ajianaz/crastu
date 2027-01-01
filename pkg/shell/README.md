@@ -133,13 +133,21 @@ Call it once per turn of the loop, after `exchange`. Until the first call the wi
 if shell.exchange_editor(mut e) { /* draw the window again */ }
 ```
 
-Call it once per turn of the loop, as `exchange_clips`. `EditorState` is not a part of `State` yet: that comes with the page. `shell.FakeEditor` provides the service in memory; `FakeEditorControl.step_editor` lets its work go on.
+The app calls `shell.exchange_edit(mut s)` instead, once per turn on every page: it does this for `State.editor` and keeps the page in step. The page is offered once the service has answered. `shell.FakeEditor` provides the service in memory; `FakeEditorControl.step_editor` lets its work go on.
 
 - **Orders** go through `e.ask(..)`, which numbers them. `orders_seen` says up to which one a snapshot has them, and `e.is_waiting()` whether some are still on their way.
 - **A drag** begins with `e.grab()`. What `drag_item`, `drag_edge` and `slide` order until the next one belongs to it and becomes one step of undo. One that cannot be leaves the item where it was.
 - **The view** is the page's own: the tool, `snapping`, `zoom` and what is selected. The playhead and what is stored are the service's.
 - **`playback()`** is asked every turn and is cheap. `words()` is large: ask when `OpenProject.words` has another number.
 - **`elsewhere`** is true while another Crastu has the projects. Nothing can be changed then.
+
+The page on top of it, `Msg.Edit`:
+
+- **`edit.blood`** has the messages, **`edit_timeline.blood`** the tracks in points with what the mouse holds, **`edit_page.blood`** the list and the library, **`edit_inspector.blood`** the values of an item, **`edit_export.blood`** the dialog.
+- **What to draw** comes from `s.projects_page()` or `s.editor_page()`, `s.timeline(width)`, `s.project_form()` and `s.edit_export()`. Nothing of it needs the service.
+- **What was typed is kept**: a name stays in its form until its order is done, and waits there while the user is on another page. A word that was changed is saved when the user goes on to something else. Call `leave_editor` when the app ends.
+- **The player has one owner**: `leave` pauses it, and entering the page orders `Open` again, which loads the project anew.
+- **Every drag has keys** that do the same, and buttons in the inspector.
 
 ### Settings of the other pages
 
@@ -174,7 +182,7 @@ Keys the views bind: ⌘K `.Palette(.Open)`, ⌘B `.Do(.ToggleSidebar)`, ⌥⌘B
 
 ## Different from the Rust version
 
-- **Left out**: Editor and Memory; on the Clip page the length and language filters, following the speaker and Open in editor; the Settings pages without a v0.1 feature; the screen recording permission and YuNet in the setup; a warning toast and an action on a toast, which nothing used.
+- **Left out**: Memory; on the Clip page the length and language filters; in the editor images, titles, rotation, effects and suggestions; the Settings pages without a v0.1 feature; the screen recording permission and YuNet in the setup; a warning toast and an action on a toast, which nothing used.
 - **Left to the views and `ui.kit`**: column widths, text cursor, arrow keys in a row of choices, colours per state, sliders and selects.
 - **Shortcut**: the four keys of `ports.HotkeyKey` instead of Option+Space and its variants. The choice is stored and can be changed in Settings, Shortcuts. When `State.shortcut` changes, the app restarts its `ports.Hotkey`.
 - **Permissions**: `NotAsked` counts as an answer; the button reads the status before it asks, and asks nothing when access is already granted.

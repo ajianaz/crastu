@@ -1,0 +1,65 @@
+/// The export of a project in the page.
+namespace shell
+
+priv fn exporting(state: ExportState, findings: Vec<Problem>) -> EditorWorld {
+    let w = cut_world()
+    if std.mem.take(mut w.known.open) is .Some(p) {
+        p.export = .Some(ProjectExport { preset: ExportPreset { format: .Square, quality: .P2160 }, state: state.clone(), findings: findings.clone() })
+        w.known.open = .Some(p)
+    }
+    w
+}
+
+test "the export begins with the shape of the project, runs, is cancelled and is shown" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = cutter(cut_world())
+        assert update(mut s, .Edit(.Act(.Export))) == .Some(.ExportShape)
+        let .Some(d) = s.edit_export() else { assert false; return }
+        assert d.shape.selected == 0 && d.about.starts_with("1080 by 1920") && d.rates.options[0] == "As the project, 30" && d.rates.options[3] == "29.97" && d.check is .None
+        edit(mut s, .SetQuality(.P2160))
+        edit(mut s, .OpenRates(true))
+        edit(mut s, .PickRate(3))
+        assert s.edit_export() is .Some(d) && d.about.starts_with("2160 by 3840") && d.rates.selected == 3 && !d.rates.open
+        edit(mut s, .StartExport(false))
+        assert last_order().contains("30000") && s.edit_export() is .Some(d) && d.start.label == "Cancel export" && !d.shape.enabled && d.part == .Some(0.0)
+        // A second click starts no second one.
+        let n = did().len()
+        edit(mut s, .StartExport(false))
+        assert did().len() == n
+        // Closed, it goes on, and the header says how far it is.
+        edit(mut s, .CloseExport)
+        FakeEditorControl.step_editor(0.0)
+        FakeEditorControl.step_editor(0.5)
+        let _ = exchange_edit(mut s)
+        assert s.header().main is .Some(b) && b.label == "Export 50%"
+        FakeEditorControl.step_editor(1.0)
+        FakeEditorControl.step_editor(1.0)
+        let _ = exchange_edit(mut s)
+        edit(mut s, .Act(.Export))
+        assert s.edit_export() is .Some(d) && d.check is .Some(k) && k.buttons.len() == 1 && k.status.contains("Six months of savings.mp4") && d.rates.selected == 3
+        edit(mut s, .StartExport(false))
+        edit(mut s, .Act(.CancelExport))
+        assert s.edit_export() is .Some(d) && d.check is .Some(k) && k.tone == Tone.Warn
+    }
+}
+
+test "one that the check stopped is exported anyway as it was asked for" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = cutter(exporting(.Stopped, [Problem { severity: .P0, at_ms: .Some(3000), text: "A black frame.", fix: "Cut it." }]))
+        edit(mut s, .Act(.Export))
+        edit(mut s, .SetExportShape(.Tall))
+        assert s.edit_export() is .Some(d) && d.check is .Some(k) && k.problems.len() == 1 && k.buttons[0].label == "Export anyway"
+        edit(mut s, .StartExport(true))
+        assert last_order().contains("Square") && last_order().contains("true")
+    }
+}
+
+test "a saving that fails is said on the page" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let w = cut_world()
+        if std.mem.take(mut w.known.open) is .Some(p) { p.saving = .Failed { reason: "The disk is full." }; w.known.open = .Some(p) }
+        let s = cutter(w)
+        assert s.editor_page() is .Some(p) && p.viewer.notice is .Some(n) && n.text.starts_with("The disk is full.")
+        assert s.timeline(LANES) is .Some(t) && t.saved == "Not saved" && t.saved_tone == Tone.Danger
+    }
+}

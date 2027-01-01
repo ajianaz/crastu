@@ -5,6 +5,7 @@
 /// - desk: the database
 /// - engines: downloads and every other job, the reading of films, speech in files (`engines.blood`)
 /// - cutting: the clips (`clip_desk.blood`), with the player next to it
+/// - editing: the projects of the editor (`edit_desk.blood`), and a thread that writes them
 /// - voices: the voiceovers (`voice_desk.blood`), with threads for dialogs and for the Keychain
 /// - addresses: looks up the host of the user's cleanup model when a recording starts
 /// - keys: the key of that model in the system's store
@@ -39,7 +40,7 @@ pub struct Place {
 const DESK_GRACE_MS: u64 = 5_000
 
 /// Pixels of a point on the screens of today's Macs. The player draws for them.
-const SHARP: f32 = 2.0
+pub const SHARP: f32 = 2.0
 
 /// The folder of the proxies inside the data folder.
 const PROXIES: str = "proxies"
@@ -104,7 +105,7 @@ priv fn run_threads(o: crastu.app.Settings, place: Place, right: std.sync.Channe
     std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
     std.Log, crastu.journal.Journal, jobs.Queue
 } {
-    provide { film.Player.Live, crastu.clip_outside.AskedLive, clips.Board.Live, studio.Board.Live, voiceover.Exports.Live } {
+    provide { film.Player.Live, crastu.clip_outside.AskedLive, clips.Board.Live, editor.Board.Live, studio.Board.Live, voiceover.Exports.Live } {
         if crastu.fonts.captions(place.fonts) is .Some(fonts) {
             let status: u8 = 0
             scope {
@@ -120,23 +121,22 @@ priv fn run_threads(o: crastu.app.Settings, place: Place, right: std.sync.Channe
                 status = if std.os.target() is .MacOs {
                     provide {
                         mac_media.MacMedia, media.WithFfmpeg(ffmpeg), crastu.engines.ThreadRank, crastu.engines.LowFiles,
-                        clips.RealFilms(fonts.clone()), crastu.clip_outside.NotedFilms,
+                        clips.RealFilms(fonts.clone()), crastu.clip_outside.NotedFilms, editor.RealMakes(fonts.clone()),
                     } { run_parts(o, place, right, true) }
                 } else {
-                    provide { media.Ffmpeg(ffmpeg), clips.RealFilms(fonts.clone()), crastu.clip_outside.NotedFilms } { run_parts(o, place, right, true) }
+                    provide { media.Ffmpeg(ffmpeg), clips.RealFilms(fonts.clone()), crastu.clip_outside.NotedFilms, editor.RealMakes(fonts.clone()) } { run_parts(o, place, right, true) }
                 }
                 join_or_leave(move player, status, place.grace_ms)
             }
             status
-        } else { provide { crastu.clip_outside.NoFilms } { run_parts(o, place, right, false) } }
+        } else { provide { crastu.clip_outside.NoFilms, crastu.edit_desk.NoMakes } { run_parts(o, place, right, false) } }
     }
 }
 
 /// Waits for the scripts as long as for other texts, but not for a server or a voice.
-fn typed_is_kept(voices: std.tasks.Task<(), std.tasks.NoError>) -> bool needs { studio.Board, std.sys.Clock } {
-    let until = std.sys.Clock.now() + DESK_GRACE_MS * 1_000_000
+fn typed_is_kept(voices: std.tasks.Task<(), std.tasks.NoError>, end: u64) -> bool needs { studio.Board, std.sys.Clock } {
     while !studio.Board.is_stored() && !std.tasks.Task.is_finished(voices) {
-        if std.sys.Clock.now() >= until { return false }
+        if std.sys.Clock.now() >= end { return false }
         std.sys.Clock.sleep(std.time.millis(5))
     }
     studio.Board.is_stored()
@@ -145,7 +145,7 @@ fn typed_is_kept(voices: std.tasks.Task<(), std.tasks.NoError>) -> bool needs { 
 /// Joins a thread that was told to end. One that is stuck, for example in a file on a disk that is gone,
 /// would hold up quitting, so the process ends instead.
 fn join_or_leave(move worker: std.tasks.Task<(), std.tasks.NoError>, status: u8, grace_ms: u64) needs { crastu.journal.Journal, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.Log } {
-    if !ended_in_time("player", worker, grace_ms) {
+    if !ended_by("player", worker, crastu.app.end_in(grace_ms)) {
         let _ = crastu.journal.Journal.close_and_wait(crastu.app.QUIT_GRACE_MS)
         std.sys.Process.exit(status)
     }
@@ -153,14 +153,14 @@ fn join_or_leave(move worker: std.tasks.Task<(), std.tasks.NoError>, status: u8,
 }
 
 /// As `wind_down`, and the log says who did not end.
-fn ended_in_time<T: ?Discard, E>(name: str, worker: std.tasks.Task<T, E>, grace_ms: u64) -> bool needs { std.sys.Clock, std.Log } {
-    let ok = crastu.app.wind_down(worker, grace_ms)
+pub fn ended_by<T: ?Discard, E>(name: str, worker: std.tasks.Task<T, E>, end: u64) -> bool needs { std.sys.Clock, std.Log } {
+    let ok = crastu.app.wind_down(worker, crastu.app.left_ms(end))
     if !ok { std.Log.log(.Error, "app", "a thread did not end in time, so the process ends without it", [.Str("thread", name)]) }
     ok
 }
 
 priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<jobs.Owner>, can_draw: bool) -> u8 needs {
-    ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, ports.Secrets, film.Player, crastu.clip_outside.Asked, clips.Board, clips.Films, studio.Board, voiceover.Exports,
+    ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, ports.Secrets, film.Player, crastu.clip_outside.Asked, clips.Board, clips.Films, editor.Board, editor.Makes, studio.Board, voiceover.Exports,
     sherpa.Stt, sherpa.Tts, mac_media.MediaSys, mac_vision.SenseSys, ui.desktop.Host, proxy.Proxies, tls.Tls, std.os.Libc,
     sherpa.Engines, crastu.engines.FileEars, crastu.engines.Ending, crastu.quiet.Floor, crastu.approvals.Board, crastu.prefs.Prefs, core.NetSwitch, ports.NetGate,
     std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
@@ -178,7 +178,7 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
         crastu.keys.Live, crastu.desk.Live, crastu.speech.Ready, crastu.trials.Live, crastu.updates.Live, crastu.host_switch.Live(agents_on),
         http.DnsLookup, crastu.text_model.Known, http.ClientFetch(provider.client_config()),
         crastu.engines.Shared,
-        crastu.clip_desk.Shared, crastu.voice_outside.Takes(can_draw), sherpa.VoiceModel.Loaded(crastu.voice_desk.model(place.dir)), crastu.voice_outside.Servers,
+        crastu.clip_desk.Shared, crastu.edit_desk.SearchLive, crastu.voice_outside.Takes(can_draw), sherpa.VoiceModel.Loaded(crastu.voice_desk.model(place.dir)), crastu.voice_outside.Servers,
         dictation.WarmMic, crastu.clip_outside.HushingMic,
     } {
         scope {
@@ -187,6 +187,7 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
             }
             let desk = fork { crastu.desk_work.run(place.dir, right) }
             let cutting = fork { crastu.clip_desk.run(place.dir, place.exports) }
+            let editing = fork { crastu.edit_desk.run(place.dir, place.exports) }
             let voices = fork { crastu.voice_desk.run(place.dir) }
             let engines = fork { crastu.engines.run(catalogue, place.dir) }
             let addresses = fork { crastu.text_model.keep_warm(starts) }
@@ -202,6 +203,7 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
                 crastu.history.ShellHistory, crastu.history.ShellWipe, crastu.front.Desktop(place.about),
                 crastu.trials.ShellCleanup, crastu.updates.ShellUpdates, crastu.host_switch.ShellHost, crastu.approvals.ShellApprovals,
                 crastu.clip_outside.SeenFilms(can_draw), crastu.clip_outside.WindowCanvas, crastu.clip_outside.Screen, clips.PageClips, clips.PageStorage, studio.PageVoices, crastu.clip_desk.ClipPage(place.dir is .Some(_)),
+                editor.PageEditor, crastu.edit_desk.AppEditor(can_draw), crastu.edit_desk.EditPage(place.dir is .Some(_)),
             } {
                 status = crastu.app.run(o, line, replies, starts, place.fonts)
             }
@@ -210,14 +212,20 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
             // stuck can be left behind.
             dictation.hang_up(line)
             starts.close()
+            // What the user did last is stored before anything else, and the two threads share the time for it.
+            let kept_by = crastu.app.end_in(crastu.edit_desk.GRACE_MS)
+            crastu.edit_desk.stop()
             crastu.voice_desk.stop()
+            // First of all: the process may end when one of the others is stuck, and the last edit is on the
+            // disk by then.
+            let ended = ended_by("editing", editing, kept_by)
+            let kept = typed_is_kept(voices, kept_by)
+            if !kept { std.Log.log(.Error, "voice", "the database did not finish in time", []) }
             crastu.clip_desk.stop()
             // They store what the user did last, and stop their jobs while the queue still takes orders.
-            let ended = ended_in_time("cutting", cutting, place.grace_ms)
-            let kept = typed_is_kept(voices)
-            if !kept { std.Log.log(.Error, "voice", "the database did not finish in time", []) }
-            let quiet = ended_in_time("voices", voices, place.grace_ms)
-            ended = ended && kept && quiet
+            let end = crastu.app.end_in(place.grace_ms)
+            for ok in [ended_by("cutting", cutting, end), ended_by("voices", voices, end)] { ended = ended && ok }
+            ended = ended && kept
             crastu.engines.stop()
             crastu.approvals.Board.close()
             crastu.host_switch.Switch.close()
@@ -225,13 +233,12 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
             crastu.updates.Checks.close()
             crastu.keys.Keys.close()
             crastu.desk.Desk.close()
-            let saved = ended_in_time("desk", desk, DESK_GRACE_MS)
+            let saved = ended_by("desk", desk, crastu.app.end_in(DESK_GRACE_MS))
             ended = ended && saved
+            end = crastu.app.end_in(place.grace_ms)
             for ok in [
-                ended_in_time("keys", keys, place.grace_ms),
-                ended_in_time("speech", speech, place.grace_ms), ended_in_time("engines", engines, place.grace_ms),
-                ended_in_time("addresses", addresses, place.grace_ms), ended_in_time("host", host, place.grace_ms),
-                ended_in_time("trials", trials, place.grace_ms), ended_in_time("updates", updates, place.grace_ms),
+                ended_by("keys", keys, end), ended_by("speech", speech, end), ended_by("engines", engines, end), ended_by("addresses", addresses, end),
+                ended_by("host", host, end), ended_by("trials", trials, end), ended_by("updates", updates, end),
             ] { ended = ended && ok }
             if !ended {
                 let _ = crastu.journal.Journal.close_and_wait(crastu.app.QUIT_GRACE_MS)
@@ -240,6 +247,7 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
             std.tasks.Task.join_ok(move speech)
             std.tasks.Task.join_ok(move desk)
             std.tasks.Task.join_ok(move cutting)
+            std.tasks.Task.join_ok(move editing)
             std.tasks.Task.join_ok(move voices)
             std.tasks.Task.join_ok(move engines)
             std.tasks.Task.join_ok(move addresses)

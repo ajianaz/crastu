@@ -72,6 +72,8 @@ pub enum ClipAction {
     CancelFinding
     CancelReading
     ReadAgain
+    /// Only for the faces, of a video whose reading is done.
+    FacesAgain
     Accept
     Reject
     /// Back to no decision.
@@ -84,8 +86,8 @@ pub enum ClipAction {
     CancelExport
 }
 
-priv const CLIP_ACTIONS: [ClipAction; 13] = [
-    .AddVideo, .Find, .CancelFinding, .CancelReading, .ReadAgain, .Accept, .Reject, .TakeBack, .Undo, .PlayPause, .MarkByHand, .Export, .CancelExport
+priv const CLIP_ACTIONS: [ClipAction; 14] = [
+    .AddVideo, .Find, .CancelFinding, .CancelReading, .ReadAgain, .FacesAgain, .Accept, .Reject, .TakeBack, .Undo, .PlayPause, .MarkByHand, .Export, .CancelExport
 ]
 
 @derive(Eq, Show)
@@ -292,7 +294,13 @@ priv fn is_due(c: ClipsState, clip: Clip) -> bool {
     e.state is .Failed { .. } | .Cancelled
 }
 
-priv fn due(c: ClipsState) -> Vec<str> { [x.id.clone() for x in accepted(c) if is_due(c, x)] }
+priv fn due(c: ClipsState) -> Vec<str> { [x.id.clone() for x in accepted(c) if is_due(c, x) && !waits(c, x)] }
+
+/// Its video is still being read, so the people or the words would be missing in the file.
+priv fn waits(c: ClipsState, clip: Clip) -> bool {
+    let .Some((at, _)) = find_clip(c, clip.id) else { return false }
+    c.known.sources[at].stages.any { t => t.state is .Waiting | .Running { .. } && (t.kind is .Faces || t.kind is .Words && !(c.captions is .Off)) }
+}
 
 priv fn any_exporting(c: ClipsState) -> bool { c.known.sources.any { x => x.clips.any { clip => is_exporting(clip) } } }
 
@@ -322,6 +330,7 @@ priv fn can_do(s: State, action: ClipAction) -> bool {
         .CancelFinding => x.finding is .Running { .. }
         .CancelReading => is_reading(x)
         .ReadAgain => !is_reading(x) && has_gaps(x)
+        .FacesAgain => !is_reading(x) && is_done(x, .Faces) && !x.gone && !x.clips.any({ clip => is_exporting(clip) })
         _ => false
     }
 }
@@ -369,6 +378,7 @@ priv fn do_clip_action(mut s: State, action: ClipAction) {
         .CancelFinding => order(mut s.clips, .CancelFinding { source })
         .CancelReading => order(mut s.clips, .CancelReading { source })
         .ReadAgain => order(mut s.clips, .ReadAgain { source })
+        .FacesAgain => order(mut s.clips, .FacesAgain { source })
         .Accept => decide(mut s, .Accepted)
         .Reject => decide(mut s, .Rejected)
         .TakeBack => decide(mut s, .Open)

@@ -20,6 +20,8 @@ pub struct State {
     pub approvals: ApprovalsState = ApprovalsState {}
     pub voice: VoiceState = VoiceState {}
     pub clips: ClipsState = ClipsState {}
+    pub editor: EditorState = EditorState {}
+    pub edit: EditPart = EditPart {}
     pub about: AboutInfo = AboutInfo {}
     pub updates: UpdatesState = UpdatesState {}
     /// The app that was in front before this window.
@@ -52,6 +54,7 @@ pub enum Msg {
     Approvals { msg: ApprovalsMsg }
     Voice { msg: VoiceMsg }
     Clips { msg: ClipsMsg }
+    Edit { msg: EditMsg }
     /// The answer to the open question.
     Confirm
     Cancel
@@ -76,6 +79,8 @@ pub enum Question {
     DeleteAll
     RemoveKey
     ClearProxies
+    /// Only from the trash.
+    DeleteProject { id: str }
     DeleteVoiceProject { id: i64 }
     DeleteParagraph { id: i64 }
     JoinParagraphs { paragraph: i64, next: i64 }
@@ -113,7 +118,9 @@ pub fn start() -> State needs { ports.Permissions, Settings, Offline, Models, Ag
 }
 
 /// Whether something lies over the window and holds the focus.
-priv fn is_covered(s: State) -> bool { s.palette is .Some(_) || s.question is .Some(_) || s.voice_export() is .Some(_) }
+priv fn is_covered(s: State) -> bool {
+    s.palette is .Some(_) || s.question is .Some(_) || s.voice_export() is .Some(_) || s.edit.export is .Some(_) || s.edit.form is .Some(_) && s.nav.page == Page.Edit
+}
 
 /// Applies one message. Returns where the focus has to go, when it has to move.
 pub fn update(
@@ -151,6 +158,10 @@ priv fn apply(mut s: State, move msg: Msg) needs { ports.Permissions, Settings, 
         .Approvals { msg: m } => update_approvals(mut s, m)
         .Voice { msg: m } => update_voice(mut s, move m)
         .Clips { msg: m } => update_clips(mut s, move m)
+        .Edit { msg: m } => {
+            if m is .FromClip { go(mut s, Nav { page: .Edit, ..s.nav }) }
+            update_edit(mut s, move m)
+        }
         .Confirm => if std.mem.replace(mut s.question, .None) is .Some(q) { confirm(mut s, q) }
         .Cancel => s.question = .None
         .WindowClosed => leave(mut s)
@@ -193,6 +204,7 @@ priv fn run(mut s: State, command: Command) needs { Settings, Offline, Models, A
         .SetHold { on } => { s.shortcut.hold = on; save(mut s, HOLD_KEY, .Some("$on")) }
         .Clips { action } => do_clip_action(mut s, action)
         .Voice { action } => do_voice_action(mut s, action)
+        .Edit { action } => do_edit_action(mut s, action)
         .Perform { action } => try { Desktop.perform(action)? } catch {
             e => complain(mut s, "${action.label()} did not work: ${e.message}")
         }
@@ -211,6 +223,7 @@ priv fn go(mut s: State, to: Nav) needs { Offline, Models, Agents, History, Desk
         .Clip => ()
         // Whether the built-in voices are there.
         .Voice => refresh_models(mut s)
+        .Edit => enter_edit(mut s)
         .Dictation => refresh_history(mut s)
         .Settings => match to.settings {
             .Dictation | .VoiceEngines | .Models => refresh_models(mut s)
@@ -229,6 +242,7 @@ priv fn leave(mut s: State) {
     s.voice.list = .None
     pause_take(mut s.voice)
     pause(mut s.clips)
+    leave_edit(mut s)
 }
 
 /// Stores a setting. When that fails the change stays for this run and a toast says so.
@@ -255,6 +269,7 @@ priv fn confirm(mut s: State, q: Question) needs { Models, Agents, History } {
         .DeleteAll => delete_all(mut s)
         .RemoveKey => remove_key(mut s)
         .ClearProxies => if can_clear(s.clips.storage) { s.clips.clear = true }
+        .DeleteProject { id } => s.editor.ask(.DeleteForever { project: id.clone() })
         .DeleteVoiceProject { id } => voice_order(mut s.voice, .DeleteProject(id))
         .DeleteParagraph { id } => voice_order(mut s.voice, .Delete(id))
         .JoinParagraphs { paragraph, next } => join(mut s.voice, paragraph, next)
@@ -303,6 +318,11 @@ priv fn question_text(s: State, q: Question) -> (str, str, str) {
         .ClearProxies => {
             let size = match s.clips.storage.proxies { .Some(n) => bytes_text(n), .None => "Their space" }
             ("Clear the proxies?", "$size is freed. Your videos are not touched, and proxies are made again when they are needed.", "Clear proxies")
+        }
+        .DeleteProject { id } => {
+            let trash = s.editor.known.trash
+            let name = match trash.find_index({ p => p.id == id }) { .Some(i) => clean(trash[i].name, LABEL_MAX), .None => "this project" }
+            ("Delete $name for good?", "The project is deleted from this computer. The videos it uses and the files you exported stay. This cannot be undone.", "Delete for good")
         }
         .DeleteVoiceProject { id } => {
             let name = match s.voice.known.projects.find_index({ p => p.id == id }) { .Some(i) => clean(s.voice.known.projects[i].name, LABEL_MAX), .None => "this project" }

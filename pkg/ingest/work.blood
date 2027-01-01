@@ -21,6 +21,8 @@ pub struct Order {
     /// Empty until the file was found.
     pub asset: str = ""
     pub fingerprint: str = ""
+    /// The stage is done, and wanted once more.
+    priv again: bool = false
     /// What the user said yes to, until the file was found.
     @std.Json(omit_empty: true)
     agreed: Option<agents.AgreedFile> = .None
@@ -43,6 +45,15 @@ pub fn import_agreed(file: agents.AgreedFile) -> core.Id<core.Job> needs { jobs.
         fail ports.Failure { kind: .Internal, message: "Crastu is looking at this file already. Try again in a moment" }
     }
     jobs.Queue.submit(FIND, .Cpu, std.json.encode(order))?
+}
+
+/// Does one stage once more that is done already, for when it works better now than when the file was read.
+/// What it found before stays until the new result is there, so nothing is lost when this fails or is cancelled.
+pub fn read_again(path: str, fingerprint: str, stage: ports.FactStage) -> core.Id<core.Job> needs { jobs.Queue } fails { ports.Failure } {
+    let order = Order { path: path.clone(), fingerprint: fingerprint.clone(), again: true }
+    let kind = "$KIND_PREFIX${stage_name(stage)}"
+    if running(kind, order) is .Some(id) { return id }
+    jobs.Queue.submit(kind, gate_of(kind), std.json.encode(order))?
 }
 
 /// Stops reading the file at `path`. What is done stays.
@@ -222,11 +233,12 @@ priv fn do_job(job: jobs.Job) -> str needs {
 priv fn run_stage(r: Run, stage: ports.FactStage, order: Order) -> str needs {
     jobs.Queue, ports.Media, ports.WordFinder, ports.PictureSense, ports.SoundSense, sql.Db, std.sys.Fs
 } fails { ports.Failure, sql.Error } {
+    let (again, order) = (order.again, Order { again: false, ..order.clone() })
     let only = check_unchanged(order)?
     let known = facts(order.fingerprint)?
     if known is .Some(f) {
         // A copy of the file was faster.
-        if f.done.contains(stage) { submit_missing(r, order, after(stage))?; return DONE }
+        if f.done.contains(stage) && !again { submit_missing(r, order, after(stage))?; return DONE }
     }
     let found: Option<str> = try { provide { OnlyThese([only]) } { find_facts(r, stage, order.path, known, order.language)? } } catch {
         ports.Failure { kind, message } => {
@@ -266,11 +278,12 @@ priv fn submit_missing(r: Run, order: Order, stages: Vec<ports.FactStage>) needs
 /// Not when the same is running for this file, or when the job that asks was cancelled.
 priv fn submit_once(r: Run, kind: str, order: Order) needs { jobs.Queue } fails { ports.Failure } {
     if jobs.Queue.is_cancelled(r.job) || running(kind, order) is .Some(_) { return }
-    let gate: jobs.Gate = match kind { "ingest-words" | "ingest-sounds" | "ingest-faces" | "ingest-texts" => .Gpu, _ => .Cpu }
-    let id = jobs.Queue.submit(kind, gate, std.json.encode(order))?
+    let id = jobs.Queue.submit(kind, gate_of(kind), std.json.encode(order))?
     // `cancel` may have gone through the jobs just before this one was there.
     if jobs.Queue.is_cancelled(r.job) { let _ = jobs.Queue.cancel(id) }
 }
+
+priv fn gate_of(kind: str) -> jobs.Gate { match kind { "ingest-words" | "ingest-sounds" | "ingest-faces" | "ingest-texts" => .Gpu, _ => .Cpu } }
 
 /// The file whose content the order is about.
 priv fn check_unchanged(order: Order) -> Pinned needs { sql.Db, std.sys.Fs } fails { ports.Failure, sql.Error } {

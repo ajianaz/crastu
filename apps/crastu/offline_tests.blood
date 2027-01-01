@@ -59,6 +59,10 @@ fn arguments(tool: str, file: str, job: str) -> Option<str> {
         "clip_accept" | "clip_reject" => .Some(r#"{"clip":1}"#)
         "clip_move" => .Some(r#"{"clip":1,"first_word":0,"last_word":1}"#)
         "clip_export" => .Some(r#"{"clip":1}"#)
+        // No project has that id: the editor looks for it and says so.
+        "timeline_get" => .Some("{}")
+        "timeline_apply_edits" => .Some(r#"{"project":"none","version":"0","edits":[{"do":"add_track","kind":"video"}]}"#)
+        "export_render" => .Some(r#"{"project":"none"}"#)
         "asset_import" => .Some("{\"path\":\"$file\"}")
         "transcribe_file" => .Some("{\"path\":\"$file\"}")
         "voice_list" => .Some("{}")
@@ -86,7 +90,7 @@ fn session(dir: str, offline: bool) -> (Vec<str>, str, str) needs { std.sys.Host
         crastu.prefs.Stored(settings, readable), crastu.wired_tests.Outside,
         crastu.prefs.ShellOffline(false), crastu.downloads.ShellModels(catalogue, folder), crastu.front.Desktop(shell.AboutInfo {}),
         proxy.Proxies.Off, sherpa.SharedEngines, crastu.engines.NotYet,
-        crastu.engines.Shared, crastu.engines.Whisper(catalogue, folder), crastu.clip_desk.Shared, clips.Board.Live, crastu.clip_outside.NoFilms, film.Player.Live,
+        crastu.engines.Shared, crastu.engines.Whisper(catalogue, folder), crastu.clip_desk.Shared, clips.Board.Live, crastu.clip_outside.NoFilms, film.Player.Live, crastu.clip_outside.AskedLive, editor.Board.Live, crastu.edit_desk.NoMakes, crastu.edit_desk.SearchLive,
         sherpa.VoiceModel.Loaded(crastu.voice_desk.model(.None)), crastu.voice_outside.Servers, voiceover.Exports.Live,
     } {
         let line = std.sync.Channel.new<dictation.Job>(0)
@@ -99,6 +103,7 @@ fn session(dir: str, offline: bool) -> (Vec<str>, str, str) needs { std.sys.Host
             let desk = fork { crastu.desk_tests.work(folder) }
             let speech = fork { crastu.composed_tests.listen(line, replies, script) }
             let cutting = fork { crastu.clip_desk.run(folder, std.path.join(dir, "out")) }
+            let editing = fork { crastu.edit_desk.run(folder, std.path.join(dir, "out")) }
             let engines = fork { crastu.engines.run(catalogue, folder) }
             let addresses = fork { crastu.text_model.keep_warm(starts) }
             let keys = fork { crastu.keys.run() }
@@ -124,6 +129,8 @@ fn session(dir: str, offline: bool) -> (Vec<str>, str, str) needs { std.sys.Host
             crastu.app.finish(mut r.app, line, replies, 5_000)
             dictation.hang_up(line)
             starts.close()
+            crastu.edit_desk.stop()
+            std.tasks.Task.join_ok(move editing)
             crastu.clip_desk.stop()
             std.tasks.Task.join_ok(move cutting)
             crastu.engines.stop()
@@ -147,13 +154,13 @@ fn session(dir: str, offline: bool) -> (Vec<str>, str, str) needs { std.sys.Host
 }
 
 /// Calls every tool that the app offers, as its host does. Returns the refusals in the activity log.
-fn every_tool(dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, jobs.Queue, core.NetSwitch, clips.Board, clips.Choices, clips.Films } {
+fn every_tool(dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, jobs.Queue, core.NetSwitch, clips.Board, clips.Choices, clips.Films, editor.Board } {
     let file = std.path.join(dir, "talk.wav")
     let assert .Ok(_) = try std.sys.write_text(file, "not a real sound")
     let assert .Ok(path) = try store.database_file(dir)
     let run: Result<Vec<str>, str> = try {
         provide {
-            sql.sqlite.Open(path, .{}), agents.SqlStore, crastu.agent_host.QueueJobs, voiceover.AgentVoice(crastu.voice_desk.place(dir)), crastu.agent_host.Tools, Yes,
+            sql.sqlite.Open(path, .{}), agents.SqlStore, crastu.agent_host.QueueJobs, editor.AgentTimelines, voiceover.AgentVoice(crastu.voice_desk.place(dir)), crastu.agent_host.Tools, Yes,
             crastu.agent_host.GateRefusals,
         } {
             let host = agents.Host.new()?

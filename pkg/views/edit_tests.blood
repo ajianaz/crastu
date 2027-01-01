@@ -1,0 +1,370 @@
+/// The Edit page with the pointer and the keyboard, over the fake service.
+namespace views
+
+priv layer Cutting = { shell.Fake, shell.FakeClips, shell.FakeEditor }
+
+priv const LINES: str = "window/main/body/content/timeline"
+priv const LANES: str = "window/main/body/content/timeline/tracks/rows/lanes"
+priv const EXPORT: str = "window/edit-export/place/panel/inside"
+priv const FORM: str = "window/project-form/place/panel/inside"
+
+priv fn edit_world(change: |mut shell.EditorWorld| -> ()) needs { shell.FakeEditorControl } {
+    let w = shell.FakeEditorControl.editor_world()
+    change(mut w)
+    shell.FakeEditorControl.set_editor_world(w)
+}
+
+priv fn piece(id: u64, label: str, media: str, start_s: u64, length_s: u64) -> shell.EditorItem {
+    shell.EditorItem {
+        id, label: label.clone(), start_us: start_s * 1_000_000, length_us: length_s * 1_000_000
+        content: .Media { media: media.clone(), from_us: 0, speed: 100, volume: 100, fade_in_us: 0, fade_out_us: 0, framing: if media == "song" { .None } else { .Some(.OneFace) }, missing: false }
+    }
+}
+
+priv fn cut() -> shell.OpenProject {
+    shell.OpenProject {
+        id: "p", name: "Savings", width: 1080, height: 1920, fps_num: 30, fps_den: 1, length_us: 48_000_000, words: 1
+        tracks: [
+            shell.EditorTrack { id: 1, label: "V2", name: "B-roll", kind: .Video, items: [piece(11, "city", "city", 10, 13)] }
+            shell.EditorTrack { id: 2, label: "V1", name: "Main", kind: .Video, items: [piece(12, "cam A", "cam", 0, 14), piece(13, "cam B", "cam", 14, 26)] }
+            shell.EditorTrack { id: 3, label: "A1", name: "Music", kind: .Music, items: [piece(15, "song", "song", 0, 48)] }
+            shell.EditorTrack { id: 4, label: "C1", name: "Captions", kind: .Captions, items: [shell.EditorItem { id: 16, label: "hello there", start_us: 1_000_000, length_us: 9_000_000, content: .Captions { look: .Bold } }] }
+        ]
+        media: [
+            shell.MediaEntry { id: "cam", name: "cam.mp4", state: .Ready, length_us: 60_000_000, size: .Some((1920, 1080)), sound_rate: .Some(48_000), used: true }
+            shell.MediaEntry { id: "song", name: "song.wav", state: .Ready, length_us: 90_000_000, sound_rate: .Some(44_100) }
+        ]
+    }
+}
+
+priv fn project(id: str, name: str) -> shell.ProjectEntry { shell.ProjectEntry { id: id.clone(), name: name.clone(), width: 1080, height: 1920, length_us: 48_000_000, changed_ms: 1 } }
+
+/// The app on the Edit page with `open`.
+priv fn cutter(open: Option<shell.OpenProject>, width: f32, height: f32) -> Desk needs { Cutting } {
+    furnish()
+    edit_world() { mut w =>
+        w.known.projects = [project("p", "Savings"), project("q", "Gold")]
+        w.known.open = open.clone()
+        w.words = [shell.SaidWord { source: 1, word: n, at_us: n * 500_000, length_us: 400_000, text: "word$n", is_corrected: n == 3 } for n in 0..90u64]
+        w.playback = shell.EditorPlayback { at_us: 12_000_000 }
+        w.orders.clear()
+    }
+    let d = desk(width, height)
+    beat(mut d)
+    tell_edit(mut d, .Do(.Go(.Edit)))
+    d
+}
+
+/// One turn of the loop.
+priv fn beat(mut d: Desk) needs { Cutting } {
+    let _ = shell.exchange_clips(mut d.state)
+    let _ = shell.exchange_edit(mut d.state)
+    show(mut d)
+}
+
+priv fn tell_edit(mut d: Desk, msg: shell.Msg) needs { Cutting } { send(mut d, msg); beat(mut d) }
+priv fn hit_edit(mut d: Desk, path: str) -> bool needs { Cutting } { let found = click(mut d, path); beat(mut d); found }
+priv fn stroke(mut d: Desk, k: ui.KeyIn, mods: ui.Mods) needs { Cutting } { press_key(mut d, k, mods); beat(mut d) }
+priv fn letter(mut d: Desk, text: str) needs { Cutting } { type_text(mut d, text); beat(mut d) }
+priv fn asked() -> Vec<str> needs { shell.FakeEditorControl } { shell.FakeEditorControl.editor_world().orders.clone() }
+priv fn last() -> str needs { shell.FakeEditorControl } { let all = asked(); if all.is_empty() { "" } else { all[all.len() - 1].clone() } }
+/// The title and the key of the inspector.
+priv fn chosen(d: Desk) -> (str, str) { match d.state.editor_page() { .Some(p) => (p.inspector.title.clone(), p.inspector.key.clone()), .None => ("", "") } }
+priv fn focus_lanes(mut d: Desk) needs { World } { input(mut d, .Focus { id: at(LANES) }) }
+
+/// Where a second of a lane is in the window.
+priv fn spot(d: Desk, second: f64, row: u64) -> (f32, f32) {
+    let r = d.scene.rect_of(at(LANES)) ?? ui.Rect.zero()
+    let assert .Some(p) = d.state.timeline(r.w)
+    (r.x + shell.LANE_PAD + ((second * 1.0e6 - p.left_us.to_f64()) * p.scale / 1.0e6).to_f32(), r.y + TRACK_HEIGHT * (row.to_f32() + 0.5))
+}
+
+priv fn drag(mut d: Desk, from: (f32, f32), to: (f32, f32)) needs { Cutting } {
+    input(mut d, .Move { x: from.0, y: from.1 })
+    input(mut d, .Down { x: from.0, y: from.1 })
+    beat(mut d)
+    for i in 1..5u64 {
+        let part = i.to_f32() / 4.0
+        input(mut d, .Move { x: from.0 + (to.0 - from.0) * part, y: from.1 + (to.1 - from.1) * part })
+        beat(mut d)
+    }
+    input(mut d, .Up { x: to.0, y: to.1 })
+    beat(mut d)
+}
+
+priv fn item(id: u64) -> Option<(u64, shell.EditorItem)> needs { shell.FakeEditorControl } {
+    let .Some(p) = shell.FakeEditorControl.editor_world().known.open else { return .None }
+    for t in p.tracks { for i in t.items { if i.id == id { return .Some((t.id, i.clone())) } } }
+    .None
+}
+
+test "a project is made, renamed, deleted and deleted for good from the list" {
+    provide { shell.Fake, shell.FakeClips, shell.FakeEditor } {
+        let d = cutter(.None, WIDTH, HEIGHT)
+        assert is_shown(d, "$CONTENT/page/rows/p/open") && !is_shown(d, SIDE)
+        assert hit_edit(mut d, "$CONTENT/page/rows/q/buttons/0/button")
+        assert has_focus(d, "$FORM/name/field")
+        stroke(mut d, .Char('a'), CMD)
+        letter(mut d, "Silver")
+        stroke(mut d, .Enter, ui.Mods {})
+        assert !is_shown(d, FORM) && shell.FakeEditorControl.editor_world().known.projects.any({ p => p.name == "Silver" })
+        assert hit_edit(mut d, "$CONTENT/page/rows/q/buttons/2/button")
+        assert is_shown(d, "$CONTENT/page/trash/q")
+        assert hit_edit(mut d, "$CONTENT/page/trash/q/buttons/1/button")
+        // Enter by habit deletes nothing.
+        stroke(mut d, .Enter, ui.Mods {})
+        assert is_shown(d, "$CONTENT/page/trash/q")
+        assert hit_edit(mut d, "$CONTENT/page/trash/q/buttons/1/button")
+        assert hit_edit(mut d, "$DIALOG/confirm")
+        assert !is_shown(d, "$CONTENT/page/trash/q")
+        assert hit_edit(mut d, "$CONTENT/page/top/create")
+        letter(mut d, "Trip")
+        assert hit_edit(mut d, "$FORM/shape/choice/1/option")
+        assert hit_edit(mut d, "$FORM/buttons/save")
+        assert is_shown(d, LINES) && d.state.header().breadcrumb == ["Edit", "Trip, 1:1"]
+        assert hit_edit(mut d, "$SIDE/head/row/back")
+        assert is_shown(d, "$CONTENT/page/rows/p/open")
+        assert hit_edit(mut d, "$CONTENT/page/rows/p/open")
+        assert is_shown(d, LINES)
+    }
+}
+
+test "the mouse moves an item to another track and takes an edge, each as one step" {
+    provide { shell.Fake, shell.FakeClips, shell.FakeEditor } {
+        let d = cutter(.Some(cut()), WIDTH, HEIGHT)
+        drag(mut d, spot(d, 16.0, 0), spot(d, 36.0, 0))
+        let assert .Some((_, moved)) = item(11)
+        assert moved.start_us > 28_000_000 && chosen(d).0 == "city"
+        assert hit_edit(mut d, "$LINES/toolbar/tool-4/button")
+        let assert .Some((_, back)) = item(11)
+        assert back.start_us == 10_000_000
+        // The right edge of the music, and the ruler. Up ends both.
+        drag(mut d, spot(d, 47.9, 2), spot(d, 30.0, 2))
+        let assert .Some((_, song)) = item(15)
+        assert song.length_us < 33_000_000
+        let (x, _) = spot(d, 5.0, 0)
+        let r = d.scene.rect_of(at("$LINES/ruler/ruler")) ?? ui.Rect.zero()
+        drag(mut d, (x, r.y + 4.0), (x + 20.0, r.y + 4.0))
+        assert d.state.timeline(r.w) is .Some(p) && p.at_us > 5_000_000 && p.at_us < 9_000_000 && !p.is_held
+    }
+}
+
+test "the keys do what the mouse does" {
+    provide { shell.Fake, shell.FakeClips, shell.FakeEditor } {
+        let d = cutter(.Some(cut()), WIDTH, HEIGHT)
+        focus_lanes(mut d)
+        stroke(mut d, .Down, ui.Mods {})
+        assert chosen(d).0 == "city"
+        for (k, mods, word) in [
+            (ui.KeyIn.Left, CMD, "Move"), (.Space, ui.Mods {}, "Play"), (.Space, ui.Mods {}, "Pause"), (.Right, ui.Mods {}, "Step"), (.Home, ui.Mods {}, "Seek")
+        ] {
+            stroke(mut d, k, mods)
+            assert last().contains(word)
+        }
+        for (at_us, text, word) in [(12_000_000u64, "[", "Trim"), (15_000_000, "s", "Split")] {
+            tell_edit(mut d, .Edit(.Seek(at_us)))
+            letter(mut d, text)
+            assert last().contains(word)
+        }
+        letter(mut d, "c")
+        assert d.state.timeline(100.0) is .Some(p) && p.tools[1].on
+        letter(mut d, "n")
+        assert d.state.timeline(100.0) is .Some(q) && !q.tools[3].on
+        stroke(mut d, .Delete, ui.Mods {})
+        assert last().contains("Remove")
+        stroke(mut d, .Char('z'), CMD)
+        assert last().contains("Undo")
+        stroke(mut d, .Char('z'), ui.Mods { cmd: true, shift: true })
+        assert last().contains("Redo")
+        // One Tab leaves the timeline.
+        stroke(mut d, .Tab, ui.Mods {})
+        assert !has_focus(d, LANES)
+        let before = asked().len()
+        letter(mut d, "s")
+        assert asked().len() == before
+    }
+}
+
+test "the wheel scrolls through the time, and with Cmd it zooms" {
+    provide { shell.Fake, shell.FakeClips, shell.FakeEditor } {
+        let d = cutter(.Some(cut()), WIDTH, HEIGHT)
+        tell_edit(mut d, .Edit(.Zoom { zoom: 60, width: 560.0 }))
+        let (x, y) = spot(d, 12.0, 1)
+        input(mut d, .Move { x, y })
+        let assert .Some(a) = d.state.timeline(560.0)
+        input(mut d, .Wheel { x, y, dx: 120.0, dy: 0.0, precise: true })
+        beat(mut d)
+        let assert .Some(b) = d.state.timeline(560.0)
+        assert b.left_us > a.left_us
+        let turned = ui.InputEvent { kind: .Wheel { dx: 0.0, dy: -40.0, precise: true }, x: 1.0, y: 1.0, rect: ui.Rect.zero(), mods: CMD, time_ns: 0 }
+        assert timeline_input(turned, b) is .Send(shell.Msg.Edit { msg: .Zoom { zoom, .. } }) && zoom > b.zoom
+    }
+}
+
+test "a slider of the inspector is one step for each time it is taken" {
+    provide { shell.Fake, shell.FakeClips, shell.FakeEditor } {
+        let d = cutter(.Some(cut()), WIDTH, HEIGHT)
+        let (x, y) = spot(d, 5.0, 1)
+        drag(mut d, (x, y), (x, y))
+        let bar = d.scene.rect_of(at("$RIGHT/${chosen(d).1}/group-0/slide-1/bar")) ?? ui.Rect.zero()
+        assert bar.w > 0.0
+        for _ in 0..2u64 { drag(mut d, (bar.x + bar.w * 0.75, bar.y + bar.h * 0.5), (bar.x + bar.w * 0.25, bar.y + bar.h * 0.5)) }
+        let assert .Some((_, i)) = item(12)
+        assert i.content is .Media { volume, .. } && volume < 100
+        assert shell.FakeEditorControl.editor_world().past.len() == 2
+    }
+}
+
+test "media is added from its row, and a missing file is found again" {
+    provide { shell.Fake, shell.FakeClips, shell.FakeEditor } {
+        let p = cut()
+        p.media[1].state = .Missing
+        let d = cutter(.Some(p), WIDTH, HEIGHT)
+        assert hit_edit(mut d, "$SIDE/media/cam/row/buttons/add")
+        assert last().contains("cam")
+        assert hit_edit(mut d, "$SIDE/media/song/find")
+        assert last().contains("FindMedia") && !is_shown(d, "$SIDE/media/song/find")
+        edit_world() { mut w => w.files = [shell.MediaEntry { id: "new", name: "new.mp4", state: .Ready, length_us: 1_000_000, size: .Some((1920, 1080)) }] }
+        assert hit_edit(mut d, "$SIDE/import")
+        assert is_shown(d, "$SIDE/media/new")
+    }
+}
+
+test "a word of the captions is corrected with Enter" {
+    provide { shell.Fake, shell.FakeClips, shell.FakeEditor } {
+        let d = cutter(.Some(cut()), WIDTH, HEIGHT)
+        assert hit_edit(mut d, "$SIDE/head/tabs/items/1/option")
+        input(mut d, .Focus { id: at("$SIDE/said/list/panel") })
+        stroke(mut d, .Right, ui.Mods {})
+        assert is_shown(d, "$SIDE/said/word/field")
+        assert hit_edit(mut d, "$SIDE/said/word/field")
+        stroke(mut d, .Char('a'), CMD)
+        letter(mut d, "six")
+        stroke(mut d, .Enter, ui.Mods {})
+        assert last().contains("Correct") && last().contains("Private(3 bytes)")
+    }
+}
+
+test "the export runs, is cancelled, and a problem needs a yes" {
+    provide { shell.Fake, shell.FakeClips, shell.FakeEditor } {
+        let d = cutter(.Some(cut()), WIDTH, HEIGHT)
+        assert hit_edit(mut d, "window/main/header/tools/main")
+        assert has_focus(d, "$EXPORT/shape/choice/0/option")
+        assert hit_edit(mut d, "$EXPORT/buttons/start")
+        assert last().contains("ExportProject") && is_shown(d, "$EXPORT/part")
+        assert hit_edit(mut d, "$EXPORT/buttons/start")
+        assert last().contains("CancelExport")
+        edit_world() { mut w =>
+            let p = cut()
+            p.export = .Some(shell.ProjectExport { preset: shell.ExportPreset { format: .Tall }, state: .Stopped, findings: [shell.Problem { severity: .P0, at_ms: .None, text: "Too quiet.", fix: "" }] })
+            w.known.open = .Some(move p)
+        }
+        beat(mut d)
+        assert hit_edit(mut d, "$EXPORT/check/buttons/0/button")
+        assert last().contains("anyway: true")
+        stroke(mut d, .Escape, ui.Mods {})
+        assert !is_shown(d, EXPORT)
+    }
+}
+
+/// Every state of the page, by name.
+priv fn edit_states() -> Vec<(str, Option<shell.OpenProject>)> {
+    let long = cut()
+    long.name = LONG
+    for t in mut long.tracks { t.name = LONG; for i in mut t.items { i.label = LONG } }
+    for m in mut long.media { m.name = LONG }
+    long.media[0].state = .Failed { reason: LONG }
+    long.saving = .Failed { reason: LONG }
+    long.no_preview = .Some(LONG)
+    let missing = cut()
+    missing.media[0].state = .Missing
+    missing.media[1].state = .Reading { part: 0.4 }
+    for t in mut missing.tracks { for i in mut t.items { if i.id == 12 { i.content = .Media { media: "cam", from_us: 0, speed: 100, volume: 0, fade_in_us: 500_000, fade_out_us: 0, framing: .Some(.ByHand { x: 100, y: 200, scale: 150 }), missing: true } } } }
+    let stopped = cut()
+    stopped.export = .Some(shell.ProjectExport { preset: shell.ExportPreset { format: .Wide }, state: .Stopped, findings: [shell.Problem { severity: .P0, at_ms: .Some(1000), text: LONG, fix: LONG }, shell.Problem { severity: .P2, at_ms: .None, text: "Small.", fix: "" }] })
+    let blank = cut()
+    blank.tracks = []
+    blank.media = []
+    blank.length_us = 0
+    [("the list", .None), ("filled", .Some(cut())), ("long", .Some(long)), ("missing", .Some(missing)), ("stopped", .Some(stopped)), ("blank", .Some(blank))]
+}
+
+priv fn check_edit(width: f32, height: f32, looks: Vec<shell.Msg>) needs { std.test.Asserts } {
+    let states = edit_states()
+    for i in 0..states.len() {
+        let (name, open) = states[i].clone()
+        provide { shell.Fake, shell.FakeClips, shell.FakeEditor } {
+            edit_world() { mut w => w.known.trash = [project("t", LONG)] }
+            let d = cutter(open, width, height)
+            for m in looks { tell_edit(mut d, m) }
+            report(findings(name, d))
+            for step in [shell.PickStep.Below, .Below, .Below, .Below] {
+                tell_edit(mut d, .Edit(.Pick(step)))
+                report(findings("$name, selected", d))
+            }
+            tell_edit(mut d, .Edit(.ShowTab(.Captions)))
+            tell_edit(mut d, .Edit(.PointAt(3)))
+            report(findings("$name, words", d))
+            tell_edit(mut d, .Edit(.Act(.Export)))
+            report(findings("$name, export", d))
+            tell_edit(mut d, .Edit(.CloseExport))
+            tell_edit(mut d, .Edit(.Act(.NewProject)))
+            report(findings("$name, form", d))
+        }
+    }
+}
+
+test "every state of the Edit page is sound in every theme" {
+    for theme in [shell.Theme.Graphite, .Paper, .Signal] { check_edit(WIDTH, HEIGHT, [.Do(.SetTheme(theme))]) }
+}
+
+test "every state of the Edit page is sound in the smallest window with large controls" {
+    check_edit(MIN_WIDTH, MIN_HEIGHT, [.Do(.SetDensity(.Comfortable))])
+}
+
+test "the Edit page is sound with the sidebars folded" {
+    check_edit(MIN_WIDTH, MIN_HEIGHT, [.Do(.ToggleSidebar), .Do(.ToggleInspector)])
+}
+
+/// Ten minutes, four tracks, six hundred items.
+priv fn long_film() -> shell.OpenProject {
+    let p = cut()
+    for t in mut p.tracks {
+        let first = t.items[0].clone()
+        t.items = [shell.EditorItem { id: t.id * 1000 + n, label: "part $n", start_us: n * 4_000_000, length_us: 4_000_000, content: first.content.clone() } for n in 0..150u64]
+    }
+    p.length_us = 600_000_000
+    p
+}
+
+test "a long film is drawn whole and close up, and only what is in view has a node" {
+    provide { shell.Fake, shell.FakeClips, shell.FakeEditor } {
+        let d = cutter(.Some(long_film()), WIDTH, HEIGHT)
+        report(findings("whole", d))
+        tell_edit(mut d, .Edit(.Zoom { zoom: 60, width: 560.0 }))
+        report(findings("close up", d))
+        let nodes: u64 = 0
+        for i in 0..150u64 { if is_shown(d, "$LANES/rows/0/items/item-$i") { nodes += 1 } }
+        assert nodes > 2 && nodes < 40
+    }
+}
+
+/// How long a frame of it takes: what the page decides, the nodes and the layout. Nothing is drawn.
+test "a long film moves under the playhead without work for every item" {
+    provide { shell.Fake, shell.FakeClips, shell.FakeEditor, std.sys.Host } {
+        for (what, film, zoom) in [("whole", long_film(), 0u32), ("close up", long_film(), 60), ("a short one", cut(), 0)] {
+            let d = cutter(.Some(film.clone()), WIDTH, HEIGHT)
+            tell_edit(mut d, .Edit(.Zoom { zoom, width: 560.0 }))
+            let took: Vec<u64> = []
+            for n in 0..60u64 {
+                let began = std.sys.Clock.now()
+                tell_edit(mut d, .Edit(.Seek(n * 100_000)))
+                took.push((std.sys.Clock.now() - began) / 1000)
+            }
+            took.sort()
+            std.sys.Stdio.eprintln("$what: a frame in ${took[30]} us, the slowest in ${took[59]} us")
+            // Far more than it takes, also on a busy machine: only something that grows with the square of the items gets there.
+            assert took[30] < 100_000
+        }
+    }
+}

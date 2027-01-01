@@ -10,6 +10,7 @@ The main window, drawn from `shell.State`. Views decide nothing: every text, bad
 | `views.draw(s, mut v)` | Draws the whole window and binds its keys. Sends `shell.Msg` |
 | `views.approval_spec(s)` | The options of the small window for a request of an agent, `.None` while none waits |
 | `views.draw_approval(s, mut v)` | Draws that window. Sends `shell.Msg` |
+| `views.player_room()`, `views.editor_room()` | The most room the player has on the Clip and on the Edit page, in points, for the size of its pictures |
 | `views.focus_id(focus, under)` | The control for the focus that `shell.update` returned |
 
 ```blood
@@ -58,7 +59,7 @@ This was looked at on Linux only. The Mac code of `ui` reads files the same way.
 
 ## Keys
 
-`draw` binds these itself: ⌘K palette, ⌘B sidebar, ⌥⌘B inspector, ⌘, Settings, ⌘Z the last decision, cut or correction on the Clip page; left, right, Home, End, S and E in the words of a clip; up, down, Enter and Escape in the palette; Escape in a question; Enter in the agent name; left and right in a row of choices. The system-wide shortcuts belong to the app.
+`draw` binds these itself: ⌘K palette, ⌘B sidebar, ⌥⌘B inspector, ⌘, Settings, ⌘Z the last decision, cut or correction on the Clip page; left, right, Home, End, S and E in the words of a clip; up, down, Enter and Escape in the palette; Escape in a question; Enter in the agent name; left and right in a row of choices; on the Edit page ⌘Z, ⇧⌘Z, ⌘E and ⌘I, and while the timeline has the focus Space, the arrows (⇧ a second, ⌥ another item, ⌘ moves it), Home, End, S, M, [, ], Delete, V, C, R, N, + and -. The system-wide shortcuts belong to the app.
 
 ## Look at it
 
@@ -76,7 +77,8 @@ On Linux the pictures need clang 19, wgpu-native v29 in `/usr/local` and a Vulka
 ## Good to know
 
 - The words of a clip are one control and one stop for Tab. `clip_words.blood` places them itself, because `ui` has no text with words that can be clicked.
-- The Clip page reads the width of the window for its columns and its source line, and the Voice page for its buttons and rows, so they are built again on every step of a resize. The other pages only move.
+- The timeline is one control and one stop for Tab too (`edit_timeline.blood`). It draws only what is in view.
+- The Clip page reads the width of the window for its columns and its source line, the Voice page for its buttons and rows, and the Edit page for its timeline, so they are built again on every step of a resize. The other pages only move.
 - The Voice page draws the 40 paragraphs of the part on screen, never the whole script.
 - The focus returns to the control that opened the palette or a question. When that control is gone, for example after deleting an entry, nothing has the focus until the next Tab.
 - The list shows the first 160 characters of a dictation; the inspector shows all of it.

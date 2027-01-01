@@ -287,6 +287,24 @@ test "a P0 problem stops its clip until the user says so for that clip" {
     }
 }
 
+test "a clip is exported when its video is read, and the others need not wait" {
+    provide { Fake, FakeClips } {
+        let (one, two) = (candidate("one", 90, 10), candidate("two", 80, 10))
+        one.decision = .Accepted
+        two.decision = .Accepted
+        // The faces of this one are looked for.
+        let busy = video("a", [one])
+        busy.stages[4].state = .Running { part: 0.5 }
+        edit_clips() { mut w => w.known.sources = [busy.clone()] }
+        let s = open_studio()
+        assert !s.clips_page().export.enabled && s.clips_page().export_about == Option<str>.Some("1 clip waits until its video is read.")
+        edit_clips() { mut w => w.known.sources = [busy.clone(), video("b", [two.clone()])] }
+        let _ = exchange_clips(mut s)
+        act(mut s, .Export)
+        assert last(orders()).contains("two") && !last(orders()).contains("one")
+    }
+}
+
 test "a low score hides nothing before the scorer agrees with the user" {
     provide { Fake, FakeClips } {
         change() { mut w => w.settings.push(line("clipper.hide_low", "true")) }
@@ -363,11 +381,11 @@ priv fn offers(s: State) -> Vec<str> { [e.label.clone() for e in offered(s).work
 test "the palette offers what can be done now" {
     provide { Fake, FakeClips } {
         let s = three()
-        assert offers(s) == ["Add a video", "Find clips again", "Accept clip", "Reject clip", "Play clip", "Mark a clip by hand"]
+        assert offers(s) == ["Add a video", "Find clips again", "Look for faces again", "Accept clip", "Reject clip", "Play clip", "Mark a clip by hand"]
         send_clip(mut s, .Palette(.Open))
         send_clip(mut s, .Palette(.Typed("accept")))
         send_clip(mut s, .Palette(.Enter))
-        assert offers(s) == ["Add a video", "Find clips again", "Reject clip", "Take the clip back", "Undo accept", "Play clip", "Mark a clip by hand", "Export 1 clip"]
+        assert offers(s) == ["Add a video", "Find clips again", "Look for faces again", "Reject clip", "Take the clip back", "Undo accept", "Play clip", "Mark a clip by hand", "Export 1 clip"]
     }
 }
 
@@ -400,4 +418,15 @@ test "times and formats print plainly" {
     assert clock(724_900) == "12:04" && clock(3_730_000) == "1:02:10" && clock(0) == "00:00"
     assert short_name("webinar-budgeting-basics.mp4") == "webinar-bu…ics.mp4" && short_name("podcast-ep12.mp4") == "podcast-ep12.mp4"
     assert share(0.404) == "40%" && share(1.7) == "100%" && share(-1.0) == "0%"
+}
+
+test "a video that was read can be looked through for faces again" {
+    provide { Fake, FakeClips } {
+        let s = three()
+        assert s.clips_page().faces is .Some(b) && b.enabled
+        act(mut s, .FacesAgain)
+        assert last(orders()).contains("FacesAgain") && s.clips_page().reading is .Some(_) && s.clips_page().faces is .None
+        // Nothing that was decided or found is lost.
+        assert cards(s).len() == 3
+    }
 }

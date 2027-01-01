@@ -1,0 +1,245 @@
+/// The Edit page: the list of projects, or the open one with its library on the left and the player in the
+/// middle. `edit_timeline.blood` has the tracks, `edit_side.blood` the inspector and the dialogs.
+namespace views
+
+priv const TIMELINE_HEIGHT: f32 = 318.0
+/// In a small window the player keeps its part.
+priv const TIMELINE_SHARE: f32 = 0.45
+priv const LIST_WIDTH: f32 = 760.0
+priv const SWATCH_WIDTH: f32 = 36.0
+priv const SWATCH_HEIGHT: f32 = 28.0
+/// The part of a tall picture that the apps leave free, in shares of its sides.
+priv const SAFE_SIDE: f32 = 0.056
+priv const SAFE_TOP: f32 = 0.152
+priv const SAFE_BOTTOM: f32 = 0.25
+/// Between the swatch and the button of a file.
+priv const MEDIA_NAME: f32 = design.SHELL_SIDEBAR - (design.SPACE_12 + design.SPACE_4 + design.SPACE_8 + LINE) * 2.0 - SWATCH_WIDTH - ADD_SIZE - design.SPACE_8 * 2.0
+priv const DASH: f32 = 4.0
+/// Around the picture and for the buttons below it.
+priv const VIEWER_ROOM: f32 = PLAY_SIZE + design.SPACE_12 * 3.0
+
+priv fn edit_page(mut v: ui.View<shell.Msg>, s: shell.State, l: Look) {
+    if s.projects_page() is .Some(p) { projects(mut v, p, l); return }
+    let .Some(page) = s.editor_page() else { return }
+    if s.nav.sidebar_open { sidebar(mut v, l) { mut v => library(mut v, page.library, l) } }
+    let width = editor_width(mut v, s)
+    let all = v.height() - design.SHELL_HEADER - LINE
+    let lanes = std.num.min(TIMELINE_HEIGHT, all * TIMELINE_SHARE)
+    let bg = v.style(ui.Style { bg: .Some(l.t.bg) })
+    v.col("content", ui.Box { h: .Fill, style: bg }) { mut v =>
+        viewer(mut v, page.viewer, width, all - lanes, l)
+        timeline(mut v, s, width, lanes, l)
+    }
+    if s.nav.inspector_open {
+        upright(mut v, "inspector-edge", l)
+        edit_inspector(mut v, page.inspector, l)
+    }
+}
+
+/// Between the sidebars.
+priv fn editor_width(mut v: ui.View<shell.Msg>, s: shell.State) -> f32 {
+    v.width() - design.SHELL_RAIL - LINE
+        - (if s.nav.sidebar_open { design.SHELL_SIDEBAR + LINE } else { 0.0 })
+        - (if s.nav.inspector_open { design.SHELL_INSPECTOR + LINE } else { 0.0 })
+}
+
+/// The most room that the player has in a window of the usual size, in points.
+pub fn editor_room() -> (f32, f32) {
+    (WIDTH - design.SHELL_RAIL - design.SHELL_SIDEBAR - design.SHELL_INSPECTOR, HEIGHT - design.SHELL_HEADER - TIMELINE_HEIGHT - VIEWER_ROOM)
+}
+
+/// They work wherever the focus is. The ones without a modifier are keys of the timeline.
+priv fn edit_keys(mut v: ui.View<shell.Msg>) {
+    v.key(.Char('z'), ui.Mods { cmd: true }, .Do(.Edit(.Undo)))
+    v.key(.Char('z'), ui.Mods { cmd: true, shift: true }, .Do(.Edit(.Redo)))
+    v.key(.Char('e'), ui.Mods { cmd: true }, .Do(.Edit(.Export)))
+    v.key(.Char('i'), ui.Mods { cmd: true }, .Do(.Edit(.Import)))
+}
+
+// The list
+
+priv fn projects(mut v: ui.View<shell.Msg>, p: shell.ProjectsPage, l: Look) {
+    v.scroll("content", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.all(design.SPACE_24) }) { mut v =>
+        v.col("page", ui.Box { max_w: LIST_WIDTH, gap: design.SPACE_16 }) { mut v =>
+            v.row("top", ui.Box { gap: design.SPACE_16, align: .Center }) { mut v =>
+                page_title(mut v, p.title, p.about, l)
+                if p.start is .None { button(mut v, "create", p.create, l) }
+            }
+            for i in 0..p.notices.len() { notice(mut v, "notice-$i", p.notices[i], l) }
+            if p.start is .Some(x) { start_card(mut v, x, l) }
+            v.col("rows", ui.Box { gap: design.SPACE_8 }) { mut v => for r in p.rows { film_project_row(mut v, r, l) } }
+            if !p.trash.is_empty() {
+                v.col("trash-head", ui.Box { gap: design.SPACE_4, pad: ui.Insets { left: 0.0, top: design.SPACE_16, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    section_title(mut v, "title", p.trash_title, l)
+                    hint(mut v, "about", p.trash_about, l)
+                }
+                v.col("trash", ui.Box { gap: design.SPACE_8 }) { mut v => for r in p.trash { film_project_row(mut v, r, l) } }
+            }
+        }
+    }
+}
+
+priv fn film_project_row(mut v: ui.View<shell.Msg>, r: shell.FilmProjectRow, l: Look) {
+    let st = v.style(ui.Style { bg: .Some(l.t.surface), border_w: LINE, border: .Some(l.t.border), radius: design.RADIUS_CARD, pad: ui.Insets.all(design.SPACE_8) })
+    v.row(r.id, ui.Box { gap: design.SPACE_8, align: .Center, style: st }) { mut v =>
+        let face = v.style(ui.Style {
+            radius: design.RADIUS_CONTROL
+            hover_bg: .Some(if r.open is .Some(_) { l.t.raised } else { ui.Color.clear() })
+            pad: ui.Insets.all(design.SPACE_8)
+            focus_for: v.scope_id().child("open")
+        })
+        v.col("open", ui.Box { gap: design.SPACE_4, style: face }) { mut v =>
+            if r.open is .Some(msg) { clickable(mut v, msg); v.describe_label("Open ${r.name}, ${r.detail}") }
+            one_line(mut v, "name", r.name, l.f.strong(), if r.open is .Some(_) { l.t.text } else { l.t.text_2 })
+            words(mut v, "detail", r.detail, l.f.figures(), l.t.text_2)
+            if r.problem is .Some(why) { prose(mut v, "problem", why, l.f.label(), l.t.warn) }
+        }
+        v.row("buttons", ui.Box { w: .Hug, gap: design.SPACE_4 }) { mut v => for i in 0..r.buttons.len() { v.row_ix(i, ui.Box { w: .Hug }) { mut v => button(mut v, "button", r.buttons[i], l) } } }
+    }
+}
+
+// The library
+
+priv fn library(mut v: ui.View<shell.Msg>, p: shell.LibraryPart, l: Look) {
+    v.col("head", ui.Box { gap: design.SPACE_4 }) { mut v =>
+        v.row("row", ui.Box { align: .Center }) { mut v =>
+            button(mut v, "back", p.back, l)
+            v.spacer("push", .Fill, .Hug)
+            button(mut v, "rename", p.rename, l)
+        }
+        tabs(mut v, "tabs", p.tabs, l)
+    }
+    // The room around the rows is for the focus ring, which a scrolling list cuts off at its edge.
+    let inside = ui.Insets.all(design.SPACE_4)
+    if p.tabs.selected == 0 {
+        v.scroll("media", ui.Box { h: .Fill, gap: design.SPACE_8, pad: inside }) { mut v =>
+            if p.no_media is .Some(text) { hint(mut v, "none", text, l) }
+            for m in p.media { media_row(mut v, m, l) }
+        }
+        button_wide(mut v, "import", p.import, .Fill, l)
+        return
+    }
+    // Outside of the list, where it has the whole width.
+    v.col("new", ui.Box { gap: design.SPACE_8 }) { mut v =>
+        words(mut v, "label", p.look.title, l.f.label(), l.t.text_2)
+        // The widest theme fits with less room around the labels.
+        segments_in(mut v, "choice", p.look, design.SPACE_8, l)
+    }
+    button_wide(mut v, "add", p.add_captions, .Fill, l)
+    divider(mut v, l)
+    if p.no_words is .Some(text) { hint(mut v, "none", text, l) }
+    if p.said is .Some(x) { said(mut v, x, design.SHELL_SIDEBAR - (design.SPACE_12 + design.SPACE_4) * 2.0, l) }
+}
+
+priv fn media_row(mut v: ui.View<shell.Msg>, m: shell.MediaRow, l: Look) {
+    let st = v.style(ui.Style { bg: .Some(l.t.bg), border_w: LINE, border: .Some(l.t.border), radius: design.SPACE_8, pad: ui.Insets.all(design.SPACE_8) })
+    v.col(m.id, ui.Box { gap: design.SPACE_8, style: st }) { mut v =>
+        v.row("row", ui.Box { gap: design.SPACE_8, align: .Center }) { mut v =>
+            let gone = m.tone is .Warn | .Danger
+            let swatch = v.style(ui.Style { radius: design.SPACE_4, bg: .Some(if gone { l.t.media_bg } else if m.has_picture { l.t.track_video } else { l.t.track_audio }) })
+            v.row("swatch", ui.Box { w: .Fixed(SWATCH_WIDTH), h: .Fixed(SWATCH_HEIGHT), align: .Center, justify: .Center, style: swatch }) { mut v =>
+                icon(mut v, "icon", if m.has_picture { "film" } else { "sound" }, SMALL_ICON, if gone { l.t.media_icon } else { l.t.on_track })
+            }
+            v.col("text", ui.Box { gap: design.SPACE_4 * 0.5 }) { mut v =>
+                v.describe_label(m.label)
+                one_line(mut v, "name", shortened(mut v, m.name, l.f.body(), MEDIA_NAME), l.f.body(), l.t.text)
+                v.decorative()
+                if gone { prose(mut v, "detail", m.detail, l.f.label(), tone_ink(m.tone, l)) } else { one_line(mut v, "detail", m.detail, l.f.figures(), tone_ink(m.tone, l)) }
+                v.decorative()
+            }
+            v.col("buttons", ui.Box { w: .Hug }) { mut v =>
+                icon_button_in(mut v, "add", "plus", m.add, ADD_SIZE, button_style(.Ghost, l), l)
+                if m.forget is .Some(b) { icon_button_in(mut v, "forget", "close", b, ADD_SIZE, button_style(.Ghost, l), l) }
+            }
+        }
+        if m.part is .Some(x) { progress(mut v, "part", x, l) }
+        if m.find is .Some(b) { button_wide(mut v, "find", b, .Fill, l) }
+    }
+}
+
+/// The words scroll, and the field for the one that is pointed at stays in sight below them.
+priv fn said(mut v: ui.View<shell.Msg>, p: shell.SaidPart, width: f32, l: Look) {
+    v.col("said", ui.Box { h: .Fill, gap: design.SPACE_8 }) { mut v =>
+        v.row("pages", ui.Box {}) { mut v =>
+            button(mut v, "earlier", p.earlier, l)
+            v.spacer("push", .Fill, .Hug)
+            button(mut v, "later", p.later, l)
+        }
+        v.scroll("list", ui.Box { h: .Fill, pad: ui.Insets.all(design.SPACE_4) }) { mut v =>
+            let lines = pack(mut v, p.words, width - (design.SPACE_8 + LINE) * 2.0, l)
+            let id = v.scope_id().child("panel")
+            let st = v.style(ui.Style { bg: .Some(l.t.bg), border_w: LINE, border: .Some(l.t.border), radius: design.SPACE_8, pad: ui.Insets.all(design.SPACE_8), focus_for: id })
+            v.col("panel", ui.Box { style: st }) { mut v =>
+                for i in 0..lines.len() {
+                    v.row_ix(i, ui.Box { h: .Fixed(WORD_LINE), align: .Center }) { mut v => for x in lines[i] { word(mut v, p.words[x.index], x, l) } }
+                }
+            }
+            v.describe_label(p.label)
+            v.on_input() { move e => said_input(e, p.words, lines) }
+        }
+        hint(mut v, "hint", p.hint, l)
+        text_field(mut v, "word", p.word, p.save, l) { move text => shell.Msg.Edit(.WordTyped(shell.Private { text })) }
+        button_row(mut v, "buttons", [p.save.clone(), p.heard.clone()], l)
+        hint(mut v, "about", p.about, l)
+    }
+}
+
+priv fn said_input(e: ui.InputEvent, list: [shell.WordBit], lines: Vec<Vec<Placed>>) -> ui.Reply<shell.Msg> {
+    match e.kind {
+        .Down { button: .Left, .. } => match number_at(e.x, e.y, list, lines) { .Some(n) => .Send(.Edit(.PointAt(n))), .None => .Take }
+        .Key { key, .. } if e.mods == ui.Mods {} => match key {
+            .Left => .Send(.Edit(.StepWord(false)))
+            .Right => .Send(.Edit(.StepWord(true)))
+            .Space => .Send(.Edit(.Act(.PlayPause)))
+            _ => .Pass
+        }
+        _ => .Pass
+    }
+}
+
+// The player
+
+priv fn viewer(mut v: ui.View<shell.Msg>, p: shell.ViewerPart, width: f32, height: f32, l: Look) {
+    let (w, h) = p.shape
+    let messages = if p.notice is .Some(_) { 96.0 } else { 0.0 } + if p.no_preview is .Some(_) { 24.0 } else { 0.0 }
+    let scale = std.num.max(std.num.min((width - design.SPACE_24 * 2.0) / w, (height - VIEWER_ROOM - messages) / h), 0.01)
+    v.col("viewer", ui.Box { h: .Fixed(height), align: .Center, justify: .Center, gap: design.SPACE_12 }) { mut v =>
+        if p.notice is .Some(n) { v.col("notice", ui.Box { max_w: LIST_WIDTH, pad: ui.Insets.xy(design.SPACE_24, 0.0) }) { mut v => notice(mut v, "box", n, l) } }
+        v.stack("screen", ui.Box { w: .Fixed(w * scale), h: .Fixed(h * scale) }) { mut v =>
+            picture(mut v, "picture", p.picture, w * scale, h * scale, l)
+            if p.safe_area {
+                v.canvas("safe", ui.Size.new(w * scale, h * scale)) { mut c, _ => safe_area(ui.Size.new(w * scale, h * scale), l, mut c) }
+                v.decorative()
+            }
+        }
+        if p.no_preview is .Some(why) { words(mut v, "why", why, l.f.label(), l.t.warn) }
+        v.row("transport", ui.Box { w: .Hug, gap: design.SPACE_12, align: .Center }) { mut v =>
+            icon_button(mut v, "before", "left", p.before, l)
+            let round = ui.Style { corners: .Circle, bg: .Some(l.t.text), hover_bg: .Some(l.t.text_2), pressed_bg: .Some(l.t.text_2), color: .Some(l.t.bg) }
+            icon_button_in(mut v, "play", if p.playing { "pause" } else { "play" }, p.play, PLAY_SIZE, round, l)
+            icon_button(mut v, "after", "right", p.after, l)
+            words(mut v, "time", p.time, l.f.code(), l.t.text)
+            words(mut v, "length", "/ ${p.length}", l.f.code(), l.t.text_2)
+        }
+    }
+}
+
+priv fn safe_area(size: ui.Size, l: Look, mut c: ui.canvas.Ctx) {
+    let (left, right) = (size.w * SAFE_SIDE, size.w * (1.0 - SAFE_SIDE))
+    let (top, bottom) = (size.h * SAFE_TOP, size.h * (1.0 - SAFE_BOTTOM))
+    let ink = ui.canvas.StrokeStyle { width: LINE, ink: l.t.text_3 }
+    for (from, to, across) in [(left, right, true), (top, bottom, false)] {
+        let at = from
+        while at < to {
+            let end = std.num.min(at + DASH, to)
+            if across {
+                c.line(ui.canvas.Pt.new(at, top), ui.canvas.Pt.new(end, top), ink)
+                c.line(ui.canvas.Pt.new(at, bottom), ui.canvas.Pt.new(end, bottom), ink)
+            } else {
+                c.line(ui.canvas.Pt.new(left, at), ui.canvas.Pt.new(left, end), ink)
+                c.line(ui.canvas.Pt.new(right, at), ui.canvas.Pt.new(right, end), ink)
+            }
+            at += DASH * 2.0
+        }
+    }
+}

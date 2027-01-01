@@ -1,0 +1,116 @@
+/// What goes out to the service, and when: to the right item, in the right order, and never lost.
+namespace shell
+
+test "leaving the page pauses, also what was told to play a moment ago" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = cutter(cut_world())
+        // The service has not come to it, so the page does not show that anything plays.
+        let _ = update(mut s, .Edit(.Act(.PlayPause)))
+        assert !s.editor.playback.playing
+        tell(mut s, .Do(.Go(.Voice)))
+        let all = did()
+        assert all[all.len() - 2] == "${EditorOrder.Play}" && all[all.len() - 1] == "${EditorOrder.Pause}"
+    }
+}
+
+test "a word that was typed is in the export, and one step of undo" {
+    for action in [EditAction.Export, .Undo, .Redo] {
+        provide { Fake, FakeClips, FakeEditor } {
+            let s = cutter(cut_world())
+            s.editor.selected = .Some(13)
+            edit(mut s, .Nudge(100_000))
+            if action is .Redo { edit(mut s, .Act(.Undo)) }
+            edit(mut s, .PointAt(1))
+            edit(mut s, .WordTyped(Private { text: "Typed" }))
+            edit(mut s, .Act(action))
+            let all = did()
+            let .Some(at) = all.find_index({ o => o.contains("Correct") }) else { assert false; return }
+            assert s.edit.typed_word is .None && (action is .Export) == (at == all.len() - 1)
+            if action is .Export { edit(mut s, .StartExport(false)); assert last_order().contains("ExportProject") }
+        }
+    }
+}
+
+/// A film of half an hour in a thousand parts, less than a point each.
+priv fn shredded() -> EditorWorld {
+    let w = cut_world()
+    if std.mem.take(mut w.known.open) is .Some(p) {
+        p.length_us = 2_000_000_000
+        p.tracks = [EditorTrack { id: 2, label: "V1", name: "Main", kind: .Video, items: [film_item(100 + n, "cam", n * 2, 2, .Some(.OneFace)) for n in 0..1000u64] }]
+        w.known.open = .Some(move p)
+    }
+    w
+}
+
+test "a click hits what is at that time, however small it is" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = cutter(shredded())
+        for second in [1001u64, 1005, 3, 1997] {
+            let spot = at_row(s, second.to_f64(), 0)
+            edit(mut s, .Down(spot))
+            edit(mut s, .Up)
+            assert s.editor.selected == .Some(100 + second / 2)
+        }
+        edit(mut s, .Down(at_row(s, 1001.0, 0)))
+        edit(mut s, .Up)
+        edit(mut s, .Act(.Remove))
+        assert last_order() == "${EditorOrder.Remove { item: 600, ripple: .Off }}"
+        edit(mut s, .SetTool(.Split))
+        edit(mut s, .Down(at_row(s, 1201.0, 0)))
+        assert last_order().contains("Split") && last_order().contains("item: 700")
+    }
+}
+
+test "a name that was refused stays, also when the page hears of that before the answer" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = cutter(EditorWorld { is_slow: true, ..cut_world() })
+        edit(mut s, .StartRename("p"))
+        name_film(mut s, "Savings")
+        edit(mut s, .SaveForm)
+        let w = FakeEditorControl.editor_world()
+        w.complaints = ["The disk is full."]
+        FakeEditorControl.set_editor_world(w)
+        let _ = exchange_edit(mut s)
+        w = FakeEditorControl.editor_world()
+        w.known.orders_seen = s.editor.last_order
+        FakeEditorControl.set_editor_world(w)
+        let _ = exchange_edit(mut s)
+        assert form_name(s) == "Savings" && s.project_form() is .Some(f) && f.save.enabled
+    }
+}
+
+test "a project that cannot be read offers only what works" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let w = cut_world()
+        w.known.open = .None
+        w.known.trash[0].problem = .Some("A newer Crastu saved it.")
+        let s = cutter(w)
+        let .Some(page) = s.projects_page() else { assert false; return }
+        assert page.rows[0].buttons.len() == 3 && page.rows[1].problem is .Some(_) && page.rows[1].buttons.is_empty()
+        assert page.trash[0].problem is .Some(_) && [b.label.clone() for b in page.trash[0].buttons] == ["Delete for good"]
+        edit(mut s, .StartRename("q"))
+        assert s.project_form() is .None
+    }
+}
+
+test "the service hears whether a key or the mouse moved something, and a refusal is shown once" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = cutter(cut_world())
+        s.editor.selected = .Some(13)
+        for act in [EditMsg.Nudge(100_000), .Act(.MoveHere), .Act(.TrackUp), .Act(.StartHere), .Slide { kind: .Speed, value: 50.0, starts: false, by_key: true }] {
+            s.editor.playback.at_us = 15_000_000
+            edit(mut s, act)
+            assert last_order().contains("by_key: true")
+        }
+        edit(mut s, .Slide { kind: .Speed, value: 60.0, starts: true })
+        assert last_order().contains("by_key: false")
+        edit(mut s, .Down(at_row(s, 2.0, 1)))
+        edit(mut s, .Drag(at_row(s, 5.0, 1)))
+        assert last_order().contains("Move") && last_order().contains("by_key: false")
+        let w = FakeEditorControl.editor_world()
+        w.complaints = ["There is no room for it there." for _ in 0..3u64]
+        FakeEditorControl.set_editor_world(w)
+        let _ = exchange_edit(mut s)
+        assert toast_texts(s) == ["There is no room for it there."]
+    }
+}

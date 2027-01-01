@@ -1,0 +1,57 @@
+namespace ingest
+
+priv fn faces_of(a: Asset) -> Option<u64> needs { sql.Db } fails { sql.Error } {
+    let .Some(f) = facts(a.fingerprint)? else { return .None }
+    if f.done.contains(.Faces) { .Some(f.faces.len()) } else { .None }
+}
+
+test "faces are looked for once more, and the old ones stay until the new ones are there" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, sql.sqlite.Memory,
+        jobs.Queue.Live, Cinema, Ears, Senses, Desk.Live, OtherWork, Ingester
+    } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        scope {
+            let work = fork { serve() }
+            defer std.tasks.Task.join_ok(move work)
+            let queue = fork { jobs.run_jobs(.{ cpu: 2, gpu: 2 }) }
+            defer std.tasks.Task.join_ok(move queue)
+            defer jobs.Queue.close()
+            defer Desk.close()
+            let path = tmp.join("a.mp4")?
+            std.sys.write_text(path, "film 200")?
+            let a = imported(path)?
+            assert faces_of(a)? == .Some(20)
+            // What an older Crastu found: nothing.
+            assert save_stage(a.fingerprint, .Faces, "[]")?
+
+            // Cancelled in the middle.
+            let waited = Booth.waiting()
+            Booth.hold(.Some(5))
+            let job = read_again(path, a.fingerprint, .Faces)?
+            assert read_again(path, a.fingerprint, .Faces)? == job
+            wait_for_readers(waited + 1)
+            assert faces_of(a)? == .Some(0)
+            cancel(path)
+            Booth.hold(.None)
+            wait_idle()
+            assert faces_of(a)? == .Some(0)
+
+            // The file is another one now.
+            std.sys.Fs.rename(path, "$path.old")?
+            std.sys.write_text(path, "film 30")?
+            let _ = read_again(path, a.fingerprint, .Faces)?
+            wait_idle()
+            assert failures().len() == 1 && faces_of(a)? == .Some(0)
+            std.sys.Fs.rename("$path.old", path)?
+
+            // And done. Nothing else is read for it.
+            let heard = Booth.heard().0
+            let _ = read_again(path, a.fingerprint, .Faces)?
+            wait_idle()
+            assert faces_of(a)? == .Some(20) && Booth.heard().0 == heard && done_for(a)? == [.Probe, .Cuts, .Words, .Sounds, .Faces]
+        }
+    }
+}

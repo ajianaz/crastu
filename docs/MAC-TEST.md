@@ -83,7 +83,7 @@ Apple split the old Accessibility permission in two and did not document which o
 2. Close the window and click the app again: the window comes back. Also from minimised.
 3. History shows the texts. Delete one, then all.
 4. The three font choices and the light and dark themes look right.
-5. Quit from the menu. The app is gone from Activity Monitor within about ten seconds.
+5. Quit from the menu. The window closes at once and the app is gone from Activity Monitor within a second or two. When a text is still being written or the disk is slow, it takes longer, but never more than about half a minute.
 
 ## Clips
 
@@ -112,6 +112,22 @@ Use a talk or a podcast of ten minutes or more, with one or two people in the pi
 9. Settings, Voice engines: add a server with a key and press Test. macOS may ask about the Keychain once. Quit, start again and test once more: the key is still there.
 10. Type a paragraph without pressing Add, press Generate all and quit at once. Crastu is gone within a few seconds, and after the next start the paragraph is there.
 11. Leave Crastu alone for three minutes after generating. In Activity Monitor its memory has gone down by some 400 MB.
+
+## Edit
+
+Use two videos, one of them with somebody who talks, and a song.
+
+1. Edit, New project, then Import: the dialog says "Choose videos and sound" and takes several files at once.
+2. Put both videos and the song on the tracks. Play: picture and sound run together, also over a cut, and the picture is sharp in the larger player.
+3. With the trackpad: drag an item, its edges, and over to another track. Scroll and pinch or ⌘-scroll the timeline. Nothing lags, and the item stays under the pointer.
+4. Only with the keyboard: Tab to the timeline, then arrows, S, [, ], Delete, ⌘Z, ⌘ with the arrows. With VoiceOver the timeline says which item is chosen and where it is.
+5. Choose an item. Change its speed, volume and fades with the sliders while it plays. Set the crop by hand.
+6. Add captions and correct a word.
+7. Dictate into Notes while the project plays. It pauses, the text has none of its words, and it does not go on by itself.
+8. Go to Clip while it plays, play a clip, and come back: the project's picture is there again, at its place. The same with Voice and a take. Only one thing is heard at any time, and nothing goes on by itself.
+9. Move one of the files to another folder in Finder. Within a few seconds it is missing in the list and its items are marked. Find it again: the dialog says what it is for.
+10. Export, cancel once, then let it finish and show it in Finder.
+11. Change something and press ⌘Q at once. After a new start the change is there.
 
 ## A crop that follows
 
