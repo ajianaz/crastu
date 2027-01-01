@@ -27,6 +27,9 @@ pub shareable service Player {
     /// source and stretch keeps its position and goes on playing, so captions and layout can change
     /// while it plays.
     fn load(order: Option<FilmOrder>);
+    /// The same for a project. Another state of the one that is shown keeps the position and goes on
+    /// playing. It sounds at its own level at once, while the finished file is as loud as social media.
+    fn load_project(order: ProjectOrder);
     fn play();
     fn pause();
     fn seek(us: u64);
@@ -67,7 +70,7 @@ struct Fit { width: u32 = 0, height: u32 = 0 }
 struct Wish {
     closed: bool
     clip: u64
-    order: Option<FilmOrder>
+    show: Option<Programme>
     playing: bool
     seek: Option<u64>
     position_us: u64
@@ -78,7 +81,7 @@ struct Wish {
 
 priv struct Desk {
     state: PlayerState = PlayerState {}
-    order: Option<FilmOrder> = .None
+    show: Option<Programme> = .None
     /// Not yet passed on to the sound.
     seek: Option<u64> = .None
     leap: u64 = 0
@@ -100,13 +103,18 @@ pub layer Player.Live(): Player, Booth {
     defer drop_desk(move desk)
 
     fn load(order: Option<FilmOrder>) {
-        desk.with { mut d => d.load(order) }
+        desk.with { mut d => d.load(if order is .Some(o) { .Some(.Clip { order: o.clone() }) } else { .None }) }
+        ring(sound)
+        ring(picture)
+    }
+    fn load_project(order: ProjectOrder) {
+        desk.with { mut d => d.load(.Some(.Project { order: order.clone() })) }
         ring(sound)
         ring(picture)
     }
     fn play() {
         desk.with { mut d =>
-            if d.order is .None || d.state.playing { return }
+            if d.show is .None || d.state.playing { return }
             d.state.playing = true
             d.state.problem = .None
             if d.state.position_us >= d.state.duration_us { d.go_to(0) }
@@ -120,7 +128,7 @@ pub layer Player.Live(): Player, Booth {
         ring(picture)
     }
     fn seek(us: u64) {
-        desk.with { mut d => if d.order is .Some(_) { d.go_to(std.num.min(us, d.state.duration_us)) } }
+        desk.with { mut d => if d.show is .Some(_) { d.go_to(std.num.min(us, d.state.duration_us)) } }
         ring(sound)
         ring(picture)
     }
@@ -203,26 +211,29 @@ priv fn wait_for(bell: std.sync.Channel<u8>, ms: u64) -> bool {
     match bell.recv_timeout(ms * 1_000_000) { .Ok(_) | .Err(.Timeout) => true, .Err(.Closed) => false }
 }
 
-priv fn Desk.load(mut d: Desk, order: Option<FilmOrder>) {
+priv fn Desk.load(mut d: Desk, show: Option<Programme>) {
     let clip = d.state.clip + 1
-    if order is .Some(new) && d.order is .Some(old) && is_same_stretch(new, old) {
+    if show is .Some(new) && d.show is .Some(old) && new.goes_on(old) && new.length() > 0.0 {
         d.state.clip = clip
+        d.state.duration_us = (new.length() * 1.0e6).to_u64()
+        // A project may have become shorter.
+        if d.state.position_us > d.state.duration_us { d.go_to(d.state.duration_us) }
         d.state.problem = .None
         d.state.loading = d.shown is .None
-        d.order = .Some(new.clone())
+        d.show = .Some(new.clone())
         return
     }
     d.state = PlayerState { clip }
-    d.order = .None
+    d.show = .None
     d.seek = .None
     d.tuning = false
     d.shown = .None
-    let .Some(new) = order else { return }
-    let length = stretch_of(new).length()
+    let .Some(new) = show else { return }
+    let length = new.length()
     if length > 0.0 {
         d.state.duration_us = (length * 1.0e6).to_u64()
         d.state.loading = true
-        d.order = .Some(new.clone())
+        d.show = .Some(new.clone())
     } else {
         d.state.problem = .Some("There is nothing to play")
     }
@@ -240,7 +251,7 @@ priv fn Desk.go_to(mut d: Desk, us: u64) {
 
 priv fn Desk.wish(d: Desk, seen: u64) -> Wish {
     Wish {
-        closed: d.closed, clip: d.state.clip, order: if d.state.clip == seen { .None } else { d.order.clone() },
+        closed: d.closed, clip: d.state.clip, show: if d.state.clip == seen { .None } else { d.show.clone() },
         playing: d.state.playing, seek: .None, position_us: d.state.position_us, leap: d.leap, fit: d.fit,
     }
 }

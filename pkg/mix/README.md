@@ -18,3 +18,7 @@ player.set_gain(level.gain)?
 ```
 
 After that the device gets the samples of the export, before its 24-bit rounding.
+
+## Speed
+
+`Clip.speed` is percent, 25 to 400. Every output sample is a weighted sum of the source around its place (a windowed sinc, lower for a faster source, so that nothing folds down), which makes the sound higher when it is faster, like a tape. `blood pkg search` (0.0.28) finds nothing for time stretching, and one of our own would have to keep the promise that a seek gives what playing gives.

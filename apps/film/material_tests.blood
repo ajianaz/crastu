@@ -1,0 +1,133 @@
+/// Projects through `make` and the player.
+namespace film
+
+priv fn project_order(o: FilmOrder) -> ProjectOrder fails { ports.Failure } {
+    ProjectOrder { id: "p", project: project_of(o)?, known: [o.facts.clone()], proxies: [StandIn { fingerprint: "abc", path: "proxy.mp4" }] }
+}
+
+test "the file of a project made from a clip has the frames, the samples and the findings of the clip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio } {
+            std.sys.Fs.make_dir_all("out")?
+            // Once in order, and once cut through a word, which the check finds.
+            for o in [FilmOrder { end_us: 11_433_000, ..short_order() }, FilmOrder { end_us: 10_700_000, layout: .TwoFaces, ..short_order() }] {
+                let .Done { report, .. } = make(o, f, "out", "clip", true, { (_stage, _share) -> bool => true })? else { fail lost() }
+                let (frames, first, sound, spec) = (RoomControl.frames(), RoomControl.first_frame(), RoomControl.sound(), RoomControl.spec())
+                let .Done { report: again, .. } = make_project(project_order(o)?, f, "out", "project", true, { (_stage, _share) -> bool => true })? else { fail lost() }
+                assert !frames.is_empty() && RoomControl.frames() == frames && RoomControl.first_frame() == first
+                assert RoomControl.sound() == sound && RoomControl.spec() == spec
+                assert again == report
+                assert !RoomControl.paths().contains("proxy.mp4") && RoomControl.left_open() == 0
+            }
+        }
+    }
+}
+
+test "a project in 4K at twice the speed, and one with nothing to see" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio } {
+            std.sys.Fs.make_dir_all("out")?
+            let o = project_order(FilmOrder { captions: .Off, ..short_order() })?
+            o.project = timeline.apply(o.project, [.Set { item: 3, speed: .Some(200) }])?.project
+            o.project.width = 2160
+            o.project.height = 2160
+            let .Done { report, .. } = make_project(o, f, "out", "a", true, { (_stage, _share) -> bool => true })? else { fail lost() }
+            for x in report.skipped { assert !(x.rule is .Loudness | .StrayShot) }
+            let shades = RoomControl.frames()
+            for i in 0..shades.len() { assert shades[i] == shade(300 + 2 * i) }
+            assert shades.len() == 6 && RoomControl.sound().len() == 6 * 1600 * 2
+            let .Some(spec) = RoomControl.spec() else { fail lost() }
+            assert spec.width == 2160 && spec.height == 2160
+
+            let empty = ProjectOrder { project: timeline.Project.new(30, 1, 1080, 1920)?, ..o.clone() }
+            assert (try make_project(empty, f, "out", "b", false, { (_stage, _share) -> bool => true })) is .Err(x) && x.message == "There is nothing to export"
+            let lost_facts = ProjectOrder { known: [], ..o.clone() }
+            assert (try make_project(lost_facts, f, "out", "b", false, { (_stage, _share) -> bool => true })).is_err()
+        }
+    }
+}
+
+test "the check knows what is said and who is seen at another speed" {
+    let f = facts()
+    f.faces = [face(10.5, 12.0, 0.5)]
+    let o = ProjectOrder { id: "p", project: timeline.apply(project_of(order(f))?, [.Set { item: 3, speed: .Some(200), framing: .Some(.Whole) }])?.project, known: [f] }
+    let s = subject_in(o, pictured(o.project, o.known)?)?
+    let assert .Some(words) = s.words
+    assert words.len() == 20 && words[1].text == "w21" && words[1].start_us == 250_000 && words[1].end_us == 450_000
+    let assert .Some(faces) = s.faces
+    assert faces.len() == 1 && faces[0].start_us == 250_000 && faces[0].end_us == 1_000_000
+    // Without words of a source that is heard, nothing is said about words.
+    let deaf = ProjectOrder { known: [ports.Facts { done: [.Probe, .Cuts], ..o.known[0].clone() }], ..o.clone() }
+    let t = subject_in(deaf, pictured(deaf.project, deaf.known)?)?
+    assert t.words is .None && t.faces is .None
+}
+
+/// Nothing after `us`.
+priv fn until(o: ProjectOrder, us: u64) -> ProjectOrder fails { timeline.EditError } {
+    ProjectOrder { project: timeline.apply(o.project, [.Trim { item: 3, edge: .End, to_us: us }])?.project, ..o.clone() }
+}
+
+test "a project plays, and an edit keeps the place and the sound going" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mix.fakes.World.Live([]) } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio, std.Log.Null, Player.Live } {
+            let o = project_order(long_order())?
+            let (shorter, shortest) = (until(o, 2_000_000)?, until(o, 1_000_000)?)
+            scope {
+                let work = fork { run_player(f) }
+                Player.fit(200, 100)
+                Player.load_project(o)
+                assert Player.state().duration_us == 4_000_000 && shows(300)
+                Player.play()
+                assert comes_to(true, 0)
+                listen(10)
+                assert comes_to(true, 300_000)
+                // Seconds 2 to 4 go: nothing moves where it plays.
+                Player.load_project(shorter)
+                let s = Player.state()
+                assert s.playing && s.position_us >= 300_000 && s.duration_us == 2_000_000
+                listen(3)
+                assert comes_to(true, 400_000)
+                Player.pause()
+                Player.seek(1_900_000)
+                assert shows(357)
+                // Shorter than where it is.
+                Player.load_project(shortest)
+                assert Player.state().position_us == 1_000_000 && shows(329)
+                // Another project begins at its start.
+                Player.load_project(ProjectOrder { id: "q", ..o.clone() })
+                assert Player.state().position_us == 0 && shows(300)
+                assert RoomControl.paths().filter { x => x != "proxy.mp4" }.is_empty()
+                Player.load_project(ProjectOrder { known: [], ..o.clone() })
+                assert complaint() == "A file of this project is missing"
+                Player.close()
+                std.tasks.Task.join_ok(move work)
+            }
+            assert RoomControl.left_open() == 0
+        }
+    }
+}
+
+test "a still of a project" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio } {
+            let p = still_of_project(project_order(long_order())?, f, 1_000_000, 100, 100)?
+            assert p.width == 100 && p.pixels[50 * 4] == shade(330)
+        }
+    }
+}
+
+test "a preset changes size and frame rate and nothing else" {
+    let p = project_of(order(facts()))?
+    assert preset_of(p) == .Some(Preset { format: .Tall })
+    let wide = in_preset(p, Preset { format: .Wide, quality: .P2160, fps: .Some((60000, 1001)) })?
+    assert (wide.width, wide.height, wide.fps_num, wide.fps_den) == (3840u32, 2160u32, 60000u32, 1001u32)
+    assert timeline.Project { width: 1080, height: 1920, fps_num: 30, fps_den: 1, ..wide.clone() } == p
+    let c = composition_of_project(wide, [facts()])?
+    c.validate()?
+    assert (c.duration - 10.0).abs() < 0.02 && c.frames() == 599
+    assert (try in_preset(p, Preset { format: .Tall, fps: .Some((0, 1)) })).is_err()
+}
