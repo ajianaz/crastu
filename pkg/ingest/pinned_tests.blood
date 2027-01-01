@@ -96,3 +96,22 @@ test "one very file is read, and the same content elsewhere on the disk counts a
         assert (try same_content(known) { _ => true }) is .Err(_)
     }
 }
+
+test "a moved file is known by its content, also one that was never imported" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let (a, b) = (tmp.join("a.mp4")?, tmp.join("b.mp4")?)
+        std.sys.write_text(a, "film 20")?
+        std.sys.write_text(b, "film 21")?
+        let (key, other) = (quick_key(a, identity(a)?)?, quick_key(b, identity(b)?)?)
+        assert has_content(a, key)? && !has_content(b, key)? && has_content(b, other)?
+        // Two contents that share the quick key are told apart by everything in them.
+        let full = full_hash(a, identity(a)?, { _ => true })?
+        let _ = sql"INSERT INTO contents (fingerprint, quick, full_hash) VALUES ($key, $key, $full), ('second', $key, 'else')".exec()?
+        assert has_content(a, key)? && !has_content(a, "second")?
+        let lost: Option<bool> = try has_content(tmp.join("gone.mp4")?, key)
+        assert lost is .None
+    }
+}
