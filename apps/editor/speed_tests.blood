@@ -1,0 +1,62 @@
+/// How long the editor's own work takes for a large project. `EDITOR_SPEED=1 blood test --release apps/editor
+/// -k 'a long project' --show-output` prints it; without the variable this checks that all of it works.
+namespace editor
+
+/// Ten minutes: a main video in 120 parts, 20 parts of another over it, a voice in 120, music, captions, and
+/// 1,500 words.
+priv fn long_book() -> Book {
+    let words: Vec<ports.Word> = [ports.Word { text: "word", start_us: i * 400_000, end_us: i * 400_000 + 300_000 } for i in 0..1500u64]
+    let b = Book { open: .Some("long"), entries: [Entry { id: "long", about: About { name: "Long" } }] }
+    let p = timeline.Project.new(25, 1, 1080, 1920) ?? return b
+    let edits: Vec<timeline.Edit> = []
+    for content in ["film 600", "film 60 silent", "film 600 deaf", "film 601 deaf"] {
+        let f = facts_of(content, words)
+        edits.push(.AddSource { fingerprint: content.clone(), path: content.clone(), length_us: f.info.duration_us })
+        b.films.insert(content.clone(), Known { path: content.clone(), facts: .Some(f) })
+    }
+    for kind in [timeline.TrackKind.Video, .Video, .Voice, .Music, .Captions] { edits.push(.AddTrack { kind }) }
+    for i in 0..120u64 {
+        edits.push(.Add { track: 5, start_us: i * 5_000_000, length_us: 5_000_000, content: .Media { source: 1, from_us: i * 7 % 119 * 5_000_000 } })
+        edits.push(.Add { track: 7, start_us: i * 5_000_000, length_us: 5_000_000, content: .Media { source: 3, from_us: i * 5_000_000 } })
+        if i < 20 { edits.push(.Add { track: 6, start_us: i * 30_000_000, length_us: 2_000_000, content: .Media { source: 2, from_us: i * 2_000_000 } }) }
+    }
+    edits.push(.Add { track: 8, start_us: 0, length_us: 600_000_000, content: .Media { source: 4, from_us: 0 } })
+    edits.push(.Add { track: 9, start_us: 0, length_us: 600_000_000, content: .Captions { look: .Bold } })
+    let made = timeline.apply(p, edits) catch { _ => return b }
+    let _ = keep_held(mut b, "long", made.project)
+    b
+}
+
+/// Runs `f` 20 times and says what one took.
+priv fn timed(aloud: bool, what: str, f: () -> ()) needs { std.sys.Clock, std.sys.Stdio } {
+    let begin = std.sys.Clock.now()
+    for _ in 0..20 { f() }
+    if aloud { std.sys.Stdio.eprintln("$what: ${(std.sys.Clock.now() - begin) / 20_000} us") }
+}
+
+test "a long project is opened, stored, changed and shown" {
+    provide { std.sys.Host } {
+        let aloud = std.sys.Env.var("EDITOR_SPEED") is .Some(_)
+        let tmp = std.r#test.TempDir.with_prefix("crastu-editor")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let b = long_book()
+        let p = b.held[0].project()
+        assert p.length_us() == 600_000_000
+        let item = p.tracks[0].items[60].id
+        b.respeak = true
+        hear(mut b)
+        assert b.said.len() > 1400
+        let path = tmp.join("project.json")?
+        timed(aloud, "store") { p.save(path) ?? () }
+        assert timeline.Project.open(path)? == p
+        timed(aloud, "open") { let _ = try timeline.Project.open(path) }
+        timed(aloud, "the page") { let _ = page_of(b) }
+        timed(aloud, "the words") { let _ = words_of(b, p) }
+        timed(aloud, "a version for an agent") { let _ = version_of(p) }
+        let e = timeline.Editor.new(p.clone())
+        // The part goes and everything after it on its track comes up.
+        assert !(e.apply([.Remove { item, ripple: .Track }])?).is_empty() && e.undo()
+        timed(aloud, "an edit and its undo") { let _ = try e.apply([.Remove { item, ripple: .Track }]); let _ = e.undo() }
+        assert e.project() == p
+    }
+}
