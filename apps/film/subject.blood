@@ -39,25 +39,52 @@ priv fn shown_faces(facts: ports.Facts, s: Stretch, comp: render.Composition) ->
     let out: Vec<ports.FaceSpan> = []
     for l in comp.layers {
         let .Video { area, .. } = l.kind else { continue }
-        // One crop for the whole layer, see `composition_of`.
-        let .Some(part) = comp.part_shown(l, l.start, width, height) else { continue }
-        let (w, h) = (area.w / part.w, area.h / part.h)
-        let on = render.Rect { x: area.x - part.x * w, y: area.y - part.y * h, w, h }
-        for f in facts.faces {
-            let from = std.f64.max(f.start_us.to_f64() / 1.0e6 - s.start(), l.start)
-            let to = std.f64.min(f.end_us.to_f64() / 1.0e6 - s.start(), l.start + l.duration)
-            // As far as it is inside the area.
-            let x0 = std.f64.max(on.x + f.area.x.to_f64() * on.w, area.x)
-            let y0 = std.f64.max(on.y + f.area.y.to_f64() * on.h, area.y)
-            let x1 = std.f64.min(on.x + (f.area.x + f.area.width).to_f64() * on.w, area.x + area.w)
-            let y1 = std.f64.min(on.y + (f.area.y + f.area.height).to_f64() * on.h, area.y + area.h)
-            if !(to > from) || !(x1 > x0) || !(y1 > y0) { continue }
-            out.push(ports.FaceSpan {
-                start_us: (from * 1.0e6).to_u64(), end_us: (to * 1.0e6).to_u64(),
-                area: ports.Area { x: x0.to_f32(), y: y0.to_f32(), width: (x1 - x0).to_f32(), height: (y1 - y0).to_f32() },
-            })
+        for (start, end) in stands(l) {
+            let .Some(part) = comp.part_shown(l, (start + end) / 2.0, width, height) else { continue }
+            add_faces(facts.faces, s, area, part, start, end, mut out)
         }
     }
     out.sort_by({ (a: ports.FaceSpan, b: ports.FaceSpan) -> Ordering => a.start_us.cmp(b.start_us) })
     out
+}
+
+/// For so long a crop that moves counts as one that stands, in seconds.
+priv const MOMENT: f64 = 0.2
+
+/// The times of a layer, each with about one crop.
+priv fn stands(l: render.Layer) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let .Video { crop, .. } = l.kind else { return out }
+    let end = l.start + l.duration
+    let start = l.start
+    for key in crop {
+        // While the crop stands there are no keys.
+        let at = l.start + key.at
+        if at - start >= MOMENT && at < end {
+            out.push((start, at))
+            start = at
+        }
+    }
+    if end > start { out.push((start, end)) }
+    out
+}
+
+/// The faces from `start` to `end`, seconds of the film, while `part` of the source shows in `area`.
+priv fn add_faces(faces: [ports.FaceSpan], s: Stretch, area: render.Rect, part: render.Rect, start: f64, end: f64, mut out: Vec<ports.FaceSpan>) {
+    let (w, h) = (area.w / part.w, area.h / part.h)
+    let on = render.Rect { x: area.x - part.x * w, y: area.y - part.y * h, w, h }
+    for f in faces {
+        let from = std.f64.max(f.start_us.to_f64() / 1.0e6 - s.start(), start)
+        let to = std.f64.min(f.end_us.to_f64() / 1.0e6 - s.start(), end)
+        // As far as it is inside the area.
+        let x0 = std.f64.max(on.x + f.area.x.to_f64() * on.w, area.x)
+        let y0 = std.f64.max(on.y + f.area.y.to_f64() * on.h, area.y)
+        let x1 = std.f64.min(on.x + (f.area.x + f.area.width).to_f64() * on.w, area.x + area.w)
+        let y1 = std.f64.min(on.y + (f.area.y + f.area.height).to_f64() * on.h, area.y + area.h)
+        if !(to > from) || !(x1 > x0) || !(y1 > y0) { continue }
+        out.push(ports.FaceSpan {
+            start_us: (from * 1.0e6).to_u64(), end_us: (to * 1.0e6).to_u64(),
+            area: ports.Area { x: x0.to_f32(), y: y0.to_f32(), width: (x1 - x0).to_f32(), height: (y1 - y0).to_f32() },
+        })
+    }
 }

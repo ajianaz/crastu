@@ -1,9 +1,18 @@
-/// What part of the source shows where: one still crop for each shot, on the people in it.
+/// What part of the source shows where: for each shot a crop on the people in it. It is still whenever one
+/// place shows them all the time, and goes with somebody who walks otherwise.
 namespace film
 
 /// A part of the source on a part of the frame, for a while. Times are seconds of the film.
 @derive(Eq, Show)
-priv struct Pane { start: f64, end: f64, crop: render.Rect, area: render.Rect }
+priv struct Pane {
+    start: f64
+    end: f64
+    /// Where it begins.
+    crop: render.Rect
+    /// Where it goes, in seconds from `start`. Empty: it stays.
+    way: Vec<render.CropKey> = []
+    area: render.Rect
+}
 
 priv const FULL: render.Rect = render.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
 
@@ -28,26 +37,40 @@ priv fn panes_of(order: FilmOrder, s: Stretch, width: f64, height: f64) -> Vec<P
     for i in 0..edges.len() - 1 {
         let (from, to) = (edges[i], edges[i + 1])
         let faces = faces_between(order.facts, s, from, to)
+        let people = people_between(order.facts, s, from, to)
+        let times = steps(from, to)
         let new: Vec<Pane> = []
-        if order.layout is .TwoFaces && two_people(faces) is .Some(pair) {
+        if order.layout is .TwoFaces && two_people(people, times) is .Some(pair) {
             // One above the other on a tall frame, else side by side.
             let halves = if order.format is .Tall {
                 [render.Rect.new(0.0, 0.0, 1.0, 0.5), render.Rect.new(0.0, 0.5, 1.0, 0.5)]
             } else {
                 [render.Rect.new(0.0, 0.0, 0.5, 1.0), render.Rect.new(0.5, 0.0, 0.5, 1.0)]
             }
-            let apart = (pair.0.x - pair.1.x).abs()
+            let apart = together(pair.0, pair.1, times) ?? (pair.0.mean.x - pair.1.mean.x).abs()
             for (one, area) in [(pair.0, halves[0]), (pair.1, halves[1])] {
                 let shape = frame * area.w / area.h / source
                 // Up to halfway to the other one, but never so close that a face fills it.
-                let crop = crop_around(part, shape, std.f64.max(apart, 2.2 * one.w), one.x, one.y)
-                new.push(Pane { start: from, end: to, crop, area })
+                let crop = crop_around(part, shape, std.f64.max(apart, 2.2 * one.mean.w), one.mean.x, one.mean.y)
+                let all = [places(one, times)]
+                let way = way_with(part, crop, all[0], all)
+                new.push(pane(from, to, crop, way, area))
             }
         } else {
-            new.push(Pane { start: from, end: to, crop: best_crop(part, frame / source, faces), area: FULL })
+            let crop = best_crop(part, frame / source, faces)
+            // Nobody knows who talks: the crop goes with the one who counts most.
+            let way: Vec<render.Rect> = []
+            if !people.is_empty() {
+                let all = [places(p, times) for p in people]
+                let who: u64 = 0
+                for i in 1..people.len() { if people[i].mean.weight > people[who].mean.weight { who = i } }
+                way = way_with(part, crop, all[who], all)
+            }
+            new.push(pane(from, to, crop, way, FULL))
         }
         // A cut that changes nothing in the frame needs no new pane.
         let same = new.len() == 1 && panes.len() > 0 && panes[panes.len() - 1].area == FULL && panes[panes.len() - 1].crop == new[0].crop
+            && new[0].way.is_empty() && panes[panes.len() - 1].way.is_empty()
         if same {
             let last = panes.len() - 1
             panes[last].end = to
@@ -56,6 +79,15 @@ priv fn panes_of(order: FilmOrder, s: Stretch, width: f64, height: f64) -> Vec<P
         }
     }
     panes
+}
+
+priv fn pane(start: f64, end: f64, crop: render.Rect, way: [render.Rect], area: render.Rect) -> Pane {
+    if way.is_empty() { Pane { start, end, crop, area } } else { Pane { start, end, crop: way[0], way: keys_of(way), area } }
+}
+
+/// The keys as the renderer takes them.
+priv fn keys_in(p: Pane) -> Vec<render.CropKey> {
+    if p.way.is_empty() { [render.CropKey { at: 0.0, rect: p.crop, ease: .Linear }] } else { p.way.clone() }
 }
 
 /// The part without black bars, when it makes sense.
@@ -160,29 +192,3 @@ priv fn holds(crop: render.Rect, f: Seen) -> bool {
 
 /// How far from its middle a face must be inside a crop. One larger than the crop counts by its middle.
 priv fn margin(face: f64, crop: f64) -> f64 { std.f64.min(face * 0.4, crop * 0.25) }
-
-/// The two people who count most, the left one first. A person is every face about in one place.
-priv fn two_people(faces: [Seen]) -> Option<(Seen, Seen)> {
-    let people: Vec<Seen> = []
-    for f in faces {
-        let who: Option<u64> = .None
-        for i in 0..people.len() { if (people[i].x - f.x).abs() < std.f64.max(people[i].w, f.w) { who = .Some(i) } }
-        if who is .Some(i) {
-            let p = people[i]
-            let sum = p.weight + f.weight
-            let mean = f.weight / sum
-            people[i] = Seen {
-                x: std.f64.lerp(p.x, f.x, mean), y: std.f64.lerp(p.y, f.y, mean), w: std.f64.lerp(p.w, f.w, mean),
-                h: std.f64.lerp(p.h, f.h, mean), weight: sum,
-            }
-        } else {
-            people.push(f)
-        }
-    }
-    if people.len() < 2 { return .None }
-    people.sort_by({ (a: Seen, b: Seen) -> Ordering => if a.weight > b.weight { .Less } else if a.weight < b.weight { .Greater } else { .Equal } })
-    let (a, b) = (people[0], people[1])
-    // Somebody who passes through is no second person.
-    if b.weight < a.weight * 0.2 { return .None }
-    if a.x <= b.x { .Some((a, b)) } else { .Some((b, a)) }
-}

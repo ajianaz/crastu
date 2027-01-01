@@ -1,0 +1,212 @@
+/// A crop that goes with somebody who walks, moved the way a camera operator does it.
+///
+/// It stands while the person is about in the middle, and travels when they leave it. Somebody who keeps
+/// walking gets one even move and not many small ones. As the whole shot is known, a move begins a little
+/// before it is needed. These are hard limits, whatever the facts say: the crop never leaves the part it
+/// may show, never travels faster than `FASTEST`, and never starts, turns or stops harder than that speed
+/// over `EASE` allows.
+namespace film
+
+/// Seconds between two places of a crop that moves.
+priv const STEP: f64 = 1.0 / 15.0
+/// In widths, and for up and down in heights, of the crop a second. At this speed a tall crop crosses a
+/// wide picture in under three seconds.
+priv const FASTEST: f64 = 0.8
+/// The speed from one stand to the next when there is time.
+priv const CALM: f64 = 0.4
+/// How many steps before and after count for how fast it is: each start and stop takes `EASE` seconds.
+priv const SOFT: u64 = 6
+priv const EASE: f64 = STEP * (2 * SOFT + 1).to_f64()
+/// A place that is left again sooner is no place to stand, in seconds.
+priv const SHORT_STAY: f64 = 1.0
+/// How many seconds more of a face a moving crop has to show than a still one. Otherwise it stands.
+priv const WORTH: f64 = 0.5
+
+/// The steps from `from` up to `to` or a little after it, in seconds of the film.
+priv fn steps(from: f64, to: f64) -> Vec<f64> {
+    [from + i.to_f64() * STEP for i in 0..std.f64.ceil((to - from) / STEP - 1.0e-6).to_u64() + 1]
+}
+
+/// The way of a crop as large as `still` that goes with `who`, who is at `places` at every step. The crops
+/// are in `part`. Empty when `still` shows `all` of the people about as well.
+priv fn way_with(part: render.Rect, still: render.Rect, who: [Option<Seen>], all: [Vec<Option<Seen>>]) -> Vec<render.Rect> {
+    let plain: [render.Rect] = [still]
+    if share_held(plain, who) >= 1.0 { return [] }
+    let way = operate(part, still, who)
+    // Everybody in the picture counts, so a crop does not leave two people for one.
+    let size: f64 = 0.0
+    for p in who { if p is .Some(f) { size = std.f64.max(size, std.f64.sqrt(f.w * f.h)) } }
+    if (shown(way, all) - shown(plain, all)) * STEP > WORTH * size { way } else { [] }
+}
+
+/// The faces that the crops hold, step by step, the larger ones counting more. One crop stands for all steps.
+priv fn shown(way: [render.Rect], all: [Vec<Option<Seen>>]) -> f64 {
+    let sum = 0.0
+    for places in all {
+        for i in 0..places.len() {
+            if places[i] is .Some(f) && holds(way[std.num.min(i, way.len() - 1)], f) { sum += std.f64.sqrt(f.w * f.h) }
+        }
+    }
+    sum
+}
+
+/// How much of the time that somebody is seen they are well inside the crops.
+priv fn share_held(way: [render.Rect], places: [Option<Seen>]) -> f64 {
+    let (held, seen) = (0u64, 0u64)
+    for i in 0..places.len() {
+        if places[i] is .Some(f) {
+            seen += 1
+            if holds(way[std.num.min(i, way.len() - 1)], f) { held += 1 }
+        }
+    }
+    if seen == 0 { 1.0 } else { held.to_f64() / seen.to_f64() }
+}
+
+/// A place for the crop, and how far from it is still good.
+@derive(Copy)
+priv struct Spot { x: f64, y: f64 }
+
+priv fn near_by(a: Spot, b: Spot, room: Spot, times: f64) -> bool { (a.x - b.x).abs() <= room.x * times && (a.y - b.y).abs() <= room.y * times }
+
+/// The steps `from..to`, of which `seen` know where the person is, and where the crop stands best: at
+/// first, at last and on average.
+@derive(Copy)
+priv struct Hold { from: u64, to: u64, seen: f64, first: Spot, last: Spot, mean: Spot }
+
+/// Whether it is no place to stand: a short one, or one that somebody walks through.
+priv fn Hold.passes(a: Hold, room: Spot) -> bool { a.seconds() < SHORT_STAY || !near_by(a.first, a.last, room, 1.5) }
+
+priv fn Hold.seconds(a: Hold) -> f64 { (a.to - a.from).to_f64() * STEP }
+
+priv fn operate(part: render.Rect, still: render.Rect, who: [Option<Seen>]) -> Vec<render.Rect> {
+    let (w, h) = (still.w, still.h)
+    let holds: Vec<Hold> = []
+    // Half as far as the face could go before it is cut off.
+    let room = Spot { x: 0.0, y: 0.0 }
+    for i in 0..who.len() {
+        let .Some(f) = who[i] else { continue }
+        let crop = crop_around(part, w / h, w, f.x, f.y)
+        let at = Spot { x: crop.x, y: crop.y }
+        room = Spot { x: (w / 2.0 - margin(f.w, w)) / 2.0, y: (h * EYE_LINE - margin(f.h, h)) / 2.0 }
+        let last = holds.len()
+        if last > 0 && near_by(at, holds[last - 1].mean, room, 1.0) {
+            let a = holds[last - 1]
+            let part = 1.0 / (a.seen + 1.0)
+            let mean = Spot { x: std.f64.lerp(a.mean.x, at.x, part), y: std.f64.lerp(a.mean.y, at.y, part) }
+            holds[last - 1] = Hold { to: i + 1, seen: a.seen + 1.0, last: at, mean, ..a }
+        } else {
+            holds.push(Hold { from: i, to: i + 1, seen: 1.0, first: at, last: at, mean: at })
+        }
+    }
+    if holds.is_empty() { return [still] }
+    let stands = without_twitches(holds, room)
+    // Where it is when: it stands through a stay, and only passes the middle of the others.
+    let marks: Vec<(f64, Spot)> = []
+    for k in 0..stands.len() {
+        let a = stands[k]
+        let most = (a.to - a.from - 1).to_f64() / 2.0
+        if a.passes(room) {
+            // Nobody comes from or goes to anywhere else at a cut.
+            if k == 0 { marks.push((a.from.to_f64(), a.first)) }
+            if stands.len() > 1 || most > 0.0 { marks.push((a.from.to_f64() + most, a.mean)) }
+            if k + 1 == stands.len() { marks.push(((a.to - 1).to_f64(), a.last)) }
+            continue
+        }
+        let before = if k == 0 { 0.0 } else { std.f64.min(half_move(stands[k - 1].mean, a.mean, w, h), most) }
+        let after = if k + 1 == stands.len() { 0.0 } else { std.f64.min(half_move(a.mean, stands[k + 1].mean, w, h), most) }
+        marks.push((a.from.to_f64() + before, a.mean))
+        marks.push(((a.to - 1).to_f64() - after, a.mean))
+    }
+    let xs = eased(limited(along([(m.0, m.1.x) for m in marks], who.len()), FASTEST * w * STEP))
+    let ys = eased(limited(along([(m.0, m.1.y) for m in marks], who.len()), FASTEST * h * STEP))
+    [render.Rect {
+        x: std.f64.clamp(xs[i], part.x, part.x + part.w - w), y: std.f64.clamp(ys[i], part.y, part.y + part.h - h), w, h,
+    } for i in 0..who.len()]
+}
+
+/// Half of the steps that a calm move between two stands takes.
+priv fn half_move(a: Spot, b: Spot, w: f64, h: f64) -> f64 {
+    let far = std.f64.max((a.x - b.x).abs() / w, (a.y - b.y).abs() / h)
+    std.f64.max(far / CALM, EASE) / STEP / 2.0
+}
+
+/// Leaves out what is not worth a move: somebody who is back at once, and a step aside right at the start
+/// or the end of the shot that keeps the face in the picture.
+priv fn without_twitches(holds: [Hold], room: Spot) -> Vec<Hold> {
+    let out: Vec<Hold> = []
+    for next in holds {
+        let n = out.len()
+        if n >= 2 && out[n - 1].seconds() < SHORT_STAY && near_by(out[n - 2].mean, next.mean, room, 1.0) {
+            let a = out[n - 2]
+            let seen = a.seen + next.seen
+            let mean = Spot { x: (a.mean.x * a.seen + next.mean.x * next.seen) / seen, y: (a.mean.y * a.seen + next.mean.y * next.seen) / seen }
+            out.truncate(n - 2)
+            out.push(Hold { to: next.to, seen, last: next.last, mean, ..a })
+        } else {
+            out.push(next)
+        }
+    }
+    let n = out.len()
+    if n >= 2 && !out[n - 2].passes(room) && out[n - 1].seconds() < SHORT_STAY && near_by(out[n - 2].mean, out[n - 1].mean, room, 2.0) {
+        out[n - 2].to = out[n - 1].to
+        out.truncate(n - 1)
+    }
+    if out.len() >= 2 && !out[1].passes(room) && out[0].seconds() < SHORT_STAY && near_by(out[0].mean, out[1].mean, room, 2.0) {
+        out[1].from = out[0].from
+        out = out.slice(1, out.len())
+    }
+    out
+}
+
+/// The value at each of `n` steps on straight lines from mark to mark, each a step and a value.
+priv fn along(marks: [(f64, f64)], n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let next: u64 = 0
+    for i in 0..n {
+        let t = i.to_f64()
+        while next < marks.len() && marks[next].0 <= t { next += 1 }
+        out.push(if next == 0 { marks[0].1 } else if next == marks.len() { marks[next - 1].1 } else {
+            let (a, b) = (marks[next - 1], marks[next])
+            std.f64.lerp(a.1, b.1, (t - a.0) / (b.0 - a.0))
+        })
+    }
+    out
+}
+
+/// The way nearest to `way` that never goes further than `most` in a step: the middle between the lowest
+/// such way above it and the highest one below it.
+priv fn limited(way: [f64], most: f64) -> Vec<f64> {
+    let (low, high): (Vec<f64>, Vec<f64>) = (way.to_vec(), way.to_vec())
+    for i in 1..way.len() {
+        low[i] = std.f64.min(low[i], low[i - 1] + most)
+        high[i] = std.f64.max(high[i], high[i - 1] - most)
+    }
+    for k in 1..way.len() {
+        let i = way.len() - 1 - k
+        low[i] = std.f64.min(low[i], low[i + 1] + most)
+        high[i] = std.f64.max(high[i], high[i + 1] - most)
+    }
+    [low[i] + (high[i] - low[i]) / 2.0 for i in 0..way.len()]
+}
+
+/// The mean around every step. It is no faster than `way`, stays between its ends, and where `way` stands
+/// for longer it stands exactly.
+priv fn eased(way: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(way.len())
+    for i in 0..way.len() {
+        let sum = 0.0
+        for k in i..i + 2 * SOFT + 1 { sum += way[std.num.min(k.saturating_sub(SOFT), way.len() - 1)] - way[i] }
+        out.push(way[i] + sum / (2 * SOFT + 1).to_f64())
+    }
+    out
+}
+
+/// The keys of a way, without those in the middle of a stand.
+priv fn keys_of(way: [render.Rect]) -> Vec<render.CropKey> {
+    let out: Vec<render.CropKey> = []
+    for i in 0..way.len() {
+        if i > 0 && way[i] == way[i - 1] && (i + 1 == way.len() || way[i] == way[i + 1]) { continue }
+        out.push(render.CropKey { at: i.to_f64() * STEP, rect: way[i], ease: .Linear })
+    }
+    out
+}
