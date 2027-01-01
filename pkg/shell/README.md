@@ -113,7 +113,7 @@ Settings these pages write, through `Settings.put`:
 | `dictation.keep_microphone` | `true`: the microphone stays open between dictations. Missing is off |
 | `cleanup.rules` | `false`: paste the text as it was recognised, and ask no model either. Missing is on |
 | `cleanup.apps` | What the user chose for single apps, as a JSON list: `[{"id":"com.example.app","name":"App","style":"chat","model":false}]`. `style` is `prose`, `chat`, `terminal` or empty for automatic. Apps without a choice are not in it; `read_app_rules` reads it item by item. An item that cannot be read stays in the file and turns the language model off for every app that has no readable choice, until the user forgets it |
-| `dictation.vocabulary` | The dictionary, as a JSON list of words. `read_words` reads it; what is no word stays in the file |
+| `dictation.vocabulary` | The dictionary, as a JSON list of words. `read_words` reads it and `in_use` gives the first 200 of at most 60 characters, which are all that count; the rest, and what is no word, stays in the file |
 | `cleanup.provider` | `openai` or `anthropic` while the language model is on, missing while it is off |
 | `cleanup.format` | The same word, kept while it is off. The test uses it; missing is `openai` |
 | `cleanup.base_url`, `cleanup.model` | The server. They can be there while the model is off, and without a key: a local server often needs none |
