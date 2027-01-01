@@ -71,6 +71,9 @@ priv fn swaps(dir: str, film: str, secret: str) needs {
 
 priv fn is_at_work(s: shell.ClipsSnapshot) -> bool { s.sources.len() == 1 && s.sources[0].stages.any({ t => t.state is .Running { .. } }) }
 
+/// The file is found, and a stage after the first is at work.
+priv fn has_running(s: shell.ClipsSnapshot) -> bool { s.sources.any({ x => x.stages.any({ t => !(t.kind is .Probe) && t.state is .Running { .. } }) }) }
+
 priv fn is_cancelled_on(s: shell.ClipsSnapshot) -> bool { s.sources.any({ x => x.stages.any({ t => t.state is .Cancelled }) }) }
 
 /// The user and an agent read two copies of one film, and then one file that changes.
@@ -93,6 +96,32 @@ priv fn shares(dir: str, film: str, copy: str) needs {
             assert !is_cancelled_on(shell.Clips.snapshot(true)) && is_at_work(shell.Clips.snapshot(true))
             Stage.set(.HoldReading { on: false })
             assert !is_cancelled_on(until(p, is_read))
+            wait_idle()
+
+            // The user stops a film that an agent reads from a copy too: all of its jobs end.
+            std.sys.write_text(film, "film 95")?
+            std.sys.write_text(copy, "film 95")?
+            Stage.set(.HoldReading { on: true })
+            Stage.set(.Files { paths: [film.clone()] })
+            ask(mut p, .ChooseFiles)
+            let _ = until(p, has_running)
+            let assert .Some(theirs) = agents.file_now(copy)
+            let both = ingest.Imports.start(theirs)?
+            assert both.asset is .Some(_)
+            let assert .Some(shown) = shell.Clips.snapshot(true).sources.find({ s => s.stages.any({ t => t.state is .Running { .. } }) })
+            ask(mut p, .CancelReading { source: shown.id })
+            let _ = settle(p)
+            assert jobs.Queue.active().all({ j => ingest.stage_of(j) is .None || jobs.Queue.is_cancelled(j.id) })
+            Stage.set(.HoldReading { on: false })
+            let _ = until(p, is_cancelled_on)
+            assert ended_as(both.job) is .Cancelled
+            wait_idle()
+            // Chosen again as the copy, it is shown as it is.
+            Stage.set(.HoldReading { on: true })
+            Stage.set(.Files { paths: [copy.clone()] })
+            ask(mut p, .ChooseFiles)
+            let _ = until(p, { x => has_running(x) && !is_cancelled_on(x) })
+            Stage.set(.HoldReading { on: false })
             wait_idle()
 
             // The agent's was, and the user chooses the other copy. Two agents stop theirs only together.

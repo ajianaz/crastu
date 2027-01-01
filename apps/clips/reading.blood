@@ -91,18 +91,20 @@ priv fn follow_queue(mut b: Book) needs { sql.Db, std.sys.Fs, jobs.Queue } fails
         if ingest.order_of(j) is .Some(o) {
             let stage = ingest.stage_of(j)
             if stage is .None && j.status is .Done { .. } { found = true }
-            for f in mut b.films {
-                if is_about(o, f) { hear_reading(mut f, j, stage) }
-            }
             if stage is .Some(_) && j.status.is_finished() { let _ = read.insert(o.fingerprint.clone()) }
         } else { hear_work(mut b, j) }
     }
     if found {
         let wanted = [f.path.clone() for f in b.films if f.by_user && f.fingerprint is .None]
         reload_films(mut b)?
-        for j in news.jobs { if found_by(j) is .Some(o) && wanted.contains(o.path) { wanted_now(mut b, o.fingerprint) } }
+        for j in news.jobs { if found_by(j) is .Some(o) && wanted.contains(o.path) { wanted_now(mut b, o.fingerprint, j.id) } }
     }
     for j in news.jobs { hear_find(mut b, j) }
+    // Last, as the stages of a film that was found just now may be at work already.
+    for j in news.jobs {
+        let .Some(o) = ingest.order_of(j) else { continue }
+        for f in mut b.films { if is_about(o, f) { hear_reading(mut f, j, ingest.stage_of(j)) } }
+    }
     for i in 0..b.films.len() {
         if b.films[i].fingerprint is .Some(p) && read.contains(p) {
             b.films[i].facts = ingest.facts(p)?
@@ -124,8 +126,14 @@ priv fn found_by(j: jobs.Job) -> Option<ingest.Order> {
     match try std.json.decode<ingest.Order>(result) { .Ok(o) => if o.fingerprint == "" { .None } else { .Some(o) }, .Err(_) => .None }
 }
 
-/// The user chose a file that turned out to have this content.
-priv fn wanted_now(mut b: Book, content: str) { for f in mut b.films { if f.fingerprint == .Some(content.clone()) { f.by_user = true } } }
+/// The user chose a file that `find` found to have this content. The film may be one that was stopped.
+priv fn wanted_now(mut b: Book, content: str, find: core.Id<core.Job>) {
+    for f in mut b.films {
+        if f.fingerprint != .Some(content.clone()) { continue }
+        f.by_user = true
+        if !goes_on(f) { begins_again(mut f, find) }
+    }
+}
 
 /// Of the jobs that read a film. The full hash is nothing the user waits for.
 priv fn orders_at_work() -> Vec<ingest.Order> needs { jobs.Queue } {
