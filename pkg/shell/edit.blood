@@ -40,6 +40,8 @@ priv struct ProjectForm {
     /// The order that carries it, and the project that was open then. The form stays until that is done, so
     /// that a name is still there when it was refused.
     sent: Option<(u64, Option<str>)> = .None
+    /// A problem was told since then. The page can hear of it before the order counts as seen.
+    refused: bool = false
 }
 
 @derive(Copy, Eq)
@@ -173,7 +175,7 @@ pub enum EditMsg {
 
     // The inspector
 
-    Slide { kind: SlideKind, value: f32, starts: bool }
+    Slide { kind: SlideKind, value: f32, starts: bool, by_key: bool = false }
     SetFraming { framing: ItemFraming }
     SetItemLook { look: CaptionLook }
 
@@ -199,7 +201,10 @@ pub fn exchange_edit(mut s: State) -> bool needs { Editor } {
     let moved = exchange_editor(mut s.editor)
     let problems = std.mem.take(mut s.editor.problems)
     answer_form(mut s, !problems.is_empty())
-    for why in problems { complain(mut s, why) }
+    for why in problems {
+        // A key that is held down is refused every time.
+        if !s.toasts.items.any({ t => t.kind is .Error && t.text == why }) { complain(mut s, why) }
+    }
     let now: Option<str> = match s.editor.known.open { .Some(p) => .Some(p.id.clone()), .None => .None }
     if now != s.edit.project {
         if now is .Some(_) {
@@ -228,13 +233,14 @@ pub fn leave_editor(mut s: State) needs { Editor } {
 priv fn answer_form(mut s: State, refused: bool) {
     let .Some(f) = s.edit.form.clone() else { return }
     let .Some((number, before)) = f.sent.clone() else { return }
-    if s.editor.known.orders_seen < number { return }
+    f.refused = f.refused || refused
+    if s.editor.known.orders_seen < number { s.edit.form = .Some(move f); return }
     let wanted = clean(f.name.trim(), PROJECT_NAME_MAX)
     let done = match f.id {
         .Some(id) => s.editor.known.projects.any({ p => p.id == id && p.name == wanted })
         .None => open_id(s) is .Some(_) && open_id(s) != before
     }
-    s.edit.form = if refused && !done { .Some(ProjectForm { sent: .None, ..f }) } else { .None }
+    s.edit.form = if f.refused && !done { .Some(ProjectForm { sent: .None, refused: false, ..f }) } else { .None }
 }
 
 /// The player belongs to the page on screen. Coming back loads the project again, because another page may
@@ -247,7 +253,9 @@ priv fn leave_edit(mut s: State) {
     keep_word(mut s)
     s.edit.held = .None
     s.edit.export = .None
-    if s.editor.playback.playing { s.editor.ask(.Pause); s.editor.playback.playing = false }
+    // Always: the service may still have an order to play before it.
+    if s.editor.known.open is .Some(_) { s.editor.ask(.Pause) }
+    s.editor.playback.playing = false
 }
 
 priv fn open_id(s: State) -> Option<str> { match s.editor.known.open { .Some(p) => .Some(p.id.clone()), .None => .None } }
@@ -317,8 +325,9 @@ priv fn do_edit_action(mut s: State, action: EditAction) {
         .Projects => { keep_word(mut s); s.editor.ask(.Close); s.edit.form = .None }
         .Import => s.editor.ask(.ImportMedia)
         .AddCaptions => { let look = s.edit.look; s.editor.ask(.AddCaptions { look }) }
-        .Undo => s.editor.ask(.Undo)
-        .Redo => s.editor.ask(.Redo)
+        // A word that is being typed is the newest step.
+        .Undo => { keep_word(mut s); s.editor.ask(.Undo) }
+        .Redo => { keep_word(mut s); s.editor.ask(.Redo) }
         .PlayPause => {
             s.edit.follows = true
             let playing = s.editor.playback.playing
@@ -336,6 +345,7 @@ priv fn do_edit_action(mut s: State, action: EditAction) {
             put_item(mut s.editor, i.id, i.start_us, to)
         }
         .Export => if s.edit.export is .None {
+            keep_word(mut s)
             s.edit.export = .Some(export_form(s))
             s.focus = .Some(.ExportShape)
         }
@@ -345,13 +355,13 @@ priv fn do_edit_action(mut s: State, action: EditAction) {
 
 /// From the keyboard nothing jumps to an edge near by: it goes exactly where it was told to.
 priv fn put_item(mut e: EditorState, item: u64, to_us: u64, track: Option<u64>) {
-    let o = EditorOrder.Move { drag: e.last_drag, item, to_us, track, reach_us: 0 }
+    let o = EditorOrder.Move { drag: e.last_drag, item, to_us, track, reach_us: 0, by_key: true }
     e.ask(o)
 }
 
 priv fn trim_to(mut e: EditorState, edge: EditEdge, to_us: u64) {
     e.grab()
-    if e.selected is .Some(item) { let o = EditorOrder.Trim { drag: e.last_drag, item, edge, to_us, ripple: ripple(e), reach_us: 0 }; e.ask(o) }
+    if e.selected is .Some(item) { let o = EditorOrder.Trim { drag: e.last_drag, item, edge, to_us, ripple: ripple(e), reach_us: 0, by_key: true }; e.ask(o) }
 }
 
 priv fn update_edit(mut s: State, move msg: EditMsg) {
@@ -368,7 +378,7 @@ priv fn update_edit(mut s: State, move msg: EditMsg) {
         .Scroll { left_us } => { s.edit.left_us = left_us; s.edit.follows = false }
         .Pick { step } => pick_item(mut s, step)
         .Nudge { by_us } => nudge(mut s, by_us)
-        .Slide { kind, value, starts } => slide(mut s, kind, value, starts)
+        .Slide { kind, value, starts, by_key } => slide(mut s, kind, value, starts, by_key)
         .PointAt { index } => point_at(mut s, index)
         .StepWord { on } => if word_cursor(s) is .Some(at) { point_at(mut s, if on { at + 1 } else { at.saturating_sub(1) }) }
         .WordTyped { text } => type_word(mut s, text.text)
@@ -383,7 +393,9 @@ priv fn update_projects(mut s: State, msg: EditMsg) -> bool {
         .Open { id } => { keep_word(mut s); s.edit.form = .None; s.editor.ask(.Open { project: id.clone() }) }
         .StartRename { id } => {
             let known = s.editor.known
-            let name = match known.projects.find_index({ p => p.id == id }) { .Some(i) => known.projects[i].name.clone(), .None => "" }
+            let at = known.projects.find_index({ p => p.id == id })
+            if at is .Some(i) && known.projects[i].problem is .Some(_) { return true }
+            let name = match at { .Some(i) => known.projects[i].name.clone(), .None => "" }
             s.edit.form = .Some(ProjectForm { id: .Some(id.clone()), name })
             s.focus = .Some(.ProjectName)
         }
