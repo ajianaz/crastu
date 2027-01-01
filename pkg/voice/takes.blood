@@ -13,7 +13,7 @@ pub struct Take {
     /// Where the sentences of `text` are heard. Empty when the engine does not say.
     pub parts: Vec<ports.SpokenPart>
     pub choice: Choice
-    /// Counts the readings of the same words in the same voice, from 0.
+    /// 0 for the first reading, then counted for the paragraph.
     pub number: u32
     pub engine_name: str
     pub licence: Licence
@@ -90,8 +90,10 @@ pub fn render(data: str, paragraph: Paragraph, choice: Choice, engine: EngineFac
     needs { sql.Db, std.sys.Fs, std.sys.Clock, ports.Synthesizer } fails { sql.Error, ports.Failure } {
     let chosen = std.json.encode(choice)
     let same: Vec<Take> = [t.clone() for t in takes(paragraph.id)? if t.text == paragraph.text && t.choice == choice]
-    let number: u32 = 0
-    if again { for t in same { number = std.num.max(number, t.number + 1) } }
+    // Counted in the paragraph, so that a reading the user deleted does not come back as the next one.
+    let number = if again {
+        sql"UPDATE voice_paragraphs SET readings = readings + 1 WHERE id = ${paragraph.id} RETURNING readings".scalar_opt<u32>()? ?? fail no("The paragraph was deleted")
+    } else { 0 }
     let want = ports.SpeechWant {
         text: paragraph.text.clone(), voice: choice.voice.clone(), language: choice.language.clone(), speed: choice.speed, take: number,
         quality: match choice.quality { .Draft => .Draft, .Balanced => .Balanced, .Best => .Best },
@@ -113,6 +115,8 @@ pub fn render(data: str, paragraph: Paragraph, choice: Choice, engine: EngineFac
             let _ = tx.exec(sql"INSERT INTO voice_sounds (name, samples, parts) VALUES ($name, $samples, $parts)
                 ON CONFLICT (name) DO UPDATE SET samples = excluded.samples, parts = excluded.parts")?
         } else if tx.scalar<i64>(sql"SELECT count(*) FROM voice_sounds WHERE name = $name")? == 0 { return -1 }
+        // Its file was lost, or another job was quicker.
+        if tx.scalar_opt<i64>(sql"SELECT id FROM voice_takes WHERE paragraph = ${paragraph.id} AND sound = $name")? is .Some(id) { return id }
         let id = tx.scalar<i64>(sql"INSERT INTO voice_takes (paragraph, sound, text, choice, number, engine_name, licence, made_by, created_ms)
             VALUES (${paragraph.id}, $name, ${paragraph.text}, $chosen, $number, ${engine.name}, $licence, ${by.name()}, $now) RETURNING id")?
         let _ = tx.exec(sql"UPDATE voice_paragraphs SET picked = $id, picked_by = '' WHERE id = ${paragraph.id} AND NOT EXISTS
