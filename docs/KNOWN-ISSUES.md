@@ -45,6 +45,7 @@ What does not work yet, or works differently than you may expect. [ARCHITECTURE.
 - The preview plays at the level of the tracks. The exported file is brought to the level of social media.
 - Captions keep the length the project had when they were added.
 - Undo goes back to when Crastu was started, not further.
+- Sound that was imported for a project is listed on the Clip page too, where nothing can be done with it.
 - A dictation, or the file dialog, pauses the preview. It does not go on by itself.
 
 ## Agents
