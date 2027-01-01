@@ -1,0 +1,241 @@
+/// Who is who in a shot: the faces of the facts joined to people, and where each of them is at any time.
+///
+/// The facts say where a face was for a while and not whose it is. A face goes on as the person who was
+/// nearest to there, or nearest to where that person was heading, which keeps two apart who cross.
+namespace film
+
+/// One `FaceSpan` in seconds of the film, which may begin before the film. `x` and `y` are its middle.
+@derive(Copy, Eq, Show)
+priv struct Stay {
+    start: f64
+    end: f64
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+    /// Whether it took more than one look, so the person sat there until about the end.
+    sat: bool = false
+}
+
+priv fn Stay.middle(a: Stay) -> f64 { (a.start + a.end) / 2.0 }
+
+/// How long the person may have been on the way after the middle of the stay, or before it.
+priv fn Stay.free(a: Stay) -> f64 { if a.sat { SETTLED } else { (a.end - a.start) / 2.0 } }
+
+priv fn Stay.seen(a: Stay) -> Seen { Seen { x: a.x, y: a.y, w: a.w, h: a.h, weight: 0.0 } }
+
+/// Everything that is known about one person in a shot.
+@derive(Eq, Show)
+priv struct Person {
+    /// By start, one after the other.
+    stays: Vec<Stay>
+    /// Where the person is on average, and how much they count.
+    mean: Seen
+}
+
+/// For so long a face may be missed, in seconds, and its place in between is guessed. A detector blinks,
+/// and two who cross hide each other.
+priv const MISSED: f64 = 1.5
+/// How many of its own sizes a face may be away from where it was, how many more for every second since,
+/// and how many more at most. Older facts have a place only every two to four seconds, and after so long
+/// a face at the other side of the picture is somebody else.
+priv const NEAR: f64 = 0.8
+priv const STRIDE: f64 = 5.0
+priv const LONGEST_STEP: f64 = 4.0
+/// One look of older facts is 2 to 3 s long where another follows, one of a close reading up to 0.4 s, in
+/// seconds. A stay that took more than one look ends about where it says: whoever sat there was there
+/// until then, and a face far away right after is somebody else.
+priv const OLD_LOOK: f64 = 1.9
+priv const LONGEST_LOOK: f64 = 3.0
+priv const CLOSE_LOOK: f64 = 0.5
+/// How far off the end of such a stay may be.
+priv const SETTLED: f64 = 0.2
+
+/// The people of the source seen between two times of the film.
+priv fn people_between(facts: ports.Facts, s: Stretch, from: f64, to: f64) -> Vec<Person> {
+    let begin = s.start() + s.aim()
+    let stays: Vec<Stay> = []
+    for f in facts.faces {
+        let (w, h) = (f.area.width.to_f64(), f.area.height.to_f64())
+        let (start, end) = (f.start_us.to_f64() / 1.0e6 - begin, f.end_us.to_f64() / 1.0e6 - begin)
+        if !(std.f64.min(end, to) > std.f64.max(start, from)) || !(w > 0.0) || !(h > 0.0) { continue }
+        stays.push(Stay { start, end, x: f.area.x.to_f64() + w / 2.0, y: f.area.y.to_f64() + h / 2.0, w, h })
+    }
+    stays.sort_by({ (a: Stay, b: Stay) -> Ordering =>
+        if a.start < b.start { .Less } else if a.start > b.start { .Greater } else if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal }
+    })
+    let look = one_look(stays)
+    for i in 0..stays.len() { stays[i].sat = stays[i].end - stays[i].start > look }
+    let all: Vec<Vec<Stay>> = []
+    let at: u64 = 0
+    while at < stays.len() {
+        // All that begin at one moment are given out together, the surest first.
+        let next = at + 1
+        while next < stays.len() && stays[next].start == stays[at].start { next += 1 }
+        let left: Vec<Stay> = stays.slice(at, next)
+        while !left.is_empty() {
+            let best: Option<(u64, u64)> = .None
+            let least = std.f64.INFINITY
+            for p in 0..all.len() {
+                for i in 0..left.len() {
+                    let cost = strangeness(all[p], left[i])
+                    if cost < least { least = cost; best = .Some((p, i)) }
+                }
+            }
+            let .Some((p, i)) = best else { break }
+            all[p].push(left[i])
+            left[i] = left[left.len() - 1]
+            left.truncate(left.len() - 1)
+        }
+        for a in left { all.push([a]) }
+        at = next
+    }
+    [Person { mean: mean_of(stays, from, to), stays: stays.clone() } for stays in all]
+}
+
+/// How long a stay of a single look is at most. The looks of older facts are as long as each other all
+/// through a shot, so every stay is one of them or some; a close reading ends stays anywhere.
+priv fn one_look(stays: [Stay]) -> f64 {
+    let least = std.f64.INFINITY
+    for a in stays { least = std.f64.min(least, a.end - a.start) }
+    if least < OLD_LOOK { return CLOSE_LOOK }
+    for a in stays {
+        let looks = (a.end - a.start) / least
+        if (looks - std.f64.round(looks)).abs() * least > 0.05 { return CLOSE_LOOK }
+    }
+    std.f64.min(least, LONGEST_LOOK) + 0.05
+}
+
+/// How unlikely it is that `next` is the person of `stays`, in sizes of the face. Infinite: it is not.
+priv fn strangeness(stays: [Stay], next: Stay) -> f64 {
+    let last = stays[stays.len() - 1]
+    // Nobody is in two places.
+    if next.start < last.end - 0.001 { return std.f64.INFINITY }
+    let away = distance(last, last.x, last.y, next)
+    let (step, gap) = (next.middle() - last.middle(), next.start - last.end)
+    if gap > MISSED { return if away <= 1.0 { away } else { std.f64.INFINITY } }
+    // From one seat to another somebody is seen on the way.
+    if last.sat && next.sat && away > 1.0 { return std.f64.INFINITY }
+    let size = std.f64.ln(next.w * next.h / (last.w * last.h)).abs() / 2.0
+    if away > NEAR + std.f64.min((last.free() + gap + next.free()) * STRIDE, LONGEST_STEP) || size > 0.8 { return std.f64.INFINITY }
+    // Standing still is as good as going on, but not for somebody who was on the way.
+    let headed = if stays.len() > 1 && last.start - stays[stays.len() - 2].end <= MISSED {
+        let before = stays[stays.len() - 2]
+        let share = step / (last.middle() - before.middle())
+        distance(last, last.x + (last.x - before.x) * share, last.y + (last.y - before.y) * share, next)
+    } else {
+        away
+    }
+    std.f64.min(headed, away + 0.5) + size
+}
+
+/// From (`x`, `y`) to the middle of `b`, in sizes of the face `a`.
+priv fn distance(a: Stay, x: f64, y: f64, b: Stay) -> f64 {
+    let (dx, dy) = ((b.x - x) / std.f64.max(a.w, b.w), (b.y - y) / std.f64.max(a.h, b.h))
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+/// Longer and closer to the camera counts more.
+priv fn mean_of(stays: [Stay], from: f64, to: f64) -> Seen {
+    let sum = Seen { x: 0.0, y: 0.0, w: 0.0, h: 0.0, weight: 0.0 }
+    for a in stays { sum = blend(sum, Seen { weight: (std.f64.min(a.end, to) - std.f64.max(a.start, from)) * std.f64.sqrt(a.w * a.h), ..a.seen() }) }
+    sum
+}
+
+priv fn blend(a: Seen, b: Seen) -> Seen {
+    let sum = a.weight + b.weight
+    let part = b.weight / sum
+    Seen { x: std.f64.lerp(a.x, b.x, part), y: std.f64.lerp(a.y, b.y, part), w: std.f64.lerp(a.w, b.w, part), h: std.f64.lerp(a.h, b.h, part), weight: sum }
+}
+
+/// Where somebody is at every step of the grid: `times[i]` seconds of the film, `.None` while not seen.
+/// A stay says where its middle was; on the way from one to the next the person walks evenly.
+priv fn places(p: Person, times: [f64]) -> Vec<Option<Seen>> {
+    let marks: Vec<(f64, Seen)> = []
+    let breaks: Vec<bool> = []
+    for k in 0..p.stays.len() {
+        let a = p.stays[k]
+        let (before, after) = (turn(p.stays, k), turn(p.stays, k + 1))
+        // Whether somebody was away between the mark before and this one.
+        breaks.push(before is .None)
+        breaks.push(false)
+        marks.push((a.start + (before ?? 0.0), a.seen()))
+        marks.push((a.end - (after ?? 0.0), a.seen()))
+    }
+    let out: Vec<Option<Seen>> = Vec.with_capacity(times.len())
+    let next: u64 = 0
+    for t in times {
+        while next < marks.len() && marks[next].0 <= t { next += 1 }
+        if next == marks.len() {
+            out.push(if marks[next - 1].0 == t { .Some(marks[next - 1].1) } else { .None })
+        } else if next == 0 || breaks[next] {
+            out.push(.None)
+        } else {
+            let (a, b) = (marks[next - 1], marks[next])
+            let part = (t - a.0) / (b.0 - a.0)
+            out.push(.Some(Seen {
+                x: std.f64.lerp(a.1.x, b.1.x, part), y: std.f64.lerp(a.1.y, b.1.y, part),
+                w: std.f64.lerp(a.1.w, b.1.w, part), h: std.f64.lerp(a.1.h, b.1.h, part), weight: std.f64.lerp(a.1.weight, b.1.weight, part),
+            }))
+        }
+    }
+    out
+}
+
+/// How long before the end of stay `k - 1`, and after the start of stay `k`, the way between the two lies.
+/// `.None` when the person was gone.
+priv fn turn(stays: [Stay], k: u64) -> Option<f64> {
+    if k == 0 || k == stays.len() || stays[k].start - stays[k - 1].end > MISSED { return .None }
+    let shorter = std.f64.min(stays[k].end - stays[k].start, stays[k - 1].end - stays[k - 1].start)
+    .Some(std.f64.min(shorter / 2.0, 1.0))
+}
+
+/// The two people who count most, the one who is further left on average first.
+priv fn two_people(people: [Person], times: [f64]) -> Option<(Person, Person)> {
+    let all: Vec<Person> = []
+    for p in people {
+        let who: Option<u64> = .None
+        for i in 0..all.len() { if inseparable(all[i], p, times) { who = .Some(i) } }
+        let .Some(i) = who else {
+            all.push(p.clone())
+            continue
+        }
+        // Of two who are seen at once the one who counts more leads; else one comes after the other.
+        let mean = blend(all[i].mean, p.mean)
+        let stays = if together(all[i], p, times) is .Some(_) {
+            if p.mean.weight > all[i].mean.weight { p.stays.clone() } else { all[i].stays.clone() }
+        } else {
+            let both = all[i].stays.clone()
+            for a in p.stays { both.push(a) }
+            both.sort_by({ (a: Stay, b: Stay) -> Ordering => if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal } })
+            both
+        }
+        all[i] = Person { stays, mean }
+    }
+    if all.len() < 2 { return .None }
+    all.sort_by({ (a: Person, b: Person) -> Ordering => heavier(a, b) })
+    let (a, b) = (all[0].clone(), all[1].clone())
+    // Somebody who passes through is no second person.
+    if b.mean.weight < a.mean.weight * 0.2 { return .None }
+    if a.mean.x <= b.mean.x { .Some((a, b)) } else { .Some((b, a)) }
+}
+
+priv fn heavier(a: Person, b: Person) -> Ordering {
+    if a.mean.weight > b.mean.weight { .Less } else if a.mean.weight < b.mean.weight { .Greater } else { .Equal }
+}
+
+/// Whether no upright cut goes between the two: they are about one above the other.
+priv fn inseparable(a: Person, b: Person, times: [f64]) -> bool {
+    let apart = together(a, b, times) ?? (a.mean.x - b.mean.x).abs()
+    apart < std.f64.max(a.mean.w, b.mean.w)
+}
+
+/// How far apart two people are on average while both are seen. `.None` when they hardly ever are.
+priv fn together(a: Person, b: Person, times: [f64]) -> Option<f64> {
+    let (pa, pb) = (places(a, times), places(b, times))
+    let (sum, n) = (0.0f64, 0u64)
+    for i in 0..times.len() {
+        if pa[i] is .Some(x) && pb[i] is .Some(y) { sum += (x.x - y.x).abs(); n += 1 }
+    }
+    if n.to_f64() * STEP < 0.5 { .None } else { .Some(sum / n.to_f64()) }
+}

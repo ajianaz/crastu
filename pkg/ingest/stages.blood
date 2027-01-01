@@ -5,11 +5,13 @@ namespace ingest
 /// The width of the pictures in which faces and texts are looked for.
 priv const FACE_WIDTH: u32 = 640
 priv const TEXT_WIDTH: u32 = 1280
-/// How often a shot is looked at. A face stays, a caption does not.
+/// How often a shot is looked at. A face stays, or is looked at more often: see `faces.blood`.
 priv const FACE_EVERY_US: u64 = 2_000_000
 priv const TEXT_EVERY_US: u64 = 1_000_000
-/// The next picture is read on to when it is this near, and opened anew when it is further away.
+/// The next picture is read on to when it is this near, and opened anew when it is further away. Where
+/// somebody walks it is further on over the picture in the middle of a look, which is known already.
 priv const READ_ON_US: u64 = 500_000
+priv const READ_ON_CLOSELY_US: u64 = 1_000_000
 /// How many samples are asked for at once.
 priv const SAMPLES: u64 = 16_000
 
@@ -143,38 +145,34 @@ priv fn find_sounds(r: Run, path: str, duration_us: u64) -> Option<Vec<ports.Sou
 /// Faces, as texts without a text, or texts.
 priv fn find_boxes(r: Run, path: str, f: ports.Facts, faces: bool) -> Option<Vec<ports.TextSpan>>
     needs { jobs.Queue, ports.Media, ports.PictureSense } fails { ports.Failure } {
-    let tracks = Tracks {}
+    let tracks = Tracks { exact: faces }
     let pictures = Pictures { width: if faces { FACE_WIDTH } else { TEXT_WIDTH } }
-    let result = try look_at_all(r, path, f, faces, mut tracks, mut pictures)
-    if pictures.reader is .Some(id) { ports.Media.close(id) }
+    // The looks run ahead of the close reading, which goes on from where it was.
+    let near = Pictures { width: FACE_WIDTH, read_on_us: READ_ON_CLOSELY_US }
+    let result = if faces { try look_for_faces(r, path, f, mut tracks, mut pictures, mut near) } else { try look_for_texts(r, path, f, mut tracks, mut pictures) }
+    for reader in [pictures.reader, near.reader] { if reader is .Some(id) { ports.Media.close(id) } }
     if result? { .Some(finish_tracks(mut tracks)) } else { .None }
 }
 
 /// False when the job was cancelled.
-priv fn look_at_all(r: Run, path: str, f: ports.Facts, faces: bool, mut tracks: Tracks, mut pictures: Pictures) -> bool
+priv fn look_for_texts(r: Run, path: str, f: ports.Facts, mut tracks: Tracks, mut pictures: Pictures) -> bool
     needs { jobs.Queue, ports.Media, ports.PictureSense } fails { ports.Failure } {
-    for look in looks(f.cuts_us, f.info.duration_us, if faces { FACE_EVERY_US } else { TEXT_EVERY_US }) {
+    for look in looks(f.cuts_us, f.info.duration_us, TEXT_EVERY_US) {
         if !go_on(r, look.from_us, f.info.duration_us) { return false }
         let boxes: Vec<ports.TextBox> = []
         // The length of a file can be a little more than its last picture.
-        if picture_at(mut pictures, path, look.at_us)? is .Some(frame) {
-            boxes = if faces {
-                [ports.TextBox { text: "", area: a } for a in ports.PictureSense.faces(frame.width, frame.height, pictures.pixels)?]
-            } else {
-                ports.PictureSense.texts(frame.width, frame.height, pictures.pixels)?
-            }
-        }
+        if picture_at(mut pictures, path, look.at_us)? is .Some(frame) { boxes = ports.PictureSense.texts(frame.width, frame.height, pictures.pixels)? }
         follow(mut tracks, look, boxes)
     }
     go_on(r, 1, 1)
 }
 
-/// Single pictures of a film, in order.
-priv struct Pictures { width: u32, reader: Option<u64> = .None, at_us: u64 = 0, pixels: Vec<u8> = [] }
+/// Single pictures of a film. Going on a little is quicker than going back or far ahead.
+priv struct Pictures { width: u32, read_on_us: u64 = READ_ON_US, reader: Option<u64> = .None, at_us: u64 = 0, pixels: Vec<u8> = [] }
 
 priv fn picture_at(mut p: Pictures, path: str, at_us: u64) -> Option<ports.FrameInfo> needs { ports.Media } fails { ports.Failure } {
     if p.reader is .Some(id) {
-        if at_us > p.at_us + READ_ON_US { ports.Media.close(id); p.reader = .None }
+        if at_us > p.at_us + p.read_on_us || at_us <= p.at_us { ports.Media.close(id); p.reader = .None }
     }
     let reader = match p.reader {
         .Some(id) => id

@@ -66,6 +66,18 @@ Use a talk or a podcast of ten minutes or more, with one or two people in the pi
 8. Send one file to your phone and look at it there: sound, captions, and the face in the picture.
 9. Quit while a clip is exported. Crastu is gone within a few seconds, and there is no half file in Movies, Crastu.
 
+## A crop that follows
+
+Use a video in which one person walks about while the camera stands still, and one with two people of whom one gets up or moves. Import them anew: a video that was read by an earlier version keeps its coarse places.
+
+1. Note how long the stage Faces takes, and how long the video is. Compare with a video of somebody who sits.
+2. Choose a clip in which the person sits: the picture stands perfectly still, also when the head moves.
+3. Choose one in which the person walks, with One face. The crop goes along, starts and stops softly, and does not tremble, hunt or overshoot. The face is never cut off for more than a moment.
+4. Choose a clip with a cut in it: the crop jumps exactly with the cut and never glides over it.
+5. Two faces: each half stays with its own person, also when they pass each other. Whole never moves.
+6. Look at fine patterns (a shirt, a bookshelf) while the crop moves slowly: nothing flickers.
+7. Export the walking clip. It takes about as long as one that stands still, and the file moves like the preview. The report says that nobody is in the picture only where that is true.
+
 ## Preview of a clip
 
 Use two videos of 60 frames a second, one 1920x1080 and one 3840x2160 in HDR, as an iPhone records them. Play each clip for at least ten seconds, first before its smaller copy is made and then with it.

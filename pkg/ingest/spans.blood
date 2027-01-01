@@ -7,13 +7,18 @@ priv struct Look { at_us: u64, from_us: u64, to_us: u64, first_of_shot: bool }
 
 /// Looks at every shot at least once, and about every `every_us` in a long one.
 priv fn looks(cuts_us: [u64], duration_us: u64, every_us: u64) -> Vec<Look> {
+    looks_by(cuts_us, duration_us) { long => long / every_us }
+}
+
+/// Looks at every shot `times` times, by its length, but at least once.
+priv fn looks_by(cuts_us: [u64], duration_us: u64, times: u64 -> u64) -> Vec<Look> {
     let out: Vec<Look> = []
     let start: u64 = 0
     for i in 0..cuts_us.len() + 1 {
         let end = if i < cuts_us.len() { std.num.min(cuts_us[i], duration_us) } else { duration_us }
         if end <= start { continue }
         let long = end - start
-        let n = std.num.max(long / every_us, 1)
+        let n = std.num.max(times(long), 1)
         for k in 0..n {
             let from_us = start + long * k / n
             let to_us = start + long * (k + 1) / n
@@ -32,18 +37,25 @@ priv const BLINKS: u32 = 1
 priv struct Track { span: ports.TextSpan, seen: u32 = 1, missed: u32 = 0 }
 
 /// Follows boxes from one look to the next. Faces are texts without a text.
-priv struct Tracks { open: Vec<Track> = [], done: Vec<ports.TextSpan> = [] }
+priv struct Tracks {
+    open: Vec<Track> = []
+    done: Vec<ports.TextSpan> = []
+    /// Whether a span ends as soon as the box has moved on, so that the spans say where it went.
+    exact: bool = false
+}
 
 priv fn follow(mut t: Tracks, look: Look, boxes: [ports.TextBox]) {
     if look.first_of_shot { end_tracks(mut t) }
     let before = t.open.len()
     let taken: Vec<bool> = Vec.filled(before, false)
+    let new: Vec<Track> = []
     for b in boxes {
         let .Some(area) = inside(b.area) else { continue }
         let best: Option<u64> = .None
         let most = SAME_PLACE
         for i in 0..before {
             if taken[i] || !same_text(t.open[i].span.text, b.text) { continue }
+            if t.exact && !stays(t.open[i].span.area, area, STAYS) { continue }
             let shared = overlap(t.open[i].span.area, area)
             if shared >= most { most = shared; best = .Some(i) }
         }
@@ -57,10 +69,16 @@ priv fn follow(mut t: Tracks, look: Look, boxes: [ports.TextBox]) {
                 track.missed = 0
                 t.open[i] = track
             }
-            .None => t.open.push(Track { span: ports.TextSpan { text: b.text.trim(), start_us: look.from_us, end_us: look.to_us, area } }),
+            .None => new.push(Track { span: ports.TextSpan { text: b.text.trim(), start_us: look.from_us, end_us: look.to_us, area } }),
         }
     }
-    for i in 0..before { if !taken[i] { t.open[i].missed += 1 } }
+    for i in 0..before {
+        if taken[i] { continue }
+        t.open[i].missed += 1
+        // One that is right beside it now was not missed but has moved on.
+        if t.exact && new.any({ n => stays(t.open[i].span.area, n.span.area, 1.0) }) { t.open[i].missed = BLINKS + 1 }
+    }
+    for n in new { t.open.push(n.clone()) }
     let still: Vec<Track> = []
     for track in t.open { if track.missed > BLINKS { t.done.push(track.span.clone()) } else { still.push(track.clone()) } }
     t.open = still
@@ -103,6 +121,16 @@ priv fn overlap(a: ports.Area, b: ports.Area) -> f32 {
     if !(width > 0.0 && height > 0.0) { return 0.0 }
     let both = width * height
     both / (a.width * a.height + b.width * b.height - both)
+}
+
+/// A face this far from where it was, in its own sizes, is at another place.
+priv const STAYS: f32 = 0.25
+
+/// Whether the middle of `b` is at most `most` of its size away from that of `a`.
+priv fn stays(a: ports.Area, b: ports.Area, most: f32) -> bool {
+    let dx = (a.x + a.width / 2.0 - b.x - b.width / 2.0).abs()
+    let dy = (a.y + a.height / 2.0 - b.y - b.height / 2.0).abs()
+    dx <= most * std.num.max(a.width, b.width) && dy <= most * std.num.max(a.height, b.height)
 }
 
 /// The mean of `seen` boxes, with one more.

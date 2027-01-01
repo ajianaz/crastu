@@ -1,0 +1,362 @@
+/// The crop that goes with somebody, against where that somebody really is.
+namespace film
+
+/// Seeded numbers from 0 to 1.
+@derive(Copy)
+priv struct Luck { state: u64 }
+
+@overflow(wrap)
+priv fn Luck.next(mut l: Luck) -> f64 {
+    l.state = l.state * 6364136223846793005 + 1442695040888963407
+    (l.state >> 33).to_f64() / 2147483648.0
+}
+
+/// How a reading sees somebody whose middle is at `place(t)`, `t` in seconds of the source, from `from` to
+/// `to`: a span for every `every` seconds, off by up to `noise`, and now and then missed.
+priv fn read(from: f64, to: f64, every: f64, noise: f64, missed: f64, seed: u64, place: f64 -> f64) -> Vec<ports.FaceSpan> {
+    let luck = Luck { state: seed }
+    let out: Vec<ports.FaceSpan> = []
+    for i in 0..std.f64.round((to - from) / every).to_u64() {
+        let start = from + i.to_f64() * every
+        let x = place(start + every / 2.0) + (luck.next() - 0.5) * 2.0 * noise
+        if luck.next() >= missed { out.push(face(start, start + every, x)) }
+    }
+    out
+}
+
+/// The share of the frames from second 10 to 20 in which a face at `place(t)` is well inside the film.
+priv fn well_inside(panes: [Pane], pane: u64, place: f64 -> f64) -> f64 {
+    let (held, all) = (0u64, 0u64)
+    for i in 0u64..300 {
+        let t = (i.to_f64() + 0.5) / 30.0
+        let p = panes[pane]
+        if t < p.start || t >= p.end { continue }
+        all += 1
+        if holds(crop_in(p, t), Seen { x: place(10.0 + t), y: 0.39, w: 0.1, h: 0.18, weight: 0.0 }) { held += 1 }
+    }
+    held.to_f64() / all.to_f64()
+}
+
+/// The crop of a pane at `t` seconds of the film, as the renderer has it.
+priv fn crop_in(p: Pane, t: f64) -> render.Rect {
+    let c = render.Composition { version: render.COMPOSITION_VERSION, width: 1080, height: 1920, fps: 30, duration: 60.0, layers: [] }
+    let l = render.Layer.new(p.start, p.end - p.start, .Video { asset: "a", area: p.area, source_start: 0.0, crop: keys_in(p) })
+    c.part_shown(l, t, 0, 0) ?? FULL
+}
+
+/// The best crop that stays where it is, for the ten seconds from second 10 on.
+priv fn standing(f: ports.Facts) -> Pane {
+    let s = stretch_of(order(f))
+    Pane { start: 0.0, end: 10.0, crop: best_crop(FULL, 1080.0 / 1920.0 / (1920.0 / 1080.0), faces_between(f, s, 0.0, 10.0)), area: FULL }
+}
+
+/// From the left to the right of the picture.
+priv fn walk(t: f64) -> f64 { 0.15 + 0.7 * std.f64.clamp((t - 12.0) / 5.0, 0.0, 1.0) }
+priv fn pace(t: f64) -> f64 { 0.5 + 0.3 * std.f64.sin(t * 0.9) }
+priv fn dash(t: f64) -> f64 { if t < 15.0 { 0.2 } else { std.f64.min(0.2 + (t - 15.0) * 0.5, 0.8) } }
+priv fn wander(t: f64) -> f64 { 0.5 + 0.2 * std.f64.sin(t * 0.5) + 0.1 * std.f64.sin(t * 1.7) }
+
+priv fn to_right(t: f64) -> f64 { 0.2 + 0.6 * std.f64.clamp((t - 13.0) / 4.0, 0.0, 1.0) }
+priv fn to_left(t: f64) -> f64 { 0.8 - 0.55 * std.f64.clamp((t - 13.0) / 4.0, 0.0, 1.0) }
+
+/// Something of everything: walks, turns back, stands.
+priv fn act(k: u64, t: f64) -> f64 { match k { 0 => walk(t), 1 => pace(t), 2 => dash(t), _ => wander(t) } }
+
+/// `a` and `b` in one list, by start.
+priv fn joined(a: [ports.FaceSpan], b: [ports.FaceSpan]) -> Vec<ports.FaceSpan> {
+    let all = a.to_vec()
+    for f in b { all.push(f) }
+    all.sort_by({ (x: ports.FaceSpan, y: ports.FaceSpan) -> Ordering => x.start_us.cmp(y.start_us) })
+    all
+}
+
+test "somebody who walks stays in the picture, which no still crop manages" {
+    for k in 0u64..4 {
+        for seed in 0u64..12 {
+            let f = facts()
+            f.faces = read(8.0, 22.0, 0.4, 0.006, if k == 2 { 0.0 } else { 0.08 }, 100 * k + seed, { t => act(k, t) })
+            let p = panes(f)
+            assert p.len() == 1 && !p[0].way.is_empty()
+            assert well_inside([standing(f)], 0, { t => act(k, t) }) < 0.75
+            assert well_inside(p, 0, { t => act(k, t) }) > (if k == 2 { 0.9 } else { 0.95 })
+        }
+    }
+}
+
+test "older facts, with a place every two seconds, are followed too where that is enough" {
+    for seed in 0u64..12 {
+        let f = facts()
+        f.faces = read(8.0, 22.0, 2.0, 0.006, 0.0, seed, { t => walk(t) })
+        assert well_inside([standing(f)], 0, { t => walk(t) }) < 0.5
+        assert well_inside(panes(f), 0, { t => walk(t) }) > 0.95
+    }
+}
+
+test "a head that moves about in its place moves nothing" {
+    for seed in 0u64..20 {
+        let f = facts()
+        f.faces = read(8.0, 22.0, 0.4, 0.05, 0.1, seed, { t => 0.5 + 0.05 * std.f64.sin(t * 2.0) })
+        assert panes(f)[0].way.is_empty()
+    }
+    // Nor does a wrong face for a moment, or a lean to the side and back.
+    let f = facts()
+    f.faces = [face(8.0, 14.0, 0.3), face(14.0, 14.4, 0.8), face(14.4, 17.0, 0.3), face(17.0, 17.4, 0.45), face(17.4, 22.0, 0.3)]
+    assert panes(f)[0].way.is_empty()
+}
+
+test "between two places it stands, and it travels once" {
+    let f = facts()
+    f.faces = read(8.0, 22.0, 0.4, 0.01, 0.0, 3, { t => if t < 14.0 { 0.25 } else if t > 15.5 { 0.6 } else { 0.25 + 0.35 * (t - 14.0) / 1.5 } })
+    let p = panes(f)[0]
+    let (moves, goes) = (0u64, false)
+    for i in 1u64..300 {
+        let now = (crop_in(p, i.to_f64() / 30.0).x - crop_in(p, (i - 1).to_f64() / 30.0).x).abs() > 1.0e-9
+        if now && !goes { moves += 1 }
+        goes = now
+    }
+    assert moves == 1
+    assert (crop_in(p, 1.0).x + SLIM / 2.0 - 0.25).abs() < 0.02 && (crop_in(p, 9.0).x + SLIM / 2.0 - 0.6).abs() < 0.02
+    assert crop_in(p, 1.0) == crop_in(p, 3.0) && crop_in(p, 7.0) == crop_in(p, 9.9)
+}
+
+/// Up to three people who do anything at all, somewhere also outside the picture.
+priv fn anything(mut l: Luck) -> Vec<ports.FaceSpan> {
+    let all: Vec<ports.FaceSpan> = []
+    for _ in 0..1 + (l.next() * 3.0).to_u64() {
+        let (x, y, size) = (l.next(), l.next(), 0.02 + l.next() * l.next() * 0.5)
+        let t = 8.0f64
+        while t < 22.0 {
+            let long = 0.05 + l.next() * l.next() * 4.0
+            if l.next() < 0.3 { x = l.next(); y = l.next() } else { x += (l.next() - 0.5) * 0.3; y += (l.next() - 0.5) * 0.2 }
+            let area = ports.Area { x: (x - size / 2.0).to_f32(), y: (y - size).to_f32(), width: size.to_f32(), height: (size * 1.8).to_f32() }
+            all.push(ports.FaceSpan { start_us: (t * 1.0e6).to_u64(), end_us: ((t + long) * 1.0e6).to_u64(), area })
+            t += long + if l.next() < 0.2 { l.next() * 3.0 } else { 0.0 }
+        }
+    }
+    joined(all, [])
+}
+
+@timeout(ms: 120000)
+test "whatever the facts say, a crop stays inside, keeps its size and is never fast, hard or torn" {
+    let luck = Luck { state: 42 }
+    let moving = 0u64
+    for n in 0u64..250 {
+        let f = facts()
+        f.faces = anything(mut luck)
+        if n % 3 == 0 { f.cuts_us = [(10.0e6 + luck.next() * 9.0e6).to_u64()] }
+        let part = if n % 4 == 0 { ports.Area { x: 0.125, y: 0.05, width: 0.75, height: 0.9 } } else { ports.Area { x: 0.0, y: 0.0, width: 1.0, height: 1.0 } }
+        f.picture = .Some(part)
+        for layout in [Layout.OneFace, .TwoFaces] {
+            for format in [Format.Tall, .Square, .Wide] {
+                let o = FilmOrder { layout, format, ..order(f) }
+                composition_of(o).validate()?
+                for p in videos(composition_of(o)) {
+                    if p.way.len() > 0 { moving += 1 }
+                    let (w, h) = (p.crop.w, p.crop.h)
+                    let frame = 1.0 / 30.0
+                    let last: Vec<render.Rect> = []
+                    let t = p.start
+                    while t < p.end {
+                        let c = crop_in(p, t)
+                        assert c.x >= part.x.to_f64() - 1.0e-6 && c.x + c.w <= (part.x + part.width).to_f64() + 1.0e-6
+                        assert c.y >= part.y.to_f64() - 1.0e-6 && c.y + c.h <= (part.y + part.height).to_f64() + 1.0e-6
+                        assert (c.w - w).abs() < 1.0e-9 && (c.h - h).abs() < 1.0e-9
+                        let k = last.len()
+                        if k > 0 {
+                            assert (c.x - last[k - 1].x).abs() <= FASTEST * w * frame + 1.0e-9 && (c.y - last[k - 1].y).abs() <= FASTEST * h * frame + 1.0e-9
+                        }
+                        // Two steps of the grid are four frames.
+                        if k >= 4 {
+                            let hard = 2.0 * FASTEST / EASE * STEP * STEP
+                            assert (c.x - 2.0 * last[k - 2].x + last[k - 4].x).abs() <= hard * w + 1.0e-9
+                            assert (c.y - 2.0 * last[k - 2].y + last[k - 4].y).abs() <= hard * h + 1.0e-9
+                        }
+                        last.push(c)
+                        t += frame
+                    }
+                }
+            }
+        }
+    }
+    assert moving > 300
+}
+
+test "a crop that is not the best still one shows more of the faces than that" {
+    let luck = Luck { state: 9 }
+    for _ in 0u64..150 {
+        let f = facts()
+        f.faces = anything(mut luck)
+        let p = panes(f)[0]
+        if p.way.is_empty() && p.crop == standing(f).crop { continue }
+        let times = steps(0.0, 10.0)
+        let all = [places(x, times) for x in people_between(f, stretch_of(order(f)), 0.0, 10.0)]
+        assert shown([crop_in(p, t) for t in times], all) > shown([standing(f).crop], all)
+    }
+}
+
+test "at a cut the crop is at once where the next shot wants it" {
+    let f = facts()
+    f.cuts_us = [14_000_000]
+    f.faces = joined(read(8.0, 14.0, 0.4, 0.0, 0.0, 1, { t => 0.2 + 0.1 * (t - 10.0) }), read(14.0, 22.0, 0.4, 0.0, 0.0, 1, { _ => 0.25 }))
+    let p = panes(f)
+    assert p.len() == 2 && p[0].way.len() > 1 && p[1].way.is_empty()
+    let c = crop_in(p[0], p[0].end - 0.001)
+    assert c.x + SLIM / 2.0 > 0.5 && near(p[1].crop.x + SLIM / 2.0, 0.25)
+}
+
+test "each half of a split screen goes with its own person, also when they change places" {
+    for seed in 0u64..10 {
+        let f = facts()
+        f.faces = joined(read(8.0, 22.0, 0.4, 0.004, 0.0, seed, { t => to_right(t) }), read(8.0, 22.0, 0.4, 0.004, 0.0, seed + 50, { t => to_left(t) }))
+        // While they cross one hides the other.
+        f.faces.retain { a => !(a.area.x > 0.43 && a.area.x < 0.5 && a.start_us > 14_600_000 && a.start_us < 15_400_000) }
+        let p = panes(f, .TwoFaces)
+        assert p.len() == 2
+        let a = [p[0].clone()]
+        let b = [p[1].clone()]
+        assert well_inside(a, 0, { t => to_right(t) }) > 0.97 || well_inside(a, 0, { t => to_left(t) }) > 0.97
+        assert well_inside(b, 0, { t => to_left(t) }) > 0.97 || well_inside(b, 0, { t => to_right(t) }) > 0.97
+        assert well_inside(a, 0, { t => to_right(t) }) > 0.97 != (well_inside(b, 0, { t => to_right(t) }) > 0.97)
+    }
+    // One who walks and one who sits.
+    let f = facts()
+    f.faces = joined(read(8.0, 22.0, 0.4, 0.004, 0.0, 1, { t => 0.05 + 0.05 * (t - 8.0) }), [face(8.0, 22.0, 0.85)])
+    let p = panes(f, .TwoFaces)
+    assert p.len() == 2 && p[0].way.len() > 1 && p[1].way.is_empty()
+    assert well_inside(p, 0, { t => 0.05 + 0.05 * (t - 8.0) }) > 0.97
+}
+
+test "the whole picture never moves, and a project of the clip moves like the clip" {
+    let f = facts()
+    f.faces = read(8.0, 22.0, 0.4, 0.004, 0.05, 5, { t => pace(t) })
+    assert panes(f, .Whole)[0].way.is_empty()
+    let o = order(f)
+    assert panes(f)[0].way.len() > 1
+    let again = composition_of_project(project_of(o)?, [f])?
+    assert videos(again) == videos(composition_of(o))
+}
+
+test "the check sees the faces where a moving crop puts them" {
+    let f = facts()
+    f.faces = read(8.0, 22.0, 0.4, 0.0, 0.0, 5, { t => walk(t) })
+    let o = order(f)
+    let s = subject_of(o, composition_of(o))
+    let .Some(faces) = s.faces else { fail lost() }
+    // The face is somewhere about the middle all the time: with one crop for all it would leave.
+    let t: u64 = 0
+    for x in faces {
+        assert x.start_us <= t + 2
+        t = std.num.max(t, x.end_us)
+        let middle = x.area.x + x.area.width / 2.0
+        assert middle > 0.15 && middle < 0.85 && x.area.width > 0.3
+    }
+    assert t >= 9_999_998
+}
+
+/// How often the export check says that nobody is there.
+priv fn lost_in(o: FilmOrder, c: render.Composition) -> u64 {
+    let n: u64 = 0
+    for x in check.Checker.new(subject_of(o, c), check.Preset.new(), RATE).finish().findings { if x.rule is .FaceOutOfPicture { n += 1 } }
+    n
+}
+
+test "the export check misses nobody in a moving crop, and says when a still one loses them" {
+    let f = facts()
+    f.faces = read(8.0, 22.0, 0.4, 0.0, 0.0, 5, { t => walk(t) })
+    let o = order(f)
+    let c = composition_of(o)
+    assert lost_in(o, c) == 0
+    if c.layers[0].kind is .Video { asset, area, source_start, .. } {
+        c.layers[0].kind = .Video { asset: asset.clone(), area, source_start, crop: keys_in(standing(f)) }
+    }
+    assert lost_in(o, c) == 1
+}
+
+test "a picture for the list and the file show the crop of their moment" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = fonts()?
+        provide { std.sys.MemFs, Studio } {
+            std.sys.Fs.make_dir_all("out")?
+            let o = FilmOrder { source: "chart.mp4", captions: .Off, end_us: 13_000_000, ..order(facts()) }
+            o.facts.faces = read(8.0, 14.0, 0.4, 0.0, 0.0, 1, { t => 0.2 + 0.2 * std.f64.clamp(t - 10.0, 0.0, 3.0) })
+            assert videos(composition_of(o))[0].way.len() > 1
+            let _ = make(o, f, "out", "a", true, { (_stage, _share) -> bool => true })?
+            // The red of the middle of the top row, in stripes of colour that the crop goes along.
+            let file = RoomControl.frames()
+            let colours: Set<u8> = Set.new()
+            for i in [0u64, 20, 45, 70, 89] {
+                let s = still(o, f, i * 1_000_000 / 30 + 10, 1080, 1920)?
+                assert s.pixels[s.width.to_u64() / 2 * 4] == file[i]
+                let _ = colours.insert(file[i])
+            }
+            assert colours.len() >= 3
+        }
+    }
+}
+
+/// Somebody who sits at `x` and turns away: seen for one to eight seconds, then missed for up to five.
+priv fn sitter(mut l: Luck, x: f64) -> Vec<ports.FaceSpan> {
+    let out: Vec<ports.FaceSpan> = []
+    let t = if l.next() < 0.5 { l.next() * 5.0 } else { 0.0 }
+    while t < 22.0 {
+        let long = 1.0 + l.next() * 7.0
+        out.push(face(t, t + long, x + (l.next() - 0.5) * 0.02))
+        t += long + l.next() * 5.0
+    }
+    out
+}
+
+/// Two who sit at `x` and `y`, and one looks up just when the other turns away.
+priv fn in_turn(mut l: Luck, x: f64, y: f64) -> Vec<ports.FaceSpan> {
+    let out: Vec<ports.FaceSpan> = []
+    let t = 0.0f64
+    let first = l.next() < 0.5
+    while t < 22.0 {
+        let long = 1.0 + l.next() * 7.0
+        out.push(face(t, t + long, (if first { x } else { y }) + (l.next() - 0.5) * 0.02))
+        t += long
+        first = !first
+    }
+    out
+}
+
+test "two who sit there and are missed now and then are two, and nobody is out of the picture" {
+    // Seen without a break, and with a short one: still nobody went from the one seat to the other.
+    let split = facts()
+    split.faces = [face(8.0, 14.0, 0.25), face(14.0, 22.0, 0.65)]
+    for p in panes(split, .TwoFaces) { assert p.way.is_empty() }
+    assert panes(split, .TwoFaces).len() == 2
+    let one = facts()
+    one.faces = [face(8.0, 14.0, 0.25), face(14.0, 14.4, 0.55), face(14.4, 22.0, 0.25)]
+    assert panes(one)[0].way.is_empty() && well_inside(panes(one), 0, { _ => 0.25 }) == 1.0
+    // The left half shows nobody from 13 to 17, and the one who talks is in the right one.
+    let halves = facts()
+    halves.faces = [face(8.0, 13.0, 0.25), face(8.0, 22.0, 0.75), face(17.0, 22.0, 0.25)]
+    let both = FilmOrder { layout: .TwoFaces, ..order(halves) }
+    assert videos(composition_of(both)).len() == 2 && lost_in(both, composition_of(both)) == 0
+    let luck = Luck { state: 77 }
+    for far in [0.3f64, 0.4, 0.5] {
+        for turns in [false, true] {
+            let (moving, split, one) = (0u64, 0u64, 0u64)
+            for _ in 0u64..100 {
+                let f = facts()
+                f.faces = if turns { in_turn(mut luck, 0.25, 0.25 + far) } else { joined(sitter(mut luck, 0.25), sitter(mut luck, 0.25 + far)) }
+                for layout in [Layout.OneFace, .TwoFaces] {
+                    let o = FilmOrder { layout, ..order(f) }
+                    let c = composition_of(o)
+                    if videos(c).any({ p => p.way.len() > 1 }) { moving += 1 }
+                    if lost_in(o, c) > 0 { if layout == .TwoFaces { split += 1 } else { one += 1 } }
+                }
+            }
+            assert moving == 0 && split == 0 && one == 0
+        }
+    }
+}
+
+test "the check is told of the faces of the film and not of all the others" {
+    let f = facts()
+    f.faces = [face(0.0, 10.0, 0.5), face(9.0, 11.0, 0.5), face(19.0, 30.0, 0.5)]
+    for n in 0u64..50 { f.faces.push(face(20.0 + n.to_f64(), 21.0 + n.to_f64(), 0.5)) }
+    let o = order(f)
+    assert faces_within(o.facts.faces, stretch_of(o)) == [f.faces[1], f.faces[2]]
+}
