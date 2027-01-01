@@ -78,34 +78,52 @@ priv fn scale_rows(p: Placement, picture: Picture, y0: i64, y1: i64, row: (i64, 
         }
         return
     }
-    // The last `count` source rows, scaled across, with 6 bits below the point.
+    // The last source rows, scaled across, with 6 bits below the point. They come in pairs, an even row and
+    // the one after, because the sums take two at a time; any `count` of them lie in `slots` pairs.
     let count = p.down.count
+    let slots = count / 2 + 1
     let pair = expand(p.across)
     let short = picture.width.to_u64() < p.across.count
-    let padded: Vec<u8> = Vec.zeroed_u8(if short { p.across.count * 4 } else { 0 })
-    let ring: Vec<i16> = Vec.filled(count * wide * 4, 0)
-    let held: Vec<u64> = Vec.filled(count, std.u64.MAX)
-    let out: Vec<u8> = Vec.zeroed_u8(wide * 4)
+    let upper: Vec<u8> = Vec.zeroed_u8(if short { p.across.count * 4 } else { 0 })
+    let lower = upper.clone()
+    let blocks = (wide + 7) / 8
+    let size = blocks * BLOCK
+    let ring: Vec<u8> = Vec.zeroed_u8(slots * size)
+    let held: Vec<u64> = Vec.filled(slots, std.u64.MAX)
+    let sums: Vec<(u64, u32)> = Vec.with_capacity(slots)
+    let out: Vec<u8> = Vec.zeroed_u8(blocks * 32)
     for y in y0..y1 {
         let i = (y - p.area.y0).to_u64()
         let first = p.down.first[i].to_u64()
-        let rows = std.num.min(count, picture.height.to_u64() - first)
-        for sy in first..first + rows {
-            let slot = sy % count
-            if held[slot] == sy { continue }
-            held[slot] = sy
-            let line = source[sy * stride..(sy + 1) * stride]
-            let to = ring.slice_mut(slot * wide * 4, (slot + 1) * wide * 4)
+        sums.clear()
+        for m in first / 2..(first + count + 1) / 2 {
+            let both = weight_of(p.down, i, first, m * 2) | (weight_of(p.down, i, first, m * 2 + 1) << 16)
+            if both == 0 { continue }
+            let slot = m % slots
+            sums.push((slot * size, both))
+            if held[slot] == m { continue }
+            held[slot] = m
+            // Below an odd last row comes itself again; it has no weight.
+            let under = std.num.min(m * 2 + 1, picture.height.to_u64() - 1)
+            let a = source[m * 2 * stride..(m * 2 + 1) * stride]
+            let b = source[under * stride..(under + 1) * stride]
+            let to = ring.slice_mut(slot * size, (slot + 1) * size)
             if short {
-                let _ = std.slice.copy_bytes(mut padded, line)
-                scale_across(padded, p.across, pair, mut to)
+                let _ = std.slice.copy_bytes(mut upper, a)
+                let _ = std.slice.copy_bytes(mut lower, b)
+                scale_across(upper, lower, p.across, pair, mut to)
             } else {
-                scale_across(line, p.across, pair, mut to)
+                scale_across(a, b, p.across, pair, mut to)
             }
         }
-        scale_down(ring, wide * 4, first, count, p.down.weights[i * count..(i + 1) * count], mut out)
-        row(y, out)
+        scale_down(ring, sums, blocks, mut out)
+        row(y, out[0..wide * 4])
     }
+}
+
+/// The bits of what source row `sy` counts for output row `i`, whose first source row is `first`.
+priv fn weight_of(t: Taps, i: u64, first: u64, sy: u64) -> u32 {
+    if sy < first || sy >= first + t.count { 0 } else { t.weights[i * t.count + sy - first].to_u16().to_u32() }
 }
 
 /// The one source pixel an output pixel copies.
@@ -135,103 +153,75 @@ priv fn expand(t: Taps) -> Vec<u8> {
     out
 }
 
+/// Bytes of 8 pixels of two rows. Each value of the upper row, 16 bits, stands next to the one below it.
+/// The pixels lie in the order 0 4, 1 5, 2 6, 3 7, so that `scale_down` has them in their own at the end.
+priv const BLOCK: u64 = 128
+
+/// Scales rows `a` and `b` across.
 @overflow(wrap)
-priv fn scale_across(line: [u8], t: Taps, pair: [u8], mut out: [i16]) {
+priv fn scale_across(a: [u8], b: [u8], t: Taps, pair: [u8], mut out: [u8]) {
     // Four RGBA pixels, two and two, channel by channel.
     let order = std.simd.u8x16.from_array([0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15])
     let half = std.simd.i32x4.splat(128)
     let shift = std.simd.i32x4.splat(8)
+    let low = std.simd.i32x4.splat(0xFFFF)
+    let up = std.simd.i32x4.splat(16)
     let groups = t.count / 4
     let w: u64 = 0
     for i in 0..t.first.len() {
         let at = t.first[i].to_u64() * 4
-        let sum = std.simd.i32x8.splat(0)
+        let over = std.simd.i32x8.splat(0)
+        let under = std.simd.i32x8.splat(0)
         for _ in 0..groups {
-            let px = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(std.simd.u8x16.load(line, at), order))
-            sum = sum + std.simd.i16x16.madd(px, std.simd.i16x16.load(pair, w))
+            let weights = std.simd.i16x16.load(pair, w)
+            over = over + std.simd.i16x16.madd(std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(std.simd.u8x16.load(a, at), order)), weights)
+            under = under + std.simd.i16x16.madd(std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(std.simd.u8x16.load(b, at), order)), weights)
             at += 16
             w += 32
         }
-        let s = sum.to_array()
-        let four = std.simd.i32x4.from_array([s[0] + s[4], s[1] + s[5], s[2] + s[6], s[3] + s[7]])
-        let v = ((four + half) >> shift).to_array()
-        let o = i * 4
-        out[o] = v[0].to_i16()
-        out[o + 1] = v[1].to_i16()
-        out[o + 2] = v[2].to_i16()
-        out[o + 3] = v[3].to_i16()
+        let x = (halves_added(over) + half) >> shift
+        let y = (halves_added(under) + half) >> shift
+        ((x & low) | (y << up)).store(mut out, i / 8 * BLOCK + i % 4 * 32 + i % 8 / 4 * 16)
     }
 }
 
-/// Adds up `count` rows of the ring, from source row `first` on, into bytes. `n` is a multiple of 4.
+@inline(always)
 @overflow(wrap)
-priv fn scale_down(ring: [i16], n: u64, first: u64, count: u64, weights: [i16], mut out: [u8]) {
-    let low = std.simd.i32x8.splat(0xFFFF)
-    let sixteen = std.simd.i32x8.splat(16)
-    let half = std.simd.i32x8.splat(1 << 19)
-    let shift = std.simd.i32x8.splat(20)
-    let x: u64 = 0
+priv fn halves_added(v: simd<i32, 8>) -> simd<i32, 4> {
+    let s = v.to_array()
+    std.simd.i32x4.from_array([s[0] + s[4], s[1] + s[5], s[2] + s[6], s[3] + s[7]])
+}
+
+/// Adds up pairs of rows into bytes. `sums` says where in the ring each pair is, and its two weights.
+@overflow(wrap)
+priv fn scale_down(ring: [u8], sums: [(u64, u32)], blocks: u64, mut out: [u8]) {
+    // From the four channels of a pixel side by side for four pixels to one pixel after the other.
+    let order = std.simd.u8x32.from_array([
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+    ])
+    let weights: Vec<u8> = Vec.with_capacity(sums.len() * 32)
+    for s in sums { for _ in 0u64..8 { weights.push_u32_le(s.1) } }
     let bytes = [0u8; 32]
-    while x < n {
-        // Whole vectors, then the last one again from the end; `n` below 16 goes pixel by pixel.
-        if n - x < 16 {
-            if n < 16 { scale_down_few(ring, n, x, first, count, weights, mut out); return }
-            x = n - 16
+    for n in 0..blocks {
+        let at = n * BLOCK
+        let p0 = std.simd.i32x8.splat(1 << 19)
+        let p1 = p0
+        let p2 = p0
+        let p3 = p0
+        for k in 0..sums.len() {
+            let from = sums[k].0 + at
+            let w = std.simd.i16x16.load(weights, k * 32)
+            p0 = p0 + std.simd.i16x16.madd(std.simd.i16x16.load(ring, from), w)
+            p1 = p1 + std.simd.i16x16.madd(std.simd.i16x16.load(ring, from + 32), w)
+            p2 = p2 + std.simd.i16x16.madd(std.simd.i16x16.load(ring, from + 64), w)
+            p3 = p3 + std.simd.i16x16.madd(std.simd.i16x16.load(ring, from + 96), w)
         }
-        let even = half
-        let odd = half
-        let k: u64 = 0
-        while k < count {
-            let a = halves(std.simd.i16x16.load_slice(ring, (first + k) % count * n + x))
-            let b = halves(std.simd.i16x16.load_slice(ring, (first + k + 1) % count * n + x))
-            let w = halves_of_pair(weights[k], weights[k + 1])
-            even = even + std.simd.i16x16.madd(shorts((a & low) | (b << sixteen)), w)
-            odd = odd + std.simd.i16x16.madd(shorts((high(a) & low) | (b & ~low)), w)
-            k += 2
-        }
-        let e = std.simd.i32x8.clamp(even >> shift, 0, 255)
-        let o = std.simd.i32x8.clamp(odd >> shift, 0, 255)
-        (e | (o << std.simd.i32x8.splat(8))).store(mut bytes, 0)
-        let pick = std.simd.u8x16.from_array([0, 1, 4, 5, 8, 9, 12, 13, 16, 16, 16, 16, 16, 16, 16, 16])
-        let left = std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 0), pick)
-        let right = std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 16), pick)
-        let done = [0u8; 32]
-        left.store(mut done, 0)
-        right.store(mut done, 8)
-        std.simd.u8x16.load(done, 0).store(mut out, x)
-        x += 16
+        let all = to_byte(p0) | (to_byte(p1) << std.simd.i32x8.splat(8)) | (to_byte(p2) << std.simd.i32x8.splat(16)) | (to_byte(p3) << std.simd.i32x8.splat(24))
+        all.store(mut bytes, 0)
+        std.simd.u8x32.swizzle(std.simd.u8x32.load(bytes, 0), order).store(mut out, n * 32)
     }
-}
-
-/// The same 32 bytes as wider or narrower lanes.
-@inline(always)
-priv fn halves(v: simd<i16, 16>) -> simd<i32, 8> {
-    let buf = [0u8; 32]
-    v.store(mut buf, 0)
-    std.simd.i32x8.load(buf, 0)
-}
-
-@inline(always)
-priv fn shorts(v: simd<i32, 8>) -> simd<i16, 16> {
-    let buf = [0u8; 32]
-    v.store(mut buf, 0)
-    std.simd.i16x16.load(buf, 0)
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn high(v: simd<i32, 8>) -> simd<i32, 8> { v >> std.simd.i32x8.splat(16) }
-
-@inline(always)
-@overflow(wrap)
-priv fn halves_of_pair(a: i16, b: i16) -> simd<i16, 16> {
-    shorts(std.simd.i32x8.splat((a.to_i32() & 0xFFFF) | (b.to_i32() << 16)))
-}
-
-priv fn scale_down_few(ring: [i16], n: u64, from: u64, first: u64, count: u64, weights: [i16], mut out: [u8]) {
-    for x in from..n {
-        let sum: i32 = 1 << 19
-        for k in 0..count { sum += ring[(first + k) % count * n + x].to_i32() * weights[k].to_i32() }
-        out[x] = std.num.clamp(sum >> 20, 0, 255).to_u8()
-    }
-}
+priv fn to_byte(sum: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.clamp(sum >> std.simd.i32x8.splat(20), 0, 255) }

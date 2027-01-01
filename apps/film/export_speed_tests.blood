@@ -1,0 +1,105 @@
+/// How long an export takes, and where the time goes.
+/// `FILM_EXPORT=/path/film.mp4 blood test --release apps/film -k 'how long an export takes' --show-output`
+/// makes a tall film of the first 20 seconds with captions and prints it; without the variable this does
+/// nothing. `FILM_JUDGE=1` checks it without a file, `FILM_QUIET=1` runs FFmpeg as the app does, which gives
+/// way to a dictation, and `FILM_SUM=1` prints a hash of all that was written and the report, to compare.
+namespace film
+
+/// Time in calls, in microseconds, and the hashes.
+priv struct Spent { read: u64 = 0, hear: u64 = 0, frames: u64 = 0, sound: u64 = 0, last: u64 = 0, picture: std.crypto.Sha256, tone: std.crypto.Sha256 }
+
+priv shareable service Spending {
+    fn add(read: u64, hear: u64, frames: u64, sound: u64);
+    fn sum_picture(rgba: [u8]);
+    fn sum_sound(samples: [f32]);
+    fn told() -> str;
+}
+
+priv layer Ledger: Spending {
+    let held: std.sync.Mutex<Spent> = new_ledger()
+    defer drop_ledger(move held)
+
+    fn add(read: u64, hear: u64, frames: u64, sound: u64) {
+        held.with { mut s =>
+            s.read += read
+            s.hear += hear
+            s.frames += frames
+            s.sound += sound
+        }
+    }
+    fn sum_picture(rgba: [u8]) { held.with { mut s => s.picture.update(rgba) } }
+    fn sum_sound(samples: [f32]) {
+        let bytes = std.bytes.Bytes.with_capacity(samples.len() * 4)
+        for x in samples { bytes.push_u32_le(std.f32.to_bits(x)) }
+        held.with { mut s => s.tone.update(bytes.view_of()) }
+    }
+    fn told() -> str {
+        held.with { mut s =>
+            "in calls: read ${s.read / 1000} ms, read sound ${s.hear / 1000} ms, write ${s.frames / 1000} ms, write sound ${s.sound / 1000} ms; picture ${std.enc.hex_str(s.picture.finish())} sound ${std.enc.hex_str(s.tone.finish())}"
+        }
+    }
+}
+
+priv fn new_ledger() -> std.sync.Mutex<Spent> { std.sync.Mutex.new(Spent { picture: std.crypto.Sha256.new(), tone: std.crypto.Sha256.new() }) }
+
+priv fn drop_ledger(move l: std.sync.Mutex<Spent>) { let _ = std.sync.Mutex.into_inner(move l) }
+
+priv layer Spends(sums: bool): ports.Media needs { ports.Media, Spending } {
+    fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
+        let from = std.perf.now_ns()
+        defer Spending.add((std.perf.now_ns() - from) / 1000, 0, 0, 0)
+        ports.Media.next_frame(reader, mut pixels)?
+    }
+    fn read_audio(reader: u64, mut out: Vec<f32>, most: u64) -> u64 fails { ports.Failure } {
+        let from = std.perf.now_ns()
+        defer Spending.add(0, (std.perf.now_ns() - from) / 1000, 0, 0)
+        ports.Media.read_audio(reader, mut out, most)?
+    }
+    fn write_frame(writer: u64, rgba: [u8]) fails { ports.Failure } {
+        if sums { Spending.sum_picture(rgba) }
+        let from = std.perf.now_ns()
+        defer Spending.add(0, 0, (std.perf.now_ns() - from) / 1000, 0)
+        ports.Media.write_frame(writer, rgba)?
+    }
+    fn write_audio(writer: u64, samples: [f32]) fails { ports.Failure } {
+        if sums { Spending.sum_sound(samples) }
+        let from = std.perf.now_ns()
+        defer Spending.add(0, 0, 0, (std.perf.now_ns() - from) / 1000)
+        ports.Media.write_audio(writer, samples)?
+    }
+    ..
+}
+
+/// Notes when the drawing begins.
+priv fn began(at: std.sync.Atomic<u64>, stage: Stage) -> bool {
+    if stage is .Drawing && at.load(.Relaxed) == 0 { at.store(std.perf.now_ns(), .Relaxed) }
+    true
+}
+
+priv fn asked(name: str) -> bool needs { std.sys.Env } { (std.sys.Env.var(name) ?? "") != "" }
+
+@timeout(ms: 600000)
+test "how long an export takes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = std.sys.Env.var("FILM_EXPORT") ?? ""
+        if path == "" { return }
+        let folder = std.r#test.TempDir.with_prefix("film-export")?
+        defer folder.close() ?? ()
+        let f = fonts()?
+        provide { media.Ffmpeg(media.Programs { gives_way: asked("FILM_QUIET"), ..programs()? }), Ledger } {
+            provide { Spends(asked("FILM_SUM")) } {
+                let o = FilmOrder { source: path.clone(), facts: known(path, facts().words)?, captions: .Highlight, start_us: 0, end_us: 20_000_000 }
+                let from = std.perf.now_ns()
+                let drawn = std.sync.Atomic.new<u64>(0)
+                let report: Option<check.Report> = .None
+                if asked("FILM_JUDGE") { report = judge(o, f, { (s, _) -> bool => began(drawn, s) })? } else {
+                    let made = make(o, f, folder.path(), "clip", true, { (s, _) -> bool => began(drawn, s) })?
+                    if made is .Done { report: found, .. } | .Stopped { report: found } { report = .Some(found.clone()) }
+                }
+                let end = std.perf.now_ns()
+                std.sys.Stdio.eprintln("$path: ${(end - from) / 1_000_000} ms, ${(drawn.load(.Relaxed) - from) / 1_000_000} of them listening. ${Spending.told()}")
+                if asked("FILM_SUM") { if report is .Some(r) { std.sys.Stdio.eprintln("report ${std.enc.hex_str(std.crypto.sha256(r.to_json()))} ${r.findings.len()} findings") } }
+            }
+        }
+    }
+}

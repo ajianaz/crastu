@@ -1,0 +1,129 @@
+/// The work on a film side by side: one task gets the pictures, the caller draws, and one task writes
+/// the frames and their sound. Each does its part for one frame after the other, so a reader and the
+/// writer have one thread at a time, the frames keep their order, and the file is the same as when one
+/// thread does it all in turn.
+namespace render
+
+/// Display lists with their pictures on the way to the drawer: one is filled while one is drawn.
+priv const PAGES: u64 = 2
+
+/// Frames on the way to the writer: one is drawn, one waits, one is written.
+priv const SHEETS: u64 = 3
+
+priv struct Page { frame: Frame, pictures: Vec<Picture> }
+
+/// Writes every frame and the sound that belongs to it. False when it was stopped.
+///
+/// Of several failures it tells the one that comes first when all is done in turn.
+priv fn write_all(writer: u64, comp: Composition, fonts: Fonts, rate: u32, keep_going: (u64, u64) -> bool) -> bool
+    needs { ports.Media, Frames, Sound, std.tasks.Tasks } fails { ports.Failure } {
+    // Tasks that run one after the other could wait for each other for ever.
+    if std.tasks.Tasks.width() < 2 { return write_in_turn(writer, comp, fonts, rate, keep_going)? }
+    let total = comp.frames()
+    let used = std.sync.Channel.new<Page>(PAGES)
+    let pages = std.sync.Channel.new<Page>(PAGES)
+    let blank = std.sync.Channel.new<Surface>(SHEETS)
+    let sheets = std.sync.Channel.new<Surface>(SHEETS)
+    defer {
+        std.sync.Channel.release(move used)
+        std.sync.Channel.release(move pages)
+        std.sync.Channel.release(move blank)
+        std.sync.Channel.release(move sheets)
+    }
+    for _ in 0..PAGES { let _ = used.try_send(Page { frame: Frame { t: 0.0, width: 0, height: 0, ops: [] }, pictures: [] }) }
+    for _ in 1..SHEETS { let _ = blank.try_send(Surface.new(comp.width, comp.height)) }
+    scope {
+        let loading = fork {
+            // Whoever ends first lets the others go.
+            defer pages.close()
+            load_pages(comp, fonts, used, pages)?
+        }
+        let writing = fork {
+            defer blank.close()
+            write_sheets(writer, comp, rate, sheets, blank)?
+        }
+        let wanted = draw_pages(comp, fonts, pages, used, blank, sheets, keep_going)
+        used.close()
+        pages.close()
+        sheets.close()
+        let written = std.tasks.Task.join(move writing)
+        let loaded = std.tasks.Task.join(move loading)
+        // The writer is behind the others.
+        let count = written?
+        // The loader was ahead: what failed there is after the stop.
+        if !wanted { return false }
+        loaded?
+        count == total && keep_going(total, total)
+    }
+}
+
+priv fn load_pages(comp: Composition, fonts: Fonts, used: std.sync.Channel<Page>, pages: std.sync.Channel<Page>)
+    needs { Frames } fails { ports.Failure } {
+    for i in 0..comp.frames() {
+        let .Ok(page) = try used.recv() else { return }
+        page.frame = render_at(comp, comp.frame_time(i), fonts)
+        load_pictures(page.frame, mut page.pictures)?
+        if pages.send(move page) is .Err(_) { return }
+    }
+}
+
+/// False when it was stopped. When one of the others ended too early it ends too.
+priv fn draw_pages(
+    comp: Composition, fonts: Fonts, pages: std.sync.Channel<Page>, used: std.sync.Channel<Page>, blank: std.sync.Channel<Surface>,
+    sheets: std.sync.Channel<Surface>, keep_going: (u64, u64) -> bool,
+) -> bool needs { std.tasks.Tasks } {
+    let raster = Rasterizer.new()
+    let total = comp.frames()
+    for i in 0..total {
+        if !keep_going(i, total) { return false }
+        let .Ok(page) = try pages.recv() else { return true }
+        paint(mut raster, page.frame, page.pictures, fonts)
+        let _ = used.send(move page)
+        let .Ok(next) = try blank.recv() else { return true }
+        if sheets.send(std.mem.replace(mut raster.surface, move next)) is .Err(_) { return true }
+    }
+    true
+}
+
+/// How many frames it wrote.
+priv fn write_sheets(writer: u64, comp: Composition, rate: u32, sheets: std.sync.Channel<Surface>, blank: std.sync.Channel<Surface>) -> u64
+    needs { ports.Media, Sound } fails { ports.Failure } {
+    let sound: Vec<f32> = []
+    let count: u64 = 0
+    while (try sheets.recv()) is .Ok(sheet) {
+        write_one(writer, comp, count, sheet.pixels, rate, mut sound)?
+        count += 1
+        let _ = blank.send(move sheet)
+    }
+    count
+}
+
+/// The same without tasks.
+priv fn write_in_turn(writer: u64, comp: Composition, fonts: Fonts, rate: u32, keep_going: (u64, u64) -> bool) -> bool
+    needs { ports.Media, Frames, Sound, std.tasks.Tasks } fails { ports.Failure } {
+    let raster = Rasterizer.new()
+    let sound: Vec<f32> = []
+    let total = comp.frames()
+    for i in 0..total {
+        if !keep_going(i, total) { return false }
+        draw_frame(mut raster, comp, i, fonts)?
+        write_one(writer, comp, i, raster.surface.pixels, rate, mut sound)?
+    }
+    keep_going(total, total)
+}
+
+/// Writes frame `i` and the sound up to its end. `sound` is only a buffer.
+priv fn write_one(writer: u64, comp: Composition, i: u64, pixels: [u8], rate: u32, mut sound: Vec<f32>)
+    needs { ports.Media, Sound } fails { ports.Failure } {
+    ports.Media.write_frame(writer, pixels)?
+    if rate == 0 { return }
+    let (fps_num, fps_den) = comp.rate()
+    let from = i * rate.to_u64() * fps_den.to_u64() / fps_num.to_u64()
+    let until = (i + 1) * rate.to_u64() * fps_den.to_u64() / fps_num.to_u64()
+    sound.clear()
+    Sound.read(from, until - from, rate, mut sound)?
+    if sound.len() != (until - from) * 2 {
+        fail ports.Failure { kind: .Internal, message: "The mixer gave the wrong amount of sound" }
+    }
+    ports.Media.write_audio(writer, sound)?
+}

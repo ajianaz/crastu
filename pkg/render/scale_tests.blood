@@ -1,0 +1,47 @@
+/// The scaler against the sums written out plainly, one value at a time.
+namespace render
+
+@overflow(wrap)
+priv fn plainly(p: Placement, picture: Picture, x: u64, y: u64, channel: u64) -> u8 {
+    let total: i32 = 1 << 19
+    for v in 0..p.down.count {
+        let down = p.down.weights[y * p.down.count + v].to_i32()
+        let sy = p.down.first[y].to_u64() + v
+        if sy >= picture.height.to_u64() { continue }
+        let sum: i32 = 128
+        for h in 0..p.across.count {
+            let sx = p.across.first[x].to_u64() + h
+            if sx >= picture.width.to_u64() { continue }
+            sum += picture.pixels[(sy * picture.width.to_u64() + sx) * 4 + channel].to_i32() * p.across.weights[x * p.across.count + h].to_i32()
+        }
+        total += (sum >> 8) * down
+    }
+    std.num.clamp(total >> 20, 0, 255).to_u8()
+}
+
+test "the scaler gives the plain sums, for any size and part" {
+    let rows: u64 = 0
+    for (width, height) in [(37u32, 23u32), (64, 36), (5, 3), (1, 1), (96, 97)] {
+        // Hard edges, so that the filter swings below 0 and over 255, and uneven alpha.
+        let p = picture(width, height, { (x, y) -> Rgba =>
+            let n = (x * 7919 + y * 104729 + x * y * 31) % 256
+            Rgba { r: if n > 127 { 255 } else { 0 }, g: n.to_u8(), b: (x * 255 / width.to_u64()).to_u8(), a: (255 - n / 2).to_u8() }
+        })
+        for (w, h) in [(1i64, 1i64), (7, 5), (8, 130), (33, 20), (64, 64), (121, 77)] {
+            for crop in [WHOLE, Rect.new(0.31, 0.17, 0.4, 0.5)] {
+                let frame = PixelBox { x0: 0, y0: 0, x1: w, y1: h }
+                // A part of the box is off the frame.
+                let assert .Some(at) = place(p, crop, Rect.new(-3.0, -2.0, w.to_f64() + 5.0, h.to_f64() + 3.0), frame)
+                for y0 in [0i64, h / 2] {
+                    scale_rows(at, p, y0, h) { (y: i64, line: [u8]) -> () =>
+                        rows += 1
+                        assert line.len() == w.to_u64() * 4
+                        for i in 0..line.len() { assert line[i] == plainly(at, p, i / 4, y.to_u64(), i % 4) }
+                    }
+                }
+            }
+        }
+    }
+    // Each box whole, and its lower half again.
+    assert rows == 5 * 2 * (1 + 5 + 130 + 20 + 64 + 77 + 1 + 3 + 65 + 10 + 32 + 39)
+}

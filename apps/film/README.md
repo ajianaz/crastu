@@ -31,6 +31,9 @@ film.still(order, fonts, at_us, 270, 480)?
 | `project`, `windows` | A clip as a project of the timeline (`project_of`), and the picture and sound of a project. Not yet: another speed, a crop by hand, a frame of another size, films of different frame rates. A cut may be at any microsecond: how far the source is ahead of the timeline, in frames, decides what shows, and a cut does not change that |
 | `player`, `playing`, `clock` | The player: what it is asked, its two tasks, and the clock for the picture |
 
+`make` and `judge` get the pictures, draw them, and check and write them side by side (`pkg/render/line.blood`).
+How long that takes, for a film of your own: `FILM_EXPORT=/path/film.mp4 blood test --release apps/film -k 'how long an export takes' --show-output`.
+
 What the preview promises and how to measure it: [docs/PREVIEW.md](../../docs/PREVIEW.md).
 
 `make` always reads the original. The player reads the proxy when the order has one.

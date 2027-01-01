@@ -165,3 +165,31 @@ test "an export runs on a thread that lets a dictation go first, and only then" 
         assert (try jobs.Worker.run(job_of(clips.EXPORT))).is_ok() && Order.all() == [7, 1, 7, 0]
     }
 }
+
+/// Files that only fail or do nothing, and note that they were used.
+layer Broken: ports.Media needs { Order } {
+    fn probe(_path: str) -> ports.MediaInfo fails { ports.Failure } { fail gone() }
+    fn open_video(_path: str, _want: ports.VideoWant) -> u64 fails { ports.Failure } { Order.note(7); fail gone() }
+    fn next_frame(_reader: u64, mut _pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } { Order.note(7); .None }
+    fn open_audio(_path: str, _rate: u32, _channels: u32, _start_us: u64) -> u64 fails { ports.Failure } { fail gone() }
+    fn read_audio(_reader: u64, mut _out: Vec<f32>, _most: u64) -> u64 fails { ports.Failure } { fail gone() }
+    fn create(_path: str, _spec: ports.WriteSpec) -> u64 fails { ports.Failure } { fail gone() }
+    fn write_frame(_writer: u64, _rgba: [u8]) fails { ports.Failure } { Order.note(7); fail gone() }
+    fn write_audio(_writer: u64, _samples: [f32]) fails { ports.Failure } { Order.note(7); fail gone() }
+    fn finish(_writer: u64) fails { ports.Failure } { fail gone() }
+    fn open_copy(_source: str, _target: str, _max_height: u32) -> u64 fails { ports.Failure } { fail gone() }
+    fn copy_step(_copy: u64) -> Option<f32> fails { ports.Failure } { fail gone() }
+    fn close(_id: u64) {}
+}
+
+fn gone() -> ports.Failure { ports.Failure { kind: .Internal, message: "gone" } }
+
+test "the files of an export are read and written by threads that give way, also when that fails" {
+    provide { OrderLive, Broken, crastu.engines.LowFiles } {
+        let pixels: Vec<u8> = []
+        assert (try ports.Media.next_frame(1, mut pixels)) is .Ok(.None) && Order.all() == [1, 7, 0]
+        assert (try ports.Media.write_frame(1, pixels)).is_err() && Order.all() == [1, 7, 0, 1, 7, 0]
+        assert (try ports.Media.open_video("a", ports.VideoWant { format: .Rgba })).is_err() && Order.all().len() == 9
+        assert (try ports.Media.write_audio(1, [])).is_err() && Order.all().len() == 12
+    }
+}

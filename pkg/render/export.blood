@@ -2,7 +2,7 @@
 namespace render
 
 /// The sound of a composition, mixed elsewhere.
-pub service Sound {
+pub shareable service Sound {
     /// Appends `count` stereo samples, left and right in turn, from sample `from` of the composition
     /// on. Silence where there is no sound.
     fn read(from: u64, count: u64, rate: u32, mut out: Vec<f32>) fails { ports.Failure };
@@ -21,7 +21,10 @@ pub enum ExportEnd { Done { frames: u64 }, Cancelled }
 /// Writes `comp` to `path`. The file grows as `path` with `.partial` behind it and gets its name, in
 /// place of a file that had it, only when it is complete; after a failure or a cancel nothing is left.
 ///
-/// `keep_going` hears of every frame, the ones done and all there are, and stops the export with false. It may only
+/// Pictures are got, drawn and written side by side, see `write_all`. So up to three frames and the source
+/// pictures of two are in memory, besides those that `Frames` holds.
+///
+/// `keep_going` hears of every frame, the ones drawn and all there are, and stops the export with false. It may only
 /// use shareable services, such as a job queue.
 pub fn export(comp: Composition, fonts: Fonts, path: str, spec: ExportSpec, keep_going: (u64, u64) -> bool) -> ExportEnd
     needs { ports.Media, Frames, Sound, std.sys.Fs, std.tasks.Tasks } fails { ports.Failure, Invalid } {
@@ -57,32 +60,6 @@ pub fn export(comp: Composition, fonts: Fonts, path: str, spec: ExportSpec, keep
         }
     }
     .Done { frames: comp.frames() }
-}
-
-/// Writes every frame and the sound that belongs to it. False when it was stopped.
-priv fn write_all(writer: u64, comp: Composition, fonts: Fonts, rate: u32, keep_going: (u64, u64) -> bool) -> bool
-    needs { ports.Media, Frames, Sound, std.tasks.Tasks } fails { ports.Failure } {
-    let raster = Rasterizer.new()
-    let sound: Vec<f32> = []
-    let total = comp.frames()
-    let heard: u64 = 0
-    let (fps_num, fps_den) = comp.rate()
-    for i in 0..total {
-        if !keep_going(i, total) { return false }
-        draw_frame(mut raster, comp, i, fonts)?
-        ports.Media.write_frame(writer, raster.surface.pixels)?
-        if rate > 0 {
-            let until = (i + 1) * rate.to_u64() * fps_den.to_u64() / fps_num.to_u64()
-            sound.clear()
-            Sound.read(heard, until - heard, rate, mut sound)?
-            if sound.len() != (until - heard) * 2 {
-                fail ports.Failure { kind: .Internal, message: "The mixer gave the wrong amount of sound" }
-            }
-            ports.Media.write_audio(writer, sound)?
-            heard = until
-        }
-    }
-    keep_going(total, total)
 }
 
 /// Removes a file that may not be there.
