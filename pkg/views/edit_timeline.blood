@@ -1,0 +1,278 @@
+/// The timeline as one control: the mouse holds items and edges, the keys do the same without it. It is one
+/// stop for Tab, however many items there are, and only what is in view is drawn.
+namespace views
+
+priv const TOOLBAR_HEIGHT: f32 = 38.0
+priv const RULER_HEIGHT: f32 = 22.0
+priv const TRACK_HEIGHT: f32 = 50.0
+priv const TRACK_HEAD: f32 = 96.0
+/// Above and below an item.
+priv const BLOCK_EDGE: f32 = 7.0
+priv const HANDLE: f32 = 5.0
+/// A narrower item has no room for its name.
+priv const NAME_ROOM: f32 = 32.0
+/// For the last time on the ruler.
+priv const TICK_ROOM: f32 = 56.0
+priv const ZOOM_WIDTH: f32 = 120.0
+/// A second, for the keys that go further.
+priv const SECOND_US: i64 = 1_000_000
+
+/// How wide the lanes are when the editor is `width` wide.
+pub fn lanes_width(width: f32) -> f32 { std.num.max(width - TRACK_HEAD - LINE, 1.0) }
+
+priv fn timeline(mut v: ui.View<shell.Msg>, s: shell.State, width: f32, height: f32, l: Look) {
+    let .Some(p) = s.timeline(lanes_width(width)) else { return }
+    let lanes = v.scope_id().child("timeline").child("tracks").child("rows").child("lanes")
+    let st = v.style(ui.Style { bg: .Some(l.t.surface) })
+    v.col("timeline", ui.Box { h: .Fixed(height), style: st }) { mut v =>
+        divider(mut v, l)
+        toolbar(mut v, p, l)
+        v.col("edge", ui.Box { h: .Fixed(LINE) }) { mut v => divider(mut v, l) }
+        v.row("ruler", ui.Box { h: .Fixed(RULER_HEIGHT) }) { mut v =>
+            v.spacer("corner", .Fixed(TRACK_HEAD), .Fill)
+            upright(mut v, "edge", l)
+            ruler(mut v, p, l)
+        }
+        v.col("rule", ui.Box { h: .Fixed(LINE) }) { mut v => divider(mut v, l) }
+        // The ring of the lanes lies around what is visible of them.
+        let ring = v.style(ui.Style { focus_for: lanes })
+        v.scroll("tracks", ui.Box { h: .Fill, style: ring }) { mut v =>
+            if p.empty is .Some(text) { v.row("empty", ui.Box { pad: ui.Insets.all(design.SPACE_12) }) { mut v => hint(mut v, "text", text, l) } }
+            v.row("rows", ui.Box {}) { mut v =>
+                v.col("heads", ui.Box { w: .Fixed(TRACK_HEAD) }) { mut v => for i in 0..p.tracks.len() { v.col_ix(i, ui.Box {}) { mut v => track_head(mut v, p.tracks[i], l) } } }
+                upright(mut v, "edge", l)
+                lanes_control(mut v, p, l)
+            }
+        }
+    }
+}
+
+priv fn toolbar(mut v: ui.View<shell.Msg>, p: shell.TimelinePart, l: Look) {
+    v.row("toolbar", ui.Box { h: .Fixed(TOOLBAR_HEIGHT), gap: design.SPACE_4, align: .Center, pad: ui.Insets.xy(design.SPACE_8, 0.0) }) { mut v =>
+        for i in 0..p.tools.len() {
+            let t = p.tools[i]
+            with_tooltip(mut v, "tool-$i", t.button.label, "", l) { mut v =>
+                let st = if t.on { ui.Style { bg: .Some(l.t.accent_soft), color: .Some(l.t.accent), ..button_style(.Ghost, l) } } else { button_style(.Ghost, l) }
+                icon_button_in(mut v, "button", t.icon, t.button, l.hit, st, l)
+                v.describe(if t.on { ui.SELECTED } else { 0 } | if t.button.enabled { 0 } else { ui.DISABLED }, "")
+            }
+        }
+        v.spacer("push", .Fill, .Hug)
+        words(mut v, "saved", p.saved, l.f.label(), tone_ink(p.saved_tone, l))
+        v.describe_live_polite()
+        v.spacer("space", .Fixed(design.SPACE_12), .Hug)
+        words(mut v, "zoom-label", "Zoom", l.f.label(), l.t.text_2)
+        v.decorative()
+        let (value, width) = (p.zoom.to_f32(), p.width)
+        v.col("zoom", ui.Box { w: .Fixed(ZOOM_WIDTH) }) { mut v =>
+            slider_bar(mut v, Slider { label: "Zoom", shown: "${p.zoom}%", value, min: 0.0, max: 100.0, step: 2.0 }, false, l) { x, _starts => shell.Msg.Edit(.Zoom { zoom: x.to_u32(), width }) }
+        }
+    }
+}
+
+priv fn playhead(mut v: ui.View<shell.Msg>, p: shell.TimelinePart, l: Look) {
+    let .Some(x) = p.playhead else { return }
+    v.row("playhead", ui.Box { h: .Fill }) { mut v =>
+        v.decorative()
+        v.spacer("before", .Fixed(std.num.max(x - LINE, 0.0)), .Fill)
+        let st = v.style(ui.Style { bg: .Some(l.t.accent) })
+        v.rect("line", ui.Box { w: .Fixed(LINE * 2.0), h: .Fill, style: st })
+    }
+}
+
+priv fn ruler(mut v: ui.View<shell.Msg>, p: shell.TimelinePart, l: Look) {
+    let cut = v.style(ui.Style { clip_children: true, focus_for: v.scope_id().child("ruler") })
+    v.stack("ruler", ui.Box { h: .Fill, style: cut }) { mut v =>
+        v.row("ticks", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            let used: f32 = 0.0
+            for i in 0..p.ticks.len() {
+                let t = p.ticks[i]
+                if t.x + TICK_ROOM > p.width { break }
+                v.spacer("space-$i", .Fixed(std.num.max(t.x - used, 0.0)), .Hug)
+                let st = v.style(ui.Style { font: l.f.figures(), color: .Some(l.t.text_2) })
+                let w = std.num.min(TRACK_HEAD, if i + 1 < p.ticks.len() { p.ticks[i + 1].x - t.x } else { p.width - t.x })
+                v.text_box("tick-$i", t.label, .Fixed(w), .Hug, st)
+                used = t.x + w
+            }
+        }
+        playhead(mut v, p, l)
+    }
+    v.describe_label("Playhead")
+    v.describe(0, "${p.at_us / 1_000_000} of ${p.length_us / 1_000_000} seconds")
+    v.describe_range(p.at_us.to_f32() / 1.0e6, 0.0, p.length_us.to_f32() / 1.0e6, true, true)
+    v.on_drag { e: ui.DragEvent => ruled(e, p) }
+    for (k, mods) in [(ui.KeyIn.Left, ui.Mods {}), (.Right, ui.Mods {}), (.Left, ui.Mods { shift: true }), (.Right, ui.Mods { shift: true }), (.Home, ui.Mods {}), (.End, ui.Mods {})] {
+        if timeline_key(k, mods, p) is .Some(msg) { v.on_key(k, mods, .Edit(msg)) }
+    }
+}
+
+priv fn track_head(mut v: ui.View<shell.Msg>, t: shell.TrackLine, l: Look) {
+    let st = v.style(ui.Style {
+        bg: .Some(if t.selected { l.t.raised } else { ui.Color.clear() }), hover_bg: .Some(l.t.raised)
+        radius: design.RADIUS_CONTROL
+        pad: ui.Insets.xy(design.SPACE_4, 0.0), clip_children: true, focus_for: v.scope_id().child("place").child("head")
+    })
+    // The room around it is for the focus ring, which the scrolling tracks cut off at their edge.
+    v.row("place", ui.Box { h: .Fixed(TRACK_HEIGHT - LINE), pad: ui.Insets.all(design.SPACE_4) }) { mut v =>
+        v.row("head", ui.Box { h: .Fill, gap: design.SPACE_8, align: .Center, style: st }) { mut v =>
+            clickable(mut v, t.pick)
+            v.describe(if t.selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+            v.describe_label("Track ${t.label}, ${t.name}")
+            words(mut v, "label", t.label, l.f.figures(), l.t.text_2)
+            let room = TRACK_HEAD - design.SPACE_4 * 4.0 - design.SPACE_8 - std.f32.ceil(v.measure_text(t.label, l.f.figures()))
+            one_line(mut v, "name", shortened(mut v, t.name, l.f.label(), room), l.f.label(), l.t.text)
+        }
+    }
+    divider(mut v, l)
+}
+
+priv fn lanes_control(mut v: ui.View<shell.Msg>, p: shell.TimelinePart, l: Look) {
+    let cut = v.style(ui.Style { clip_children: true })
+    v.stack("lanes", ui.Box { h: .Fixed(TRACK_HEIGHT * p.tracks.len().to_f32()), style: cut }) { mut v =>
+        v.col("rows", ui.Box {}) { mut v =>
+            v.decorative()
+            for i in 0..p.tracks.len() { v.col_ix(i, ui.Box {}) { mut v => lane(mut v, p.tracks[i], p.width, l) } }
+        }
+        playhead(mut v, p, l)
+    }
+    v.describe(0, p.says)
+    v.describe_label("Timeline. Arrow keys, Space, S, Delete and brackets work here")
+    v.on_input() { move e => timeline_input(e, p) }
+}
+
+priv fn lane(mut v: ui.View<shell.Msg>, t: shell.TrackLine, width: f32, l: Look) {
+    let fill = match t.kind { .Video => l.t.track_video, .Voice | .Music => l.t.track_audio, .Captions => l.t.track_caption }
+    v.row("items", ui.Box { h: .Fixed(TRACK_HEIGHT - LINE), align: .Center }) { mut v =>
+        let used: f32 = 0.0
+        for i in 0..t.blocks.len() {
+            let b = t.blocks[i]
+            // What begins before the visible part or ends after it is drawn up to its edge.
+            let x = std.num.max(b.x, used)
+            let w = std.num.min(b.x + b.w, width) - x
+            if w <= 0.0 { continue }
+            if x > used { v.spacer("space-$i", .Fixed(x - used), .Fill) }
+            block(mut v, "item-$i", b, w, fill, l)
+            used = x + w
+        }
+    }
+    divider(mut v, l)
+}
+
+priv fn block(mut v: ui.View<shell.Msg>, key: str, b: shell.Block, w: f32, fill: ui.Color, l: Look) {
+    // A hair of the ground between two neighbours tells them apart.
+    let edge = if w > HANDLE { LINE } else { 0.0 }
+    let st = v.style(ui.Style {
+        bg: .Some(if b.missing { l.t.warn_soft } else { fill })
+        border_w: if b.selected { LINE * 2.0 } else if b.missing { LINE } else { edge }
+        border: .Some(if b.selected { l.t.text } else if b.missing { l.t.warn } else { l.t.surface })
+        radius: std.num.min(design.RADIUS_CONTROL, w * 0.5)
+        clip_children: true
+    })
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(TRACK_HEIGHT - LINE - BLOCK_EDGE * 2.0), align: .Center, style: st }) { mut v =>
+        let grip = v.style(ui.Style { bg: .Some(l.t.text) })
+        let held = b.selected && w > HANDLE * 4.0
+        if held { v.rect("start", ui.Box { w: .Fixed(HANDLE), h: .Fill, style: grip }) }
+        if w >= NAME_ROOM {
+            v.spacer("before", .Fixed(design.SPACE_8), .Hug)
+            let room = w - design.SPACE_8 * 1.5 - if held { HANDLE * 2.0 } else { 0.0 }
+            let name = shortened(mut v, if b.missing { "Missing: ${b.label}" } else { b.label }, l.f.label_strong(), room)
+            one_line(mut v, "name", name, l.f.label_strong(), if b.missing { l.t.text } else { l.t.on_track })
+        } else { v.spacer("none", .Fill, .Hug) }
+        if held { v.rect("end", ui.Box { w: .Fixed(HANDLE), h: .Fill, style: grip }) }
+    }
+}
+
+/// As much of `text` as `room` has place for. Empty when that is almost nothing.
+priv fn shortened(mut v: ui.View<shell.Msg>, text: str, font: ui.Font, room: f32) -> str {
+    let all = v.measure_text(text, font)
+    if all <= room { return text.clone() }
+    let letters: Vec<std.text.Char> = []
+    for c in text.chars() { letters.push(c) }
+    let count = (letters.len().to_f32() * std.num.max(room, 0.0) / all).to_u64()
+    while count > 1 {
+        let out = ""
+        for c in letters[0..count] { out.push_char(c) }
+        let short = "${out.trim()}…"
+        if v.measure_text(short, font) <= room { return short }
+        count -= 1
+    }
+    ""
+}
+
+/// The pointer on the ruler takes the playhead along.
+priv fn ruled(e: ui.DragEvent, p: shell.TimelinePart) -> Option<shell.Msg> {
+    let spot = p.spot(e.x - e.rect.x, .None)
+    match e.kind { .Start => .Some(.Edit(.Down(spot))), .Move => .Some(.Edit(.Drag(spot))), .End | .Cancel => .Some(.Edit(.Up)) }
+}
+
+/// The pointer on the lane `row`.
+priv fn mouse(e: ui.InputEvent, p: shell.TimelinePart, row: u64) -> ui.Reply<shell.Msg> {
+    match e.kind {
+        .Down { button: .Left, .. } => .Send(.Edit(.Down(p.spot(e.x, .Some(row)))))
+        .Move { .. } if p.is_held => .Send(.Edit(.Drag(p.spot(e.x, .Some(row)))))
+        // Also when this is the frame before the one that knows that something is held.
+        .Up { button: .Left, .. } | .Cancel => .Send(.Edit(.Up))
+        _ => .Pass
+    }
+}
+
+priv fn timeline_input(e: ui.InputEvent, p: shell.TimelinePart) -> ui.Reply<shell.Msg> {
+    match e.kind {
+        // To the side it scrolls through the time; up and down goes through the tracks.
+        .Wheel { dx, dy, .. } => {
+            if e.mods.cmd { return .Send(.Edit(.Zoom { zoom: zoomed(p, if dy < 0.0 { 2 } else { -2 }), width: p.width })) }
+            if dx.abs() <= dy.abs() { return .Pass }
+            .Send(.Edit(.Scroll(std.num.max(p.left_us.to_i64() + (dx.to_f64() / p.scale * 1.0e6).to_i64(), 0).to_u64())))
+        }
+        .Key { key, .. } => match timeline_key(key, e.mods, p) { .Some(msg) => .Send(.Edit(msg)), .None => .Pass }
+        .Text { text } if !e.mods.cmd && !e.mods.ctrl => match timeline_letter(text, p) { .Some(msg) => .Send(.Edit(msg)), .None => .Pass }
+        _ => mouse(e, p, std.num.max(e.y / TRACK_HEIGHT, 0.0).to_u64())
+    }
+}
+
+priv fn zoomed(p: shell.TimelinePart, by: i64) -> u32 { std.num.min(std.num.max(p.zoom.to_i64() + by, 0), 100).to_u32() }
+
+priv fn timeline_key(key: ui.KeyIn, m: ui.Mods, p: shell.TimelinePart) -> Option<shell.EditMsg> {
+    let frame = p.frame_us.to_i64()
+    if m.cmd {
+        return match key {
+            .Left => .Some(.Nudge(if m.shift { -SECOND_US } else { -frame }))
+            .Right => .Some(.Nudge(if m.shift { SECOND_US } else { frame }))
+            .Up => .Some(.Act(.TrackUp))
+            .Down => .Some(.Act(.TrackDown))
+            _ => .None
+        }
+    }
+    if m.opt {
+        return match key { .Left => .Some(.Pick(.Before)), .Right => .Some(.Pick(.After)), _ => .None }
+    }
+    let second = std.num.max(SECOND_US / std.num.max(frame, 1), 1)
+    match key {
+        .Space => .Some(.Act(.PlayPause))
+        .Left => .Some(.Step(if m.shift { -second } else { -1 }))
+        .Right => .Some(.Step(if m.shift { second } else { 1 }))
+        .Home => .Some(.Seek(0))
+        .End => .Some(.Seek(p.length_us))
+        .Up => .Some(.Pick(.Above))
+        .Down => .Some(.Pick(.Below))
+        .Delete | .Backspace => .Some(.Act(if m.shift { .RemoveAndClose } else { .Remove }))
+        _ => .None
+    }
+}
+
+priv fn timeline_letter(text: str, p: shell.TimelinePart) -> Option<shell.EditMsg> {
+    match text {
+        "s" | "S" => .Some(.Act(.Split))
+        "[" => .Some(.Act(.StartHere))
+        "]" => .Some(.Act(.EndHere))
+        "m" | "M" => .Some(.Act(.MoveHere))
+        "v" | "V" => .Some(.SetTool(.Select))
+        "c" | "C" => .Some(.SetTool(.Split))
+        "r" | "R" => .Some(.SetTool(.Ripple))
+        "n" | "N" => .Some(.SetSnapping(!p.tools[3].on))
+        "+" | "=" => .Some(.Zoom { zoom: zoomed(p, 10), width: p.width })
+        "-" => .Some(.Zoom { zoom: zoomed(p, -10), width: p.width })
+        _ => .None
+    }
+}
