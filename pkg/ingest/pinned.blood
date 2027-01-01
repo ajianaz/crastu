@@ -1,4 +1,4 @@
-/// One very file, for work that may read nothing else. `ports.Media` takes a path, and another file can be
+/// Very files, for work that may read nothing else. `ports.Media` takes a path, and another file can be
 /// put there while it opens it. So the file is looked at around every opening. Who puts another file there
 /// and the first one back between two looks is not noticed: only reading through one open file could
 /// tell, and neither FFmpeg nor Apple's readers are given one.
@@ -20,6 +20,20 @@ pub fn pinned(path: str, fingerprint: str) -> Option<Pinned> needs { sql.Db } fa
     let full: Option<str> = .None
     for c in sql"SELECT fingerprint, full_hash FROM contents WHERE fingerprint = $fingerprint".query_as<ContentRow>()? { full = c.full_hash.clone() }
     .Some(Pinned { path: a.path.clone(), file: a.file, full })
+}
+
+/// The file that lies at `path` now, without the hash of everything.
+pub fn pin_now(path: str) -> Pinned needs { std.sys.Fs } fails { ports.Failure } { Pinned { path: path.clone(), file: identity(path)? } }
+
+/// The file at `path` as it is now, when it has this content, as far as `has_content` tells. Unlike
+/// `pinned` it also takes one that was touched or never imported. `.None` when it is another one.
+pub fn pin(path: str, fingerprint: str) -> Option<Pinned> needs { sql.Db, std.sys.Fs } fails { ports.Failure, sql.Error } {
+    let now = pin_now(path)?
+    if pinned(path, fingerprint)? is .Some(known) && known.file == now.file { return .Some(known) }
+    if !has_content(path, fingerprint)? { return .None }
+    now.full = sql"SELECT full_hash FROM contents WHERE fingerprint = $fingerprint".scalar_opt<str>()?
+    if !is_unchanged(now) { fail changed() }
+    .Some(now)
 }
 
 /// Whether nothing was put in its place, and nothing written to it.
@@ -51,42 +65,46 @@ pub fn has_content(path: str, fingerprint: str) -> bool needs { sql.Db, std.sys.
     rows.any({ r => r.fingerprint == fingerprint && r.full_hash == .Some(full.clone()) })
 }
 
-priv fn no_readers() -> std.sync.Mutex<Set<u64>> { std.sync.Mutex.new(Set.new()) }
+priv fn no_readers() -> std.sync.Mutex<Map<u64, Pinned>> { std.sync.Mutex.new(Map.new()) }
 
-priv fn must_be(p: Pinned, path: str) needs { std.sys.Fs } fails { ports.Failure } { if path != p.path || !is_unchanged(p) { fail changed() } }
+/// The one of `files` at `path`, which has to be there as it was.
+priv fn must_be(files: [Pinned], path: str) -> Pinned needs { std.sys.Fs } fails { ports.Failure } {
+    for p in files { if p.path == path && is_unchanged(p) { return p.clone() } }
+    fail changed()
+}
 
-/// Reads `only` and no other file. It is looked at before and after each opening, and again when the
+/// Reads these files and no others. Each is looked at before and after each opening, and again when the
 /// first data come: a program that reads for us may open the file only then.
-pub layer OnlyThis(only: Pinned): ports.Media needs { ports.Media, std.sys.Fs } {
+pub layer OnlyThese(files: Vec<Pinned>): ports.Media needs { ports.Media, std.sys.Fs } {
     /// The readers that gave nothing yet.
-    let fresh: std.sync.Mutex<Set<u64>> = no_readers()
+    let fresh: std.sync.Mutex<Map<u64, Pinned>> = no_readers()
 
     fn probe(path: str) -> ports.MediaInfo fails { ports.Failure } {
-        must_be(only, path)?
+        let _ = must_be(files, path)?
         let info = try ports.Media.probe(path)
-        must_be(only, path)?
+        let _ = must_be(files, path)?
         info?
     }
     fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } {
-        must_be(only, path)?
+        let only = must_be(files, path)?
         let id = opened(only, try ports.Media.open_video(path, want))?
-        fresh.with { mut f => let _ = f.insert(id) }
+        fresh.with { mut f => f.insert(id, only.clone()) }
         id
     }
     fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
         let frame = try ports.Media.next_frame(reader, mut pixels)
-        if fresh.with({ mut f => f.remove(reader) }) { must_be(only, only.path)? }
+        if fresh.with({ mut f => f.remove(reader) }) is .Some(only) && !is_unchanged(only) { fail changed() }
         frame?
     }
     fn open_audio(path: str, rate: u32, channels: u32, start_us: u64) -> u64 fails { ports.Failure } {
-        must_be(only, path)?
+        let only = must_be(files, path)?
         let id = opened(only, try ports.Media.open_audio(path, rate, channels, start_us))?
-        fresh.with { mut f => let _ = f.insert(id) }
+        fresh.with { mut f => f.insert(id, only.clone()) }
         id
     }
     fn read_audio(reader: u64, mut out: Vec<f32>, most: u64) -> u64 fails { ports.Failure } {
         let n = try ports.Media.read_audio(reader, mut out, most)
-        if fresh.with({ mut f => f.remove(reader) }) { must_be(only, only.path)? }
+        if fresh.with({ mut f => f.remove(reader) }) is .Some(only) && !is_unchanged(only) { fail changed() }
         n?
     }
     fn close(id: u64) {

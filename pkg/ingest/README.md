@@ -82,7 +82,7 @@ Sound is read in pieces of 60 s that share 6 s with the next, 4 MB at a time. Wo
 ## For agents
 
 - `asset_facts` (`tools.blood`) lists the imported files and gives the facts of one in parts.
-- `asset_import` (`import_tool.blood`) takes the path of a video with one of `FILM_TYPES`, while the user can choose any file. `agents.prepare_file` resolves it before the person is asked. `import_agreed` then reads that very file: when its device, number, size or time differ, the job fails and nothing is kept. The stages read it through `OnlyThis` (`pinned.blood`), which looks at the file around every opening. `ports.Media` takes a path, so one gap stays: a program that puts another file there just for the moment of the opening, and the first one back before the next look, is not noticed. Nothing is imported from Crastu's own folder. The app fills `Imports`.
+- `asset_import` (`import_tool.blood`) takes the path of a video with one of `FILM_TYPES`, while the user can choose any file. `agents.prepare_file` resolves it before the person is asked. `import_agreed` then reads that very file: when its device, number, size or time differ, the job fails and nothing is kept. The stages read it through `OnlyThese` (`pinned.blood`), which looks at the file around every opening. `ports.Media` takes a path, so one gap stays: a program that puts another file there just for the moment of the opening, and the first one back before the next look, is not noticed. Nothing is imported from Crastu's own folder. The app fills `Imports`.
 
 ## Limits
 
