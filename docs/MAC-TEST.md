@@ -83,7 +83,7 @@ Apple split the old Accessibility permission in two and did not document which o
 2. Close the window and click the app again: the window comes back. Also from minimised.
 3. History shows the texts. Delete one, then all.
 4. The three font choices and the light and dark themes look right.
-5. Quit from the menu. The app is gone from Activity Monitor within about ten seconds.
+5. Quit from the menu. The window closes at once and the app is gone from Activity Monitor within a second or two. When a text is still being written or the disk is slow, it takes longer, but never more than about half a minute.
 
 ## Clips
 

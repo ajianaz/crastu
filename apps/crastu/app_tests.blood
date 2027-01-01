@@ -66,6 +66,35 @@ priv fn serve_stuck(gate: std.sync.Channel<u64>, started: std.sync.Channel<u64>,
     provide { StuckTranscriber(gate, started), dictation.Plain } { dictation.serve(jobs, replies, ports.SpeechOptions { language: .None }) }
 }
 
+/// Time passes only while somebody sleeps.
+layer SleptTime: std.sys.Clock needs { std.sys.Clock } {
+    let at: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn now() -> u64 { at.load(.Acquire) }
+    fn sleep(d: std.time.Duration) { let _ = at.fetch_add(d.ns.to_u64(), .AcqRel) }
+    ..
+}
+
+priv fn wait_for_gate(gate: std.sync.Channel<u64>) { let _: Result<u64, std.sync.ChannelClosed> = try gate.recv() }
+
+test "several threads that are stuck hold up quitting only as long as one" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.Log.Null } {
+        let gate = std.sync.Channel.new<u64>(0)
+        scope {
+            let (a, b, c) = (fork { wait_for_gate(gate) }, fork { wait_for_gate(gate) }, fork { wait_for_gate(gate) })
+            provide { SleptTime } {
+                let end = crastu.app.end_in(1_500)
+                assert !crastu.compose.ended_by("a", a, end) && !crastu.compose.ended_by("b", b, end) && !crastu.compose.ended_by("c", c, end)
+                assert std.sys.Clock.now() == 1_500_000_000
+            }
+            gate.close()
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+            std.tasks.Task.join_ok(move c)
+        }
+        std.sync.Channel.release(move gate)
+    }
+}
+
 test "quitting does not wait for a stuck transcription, and drops the recordings behind it" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
         let jobs = std.sync.Channel.new<dictation.Job>(0)

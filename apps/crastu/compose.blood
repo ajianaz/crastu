@@ -134,10 +134,9 @@ priv fn run_threads(o: crastu.app.Settings, place: Place, right: std.sync.Channe
 }
 
 /// Waits for the scripts as long as for other texts, but not for a server or a voice.
-fn typed_is_kept(voices: std.tasks.Task<(), std.tasks.NoError>) -> bool needs { studio.Board, std.sys.Clock } {
-    let until = std.sys.Clock.now() + DESK_GRACE_MS * 1_000_000
+fn typed_is_kept(voices: std.tasks.Task<(), std.tasks.NoError>, end: u64) -> bool needs { studio.Board, std.sys.Clock } {
     while !studio.Board.is_stored() && !std.tasks.Task.is_finished(voices) {
-        if std.sys.Clock.now() >= until { return false }
+        if std.sys.Clock.now() >= end { return false }
         std.sys.Clock.sleep(std.time.millis(5))
     }
     studio.Board.is_stored()
@@ -146,7 +145,7 @@ fn typed_is_kept(voices: std.tasks.Task<(), std.tasks.NoError>) -> bool needs { 
 /// Joins a thread that was told to end. One that is stuck, for example in a file on a disk that is gone,
 /// would hold up quitting, so the process ends instead.
 fn join_or_leave(move worker: std.tasks.Task<(), std.tasks.NoError>, status: u8, grace_ms: u64) needs { crastu.journal.Journal, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.Log } {
-    if !ended_in_time("player", worker, grace_ms) {
+    if !ended_by("player", worker, crastu.app.end_in(grace_ms)) {
         let _ = crastu.journal.Journal.close_and_wait(crastu.app.QUIT_GRACE_MS)
         std.sys.Process.exit(status)
     }
@@ -154,8 +153,8 @@ fn join_or_leave(move worker: std.tasks.Task<(), std.tasks.NoError>, status: u8,
 }
 
 /// As `wind_down`, and the log says who did not end.
-fn ended_in_time<T: ?Discard, E>(name: str, worker: std.tasks.Task<T, E>, grace_ms: u64) -> bool needs { std.sys.Clock, std.Log } {
-    let ok = crastu.app.wind_down(worker, grace_ms)
+pub fn ended_by<T: ?Discard, E>(name: str, worker: std.tasks.Task<T, E>, end: u64) -> bool needs { std.sys.Clock, std.Log } {
+    let ok = crastu.app.wind_down(worker, crastu.app.left_ms(end))
     if !ok { std.Log.log(.Error, "app", "a thread did not end in time, so the process ends without it", [.Str("thread", name)]) }
     ok
 }
@@ -213,18 +212,20 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
             // stuck can be left behind.
             dictation.hang_up(line)
             starts.close()
+            // What the user did last is stored before anything else, and the two threads share the time for it.
+            let kept_by = crastu.app.end_in(crastu.edit_desk.GRACE_MS)
             crastu.edit_desk.stop()
             crastu.voice_desk.stop()
             // First of all: the process may end when one of the others is stuck, and the last edit is on the
             // disk by then.
-            let ended = ended_in_time("editing", editing, crastu.edit_desk.GRACE_MS)
+            let ended = ended_by("editing", editing, kept_by)
+            let kept = typed_is_kept(voices, kept_by)
+            if !kept { std.Log.log(.Error, "voice", "the database did not finish in time", []) }
             crastu.clip_desk.stop()
             // They store what the user did last, and stop their jobs while the queue still takes orders.
-            let cut = ended_in_time("cutting", cutting, place.grace_ms)
-            let kept = typed_is_kept(voices)
-            if !kept { std.Log.log(.Error, "voice", "the database did not finish in time", []) }
-            let quiet = ended_in_time("voices", voices, place.grace_ms)
-            ended = ended && cut && kept && quiet
+            let end = crastu.app.end_in(place.grace_ms)
+            for ok in [ended_by("cutting", cutting, end), ended_by("voices", voices, end)] { ended = ended && ok }
+            ended = ended && kept
             crastu.engines.stop()
             crastu.approvals.Board.close()
             crastu.host_switch.Switch.close()
@@ -232,13 +233,12 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
             crastu.updates.Checks.close()
             crastu.keys.Keys.close()
             crastu.desk.Desk.close()
-            let saved = ended_in_time("desk", desk, DESK_GRACE_MS)
+            let saved = ended_by("desk", desk, crastu.app.end_in(DESK_GRACE_MS))
             ended = ended && saved
+            end = crastu.app.end_in(place.grace_ms)
             for ok in [
-                ended_in_time("keys", keys, place.grace_ms),
-                ended_in_time("speech", speech, place.grace_ms), ended_in_time("engines", engines, place.grace_ms),
-                ended_in_time("addresses", addresses, place.grace_ms), ended_in_time("host", host, place.grace_ms),
-                ended_in_time("trials", trials, place.grace_ms), ended_in_time("updates", updates, place.grace_ms),
+                ended_by("keys", keys, end), ended_by("speech", speech, end), ended_by("engines", engines, end), ended_by("addresses", addresses, end),
+                ended_by("host", host, end), ended_by("trials", trials, end), ended_by("updates", updates, end),
             ] { ended = ended && ok }
             if !ended {
                 let _ = crastu.journal.Journal.close_and_wait(crastu.app.QUIT_GRACE_MS)
