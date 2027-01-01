@@ -158,6 +158,14 @@ fn tracks_of(dir: str) -> u64 needs { std.sys.Fs } {
     0
 }
 
+/// Allows what agents ask for, until the app ends.
+fn says_yes() needs { crastu.engines.Ending, crastu.approvals.Board, std.sys.Clock } {
+    while !crastu.engines.Ending.is_set() {
+        for id in crastu.approvals.Board.waiting() { crastu.approvals.Board.answer(id, true) }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
 @timeout(ms: 240000)
 test "the last edit is on a slow disk before the process may end for a thread that is stuck" {
     provide {
@@ -185,12 +193,7 @@ test "the last edit is on a slow disk before the process may end for a thread th
             crastu.journal.Journal.put_ended()
             scope {
                 let driver = fork { edit_and_leave(dir, socket) }
-                let person = fork {
-                    while !crastu.engines.Ending.is_set() {
-                        for id in crastu.approvals.Board.waiting() { crastu.approvals.Board.answer(id, true) }
-                        std.sys.Clock.sleep(std.time.millis(5))
-                    }
-                }
+                let person = fork { says_yes() }
                 assert crastu.compose.run_with(crastu.app.Settings { headless: true, until: .Elapsed { ms: 200_000 } }, place) == crastu.app.EXIT_OK
                 driver.join_ok()
                 person.join_ok()
@@ -241,6 +244,12 @@ layer SlowPlayer: film.Player needs { film.Player, Diary, std.sys.Clock } {
 
 fn empty_project() -> film.ProjectOrder fails { timeline.Refused } { film.ProjectOrder { id: "p", project: timeline.Project.new(30, 1, 1080, 1920)?, known: [] } }
 
+/// Leaves time for a take that would not wait, so that the order in the diary is wrong then.
+fn go_later() needs { Diary, std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(50))
+    Diary.note("go")
+}
+
 test "a take that starts while a project is loaded comes after it, whole" {
     provide { std.sys.Host, std.tasks.PoolTasks, DiaryLive, crastu.player_tests.FakePlayer, crastu.clip_outside.AskedLive } { provide { SlowPlayer } {
         provide { crastu.voice_outside.Takes(true) } { provide { crastu.edit_desk.QuietPlayer } {
@@ -253,9 +262,7 @@ test "a take that starts while a project is loaded comes after it, whole" {
                 crastu.clip_outside.Asked.at_editor(false)
                 let speaking = fork { Diary.note("play"); let _ = studio.Listen.play(3, "/takes/3.wav", 1000) }
                 assert crastu.engines_tests.wait_until({ => Diary.all().contains("play") })
-                // Time for a take that would not wait, so that the order below is wrong then.
-                std.sys.Clock.sleep(std.time.millis(50))
-                Diary.note("go")
+                go_later()
                 editing.join_ok()
                 speaking.join_ok()
             }
