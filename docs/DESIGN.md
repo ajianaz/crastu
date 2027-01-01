@@ -61,7 +61,7 @@ Rules: components reference token names only. A lint in CI rejects colour or fon
 
 | Group | Values |
 |---|---|
-| Type scale | display 24/600, title 16/600, body 13/400, label 12/500 `text-2`, time 13 mono, score 20 mono/500 |
+| Type scale | display 24/600, title 16/600, body 13/400, script 15/400 (the text of a voiceover), label 12/500 `text-2`, time 13 mono, score 20 mono/500 |
 | Spacing | 4, 8, 12, 16, 20, 24, 32 |
 | Radius | control 6, card 10, media 10, pill 22 |
 | Hit target | 28 compact, 36 comfortable, 44 for the dictation pill |

@@ -1,0 +1,107 @@
+/// A sample script with takes for the Voice page.
+namespace views.demo.voice_sample
+
+priv const PROJECT: i64 = 1
+
+priv fn take(id: i64, voice: str, speed: f32, ms: u64) -> shell.VoiceTake {
+    let licence = shell.VoiceLicence { name: "OpenRAIL-M", terms: .Conditional }
+    shell.VoiceTake {
+        id, choice: shell.VoiceChoice { voice: voice.clone(), speed, ..shell.VoiceChoice {} }, engine_name: "Supertonic 3", licence, ms
+        levels: [((i * 37 % 23 + id.to_u64() * 5) % 23).to_f32() / 23.0 * 0.6 + ((i / 6 * 13 + id.to_u64()) % 7).to_f32() / 7.0 * 0.4 for i in 0..120u64]
+    }
+}
+
+priv fn own_engine() -> shell.UserEngine {
+    shell.UserEngine {
+        id: 7, key: "own-7", for_agents: true, has_key: true, trial: .Ok(1400)
+        facts: shell.EngineFacts {
+            name: "OmniVoice", spec: .Server { address: "http://localhost:8880/v1", model: "omnivoice" }, voices: ["bella", "adam"], languages: ["id", "en"]
+            licence: shell.VoiceLicence { name: "CC-BY-NC-4.0", url: "https://creativecommons.org/licenses/by-nc/4.0/", terms: .Denied, note: "Only for private use and research." }
+        }
+    }
+}
+
+priv fn program() -> shell.UserEngine {
+    shell.UserEngine {
+        id: 8, key: "own-8", for_agents: false, trial: .Failed("The program ended with code 1: voice not found")
+        facts: shell.EngineFacts {
+            name: "Piper", spec: .Program { path: "/opt/homebrew/bin/piper", args: ["--model", "{voice}", "--output_file", "{out}"], writes_file: true }, voices: ["id_ID-news"], languages: ["id"]
+            licence: shell.VoiceLicence { name: "MIT", terms: .Allowed }
+        }
+    }
+}
+
+priv fn offered(e: shell.UserEngine) -> shell.VoiceEngine {
+    let voices = [ports.Voice { id: v.clone(), name: v.clone() } for v in e.facts.voices]
+    shell.VoiceEngine { id: e.key.clone(), name: e.facts.name.clone(), licence: e.facts.licence.clone(), features: ports.VoiceFeatures { voices, languages: e.facts.languages.clone(), slowest: 0.5, fastest: 2.0 } }
+}
+
+/// The world of one picture. A name that does not begin with "voice" gets the ordinary page.
+pub fn furnish(name: str) needs { shell.FakeControl, shell.FakeVoiceControl } {
+    let all = shell.FakeControl.world()
+    all.catalogue.push(shell.ModelInfo {
+        id: shell.BUILT_IN_ENGINE, name: "Supertonic 3", task: .TextToSpeech, licence: "OpenRAIL-M", licence_url: "https://example.com/licence", size: .Some(401_653_341), attribution: .None
+        terms: .Conditional("Commercial use is allowed under conditions. Recordings made with this voice model have to be disclosed as machine generated. It must not be used to imitate a person without consent, to spread false information or to harm or defraud anyone, for medical advice, or in law enforcement, justice and immigration. Whoever passes the model on passes these conditions on.")
+    })
+    if name != "voice-no-model" && name != "voice-download" { all.installed.push(shell.BUILT_IN_ENGINE.clone()) }
+    shell.FakeControl.set_world(all)
+    let w = shell.VoiceWorld.new()
+    if name == "voice-none" { shell.FakeVoiceControl.set_voice_world(w); return }
+    if name != "voice-server" && name != "voice-program" {
+        w.known.own = [own_engine(), program()]
+        for e in w.known.own.clone() { w.known.engines.push(offered(e)) }
+    }
+    let texts = ["Banyak yang bilang dana darurat tiga bulan sudah cukup.", "Tapi kalau kamu freelancer, pemasukanmu tidak bisa ditebak. Jadi targetkan minimal enam bulan.", "Mulai dari kecil: sisihkan sepuluh persen setiap ada pembayaran masuk, sebelum dipakai untuk yang lain.", "Kalau sudah terkumpul, simpan di rekening terpisah."]
+    let script = shell.OpenVoice { id: PROJECT, choice: shell.VoiceChoice {}, paragraphs: [shell.VoiceParagraph { id: 11 + i.to_i64(), text: texts[i].clone() } for i in 0..texts.len()] }
+    w.takes = [(11, [take(101, "F2", 1.05, 4100)]), (12, [take(102, "F2", 1.0, 7200), take(103, "M1", 1.05, 6900), take(104, "F2", 1.05, 6800)]), (13, [take(105, "F2", 1.05, 8300)])]
+    w.takes[2].1[0].fit = .OldWords
+    for (i, picked) in [(0u64, 101i64), (1, 104), (2, 105)] { script.paragraphs[i].picked = .Some(picked) }
+    if name.starts_with("voice-export") {
+        w.takes[2].1[0].fit = .Current
+        w.takes.push((14, [take(106, "M1", 1.05, 3900)]))
+        script.paragraphs[3].picked = .Some(106)
+    }
+    if name == "voice-exported" {
+        w.known.export = .Some(shell.VoiceExport { project: PROJECT, state: .Done { files: ["Money Talk 12.wav", "Money Talk 12.srt"], licences: [(w.known.engines[0].name.clone(), w.known.engines[0].licence.clone())] } })
+    }
+    if name == "voice-generating" {
+        script.paragraphs[2].work = .Some(.Speaking)
+        script.paragraphs[3].work = .Some(.Waiting)
+        w.known.speaking = .Some(shell.Speaking { project: PROJECT, done: 0, total: 2, part: 0.32 })
+    }
+    if name == "voice-empty" { script.paragraphs = []; w.takes = [] }
+    if name == "voice-long" { script.paragraphs = [shell.VoiceParagraph { id: 11 + i.to_i64(), text: texts[i % 4].clone() } for i in 0..2000u64] }
+    w.known.projects = [shell.VoiceProject { id: PROJECT, name: "Money Talk #12 voiceover", paragraphs: 0 }, shell.VoiceProject { id: 2, name: "Intro and outro", paragraphs: 0 }]
+    w.scripts = [move script, shell.OpenVoice { id: 2, choice: shell.VoiceChoice {}, paragraphs: [shell.VoiceParagraph { id: 50, text: "Halo semuanya." }] }]
+    shell.FakeVoiceControl.set_voice_world(w)
+}
+
+priv fn typed(field: shell.EngineField, text: str) -> shell.Msg { .Voice(.Engines(.Typed { field, text: shell.Private { text: text.clone() } })) }
+
+/// The messages that lead to a picture of this page.
+pub fn steps(name: str) -> Vec<shell.Msg> {
+    let out: Vec<shell.Msg> = [.Do(.Go(.Voice))]
+    match name {
+        "voice-empty" | "voice-none" | "voice-long" => ()
+        "voice-engines" | "voice-server" | "voice-program" => {
+            out.push(.Do(.OpenSettings(.VoiceEngines)))
+            if name == "voice-engines" { return out }
+            out.push(.Voice(.Engines(.Add)))
+            if name == "voice-program" { out.push(.Voice(.Engines(.SetKind(.Program)))) }
+            out.push(typed(.Name, if name == "voice-server" { "Kokoro at home" } else { "Piper" }))
+            out.push(typed(.Address, "http://localhost:8880/v1"))
+        }
+        _ => out.push(.Voice(.SelectParagraph(12)))
+    }
+    match name {
+        "voice-paper" => out.push(.Do(.SetTheme(.Paper)))
+        "voice-signal" => out.push(.Do(.SetTheme(.Signal)))
+        "voice-download" => out.push(.Models(.Download(shell.BUILT_IN_ENGINE)))
+        "voice-split" => out.push(.Voice(.Splitting(true)))
+        "voice-own" => { out.push(.Voice(.SetScope(true))); out.push(.Voice(.SetVoice { engine: shell.BUILT_IN_ENGINE, voice: "M1" })); out.push(.Voice(.SetSpeed(0.9))) }
+        "voice-export" | "voice-exported" => out.push(.Do(.Voice(.Export)))
+        "voice-question" => out.push(.Voice(.AskDeleteProject))
+        _ => ()
+    }
+    out
+}
