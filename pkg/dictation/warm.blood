@@ -1,0 +1,193 @@
+/// A microphone that is open before the key, so that the first word is whole.
+///
+/// While `Standby.tend` wants it, the microphone runs and the last `PRE_ROLL` samples are kept in
+/// memory, always overwritten. A recording begins with them. Without one they are never handed on.
+namespace dictation
+
+/// 400 ms at 16 kHz.
+pub const PRE_ROLL: u64 = 6_400
+
+/// A queue that nobody emptied for so long may span a sleep of the machine.
+const GAP_MS: u64 = 500
+/// The microphone gives something every few milliseconds. Without anything for so long a press opens it again.
+const FRESH_MS: u64 = 500
+const RETRY_MS: u64 = 2_000
+const RETRY_MAX_MS: u64 = 60_000
+
+/// Keeps the microphone open between recordings.
+pub service Standby {
+    /// Call it in every round, before `Driver.turn`. `want` opens the microphone now and keeps it open;
+    /// without it the microphone is open only during a recording. A change during one counts at its end.
+    fn tend(now_ms: u64, want: bool);
+    /// Lets go of the sound before the key, also of what the microphone has queued.
+    fn forget();
+}
+
+priv struct Warm {
+    now_ms: u64 = 0
+    want: bool = false
+    open: bool = false
+    recording: bool = false
+    /// A ring of `PRE_ROLL` samples: `filled` of them count, the next one goes to `at`.
+    ring: Vec<f32> = []
+    at: u64 = 0
+    filled: u64 = 0
+    /// What the recording gets before the microphone is asked.
+    rest: Vec<f32> = []
+    /// Where the microphone writes between recordings.
+    fresh: Vec<f32> = []
+    looked_ms: u64 = 0
+    heard_ms: u64 = 0
+    /// What `Mic.dropped` said last, and at the beginning of the recording.
+    seen_dropped: u64 = 0
+    base_dropped: u64 = 0
+    lost: u64 = 0
+    retry_at_ms: u64 = 0
+    retry_ms: u64 = RETRY_MS
+}
+
+priv fn cold() -> std.sync.Mutex<Warm> { std.sync.Mutex.new(Warm {}) }
+
+/// Overwrites the samples, then lets go of them.
+priv fn wipe(mut samples: Vec<f32>) {
+    for i in 0..samples.len() { samples[i] = 0.0 }
+    samples.clear()
+}
+
+priv fn Warm.forget(mut w: Warm) {
+    wipe(mut w.ring)
+    w.at = 0
+    w.filled = 0
+}
+
+priv fn Warm.drop_all(mut w: Warm) needs { ports.Mic } {
+    if w.open && !w.recording {
+        if ports.Mic.drain(mut w.fresh) > 0 { w.heard_ms = w.now_ms }
+        wipe(mut w.fresh)
+    }
+    w.forget()
+}
+
+priv fn Warm.keep(mut w: Warm) {
+    let skip = if w.fresh.len() > PRE_ROLL { w.fresh.len() - PRE_ROLL } else { 0 }
+    for i in skip..w.fresh.len() {
+        if w.ring.len() < PRE_ROLL { w.ring.push(w.fresh[i]) } else { w.ring[w.at] = w.fresh[i] }
+        w.at = (w.at + 1) % PRE_ROLL
+        if w.filled < PRE_ROLL { w.filled += 1 }
+    }
+}
+
+/// Opens the microphone. After a failure or a silence the next try waits, longer each time.
+priv fn Warm.open_up(mut w: Warm) needs { ports.Mic } {
+    w.forget()
+    if (try ports.Mic.start()) is .Err(_) { w.try_later(); return }
+    w.open = true
+    w.looked_ms = w.now_ms
+    w.heard_ms = w.now_ms
+    w.seen_dropped = ports.Mic.dropped()
+}
+
+priv fn Warm.try_later(mut w: Warm) {
+    w.retry_at_ms = w.now_ms + w.retry_ms
+    w.retry_ms = std.num.min(w.retry_ms * 2, RETRY_MAX_MS)
+}
+
+priv fn Warm.close(mut w: Warm) needs { ports.Mic } {
+    ports.Mic.stop()
+    let _ = ports.Mic.drain(mut w.fresh)
+    wipe(mut w.fresh)
+    w.forget()
+    w.open = false
+}
+
+/// Takes what the open microphone heard since the last time.
+priv fn Warm.listen(mut w: Warm) needs { ports.Mic } {
+    if since(w.now_ms, w.looked_ms) >= GAP_MS { w.forget() }
+    w.looked_ms = w.now_ms
+    if ports.Mic.drain(mut w.fresh) > 0 {
+        w.heard_ms = w.now_ms
+        w.retry_ms = RETRY_MS
+    }
+    let dropped = ports.Mic.dropped()
+    // A full queue keeps the oldest sound: what it holds is not from just now.
+    if dropped == w.seen_dropped { w.keep() } else { w.forget() }
+    w.seen_dropped = dropped
+    wipe(mut w.fresh)
+}
+
+priv fn Warm.tend(mut w: Warm) needs { ports.Mic } {
+    if w.recording { return }
+    if !w.want {
+        if w.open { w.close() }
+        w.retry_at_ms = 0
+        w.retry_ms = RETRY_MS
+        return
+    }
+    if !w.open {
+        if w.now_ms >= w.retry_at_ms { w.open_up() }
+        return
+    }
+    w.listen()
+    // The device is gone, or the machine slept.
+    if since(w.now_ms, w.heard_ms) >= MIC_SILENT_MS { w.close(); w.try_later() }
+}
+
+priv fn Warm.start(mut w: Warm) -> Result<(), ports.Failure> needs { ports.Mic } {
+    wipe(mut w.rest)
+    w.lost = 0
+    if w.open {
+        w.listen()
+        if since(w.now_ms, w.heard_ms) < FRESH_MS {
+            let first = if w.filled == PRE_ROLL { w.at } else { 0 }
+            for i in 0..w.filled { w.rest.push(w.ring[(first + i) % PRE_ROLL]) }
+            w.forget()
+            w.base_dropped = w.seen_dropped
+            w.recording = true
+            return .Ok(())
+        }
+        w.close()
+    }
+    let started: Result<(), ports.Failure> = try ports.Mic.start()
+    if started is .Err(_) { w.try_later(); return started }
+    w.open = true
+    w.recording = true
+    w.looked_ms = w.now_ms
+    w.heard_ms = w.now_ms
+    w.seen_dropped = ports.Mic.dropped()
+    w.base_dropped = w.seen_dropped
+    .Ok(())
+}
+
+priv fn Warm.hand_over(mut w: Warm, mut out: Vec<f32>) -> u64 needs { ports.Mic } {
+    let count = w.rest.len()
+    for x in w.rest { out.push(x) }
+    wipe(mut w.rest)
+    if !w.recording { return count }
+    let more = ports.Mic.drain(mut out)
+    if more > 0 { w.heard_ms = w.now_ms }
+    count + more
+}
+
+priv fn Warm.stop(mut w: Warm) needs { ports.Mic } {
+    if !w.recording { return }
+    if !w.want { ports.Mic.stop() }
+    if ports.Mic.drain(mut w.rest) > 0 { w.heard_ms = w.now_ms }
+    w.seen_dropped = ports.Mic.dropped()
+    w.lost = since(w.seen_dropped, w.base_dropped)
+    w.looked_ms = w.now_ms
+    w.recording = false
+    w.open = w.want
+}
+
+/// The microphone below it, kept open while `tend` says so. Everything here runs on one thread, that
+/// of `Driver.turn`.
+pub layer WarmMic: ports.Mic, Standby needs { ports.Mic } {
+    let state: std.sync.Mutex<Warm> = cold()
+    fn tend(now_ms: u64, want: bool) { state.with { mut w => w.now_ms = now_ms; w.want = want; w.tend() } }
+    fn forget() { state.with { mut w => w.drop_all() } }
+    fn start() fails { ports.Failure } { state.with({ (mut w: Warm) -> Result<(), ports.Failure> => w.start() })? }
+    fn drain(mut out: Vec<f32>) -> u64 { state.with { mut w => w.hand_over(mut out) } }
+    fn level() -> f32 { if state.with({ mut w => w.recording }) { ports.Mic.level() } else { 0.0 } }
+    fn dropped() -> u64 { state.with { mut w => if w.recording { since(ports.Mic.dropped(), w.base_dropped) } else { w.lost } } }
+    fn stop() { state.with { mut w => w.stop() } }
+}

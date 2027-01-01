@@ -1,0 +1,205 @@
+namespace dictation
+
+/// A microphone that counts: each sample is one more than the one before.
+priv struct Counting { next: f32 = 1.0, queue: Vec<f32> = [], running: bool = false, starts: u64 = 0, dropped: u64 = 0, broken: bool = false }
+
+priv service Sound {
+    fn hear(samples: u64);
+    fn drop_some(count: u64);
+    fn break_it(on: bool);
+    fn look() -> Counting;
+}
+
+priv fn silence() -> std.sync.Mutex<Counting> { std.sync.Mutex.new(Counting {}) }
+
+priv fn no_device() -> ports.Failure { ports.Failure { kind: .Device, message: "no microphone" } }
+
+priv layer CountingMic: ports.Mic, Sound {
+    let state: std.sync.Mutex<Counting> = silence()
+    fn hear(samples: u64) {
+        state.with { mut c =>
+            for _ in 0..samples {
+                if c.running { c.queue.push(c.next) }
+                c.next += 1.0
+            }
+        }
+    }
+    fn drop_some(count: u64) { state.with { mut c => c.dropped += count } }
+    fn break_it(on: bool) { state.with { mut c => c.broken = on } }
+    fn look() -> Counting { state.with { mut c => c.clone() } }
+    fn start() fails { ports.Failure } {
+        let broken = state.with { mut c =>
+            c.starts += 1
+            if !c.broken { c.running = true; c.dropped = 0; c.queue.clear() }
+            c.broken
+        }
+        if broken { fail no_device() }
+    }
+    fn drain(mut out: Vec<f32>) -> u64 {
+        let taken = state.with { mut c => std.mem.take(mut c.queue) }
+        for x in taken { out.push(x) }
+        taken.len()
+    }
+    fn level() -> f32 { 0.5 }
+    fn dropped() -> u64 { state.with { mut c => c.dropped } }
+    fn stop() { state.with { mut c => c.running = false } }
+}
+
+priv layer Counted = { CountingMic, WarmMic }
+
+/// Records `samples` at `now` and returns the whole recording.
+priv fn record(now: u64, want: bool, samples: u64) -> Vec<f32> needs { ports.Mic, Standby, Sound } {
+    let out: Vec<f32> = []
+    Standby.tend(now, want)
+    assert (try ports.Mic.start()).is_ok()
+    Sound.hear(samples)
+    Standby.tend(now + 10, want)
+    let _ = ports.Mic.drain(mut out)
+    assert ports.Mic.level() == 0.5
+    ports.Mic.stop()
+    let _ = ports.Mic.drain(mut out)
+    assert ports.Mic.level() == 0.0
+    out
+}
+
+/// Whether the samples follow each other without a hole or a repetition.
+priv fn whole(xs: [f32]) -> bool {
+    for i in 1..xs.len() { if xs[i] != xs[i - 1] + 1.0 { return false } }
+    true
+}
+
+test "off: the microphone is open only while it records, and nothing comes from before" {
+    provide { Counted } {
+        Sound.hear(500)
+        let heard = record(0, false, 300)
+        assert heard.len() == 300 && heard[0] == 501.0 && whole(heard)
+        assert !Sound.look().running
+    }
+}
+
+test "on: a recording begins with the last 400 ms before the key, in one piece" {
+    provide { Counted } {
+        Standby.tend(0, true)
+        assert Sound.look().running
+        for i in 1..20u64 { Sound.hear(1_000); Standby.tend(i * 60, true) }
+        // Some came since the last round.
+        Sound.hear(70)
+        let heard = record(1_200, true, 500)
+        assert heard.len() == PRE_ROLL + 500 && whole(heard)
+        assert heard[heard.len() - 1] == 19_570.0
+        assert Sound.look().running && Sound.look().starts == 1
+    }
+}
+
+test "the next recording repeats nothing of the last one" {
+    provide { Counted } {
+        Standby.tend(0, true)
+        Sound.hear(2_000)
+        let first = record(20, true, 1_000)
+        Sound.hear(100)
+        let second = record(60, true, 1_000)
+        assert first.len() == 3_000 && second.len() == 1_100
+        assert second[0] == first[first.len() - 1] + 1.0 && whole(second)
+    }
+}
+
+test "a change of the setting during a recording counts at its end" {
+    provide { Counted } {
+        Standby.tend(0, false)
+        ports.Mic.start()?
+        Standby.tend(10, true)
+        ports.Mic.stop()
+        assert Sound.look().running
+        ports.Mic.start()?
+        Standby.tend(20, false)
+        assert Sound.look().running
+        ports.Mic.stop()
+        assert !Sound.look().running
+    }
+}
+
+test "turning it off closes the microphone and forgets what it heard" {
+    provide { Counted } {
+        Standby.tend(0, true)
+        Sound.hear(900)
+        Standby.tend(10, true)
+        Standby.tend(20, false)
+        assert !Sound.look().running
+        assert record(30, false, 50).len() == 50
+    }
+}
+
+test "forgetting takes also what the microphone still has" {
+    provide { Counted } {
+        Standby.tend(0, true)
+        Sound.hear(900)
+        Standby.tend(10, true)
+        Sound.hear(40)
+        Standby.forget()
+        assert record(20, true, 50).len() == 50
+    }
+}
+
+test "a microphone that gives nothing is opened again, less and less often, and at once by the key" {
+    provide { Counted } {
+        Standby.tend(0, true)
+        Standby.tend(MIC_SILENT_MS, true)
+        assert !Sound.look().running
+        Standby.tend(MIC_SILENT_MS + RETRY_MS - 1, true)
+        assert Sound.look().starts == 1
+        Standby.tend(MIC_SILENT_MS + RETRY_MS, true)
+        assert Sound.look().starts == 2 && Sound.look().running
+        // Silent for a second only, but the key does not trust it.
+        assert record(MIC_SILENT_MS + RETRY_MS + 1_000, true, 20).len() == 20
+        assert Sound.look().starts == 3
+    }
+}
+
+test "a microphone that cannot be opened is tried again later, and the key says why" {
+    provide { Counted } {
+        Sound.break_it(true)
+        for now in 0..600u64 { Standby.tend(now * 1_000, true) }
+        let tries = Sound.look().starts
+        assert tries > 5 && tries < 20
+        assert (try ports.Mic.start()) == .Err(no_device())
+        Sound.break_it(false)
+        Standby.tend(600_000 + RETRY_MAX_MS, true)
+        assert Sound.look().running
+    }
+}
+
+test "after a sleep or a full queue the old sound is not put before the new" {
+    provide { Counted } {
+        Standby.tend(0, true)
+        Sound.hear(900)
+        Standby.tend(10, true)
+        // The machine slept.
+        Sound.hear(30)
+        assert record(3_600_000, true, 50)[0] == 901.0
+        Sound.hear(900)
+        Sound.drop_some(5)
+        Standby.tend(3_600_100, true)
+        Sound.hear(40)
+        let heard = record(3_600_110, true, 50)
+        assert heard.len() == 90 && whole(heard)
+    }
+}
+
+test "only what a recording lost itself counts as lost" {
+    provide { Counted } {
+        Standby.tend(0, true)
+        Sound.hear(10)
+        Sound.drop_some(7)
+        Standby.tend(10, true)
+        Sound.hear(10)
+        Standby.tend(20, true)
+        ports.Mic.start()?
+        assert ports.Mic.dropped() == 0
+        Sound.drop_some(3)
+        assert ports.Mic.dropped() == 3
+        ports.Mic.stop()
+        assert ports.Mic.dropped() == 3
+        ports.Mic.start()?
+        assert ports.Mic.dropped() == 0
+    }
+}

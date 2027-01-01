@@ -1,0 +1,76 @@
+/// The microphone that is kept ready, in the composed app and next to a clip that plays.
+namespace crastu.warm_tests
+
+test "the setting keeps the microphone open, and the recording begins before the key" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let log = crastu.composed_tests.run(tmp.path(), .KeptReady, [crastu.composed_tests.heard("the walrus speech"), crastu.composed_tests.heard("the walrus speech")])
+        // 400 ms more than what was said, then none.
+        assert log.count("dictation a recording ended length_ms=1400 first_sample_ms=0") == 1
+        assert log.count("dictation a recording ended length_ms=1000 first_sample_ms=") == 1
+    }
+}
+
+fn kept_ready(mut r: crastu.composed_tests.Rig, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>) needs {
+    ports.Hotkey, ports.Mic, dictation.Standby, ports.Inserter, ports.Permissions, ports.MenuBar, crastu.desk.Desk, crastu.front.Front, std.sys.Clock,
+    shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
+    shell.Cleanup, shell.AgentHost, shell.Approvals, shell.Wipe, crastu.clip_desk.Page, crastu.quiet.Floor, dictation.fakes.Control, std.Log, std.tasks.Tasks
+} {
+    r.round(line, replies, starts)
+    assert !dictation.fakes.Control.seen().mic_running
+    let _ = r.app.update(.Shell { msg: .Cleanup { msg: .SetKeepMic { on: true } } })
+    r.round(line, replies, starts)
+    assert dictation.fakes.Control.seen().mic_running && !r.app.driver.is_recording()
+    let _ = dictation.fakes.Control.apply(.Hear { samples: 20_000, level: 0.3 })
+    r.round(line, replies, starts)
+    r.speak(line, replies, starts)
+    assert r.until(line, replies, starts) { _a => dictation.fakes.Control.inserted().len() == 1 }
+    assert dictation.fakes.Control.seen().mic_running && dictation.fakes.Control.seen().mic_starts == 1
+    let _ = r.app.update(.Shell { msg: .Cleanup { msg: .SetKeepMic { on: false } } })
+    r.round(line, replies, starts)
+    assert !dictation.fakes.Control.seen().mic_running
+    r.speak(line, replies, starts)
+    assert r.until(line, replies, starts) { _a => dictation.fakes.Control.inserted().len() == 2 }
+    // The app ends with the microphone open, and `run` puts it away.
+    let _ = r.app.update(.Shell { msg: .Cleanup { msg: .SetKeepMic { on: true } } })
+    r.round(line, replies, starts)
+    assert dictation.fakes.Control.seen().mic_running
+    crastu.app.finish(mut r.app, line, replies, 5_000)
+    assert !dictation.fakes.Control.seen().mic_running
+}
+
+test "without a speech model the microphone is not kept open" {
+    provide { dictation.fakes.Fakes, dictation.WarmMic, crastu.speech.Ready, core.NetGate(false), crastu.speech.GuardedMic } {
+        crastu.speech.Readiness.set_model(false)
+        dictation.Standby.tend(0, true)
+        assert !dictation.fakes.Control.seen().mic_running
+        crastu.speech.Readiness.set_model(true)
+        dictation.Standby.tend(1, true)
+        assert dictation.fakes.Control.seen().mic_running
+    }
+}
+
+test "what the open microphone heard of a clip is not part of a dictation" {
+    provide { dictation.fakes.Fakes, crastu.player_tests.FakePlayer, crastu.clip_outside.AskedLive, dictation.WarmMic, crastu.clip_outside.HushingMic } {
+        dictation.Standby.tend(0, true)
+        crastu.clip_outside.Asked.put("one")
+        crastu.player_tests.Scene.put(film.PlayerState { playing: true })
+        let _ = dictation.fakes.Control.apply(.Hear { samples: 9_000, level: 0.3 })
+        dictation.Standby.tend(20, true)
+        // And what came since the last round.
+        let _ = dictation.fakes.Control.apply(.Hear { samples: 300, level: 0.3 })
+        ports.Mic.start()?
+        let heard: Vec<f32> = []
+        assert ports.Mic.drain(mut heard) == 0
+        ports.Mic.stop()
+        // The clip ended long ago: now there is something before the key again.
+        crastu.clip_outside.Asked.put("one")
+        crastu.player_tests.Scene.put(film.PlayerState { playing: false })
+        let _ = dictation.fakes.Control.apply(.Hear { samples: 300, level: 0.3 })
+        dictation.Standby.tend(40, true)
+        ports.Mic.start()?
+        assert ports.Mic.drain(mut heard) == 300
+        ports.Mic.stop()
+    }
+}
