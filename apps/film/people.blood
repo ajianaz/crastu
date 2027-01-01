@@ -6,9 +6,21 @@ namespace film
 
 /// One `FaceSpan` in seconds of the film, which may begin before the film. `x` and `y` are its middle.
 @derive(Copy, Eq, Show)
-priv struct Stay { start: f64, end: f64, x: f64, y: f64, w: f64, h: f64 }
+priv struct Stay {
+    start: f64
+    end: f64
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+    /// Whether it took more than one look, so the person sat there until about the end.
+    sat: bool = false
+}
 
 priv fn Stay.middle(a: Stay) -> f64 { (a.start + a.end) / 2.0 }
+
+/// How long the person may have been on the way after the middle of the stay, or before it.
+priv fn Stay.free(a: Stay) -> f64 { if a.sat { SETTLED } else { (a.end - a.start) / 2.0 } }
 
 priv fn Stay.seen(a: Stay) -> Seen { Seen { x: a.x, y: a.y, w: a.w, h: a.h, weight: 0.0 } }
 
@@ -30,6 +42,14 @@ priv const MISSED: f64 = 1.5
 priv const NEAR: f64 = 0.8
 priv const STRIDE: f64 = 5.0
 priv const LONGEST_STEP: f64 = 4.0
+/// One look of older facts is 2 to 3 s long where another follows, one of a close reading up to 0.4 s, in
+/// seconds. A stay that took more than one look ends about where it says: whoever sat there was there
+/// until then, and a face far away right after is somebody else.
+priv const OLD_LOOK: f64 = 1.9
+priv const LONGEST_LOOK: f64 = 3.0
+priv const CLOSE_LOOK: f64 = 0.5
+/// How far off the end of such a stay may be.
+priv const SETTLED: f64 = 0.2
 
 /// The people of the source seen between two times of the film.
 priv fn people_between(facts: ports.Facts, s: Stretch, from: f64, to: f64) -> Vec<Person> {
@@ -44,6 +64,8 @@ priv fn people_between(facts: ports.Facts, s: Stretch, from: f64, to: f64) -> Ve
     stays.sort_by({ (a: Stay, b: Stay) -> Ordering =>
         if a.start < b.start { .Less } else if a.start > b.start { .Greater } else if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal }
     })
+    let look = one_look(stays)
+    for i in 0..stays.len() { stays[i].sat = stays[i].end - stays[i].start > look }
     let all: Vec<Vec<Stay>> = []
     let at: u64 = 0
     while at < stays.len() {
@@ -71,16 +93,31 @@ priv fn people_between(facts: ports.Facts, s: Stretch, from: f64, to: f64) -> Ve
     [Person { mean: mean_of(stays, from, to), stays: stays.clone() } for stays in all]
 }
 
+/// How long a stay of a single look is at most. The looks of older facts are as long as each other all
+/// through a shot, so every stay is one of them or some; a close reading ends stays anywhere.
+priv fn one_look(stays: [Stay]) -> f64 {
+    let least = std.f64.INFINITY
+    for a in stays { least = std.f64.min(least, a.end - a.start) }
+    if least < OLD_LOOK { return CLOSE_LOOK }
+    for a in stays {
+        let looks = (a.end - a.start) / least
+        if (looks - std.f64.round(looks)).abs() * least > 0.05 { return CLOSE_LOOK }
+    }
+    std.f64.min(least, LONGEST_LOOK) + 0.05
+}
+
 /// How unlikely it is that `next` is the person of `stays`, in sizes of the face. Infinite: it is not.
 priv fn strangeness(stays: [Stay], next: Stay) -> f64 {
     let last = stays[stays.len() - 1]
     // Nobody is in two places.
     if next.start < last.end - 0.001 { return std.f64.INFINITY }
     let away = distance(last, last.x, last.y, next)
-    let step = next.middle() - last.middle()
-    if next.start - last.end > MISSED { return if away <= 1.0 { away } else { std.f64.INFINITY } }
+    let (step, gap) = (next.middle() - last.middle(), next.start - last.end)
+    if gap > MISSED { return if away <= 1.0 { away } else { std.f64.INFINITY } }
+    // From one seat to another somebody is seen on the way.
+    if last.sat && next.sat && away > 1.0 { return std.f64.INFINITY }
     let size = std.f64.ln(next.w * next.h / (last.w * last.h)).abs() / 2.0
-    if away > NEAR + std.f64.min(step * STRIDE, LONGEST_STEP) || size > 0.8 { return std.f64.INFINITY }
+    if away > NEAR + std.f64.min((last.free() + gap + next.free()) * STRIDE, LONGEST_STEP) || size > 0.8 { return std.f64.INFINITY }
     // Standing still is as good as going on, but not for somebody who was on the way.
     let headed = if stays.len() > 1 && last.start - stays[stays.len() - 2].end <= MISSED {
         let before = stays[stays.len() - 2]
