@@ -68,21 +68,16 @@ Send `.History(.Refresh)` after a deletion too: a text may have come in meanwhil
 | `Voices.looks_at(project, paragraph)` | another one comes on screen | Publishes their details |
 | `Voices.playback()` | every turn | The player: which take, whether it plays, and where |
 | `Voices.order(number, o)` | after a click | Starts the work on another thread and returns. `VoiceOrder` says what each one means |
+| `Voices.take_answer()` | every turn | What came of each order, by its number: done, what it made, or why not. It may come only when `snapshot` has the change |
 | `Voices.take_problem()` | every turn | Why something did not work, once, as a sentence without a path |
 
 - **Orders are numbered.** The page shows at once what an order does, and takes a snapshot only when its `orders_seen` has the last number. So an order that takes long has to count as seen when its work begins.
-- **A paragraph is saved with every key**, as an `Edit`. An empty one, or one that is too long, waits in the field.
 - **`PARAGRAPHS_SHOWN`** paragraphs are on screen at once, so that a script of 2000 stays quick.
 - **The model of the built-in voices** is the catalogue's `supertonic-3`. While it is missing the page shows its card, which downloads it through `Models` like any other.
-- **A typed key** is in the form only until it is saved, or until the page or the window is left.
-
-### Voice and Settings, Voice engines
-
-`voice_data.blood` has one more service, `Voices`, and `shell.exchange_voice(mut s)` to call once per turn of the loop, like `exchange_clips` below. Until the first call there is no Voice page. `apps/studio` has the real one and `shell.FakeVoice` one in memory.
-
-- Every order has a number. The page ignores snapshots from before its last one, so publish with `orders_seen` after every order, also when it did nothing.
-- Call `shell.leave_voice(mut s)` once when the app ends: it passes on the last orders, and adds the paragraph that was typed and not added.
-- Text is passed on with every key. A paragraph that is empty or over `LONGEST_PARAGRAPH` is not; the page says so.
+- **A typed key** is in the form only until it is saved, or until the page or the window is left. The rest of the form stays until the app says that the engine is saved.
+- **Publish after every order**, also when it did nothing. While the database does not take an order, leave `orders_seen` before it.
+- **What is typed is never lost** (`voice_text.blood`). A text that can be a paragraph is ordered with every key. Any other one (empty, over `LONGEST_PARAGRAPH`, or without a letter or a digit, the rule of `utterance.has_words`) stays in its field and goes to the app as `KeepDraft`, which gives it back in `OpenVoice.drafts` and `fresh`. An order that is refused gives its text back to the field.
+- **When the app ends**, call `shell.leave_voice(mut s)` once: it passes on the last orders, and adds the paragraph that was typed and not added.
 - `Fit` marks a take of older words, or of another voice or speed. Both stay playable. Only a take of the words of now can be exported.
 
 ### The Clipper and Settings, Storage

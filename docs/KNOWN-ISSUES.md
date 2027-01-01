@@ -44,6 +44,7 @@ What does not work yet, or works differently than you may expect. [ARCHITECTURE.
 - Offline also stops a voice server on your own computer.
 - MP3 needs FFmpeg. M4A needs macOS or FFmpeg.
 - A paragraph has at most 5,000 bytes and a project at most 2,000 paragraphs.
+- One export has at most half an hour of sound. The page says so when a script gets longer. A project cannot be divided with one click: duplicate it, and delete one half in each.
 - Import reads plain text only, in UTF-8.
 
 ## Edit

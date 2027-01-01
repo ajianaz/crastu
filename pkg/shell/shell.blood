@@ -83,6 +83,7 @@ pub enum Question {
     DeleteProject { id: str }
     DeleteVoiceProject { id: i64 }
     DeleteParagraph { id: i64 }
+    JoinParagraphs { paragraph: i64, next: i64 }
     DeleteTake { id: i64 }
     DeleteEngine { id: i64 }
 }
@@ -117,14 +118,16 @@ pub fn start() -> State needs { ports.Permissions, Settings, Offline, Models, Ag
 }
 
 /// Whether something lies over the window and holds the focus.
-priv fn is_covered(s: State) -> bool { s.palette is .Some(_) || s.question is .Some(_) || s.edit.form is .Some(_) && s.nav.page == Page.Edit || s.edit.export is .Some(_) }
+priv fn is_covered(s: State) -> bool {
+    s.palette is .Some(_) || s.question is .Some(_) || s.voice_export() is .Some(_) || s.edit.export is .Some(_) || s.edit.form is .Some(_) && s.nav.page == Page.Edit
+}
 
 /// Applies one message. Returns where the focus has to go, when it has to move.
 pub fn update(
     mut s: State,
     move msg: Msg,
 ) -> Option<Focus> needs { ports.Permissions, Settings, Offline, Models, Agents, History, Desktop } {
-    let was_covered = is_covered(s)
+    let (was_covered, had_palette) = (is_covered(s), s.palette is .Some(_))
     let (sent, from, to) = match move msg {
         .By { from, to, msg: inner } => (inner, Option.Some(from), to)
         other => (other, Option<u64>.None, Option<u64>.None)
@@ -134,6 +137,8 @@ pub fn update(
     if covered && !was_covered { s.opener = from }
     let back = if was_covered && !covered { std.mem.replace(mut s.opener, .None) } else if covered { Option<u64>.None } else { to }
     let focus = std.mem.replace(mut s.focus, .None)
+    // The palette was open over this window.
+    if covered && had_palette && s.palette is .None && s.question is .None && focus is .None { return .Some(.ExportDialog) }
     if focus is .None && back is .Some(id) { return .Some(.Control(id)) }
     focus
 }
@@ -229,10 +234,11 @@ priv fn go(mut s: State, to: Nav) needs { Offline, Models, Agents, History, Desk
     }
 }
 
-/// What no page may keep: typed keys, and sound that goes on.
+/// What no page may keep: typed keys, an open window, and sound that goes on.
 priv fn leave(mut s: State) {
     forget_typed_key(mut s.cleanup)
-    s.voice.engines.form = .None
+    forget_engine_key(mut s.voice)
+    s.voice.export = .None
     s.voice.list = .None
     pause_take(mut s.voice)
     pause(mut s.clips)
@@ -266,6 +272,7 @@ priv fn confirm(mut s: State, q: Question) needs { Models, Agents, History } {
         .DeleteProject { id } => s.editor.ask(.DeleteForever { project: id.clone() })
         .DeleteVoiceProject { id } => voice_order(mut s.voice, .DeleteProject(id))
         .DeleteParagraph { id } => voice_order(mut s.voice, .Delete(id))
+        .JoinParagraphs { paragraph, next } => voice_order(mut s.voice, .Merge { paragraph, next })
         .DeleteTake { id } => { if s.voice.playback.take == Option.Some(id) { pause_take(mut s.voice) }; voice_order(mut s.voice, .DeleteTake(id)) }
         .DeleteEngine { id } => voice_order(mut s.voice, .DeleteEngine(id))
     }
@@ -322,6 +329,7 @@ priv fn question_text(s: State, q: Question) -> (str, str, str) {
             ("Delete $name?", "Its script and every take are deleted from this computer. Files you exported stay. This cannot be undone.", "Delete")
         }
         .DeleteParagraph { .. } => ("Delete this paragraph?", "Its text and its takes are deleted from this computer. This cannot be undone.", "Delete")
+        .JoinParagraphs { .. } => ("Join the two paragraphs?", "The takes of the second one are deleted from this computer, and those of the first one are of its older text then. This cannot be undone.", "Join")
         .DeleteTake { .. } => ("Delete this take?", "The sound is deleted from this computer. This cannot be undone.", "Delete")
         .DeleteEngine { id } => {
             let name = match s.voice.known.own.find_index({ e => e.id == id }) { .Some(i) => clean(s.voice.known.own[i].facts.name, LABEL_MAX), .None => "this engine" }

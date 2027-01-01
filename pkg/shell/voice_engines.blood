@@ -30,7 +30,13 @@ priv struct EngineForm {
 }
 
 @derive(Eq)
-priv struct EnginesState { form: Option<EngineForm> = .None }
+priv struct EnginesState {
+    form: Option<EngineForm> = .None
+    /// The order that saves the form, which stays until that is done.
+    saving: Option<u64> = .None
+    /// Something was typed since.
+    changed: bool = false
+}
 
 @derive(Eq, Show)
 pub enum EngineMsg {
@@ -53,18 +59,19 @@ priv const ENGINE_TERMS: [VoiceTerms; 4] = [.Unknown, .Allowed, .Conditional, .D
 
 priv fn update_engines(mut s: State, move msg: EngineMsg) {
     match move msg {
-        .Add => s.voice.engines.form = .Some(EngineForm {})
-        .Change { id } => for e in s.voice.known.own { if e.id == id { s.voice.engines.form = .Some(form_of(e)) } }
-        .Close => s.voice.engines.form = .None
+        .Add => if s.voice.engines.form is .None { s.voice.engines.form = .Some(EngineForm {}) }
+        .Change { id } => if s.voice.engines.form is .None { for e in s.voice.known.own { if e.id == id { s.voice.engines.form = .Some(form_of(e)) } } }
+        .Close => { s.voice.engines.form = .None; s.voice.engines.saving = .None }
         .SetKind { kind } => on_form(mut s.voice) { mut f => f.kind = kind }
         .SetWritesFile { on } => on_form(mut s.voice) { mut f => f.writes_file = on }
         .SetTerms { terms } => on_form(mut s.voice) { mut f => f.terms = terms }
         .Typed { field, text } => { let t = text.text.clone(); on_form(mut s.voice) { mut f => set_field(mut f, field, t) } }
         .KeyTyped { key } => on_form(mut s.voice) { mut f => f.key = key.clone() }
-        .Save => if s.voice.engines.form.clone() is .Some(f) && form_problem(f) is .None {
+        .Save => if s.voice.engines.form.clone() is .Some(f) && form_problem(f) is .None && s.voice.engines.saving is .None {
             let key: Option<Secret> = if f.kind == EngineKind.Server && !f.key.reveal().trim().is_empty() { .Some(Secret.new(f.key.reveal().trim())) } else { .None }
             voice_order(mut s.voice, .SaveEngine { id: f.id, engine: facts_of(f), key })
-            s.voice.engines.form = .None
+            s.voice.engines.saving = .Some(s.voice.last_order)
+            s.voice.engines.changed = false
         }
         .AskDelete { id } => if s.voice.known.own.any({ e => e.id == id }) { ask(mut s, .DeleteEngine(id)) }
         .ForgetKey { id } => voice_order(mut s.voice, .ForgetKey(id))
@@ -74,11 +81,22 @@ priv fn update_engines(mut s: State, move msg: EngineMsg) {
 }
 
 /// One test at a time.
-priv fn can_test_engine(k: VoiceSnapshot, id: i64) -> bool { k.own.any({ e => e.id == id }) && !k.own.any({ e => e.trial is .Running }) }
+priv fn can_test_engine(k: VoiceSnapshot, id: i64) -> bool { k.own.any({ e => e.id == id && e.losing is .None }) && !k.own.any({ e => e.trial is .Running }) }
+
+/// A typed key is not kept on a page that is not in view.
+priv fn forget_engine_key(mut c: VoiceState) {
+    if c.engines.form.clone() is .Some(f) { c.engines.form = .Some(EngineForm { key: Secret.new(""), ..f }) }
+}
+
+/// The engine `id` is saved. A form that was changed since stays, and is for that engine.
+priv fn close_saved(mut c: VoiceState, id: Option<i64>) {
+    if c.engines.changed && c.engines.form.clone() is .Some(f) { c.engines.form = .Some(EngineForm { id: if f.id is .Some { f.id } else { id }, ..f }) } else { c.engines.form = .None }
+}
 
 priv fn on_form(mut c: VoiceState, edit: |mut EngineForm| -> ()) {
     let .Some(f) = c.engines.form.clone() else { return }
     edit(mut f)
+    c.engines.changed = true
     c.engines.form = .Some(move f)
 }
 
@@ -230,9 +248,9 @@ pub fn State.engines_page(s: State) -> EnginesPage {
         about: "Besides the built-in voices, Crastu can speak through a server or a program of yours. They run on your terms: you say what their licence allows, and every export shows it."
         add: Button { enabled: s.voice.engines.form is .None, ..button(.Secondary, "Connect an engine", engine_msg(.Add)) }
         built_in: match find_model(s.models, BUILT_IN_ENGINE) { .Some(i) => .Some(model_card(s.models.rows[i], s.offline)), .None => .None }
-        cards: [engine_card(e, k) for e in k.own]
+        cards: [engine_card(e, k, s.voice.engines.form is .None) for e in k.own]
         empty: if k.own.is_empty() && s.voice.engines.form is .None { .Some(Empty { title: "No engines of your own", text: "Connect a server with OpenAI's speech API, or a program that reads text and writes a WAV file." }) } else { .None }
-        form: match s.voice.engines.form { .Some(f) => .Some(form_part(f, k)), .None => .None }
+        form: match s.voice.engines.form { .Some(f) => .Some(form_part(f, k, s.voice.engines.saving is .Some)), .None => .None }
     }
 }
 
@@ -249,14 +267,15 @@ priv fn licence_link(l: VoiceLicence) -> Option<Button> {
     if l.url.starts_with("https://") || l.url.starts_with("http://") { .Some(button(.Ghost, "Read the licence", .Voice(.ReadLicence(l.url.clone())))) } else { .None }
 }
 
-priv fn engine_card(e: UserEngine, k: VoiceSnapshot) -> EngineCard {
+priv fn engine_card(e: UserEngine, k: VoiceSnapshot, can_change: bool) -> EngineCard {
     let x = e.facts
+    let stays = e.losing is .None
     let buttons: Vec<Button> = [
         Button { enabled: can_test_engine(k, e.id), ..button(.Secondary, if e.trial is .Running { "Testing" } else { "Test" }, engine_msg(.Test(e.id))) },
-        button(.Ghost, "Change", engine_msg(.Change(e.id))),
+        Button { enabled: can_change && stays, ..button(.Ghost, "Change", engine_msg(.Change(e.id))) },
     ]
-    if e.has_key { buttons.push(button(.QuietDanger, "Remove key", engine_msg(.ForgetKey(e.id)))) }
-    buttons.push(button(.QuietDanger, "Delete", engine_msg(.AskDelete(e.id))))
+    if e.has_key { buttons.push(Button { enabled: stays, ..button(.QuietDanger, if e.losing == Option.Some(EngineLoss.Key) { "Removing key" } else { "Remove key" }, engine_msg(.ForgetKey(e.id))) }) }
+    buttons.push(Button { enabled: stays, ..button(.QuietDanger, if e.losing == Option.Some(EngineLoss.All) { "Deleting" } else { "Delete" }, engine_msg(.AskDelete(e.id))) })
     EngineCard {
         id: e.id, name: clean(x.name, LABEL_MAX)
         about: match x.spec {
@@ -267,7 +286,7 @@ priv fn engine_card(e: UserEngine, k: VoiceSnapshot) -> EngineCard {
         licence: clean(x.licence.name, LABEL_MAX)
         licence_link: licence_link(x.licence)
         note: if x.licence.note == "" { .None } else { .Some(clean(x.licence.note, 4 * DETAIL_MAX)) }
-        agents: Switch { label: "Agents may use it", on: e.for_agents, enabled: true, msg: engine_msg(.LetAgents { id: e.id, yes: !e.for_agents }) }
+        agents: Switch { label: "Agents may use it", on: e.for_agents, enabled: stays, msg: engine_msg(.LetAgents { id: e.id, yes: !e.for_agents }) }
         buttons
         result: match e.trial {
             .Idle => .None
@@ -282,7 +301,7 @@ priv fn input_of(field: EngineField, label: str, placeholder: str, text: str) ->
     EngineInput { field, text: TextField { label: label.clone(), placeholder: placeholder.clone(), text: text.clone() } }
 }
 
-priv fn form_part(f: EngineForm, k: VoiceSnapshot) -> EngineFormPart {
+priv fn form_part(f: EngineForm, k: VoiceSnapshot, saving: bool) -> EngineFormPart {
     let is_server = f.kind == EngineKind.Server
     let has_key = match f.id { .Some(id) => k.own.any({ e => e.id == id && e.has_key }), .None => false }
     let inputs: Vec<EngineInput> = [input_of(.Name, "Name", "Kokoro at home", f.name)]
@@ -321,7 +340,7 @@ priv fn form_part(f: EngineForm, k: VoiceSnapshot) -> EngineFormPart {
             selected: std.slice.find_index(ENGINE_TERMS, { t => t == f.terms }) ?? 0
             msgs: [engine_msg(.SetTerms(t)) for t in ENGINE_TERMS]
         }
-        save: Button { enabled: problem is .None, ..button(.Primary, "Save", engine_msg(.Save)) }
+        save: Button { enabled: problem is .None && !saving, ..button(.Primary, if saving { "Saving" } else { "Save" }, engine_msg(.Save)) }
         problem
         cancel: button(.Secondary, "Cancel", engine_msg(.Close))
     }

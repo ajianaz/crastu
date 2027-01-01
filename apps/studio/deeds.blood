@@ -10,7 +10,7 @@ pub fn do_deeds(place: voiceover.Place) needs {
     Board, provider.SpeechServers, ports.Secrets, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log
 } {
     while true {
-        let .Some(d) = Board.next_deed(500) else { if Board.is_stored() { break } else { continue } }
+        let .Some(d) = Board.next_deed(500) else { if Board.has_ended() { break } else { continue } }
         // Of the last ones only the keys count: the cleaning stays owed, and nobody waits for a test.
         if Board.is_closed() && d is .Scrub | .Try { .. } { continue }
         try {
@@ -24,7 +24,8 @@ pub fn do_deeds(place: voiceover.Place) needs {
                 _ => Board.say(NO_DATABASE)
             }
         }
-        Board.tell(.Done)
+        // Also when it failed: then the engine is still there.
+        Board.tell(match d { .ForgetKey { engine } | .Remove { engine } => .Lost { engine }, _ => .Done })
     }
 }
 
@@ -51,9 +52,8 @@ priv fn do_deed(d: Deed, place: voiceover.Place) needs {
         }
         .Try { engine } => {
             let .Some(e) = voice.own_engine(engine)? else { fail cannot("This voice engine is not there any more") }
-            let began = std.sys.Clock.now()
-            provide { UntilClosed } { try_engine(e, place)? }
-            Board.tell(.Tried { engine, result: .Ok((std.sys.Clock.now() - began) / 1_000_000) })
+            let ms = provide { UntilClosed } { try_engine(e, place)? }
+            Board.tell(.Tried { engine, result: .Ok(ms) })
         }
     }
 }
@@ -61,8 +61,8 @@ priv fn do_deed(d: Deed, place: voiceover.Place) needs {
 /// A test ends with the app.
 priv layer UntilClosed: ports.SpeechPace needs { Board } { fn go_on(_done: f32) -> bool { !Board.is_closed() } }
 
-/// Has it say a sentence, and keeps nothing.
-priv fn try_engine(e: voice.OwnEngine, place: voiceover.Place) needs {
+/// Has it say a sentence, and keeps nothing. Returns how long the sound is, in milliseconds.
+priv fn try_engine(e: voice.OwnEngine, place: voiceover.Place) -> u64 needs {
     provider.SpeechServers, ports.Secrets, ports.SpeechPace, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random
 } fails { ports.Failure } {
     let (voices, languages) = match e.spec { .Server { voices, languages, .. } => (voices.clone(), languages.clone()), .Command { spec } => (spec.voices.clone(), spec.languages.clone()) }
@@ -84,6 +84,7 @@ priv fn try_engine(e: voice.OwnEngine, place: voiceover.Place) needs {
         }
     }
     if speech.samples.is_empty() || speech.rate == 0 { fail cannot("It answered without any sound") }
+    speech.samples.len() * 1000 / speech.rate.to_u64()
 }
 
 /// As `voiceover.save_key` wrote it: the server and then its key. A key of another server is not sent.

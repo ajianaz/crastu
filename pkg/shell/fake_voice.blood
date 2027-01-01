@@ -18,7 +18,12 @@ pub struct VoiceWorld {
     pub complaints: Vec<str> = []
     /// Orders are kept in `held` and not seen.
     pub is_slow: bool = false
-    pub held: Vec<VoiceOrder> = []
+    pub held: Vec<(u64, VoiceOrder)> = []
+    /// Why the next orders are not done.
+    pub refuses: Option<str> = .None
+    /// The user closes the file dialog of `Import` without choosing.
+    pub cancels: bool = false
+    priv answers: Vec<VoiceAnswer> = []
     /// Every order, as text.
     pub orders: Vec<str> = []
     /// Why speaking fails.
@@ -26,6 +31,8 @@ pub struct VoiceWorld {
     pub looks_at: (Option<i64>, Option<i64>)
     priv queue: Vec<i64> = []
     priv wants: Option<VoiceFile> = .None
+    /// The paragraphs that orders added.
+    priv added: Map<u64, i64> = Map.new()
 }
 
 pub fn VoiceWorld.new() -> VoiceWorld {
@@ -54,7 +61,13 @@ pub layer FakeVoice: Voices, FakeVoiceControl {
     let state: std.sync.Shared<std.sync.Mutex<KeptVoice>> = std.sync.Shared.new_mutex(KeptVoice { world: VoiceWorld.new(), revision: 1 })
 
     fn voice_world() -> VoiceWorld { state.with_mutex { mut k => k.world.clone() } }
-    fn set_voice_world(w: VoiceWorld) { state.with_mutex { mut k => k.world = w.clone(); k.revision += 1 } }
+    fn set_voice_world(w: VoiceWorld) {
+        state.with_mutex { mut k =>
+            k.world = w.clone()
+            if !w.is_slow { for (number, o) in std.mem.take(mut k.world.held) { answer_order(mut k.world, number, o) } }
+            k.revision += 1
+        }
+    }
     fn step_voice(part: f32) { state.with_mutex { mut k => step_voices(mut k.world, part); k.revision += 1 } }
 
     fn revision() -> u64 { state.with_mutex { mut k => k.revision } }
@@ -64,11 +77,27 @@ pub layer FakeVoice: Voices, FakeVoiceControl {
     fn order(number: u64, o: VoiceOrder) {
         state.with_mutex { mut k =>
             k.world.orders.push("$o")
-            if k.world.is_slow { k.world.held.push(o.clone()) } else { take_voice_order(mut k.world, o); k.world.known.orders_seen = number }
+            if k.world.is_slow { k.world.held.push((number, o.clone())) } else { answer_order(mut k.world, number, o) }
             k.revision += 1
         }
     }
+    fn take_answer() -> Option<VoiceAnswer> { state.with_mutex { mut k => k.world.answers.try_remove(0) } }
     fn take_problem() -> Option<str> { state.with_mutex { mut k => k.world.complaints.try_remove(0) } }
+}
+
+priv fn answer_order(mut w: VoiceWorld, number: u64, o: VoiceOrder) {
+    let before = w.next
+    w.known.orders_seen = number
+    if w.refuses.clone() is .Some(why) {
+        w.complaints.push(why.clone())
+        w.answers.push(VoiceAnswer { number, refused: .Some(why) })
+        return
+    }
+    take_voice_order(mut w, number, o)
+    // The first new id is the project, the paragraph or the engine.
+    let makes = o is .SaveEngine { .. } | .NewProject { .. } | .Import | .Duplicate { .. } | .Add { .. } | .Split { .. }
+    if o is .Add { .. } { w.added.insert(number, before + 1) }
+    w.answers.push(VoiceAnswer { number, made: if makes && w.next > before { .Some(before + 1) } else { .None } })
 }
 
 priv fn seen_from(w: VoiceWorld) -> VoiceSnapshot {
@@ -115,10 +144,10 @@ priv fn make_project(mut w: VoiceWorld, name: str, choice: VoiceChoice, texts: V
     w.scripts.push(OpenVoice { id, choice: choice.clone(), paragraphs })
 }
 
-priv fn take_voice_order(mut w: VoiceWorld, o: VoiceOrder) {
+priv fn take_voice_order(mut w: VoiceWorld, number: u64, o: VoiceOrder) {
     match o {
         .NewProject { name } => make_project(mut w, name.text, VoiceChoice {}, [])
-        .Import => { let texts = w.file.clone(); make_project(mut w, "script", VoiceChoice {}, texts) }
+        .Import => if !w.cancels { let texts = w.file.clone(); make_project(mut w, "script", VoiceChoice {}, texts) }
         .Duplicate { project } => if w.scripts.find_index({ x => x.id == project }) is .Some(i) {
             let (choice, texts) = (w.scripts[i].choice.clone(), [p.text.clone() for p in w.scripts[i].paragraphs])
             make_project(mut w, "Copy", choice, texts)
@@ -131,6 +160,7 @@ priv fn take_voice_order(mut w: VoiceWorld, o: VoiceOrder) {
         .StopExport => if w.known.export.clone() is .Some(e) { w.known.export = .Some(VoiceExport { project: e.project, state: .Cancelled }) }
         .SaveEngine { id, engine, key } => save_engine(mut w, id, engine, key is .Some)
         .DeleteEngine { id } => { w.known.own.retain { e => e.id != id }; w.known.engines.retain { e => e.id != "own-$id" } }
+        .ForgetKey { id } => for e in mut w.known.own { if e.id == id { e.has_key = false } }
         .DeleteTake { take } => {
             for entry in mut w.takes { entry.1.retain { t => t.id != take } }
             on_scripts(mut w) { mut k => apply_voice_order(mut k, o) }
@@ -141,15 +171,20 @@ priv fn take_voice_order(mut w: VoiceWorld, o: VoiceOrder) {
         .Edit { paragraph, text } => {
             for x in w.scripts.clone() { for p in x.paragraphs { if p.id == paragraph && p.text != text.text { age_takes(mut w, paragraph) } } }
             on_scripts(mut w) { mut k => apply_voice_order(mut k, o) }
+            for x in mut w.scripts { x.drafts.retain { d => d.0 != paragraph } }
+        }
+        .KeepDraft { project, paragraph, text } => for x in mut w.scripts {
+            if x.id != project { continue }
+            if paragraph is .Some(id) { x.drafts.retain { d => d.0 != id }; if text.text != "" { x.drafts.push((id, text.text.clone())) } } else { x.fresh = text.text.clone() }
         }
         .DeleteProject { project } => { w.scripts.retain { x => x.id != project }; w.known.projects.retain { p => p.id != project } }
-        .Add { project, after, text } => { let id = new_id(mut w); for x in mut w.scripts { if x.id == project { put_behind(mut x, after, VoiceParagraph { id, text: text.text.clone() }) } } }
+        .Add { project, after, behind, text } => { let id = new_id(mut w); let after = if behind is .Some(n) && w.added.lookup(n) is .Some(other) { Option.Some(other) } else { after }; for x in mut w.scripts { if x.id == project { x.fresh = ""; put_behind(mut x, after, VoiceParagraph { id, text: text.text.clone() }) } } }
         .Split { paragraph, first, second } => {
             let id = new_id(mut w)
             age_takes(mut w, paragraph)
             for i in 0..w.scripts.len() { let x = w.scripts[i].clone(); cut_in_two(mut x, paragraph, first.text, VoiceParagraph { id, text: second.text.clone() }); w.scripts[i] = move x }
         }
-        .Merge { paragraph } => {
+        .Merge { paragraph, .. } => {
             age_takes(mut w, paragraph)
             for i in 0..w.scripts.len() { let x = w.scripts[i].clone(); join_next(mut x, paragraph); w.scripts[i] = move x }
         }
