@@ -20,6 +20,7 @@ layer ToneServer(asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>): provider.Spe
         if want.text.contains("berhenti") { while go_on(0.5) { } }
         if !go_on(0.0) { fail ports.speech_stopped() }
         if want.text.contains("rusak") { fail ports.Failure { kind: .Model, message: "The server sent only silence" } }
+        if want.text.contains("putus") { fail ports.Failure { kind: .Offline, message: "Could not reach the server" } }
         if want.text.contains("mati") { fail ports.Failure { kind: .Timeout, message: "The server did not answer" } }
         let n = want.text.len() * 2400
         ports.Speech { samples: [(if i % 48 < 24 { 0.05f32 } else { -0.05 }) for i in 0..n], rate: 24000, parts: [] }
@@ -56,7 +57,7 @@ fn result_of(j: jobs.Job) -> str { match j.status { .Done { result } => result.c
 
 /// What the jobs need besides the place.
 layer World = {
-    std.sys.Host, std.tasks.PoolTasks, store.Secrets.Memory, NoVoiceModel, sherpa.Between.Always, jobs.Queue.Live, NoWorker, Exports.Live,
+    std.sys.Host, std.tasks.PoolTasks, store.Secrets.Memory, NoVoiceModel, Turns.Free, jobs.Queue.Live, NoWorker, Exports.Live,
 }
 
 @timeout(ms: 60000)
@@ -146,17 +147,117 @@ test "a paragraph that cannot be spoken does not stop the others, and a server t
                 assert asked.with_mutex { mut list => std.mem.take(mut list).len() } == 3
                 let both = std.json.decode<SpeakResult>(result_of(ended(speak([some[0], none[0], none[1], none[2], none[3]], .{}, .User, true)?)?))?
                 assert both.takes.len() == 1 && [f.paragraph for f in both.failed] == [none[0], none[1], none[2], none[3]]
+                assert [f.message.starts_with("Not tried") for f in both.failed] == [false, false, false, true]
+                // The server fails in other ways too: three are enough, and one when it cannot be reached.
+                let _ = asked.with_mutex { mut list => std.mem.take(mut list).len() }
+                for (word, tries) in [("rusak", 3u64), ("putus", 1)] {
+                    let script = std.text.join(["Awal $tries.", "$word 1", "$word 2", "$word 3", "$word 4", "$word 5"], "\n\n")
+                    let all = [p.id for p in voice.paragraphs(voice.add_project(word, script, choice)?)?]
+                    let some = std.json.decode<SpeakResult>(result_of(ended(speak(all, .{}, .User, true)?)?))?
+                    assert some.takes.len() == 1 && some.failed.len() == 5 && asked.with_mutex { mut list => std.mem.take(mut list).len() } == tries + 1
+                    assert some.failed[tries - 1].message.contains("server") && some.failed[tries].message.starts_with("Not tried")
+                }
             }
         }
     }
 }
 
-layer Waits: sherpa.Between { fn go_on() -> bool { false } }
+/// A Keychain whose dialog the user declines, or that has a key. Counts how often it was asked.
+layer Chain(asked: std.sync.Shared<std.sync.Atomic<u64>>, declines: bool): ports.Secrets {
+    fn get(_name: str) -> Option<str> fails { ports.Failure } {
+        asked.with { n => let _ = n.fetch_add(1, .Relaxed) }
+        if declines { fail ports.Failure { kind: .Permission, message: "macOS refused access" } }
+        .Some("http://localhost:8880\nabc")
+    }
+    fn set(_name: str, _value: str) {}
+    fn delete(_name: str) {}
+}
 
-test "the built-in voice asks whether it may go on, between two pieces" {
-    provide { ports.SpeechPace.Always } {
-        provide { Waits, GivingWay } { assert !ports.SpeechPace.go_on(0.0) }
-        provide { sherpa.Between.Always, GivingWay } { assert ports.SpeechPace.go_on(0.0) }
+@timeout(ms: 60000)
+test "the key of a server is read once for a job, also when the user declines" {
+    let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer { let _ = std.sync.Shared.release_mutex(move asked) }
+    let reads = std.sync.Shared.new(std.sync.Atomic.new<u64>(0))
+    defer { let _ = std.sync.Shared.release(move reads) }
+    for declines in [true, false] {
+        let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("voiceover")? }
+        provide { World, media.Ffmpeg(media.Programs { ffmpeg: "/nowhere", ffprobe: "/nowhere" }), ToneServer(asked) } {
+            defer std.r#test.TempDir.close(move tmp)?
+            let place = place_in(tmp.path())?
+            provide { Chain(reads, declines), VoiceJobs(place), sql.sqlite.Open(place.database, .{}) } {
+                let _ = store.migrate(voice.voice_schema())?
+                let engine = voice.add_engine(server())?
+                let all = [p.id for p in voice.paragraphs(voice.add_project("Satu", "Satu.\n\nDua.\n\nTiga.\n\nEmpat.", voice.Choice { engine: "own-$engine", voice: "ani" })?)?]
+                scope {
+                    let work = fork { jobs.run_jobs(.{}) }
+                    defer std.tasks.Task.join_ok(move work)
+                    defer jobs.Queue.close()
+                    let said = result_of(ended(speak(all, .{}, .User, false)?)?)
+                    assert if declines { said == "failed: macOS refused access" } else { std.json.decode<SpeakResult>(said)?.takes.len() == 4 }
+                    assert reads.with { n => n.swap(0, .Relaxed) } == 1
+                }
+            }
+        }
+    }
+}
+
+layer Told(turn: std.sync.Shared<std.sync.Mutex<Turn>>): Turns { fn now() -> Turn { turn.with_mutex { mut t => t } } }
+
+/// A job that speaks for ever, as far as its pace lets it. Writes its input down when it has its turn.
+layer Speaker(went: std.sync.Shared<std.sync.Mutex<Vec<str>>>): jobs.Worker needs { jobs.Queue, Turns, std.sys.Clock } {
+    fn run(job: jobs.Job) -> str {
+        provide { JobPace(job.id, 0, 1), GivingWay } {
+            while ports.SpeechPace.go_on(0.5) { went.with_mutex { mut list => if !list.contains(job.input) { list.push(job.input.clone()) } } }
+        }
+        "ended"
+    }
+}
+
+fn until(done: || -> bool) needs { std.sys.Clock } { while !done() { std.sys.Clock.sleep(std.time.millis(2)) } }
+
+@timeout(ms: 30000)
+test "a job that is cancelled while it waits for a dictation ends, and the one beside it goes on waiting" {
+    let went = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer { let _ = std.sync.Shared.release_mutex(move went) }
+    let turn = std.sync.Shared.new_mutex<Turn>(.Wait)
+    defer { let _ = std.sync.Shared.release_mutex(move turn) }
+    provide { std.sys.Host, std.tasks.PoolTasks, jobs.Queue.Live, Told(turn), Speaker(went) } {
+        scope {
+            let work = fork { jobs.run_jobs(.{ cpu: 2 }) }
+            defer std.tasks.Task.join_ok(move work)
+            defer jobs.Queue.close()
+            let (one, two) = (jobs.Queue.submit(SPEAK, .Cpu, "one")?, jobs.Queue.submit(SPEAK, .Cpu, "two")?)
+            until({ => [one, two].all({ id => jobs.Queue.job(id) is .Some(j) && j.status is .Running { .. } }) })
+            assert jobs.Queue.cancel(one) && result_of(ended(one)?) == "cancelled"
+            // The other one has neither ended nor spoken.
+            assert jobs.Queue.job(two) is .Some(j) && !j.status.is_finished() && went.with_mutex { mut list => list.is_empty() }
+            turn.with_mutex { mut t => t = .Go }
+            until({ => went.with_mutex { mut list => list.contains("two") } })
+            turn.with_mutex { mut t => t = .End }
+            assert result_of(ended(two)?) == "ended"
+        }
+    }
+}
+
+test "an export that is cancelled while it waits leaves nothing, and no ticket is given twice" {
+    provide { std.sys.Host, jobs.Queue.Live } {
+        let firsts: Vec<u64> = []
+        for _ in 0..2u64 {
+            provide { Exports.Live } {
+                let place = Place { data: "/d", database: "/d/x", models: "/m", ffmpeg: "/nowhere" }
+                let order = ExportOrder { project: 1, folder: "/home/u/Rahasia" }
+                let (one, two) = (export(order, place)?, export(order, place)?)
+                assert Exports.waiting().len() == 2 && jobs.Queue.cancel(one)
+                drop_cancelled()
+                assert [w.1 for w in Exports.waiting()] == [two]
+                firsts.push(Exports.waiting()[0].0)
+                // The next export does it too.
+                assert jobs.Queue.cancel(two)
+                let _ = export(order, place)?
+                assert Exports.waiting().len() == 1
+            }
+        }
+        assert firsts[0] != firsts[1]
     }
 }
 
@@ -266,6 +367,10 @@ test "a key goes only to the server that it was saved for" {
         save_key(e, shell.Secret.new("abc"))?
         assert !key_for(e, url)?.is_empty() && !key_for(e, "http://localhost:8880/v2")?.is_empty()
         assert (try key_for(e, "https://example.com/v1")) is .Err(f) && f.message.contains("another server")
+        // Also when a job has read it, and the address changes under it.
+        let known = Known { key: provider.Key.new("") }
+        known.read_key(e, url)?
+        assert !known.key.is_empty() && (try known.read_key(e, "https://example.com/v1")) is .Err
         assert remove_engine(e)? && ports.Secrets.get(e.secret_name())? is .None && voice.own_engine(id)? is .None
     }
 }

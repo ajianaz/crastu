@@ -18,7 +18,7 @@ Voice projects: a script of paragraphs, takes of each, one picked take per parag
 
 A sound file is named after everything that decides how it sounds: engine and its version, voice, language, speed, quality, number of the reading, and text. So the same paragraph is spoken once, and two paragraphs with the same words share one file. `render(.., again: true)` makes another reading.
 
-The first take of a paragraph's words is picked by itself. After that only `pick` changes it. An agent cannot change what the user picked, until the user changes the paragraph: then that pick says nothing any more. A take of old words stays, but `reading` does not use it. When the old words come back, their last take is picked again.
+The first take of a paragraph's words is picked by itself. After that only `pick` changes it. An agent cannot change what the user picked, until the user changes the paragraph: then that pick says nothing any more. A take of old words stays, but `reading` does not use it. When the old words come back, so does the take that the user had picked for them, or else their last one.
 
 Deleting a take, a paragraph or a project removes the rows, then each file that no other take uses. Call `store.scrub` afterwards, and `sweep_sounds` once when the app starts, before anything is spoken.
 
