@@ -5,6 +5,7 @@
 /// - desk: the database
 /// - engines: downloads and every other job, the reading of films, speech in files (`engines.blood`)
 /// - cutting: the clips (`clip_desk.blood`), with the player next to it
+/// - voices: the voiceovers (`voice_desk.blood`), with threads for dialogs and for the Keychain
 /// - addresses: looks up the host of the user's cleanup model when a recording starts
 /// - keys: the key of that model in the system's store
 /// - trials: the test of that model
@@ -42,7 +43,7 @@ const PROXIES: str = "proxies"
 
 pub fn run(app: crastu.app.Settings, place: Place) -> u8 needs {
     ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, ports.Secrets, ports.Media,
-    sherpa.Stt, mac_media.MediaSys, mac_vision.SenseSys, mix.Speaker, ui.desktop.Host, tls.Tls, std.os.Libc,
+    sherpa.Stt, sherpa.Tts, mac_media.MediaSys, mac_vision.SenseSys, mix.Speaker, ui.desktop.Host, tls.Tls, std.os.Libc,
     std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
     std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
     std.Log, crastu.journal.Journal, jobs.Queue
@@ -68,7 +69,7 @@ fn models_in(dir: Option<str>) -> Option<str> { if dir is .Some(d) { .Some(std.p
 /// The app inside `Outer`, the settings and the gate of the network, with the ears for files that the caller provides.
 pub fn run_with(app: crastu.app.Settings, place: Place) -> u8 needs {
     ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, ports.Secrets, ports.Media,
-    sherpa.Stt, mac_media.MediaSys, mac_vision.SenseSys, mix.Speaker, ui.desktop.Host, tls.Tls, std.os.Libc,
+    sherpa.Stt, sherpa.Tts, mac_media.MediaSys, mac_vision.SenseSys, mix.Speaker, ui.desktop.Host, tls.Tls, std.os.Libc,
     sherpa.Engines, crastu.engines.FileEars, crastu.engines.Ending, crastu.quiet.Floor, crastu.approvals.Board, crastu.prefs.Prefs, core.NetSwitch, ports.NetGate,
     std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
     std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
@@ -94,13 +95,13 @@ pub fn run_with(app: crastu.app.Settings, place: Place) -> u8 needs {
 
 priv fn run_threads(o: crastu.app.Settings, place: Place, right: std.sync.Channel<jobs.Owner>) -> u8 needs {
     ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, ports.Secrets, ports.Media,
-    sherpa.Stt, mac_media.MediaSys, mac_vision.SenseSys, mix.Speaker, ui.desktop.Host, proxy.Proxies, tls.Tls, std.os.Libc,
+    sherpa.Stt, sherpa.Tts, mac_media.MediaSys, mac_vision.SenseSys, mix.Speaker, ui.desktop.Host, proxy.Proxies, tls.Tls, std.os.Libc,
     sherpa.Engines, crastu.engines.FileEars, crastu.engines.Ending, crastu.quiet.Floor, crastu.approvals.Board, crastu.prefs.Prefs, core.NetSwitch, ports.NetGate,
     std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
     std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
     std.Log, crastu.journal.Journal, jobs.Queue
 } {
-    provide { film.Player.Live, crastu.clip_outside.AskedLive, clips.Board.Live } {
+    provide { film.Player.Live, crastu.clip_outside.AskedLive, clips.Board.Live, studio.Board.Live, voiceover.Exports.Live } {
         if crastu.fonts.captions(place.fonts) is .Some(fonts) {
             let status: u8 = 0
             scope {
@@ -139,8 +140,8 @@ fn join_or_leave(move worker: std.tasks.Task<(), std.tasks.NoError>, status: u8)
 }
 
 priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<jobs.Owner>, can_draw: bool) -> u8 needs {
-    ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, ports.Secrets, film.Player, crastu.clip_outside.Asked, clips.Board, clips.Films,
-    sherpa.Stt, mac_media.MediaSys, mac_vision.SenseSys, ui.desktop.Host, proxy.Proxies, tls.Tls, std.os.Libc,
+    ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, ports.Secrets, film.Player, crastu.clip_outside.Asked, clips.Board, clips.Films, studio.Board, voiceover.Exports,
+    sherpa.Stt, sherpa.Tts, mac_media.MediaSys, mac_vision.SenseSys, ui.desktop.Host, proxy.Proxies, tls.Tls, std.os.Libc,
     sherpa.Engines, crastu.engines.FileEars, crastu.engines.Ending, crastu.quiet.Floor, crastu.approvals.Board, crastu.prefs.Prefs, core.NetSwitch, ports.NetGate,
     std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
     std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks,
@@ -157,7 +158,8 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
         crastu.keys.Live, crastu.desk.Live, crastu.speech.Ready, crastu.trials.Live, crastu.updates.Live, crastu.host_switch.Live(agents_on),
         http.DnsLookup, crastu.text_model.Known, http.ClientFetch(provider.client_config()),
         crastu.engines.Shared,
-        crastu.clip_desk.Shared, dictation.WarmMic, crastu.clip_outside.HushingMic,
+        crastu.clip_desk.Shared, crastu.voice_outside.Takes(can_draw), sherpa.VoiceModel.Loaded(crastu.voice_desk.model(place.dir)), provider.SpeechServers.Live,
+        dictation.WarmMic, crastu.clip_outside.HushingMic,
     } {
         scope {
             let speech = fork {
@@ -165,6 +167,7 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
             }
             let desk = fork { crastu.desk_work.run(place.dir, right) }
             let cutting = fork { crastu.clip_desk.run(place.dir, place.exports) }
+            let voices = fork { crastu.voice_desk.run(place.dir) }
             let engines = fork { crastu.engines.run(catalogue, place.dir) }
             let addresses = fork { crastu.text_model.keep_warm(starts) }
             let keys = fork { crastu.keys.run() }
@@ -178,7 +181,7 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
                 crastu.downloads.ShellModels(catalogue, folder), crastu.agents_desk.ShellAgents,
                 crastu.history.ShellHistory, crastu.history.ShellWipe, crastu.front.Desktop(place.about),
                 crastu.trials.ShellCleanup, crastu.updates.ShellUpdates, crastu.host_switch.ShellHost, crastu.approvals.ShellApprovals,
-                crastu.clip_outside.SeenFilms(can_draw), crastu.clip_outside.WindowCanvas, crastu.clip_outside.Screen, clips.PageClips, clips.PageStorage, crastu.clip_desk.ClipPage(place.dir is .Some(_)),
+                crastu.clip_outside.SeenFilms(can_draw), crastu.clip_outside.WindowCanvas, crastu.clip_outside.Screen, clips.PageClips, clips.PageStorage, studio.PageVoices, crastu.clip_desk.ClipPage(place.dir is .Some(_)),
             } {
                 status = crastu.app.run(o, line, replies, starts, place.fonts)
             }
@@ -187,9 +190,12 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
             // stuck can be left behind.
             dictation.hang_up(line)
             starts.close()
+            crastu.voice_desk.stop()
             crastu.clip_desk.stop()
-            // It stores what the user did last, and stops its jobs while the queue still takes orders.
+            // They store what the user did last, and stop their jobs while the queue still takes orders.
             let ended = crastu.app.wind_down(cutting, crastu.app.QUIT_GRACE_MS)
+            let kept = crastu.app.wind_down(voices, crastu.app.QUIT_GRACE_MS)
+            ended = ended && kept
             crastu.engines.stop()
             crastu.approvals.Board.close()
             crastu.host_switch.Switch.close()
@@ -213,6 +219,7 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
             std.tasks.Task.join_ok(move speech)
             std.tasks.Task.join_ok(move desk)
             std.tasks.Task.join_ok(move cutting)
+            std.tasks.Task.join_ok(move voices)
             std.tasks.Task.join_ok(move engines)
             std.tasks.Task.join_ok(move addresses)
             std.tasks.Task.join_ok(move host)

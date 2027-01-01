@@ -1,0 +1,56 @@
+/// The place of the voice studio in the app. `apps/studio` has the page, `apps/voiceover` the engines and the
+/// jobs, and `voice_outside.blood` what they ask of the app. Here they meet the threads and the agents.
+namespace crastu.voice_desk
+
+/// The tables of the voiceovers, for `crastu.database`.
+pub fn schemas() -> Vec<store.Schema> { [voice.voice_schema(), studio.studio_schema()] }
+
+/// Whether an agent's tool needs those tables.
+pub fn is_tool(name: str) -> bool { name.starts_with("voice_") || name.starts_with("tts_") }
+
+/// Where things are for the data folder `dir`.
+pub fn place(dir: str) -> voiceover.Place needs { std.sys.Fs } {
+    voiceover.Place {
+        data: dir.clone(), database: std.path.join(dir, store.DATABASE_FILE), models: std.path.join(dir, crastu.downloads.FOLDER),
+        ffmpeg: crastu.engines.background().ffmpeg,
+    }
+}
+
+/// How the built-in voice is loaded, when it is used. Its memory is given back after two minutes of silence.
+pub fn model(dir: Option<str>) -> sherpa.VoiceConfig {
+    sherpa.VoiceConfig { model_dir: if dir is .Some(d) { std.path.join(std.path.join(d, crastu.downloads.FOLDER), voice.BUILT_IN) } else { "" } }
+}
+
+/// The threads of the Voice page, until `stop`. A database that does not work is told on the page.
+pub fn run(dir: Option<str>) needs {
+    studio.Board, studio.Listen, studio.Dialogs, voiceover.Exports, provider.SpeechServers, ports.Secrets, jobs.Queue,
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log
+} {
+    let .Some(data) = dir else { return }
+    // First, as two threads that make a new file at the same time can both fail.
+    let _made: Option<str> = try crastu.database.ready(data)
+    let place = place(data)
+    scope {
+        let dialogs = fork { studio.ask_dialogs() }
+        let deeds = fork { studio.do_deeds(place) }
+        studio.work(place)
+        dialogs.join_ok()
+        deeds.join_ok()
+    }
+}
+
+/// Asks them to end, and what speaks for the page too. What the user did last is stored before they do, so
+/// wait for `run`.
+pub fn stop() needs { studio.Board } { studio.Board.close() }
+
+/// Deletes recordings that a crash left. Only before the jobs run: a recording is written shortly before its
+/// take is stored.
+pub fn sweep(data: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    try {
+        provide { sql.sqlite.Open(crastu.database.ready(data)?, .{}) } {
+            crastu.database.check([.Voice])?
+            let gone = voice.sweep_sounds(data)?
+            if gone > 0 { std.Log.log(.Info, "voice", "recordings without a take were deleted", [.Uint("count", gone)]) }
+        }
+    } catch { _ => std.Log.log(.Warn, "voice", "old recordings could not be looked through", []) }
+}
