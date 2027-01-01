@@ -355,6 +355,40 @@ test "what is deleted leaves no words in the files, and nothing else stops" {
     }
 }
 
+@timeout(ms: 60000)
+test "what was ordered last is stored when the app ends, a key too, and nothing speaks on" {
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("studio")? }
+    provide { World } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        provide { PageVoices } {
+            let (project, slow, engine) = (0i64, 0i64, 0i64)
+            scope {
+                let run = fork { live(place) }
+                let s = begin(["Ini berhenti."])
+                project = s.projects[0].id
+                slow = line(s, 0).id
+                engine = s.own[0].id
+                s = order(.Speak { project, paragraphs: [slow], again: false })
+                s = until("it speaks", { s => line(s, 0).work is .Some(.Speaking) })
+                let number = s.orders_seen
+                for i in 1..41i64 { shell.Voices.order(number + i.to_u64(), .Add { project, after: .None, text: note("Kalimat $i.") }) }
+                shell.Voices.order(number + 41, .Edit { paragraph: slow, text: note("Yang terakhir.") })
+                shell.Voices.order(number + 42, .SaveEngine { id: .Some(engine), engine: server(), key: .Some(shell.Secret.new("geheim")) })
+                // Nobody has looked at them yet.
+                Board.close()
+                run.join_ok()
+            }
+            assert Board.is_stored() && jobs.Queue.active().is_empty()
+            assert ports.Secrets.get("voice.own-$engine.key")? == .Some("http://localhost:8880\ngeheim")
+            provide { sql.sqlite.Open(place.database, .{}) } {
+                let all = voice.paragraphs(project)?
+                assert all.len() == 41 && all.any({ p => p.id == slow && p.text == "Yang terakhir." }) && all.any({ p => p.text == "Kalimat 40." })
+            }
+        }
+    }
+}
+
 test "without a database every order is answered" {
     let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("studio")? }
     provide { World, PageVoices } {

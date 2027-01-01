@@ -342,6 +342,14 @@ test "a voiceover is exported, and says under which licence" {
         assert done == "Saved Voiceover.wav, Voiceover.srt" && x.licences[0].value.contains("machine generated")
         press(mut s, named(x.buttons, "Show in folder"))
         assert last(voice_orders()).contains("ShowExport")
+        // Crastu keeps the names of a limited number of exports.
+        edit_voice { mut w =>
+            let project = w.known.projects[0].id
+            w.known.export = .Some(VoiceExport { project, state: .Done { files: [], licences: [] } })
+        }
+        settle(mut s)
+        let assert .Some(x) = s.voice_export()
+        assert x.status is .Some((.Accent, text)) && text.contains("in the folder you chose") && !x.buttons.any({ b => b.label == "Show in folder" })
     }
 }
 
@@ -374,5 +382,29 @@ test "what a script says is in no log" {
         tell_voice(mut s, .Add)
         assert !voice_orders().any({ o => o.contains("Nobody") || o.contains("Nor this") }) && voice_orders().any({ o => o.contains("Private(") })
         assert !"${VoiceMsg.Typed(private("Nobody"))}".contains("Nobody")
+    }
+}
+
+test "a paragraph that was typed and not added is kept when the app ends or another project is opened" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        let first = s.voice.project
+        tell_voice(mut s, .FreshTyped(private("Typed, then another project.")))
+        say(mut s, .Do(.Voice(.NewProject)))
+        let assert .Some(id) = first
+        assert s.voice.project != first && texts(s).is_empty()
+        tell_voice(mut s, .SelectProject(id))
+        assert texts(s).contains("Typed, then another project.")
+        tell_voice(mut s, .FreshTyped(private("Typed, then quit.")))
+        // The order of the same turn is passed on as well.
+        let _ = update(mut s, .Voice(.Rename))
+        let _ = update(mut s, .Voice(.NameTyped(private("Last name"))))
+        let _ = update(mut s, .Voice(.SaveName))
+        leave_voice(mut s)
+        settle(mut s)
+        assert texts(s).contains("Typed, then quit.") && s.voice_page().title == "Last name"
+        leave_voice(mut s)
+        settle(mut s)
+        assert texts(s).len() == 4
     }
 }

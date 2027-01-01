@@ -121,6 +121,24 @@ pub fn exchange_voice(mut s: State) -> bool needs { Voices } {
     moved
 }
 
+/// The app ends: passes on what was not yet, and the paragraph that was typed and not added. Once, after the
+/// last turn of the loop.
+pub fn leave_voice(mut s: State) needs { Voices } {
+    if !s.voice.connected { return }
+    keep_fresh(mut s.voice)
+    for (number, o) in std.mem.take(mut s.voice.orders) { Voices.order(number, o) }
+}
+
+/// Adds the paragraph that was typed.
+priv fn keep_fresh(mut c: VoiceState) {
+    if text_problem(c.fresh) is .Some { return }
+    let .Some(x) = open_voice(c) else { return }
+    let (project, had) = (x.id, [p.id for p in x.paragraphs])
+    c.had = .Some(had)
+    voice_order(mut c, .Add { project, after: c.paragraph, text: Private { text: c.fresh.trim().clone() } })
+    c.fresh = ""
+}
+
 /// Cleans what an engine wrote and keeps the choices that still exist.
 priv fn take_voice(mut c: VoiceState, move new: VoiceSnapshot) {
     for e in mut new.engines {
@@ -235,10 +253,11 @@ priv fn do_voice_action(mut s: State, a: VoiceAction) {
     if !can_voice(s, a) { return }
     match a {
         .NewProject => {
+            keep_fresh(mut s.voice)
             s.voice.wants_new = true
             voice_order(mut s.voice, .NewProject(Private { text: new_name(s.voice.known.projects) }))
         }
-        .Import => { s.voice.wants_new = true; voice_order(mut s.voice, .Import) }
+        .Import => { keep_fresh(mut s.voice); s.voice.wants_new = true; voice_order(mut s.voice, .Import) }
         .Generate => if open_voice(s.voice) is .Some(x) && place_on_screen(s.voice) is .Some(i) {
             let (project, id, now) = (x.id, x.paragraphs[i].id, x.paragraphs[i].own.over(x.choice))
             // The same again would be the take that is there, so it has to be another reading.
@@ -265,7 +284,10 @@ priv fn new_name(all: Vec<VoiceProject>) -> str {
 
 priv fn update_voice(mut s: State, move msg: VoiceMsg) needs { Desktop } {
     match move msg {
-        .SelectProject { id } => if s.voice.known.projects.any({ p => p.id == id }) { show_project(mut s.voice, .Some(id)) }
+        .SelectProject { id } => if s.voice.known.projects.any({ p => p.id == id }) {
+            if s.voice.project != Option.Some(id) { keep_fresh(mut s.voice) }
+            show_project(mut s.voice, .Some(id))
+        }
         .SelectParagraph { id } => if open_voice(s.voice) is .Some(x) && x.paragraphs.any({ p => p.id == id }) { show_paragraph(mut s.voice, .Some(id)) }
         .ShowPage { page } => if open_voice(s.voice) is .Some(x) && page < page_count(x.paragraphs.len()) { s.voice.page = page }
         .Rename => if s.voice.project is .Some(id) {
@@ -277,16 +299,11 @@ priv fn update_voice(mut s: State, move msg: VoiceMsg) needs { Desktop } {
             voice_order(mut s.voice, .Rename { project, name: Private { text: clean(name.trim(), LABEL_MAX) } })
         }
         .KeepName => s.voice.name = .None
-        .Duplicate => if s.voice.project is .Some(project) { s.voice.wants_new = true; voice_order(mut s.voice, .Duplicate(project)) }
+        .Duplicate => if s.voice.project is .Some(project) { keep_fresh(mut s.voice); s.voice.wants_new = true; voice_order(mut s.voice, .Duplicate(project)) }
         .AskDeleteProject => if s.voice.project is .Some(id) { ask(mut s, .DeleteVoiceProject(id)) }
         .Typed { text } => type_paragraph(mut s.voice, text.text)
         .FreshTyped { text } => s.voice.fresh = text.text.clone()
-        .Add => if text_problem(s.voice.fresh) is .None && open_voice(s.voice) is .Some(x) {
-            let (project, had) = (x.id, [p.id for p in x.paragraphs])
-            s.voice.had = .Some(had)
-            voice_order(mut s.voice, .Add { project, after: s.voice.paragraph, text: Private { text: s.voice.fresh.trim().clone() } })
-            s.voice.fresh = ""
-        }
+        .Add => keep_fresh(mut s.voice)
         .Move { down } => if place_on_screen(s.voice) is .Some(i) && open_voice(s.voice) is .Some(x) {
             let count = x.paragraphs.len()
             if (down && i + 1 == count) || (!down && i == 0) { return }

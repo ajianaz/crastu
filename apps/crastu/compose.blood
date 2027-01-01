@@ -129,6 +129,16 @@ priv fn run_threads(o: crastu.app.Settings, place: Place, right: std.sync.Channe
     }
 }
 
+/// Waits for the scripts as long as for other texts, but not for a server or a voice.
+fn typed_is_kept(voices: std.tasks.Task<(), std.tasks.NoError>) -> bool needs { studio.Board, std.sys.Clock } {
+    let until = std.sys.Clock.now() + DESK_GRACE_MS * 1_000_000
+    while !studio.Board.is_stored() && !std.tasks.Task.is_finished(voices) {
+        if std.sys.Clock.now() >= until { return false }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    true
+}
+
 /// Joins a thread that was told to end. One that is stuck, for example in a file on a disk that is gone,
 /// would hold up quitting, so the process ends instead.
 fn join_or_leave(move worker: std.tasks.Task<(), std.tasks.NoError>, status: u8) needs { crastu.journal.Journal, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
@@ -194,8 +204,10 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
             crastu.clip_desk.stop()
             // They store what the user did last, and stop their jobs while the queue still takes orders.
             let ended = crastu.app.wind_down(cutting, crastu.app.QUIT_GRACE_MS)
-            let kept = crastu.app.wind_down(voices, crastu.app.QUIT_GRACE_MS)
-            ended = ended && kept
+            let kept = typed_is_kept(voices)
+            if !kept { std.Log.log(.Error, "voice", "the database did not finish in time", []) }
+            let quiet = crastu.app.wind_down(voices, crastu.app.QUIT_GRACE_MS)
+            ended = ended && kept && quiet
             crastu.engines.stop()
             crastu.approvals.Board.close()
             crastu.host_switch.Switch.close()
