@@ -2,7 +2,9 @@
 #import "common.h"
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -21,7 +23,7 @@ int32_t crastuGuard(int32_t (^body)(void)) {
         @try {
             return body();
         } @catch (NSException *exception) {
-            (void)exception;
+            crastuTrace("threw %s", exception.name.UTF8String);
             return CRASTU_MEDIA_FAILED;
         }
     }
@@ -47,7 +49,18 @@ NSURL *crastuURL(const uint8_t *path, size_t length) {
     return [NSURL fileURLWithPath:name isDirectory:NO];
 }
 
+void crastuTrace(const char *format, ...) {
+    if (getenv("CRASTU_MEDIA_TRACE") == NULL) return;
+    va_list values;
+    va_start(values, format);
+    fputs("mac_media: ", stderr);
+    vfprintf(stderr, format, values);
+    fputc('\n', stderr);
+    va_end(values);
+}
+
 int32_t crastuStatus(NSError *error) {
+    if (error != nil) crastuTrace("%s %ld", error.domain.UTF8String, (long)error.code);
     if (error == nil) return CRASTU_MEDIA_FAILED;
     if ([error.domain isEqualToString:AVFoundationErrorDomain]) {
         switch (error.code) {
@@ -98,6 +111,14 @@ static AVURLAsset *openAsset(NSURL *url, NSString *type) {
     return [AVURLAsset URLAssetWithURL:url options:options];
 }
 
+// The restriction alone did not keep a track from another file on macOS 15.
+static BOOL standsAlone(AVURLAsset *asset) {
+    for (AVAssetTrack *track in asset.tracks) {
+        if (!track.selfContained) return NO;
+    }
+    return asset.tracks.count > 0;
+}
+
 AVURLAsset *crastuAsset(const uint8_t *path, size_t length, int32_t *status) {
     NSURL *url = crastuURL(path, length);
     struct stat facts;
@@ -109,11 +130,11 @@ AVURLAsset *crastuAsset(const uint8_t *path, size_t length, int32_t *status) {
     *status = S_ISREG(facts.st_mode) ? CRASTU_MEDIA_OK : CRASTU_MEDIA_UNSUPPORTED;
     if (*status != CRASTU_MEDIA_OK) return nil;
     AVURLAsset *asset = openAsset(url, nil);
-    if (asset.tracks.count > 0) return asset;
+    if (standsAlone(asset)) return asset;
     NSString *type = typeOfContent(url);
     if (type != nil) {
         asset = openAsset(url, type);
-        if (asset.tracks.count > 0) return asset;
+        if (standsAlone(asset)) return asset;
     }
     *status = CRASTU_MEDIA_UNSUPPORTED;
     return nil;

@@ -1,13 +1,21 @@
 // Writing a file from pixels and samples: H.264 in MP4, or ProRes 422 Proxy in a QuickTime file.
 #import "common.h"
 
+#include <math.h>
 #include <unistd.h>
 
-// How long an input may refuse more, in milliseconds. It does when the encoder is busy, for moments,
-// and when the other input lags behind, until that one has more or is marked as finished.
-static const int kWaits = 10000;
+// The writer takes picture and sound side by side, and its encoders hold some back. So one input can
+// refuse more until the other has gone on, and the caller, who gives both in turn, must not wait for the
+// first then: what an input does not take yet is kept in a line.
+static const NSUInteger kFramesInLine = 8;   // more only when nothing moves
+static const double kSoundInLine = 12.0;     // seconds
+static const size_t kMostInLine = 256000000; // bytes of pictures
+// In milliseconds without any progress: until the line may grow, until the other input may count as
+// ended, and until it is a failure.
+static const int kBusy = 100;
 static const int kWaitsForOther = 500;
-// The other input is late only by this much.
+static const int kWaits = 10000;
+// The other input has ended when it is behind by more than this.
 static const double kLateSeconds = 0.5;
 
 @interface CrastuWriter : CrastuMedia {
@@ -17,9 +25,11 @@ static const double kLateSeconds = 0.5;
     AVAssetWriterInputPixelBufferAdaptor *adaptor;
     AVAssetWriterInput *sound; // nil without sound
     CMAudioFormatDescriptionRef soundFormat;
+    NSMutableArray *pictures; // CVPixelBuffers that wait
+    NSMutableArray *sounds;   // CMSampleBuffers that wait
     uint32_t width, height, fpsNum, fpsDen, rate;
-    int64_t frames;  // written so far
-    int64_t samples; // frames of sound written so far
+    int64_t frames;  // given so far
+    int64_t samples; // frames of sound given so far
     BOOL pictureOver, soundOver;
 }
 @end
@@ -43,25 +53,68 @@ static void tag709(CVPixelBufferRef picture) {
     if (writer.status == AVAssetWriterStatusWriting) [writer cancelWriting];
 }
 
-- (int32_t)waitFor:(AVAssetWriterInput *)input {
-    for (int i = 0; i < kWaits; i++) {
-        if (writer.status != AVAssetWriterStatusWriting) return crastuStatus(writer.error);
-        if (input.isReadyForMoreMediaData) return CRASTU_MEDIA_OK;
-        if (i == kWaitsForOther) [self endTheOther:input];
+// Gives the inputs what they take now. `moved` tells whether that was anything.
+- (int32_t)pump:(BOOL *)moved {
+    if (writer.status != AVAssetWriterStatusWriting) return crastuStatus(writer.error);
+    while (pictures.count > 0 && picture.isReadyForMoreMediaData) {
+        CMTime at = CMTimeMake((frames - (int64_t)pictures.count) * fpsDen, (int32_t)fpsNum);
+        if (![adaptor appendPixelBuffer:(__bridge CVPixelBufferRef)pictures[0] withPresentationTime:at]) {
+            return crastuStatus(writer.error);
+        }
+        [pictures removeObjectAtIndex:0];
+        *moved = YES;
+    }
+    while (sounds.count > 0 && sound.isReadyForMoreMediaData) {
+        if (![sound appendSampleBuffer:(__bridge CMSampleBufferRef)sounds[0]]) return crastuStatus(writer.error);
+        [sounds removeObjectAtIndex:0];
+        *moved = YES;
+    }
+    return CRASTU_MEDIA_OK;
+}
+
+// Waits while `tooMany` says so.
+- (int32_t)waitWhile:(BOOL (^)(int still))tooMany {
+    int still = 0;
+    while (true) {
+        BOOL moved = NO;
+        int32_t status = [self pump:&moved];
+        if (status != CRASTU_MEDIA_OK) return status;
+        if (moved) still = 0;
+        if (!tooMany(still)) return CRASTU_MEDIA_OK;
+        if (still == kWaitsForOther) [self endTheOther];
+        if (++still > kWaits) {
+            crastuTrace("nothing moves: picture %d, %lu in line, sound %d, %lu in line", picture.isReadyForMoreMediaData,
+                        (unsigned long)pictures.count, sound.isReadyForMoreMediaData, (unsigned long)sounds.count);
+            return CRASTU_MEDIA_FAILED;
+        }
         usleep(1000);
     }
-    return CRASTU_MEDIA_FAILED;
+}
+
+- (double)seen {
+    return (double)frames * fpsDen / fpsNum;
+}
+
+- (double)heard {
+    return rate > 0 ? (double)samples / rate : 0.0;
+}
+
+// So many pictures may wait when nothing moves: enough to see that the sound has ended.
+- (NSUInteger)mostPictures {
+    NSUInteger some = (NSUInteger)ceil((kLateSeconds + 0.1) * fpsNum / fpsDen) + kFramesInLine;
+    NSUInteger room = kMostInLine / ((size_t)width * height * 3 / 2 + 1);
+    return MAX(MIN(some, room), kFramesInLine);
 }
 
 // Sound may end before the picture does, and the other way round. The writer would wait for more.
-- (void)endTheOther:(AVAssetWriterInput *)input {
+- (void)endTheOther {
     if (sound == nil) return;
-    double seen = (double)frames * fpsDen / fpsNum, heard = (double)samples / rate;
-    if (input == picture && !soundOver && heard + kLateSeconds < seen) {
+    double late = MIN(kLateSeconds, 0.8 * (double)[self mostPictures] * fpsDen / fpsNum);
+    if (!soundOver && sounds.count == 0 && pictures.count > 0 && [self heard] + late < [self seen]) {
         soundOver = YES;
         [sound markAsFinished];
     }
-    if (input == sound && !pictureOver && seen + kLateSeconds < heard) {
+    if (!pictureOver && pictures.count == 0 && sounds.count > 0 && [self seen] + late < [self heard]) {
         pictureOver = YES;
         [picture markAsFinished];
     }
@@ -90,6 +143,8 @@ static void tag709(CVPixelBufferRef picture) {
 
 - (int32_t)startAt:(NSURL *)url bits:(uint32_t)bitsPerSecond {
     NSError *error = nil;
+    pictures = [NSMutableArray array];
+    sounds = [NSMutableArray array];
     writer = [AVAssetWriter assetWriterWithURL:url
                                       fileType:bitsPerSecond > 0 ? AVFileTypeMPEG4 : AVFileTypeQuickTimeMovie
                                          error:&error];
@@ -135,54 +190,68 @@ static void tag709(CVPixelBufferRef picture) {
 
 - (int32_t)addFrame:(const uint8_t *)rgba {
     if (pictureOver) return CRASTU_MEDIA_BEHIND;
-    int32_t status = [self waitFor:picture];
-    if (status != CRASTU_MEDIA_OK) return status;
     CVPixelBufferRef target = NULL;
     if (adaptor.pixelBufferPool == NULL ||
         CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool, &target) != kCVReturnSuccess) {
         return CRASTU_MEDIA_FAILED;
     }
-    status = CRASTU_MEDIA_FAILED;
-    if (CVPixelBufferLockBaseAddress(target, 0) == kCVReturnSuccess) {
-        crastu_pixels_write(rgba, width, height, CVPixelBufferGetBaseAddressOfPlane(target, 0),
-                            CVPixelBufferGetBytesPerRowOfPlane(target, 0), CVPixelBufferGetBaseAddressOfPlane(target, 1),
-                            CVPixelBufferGetBytesPerRowOfPlane(target, 1));
-        CVPixelBufferUnlockBaseAddress(target, 0);
-        tag709(target);
-        CMTime at = CMTimeMake(frames * fpsDen, (int32_t)fpsNum);
-        status = [adaptor appendPixelBuffer:target withPresentationTime:at] ? CRASTU_MEDIA_OK : crastuStatus(writer.error);
-    }
-    CVPixelBufferRelease(target);
-    if (status == CRASTU_MEDIA_OK) frames++;
-    return status;
+    id kept = CFBridgingRelease(target);
+    if (CVPixelBufferLockBaseAddress(target, 0) != kCVReturnSuccess) return CRASTU_MEDIA_FAILED;
+    crastu_pixels_write(rgba, width, height, CVPixelBufferGetBaseAddressOfPlane(target, 0),
+                        CVPixelBufferGetBytesPerRowOfPlane(target, 0), CVPixelBufferGetBaseAddressOfPlane(target, 1),
+                        CVPixelBufferGetBytesPerRowOfPlane(target, 1));
+    CVPixelBufferUnlockBaseAddress(target, 0);
+    tag709(target);
+    [pictures addObject:kept];
+    frames++;
+    NSUInteger most = [self mostPictures];
+    return [self waitWhile:^BOOL(int still) {
+        NSUInteger waiting = self->pictures.count;
+        return waiting >= most || (waiting >= kFramesInLine && still < kBusy);
+    }];
 }
 
 - (int32_t)addSound:(const float *)values frames:(size_t)count {
     if (soundOver) return CRASTU_MEDIA_BEHIND;
-    int32_t status = [self waitFor:sound];
-    if (status != CRASTU_MEDIA_OK) return status;
     size_t bytes = count * 2 * sizeof(float);
     CMBlockBufferRef block = NULL;
     CMSampleBufferRef sample = NULL;
-    status = CRASTU_MEDIA_FAILED;
+    OSStatus made = -1;
     if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, bytes, kCFAllocatorDefault, NULL, 0, bytes,
                                            kCMBlockBufferAssureMemoryNowFlag, &block) == kCMBlockBufferNoErr &&
-        CMBlockBufferReplaceDataBytes(values, block, 0, bytes) == kCMBlockBufferNoErr &&
-        CMAudioSampleBufferCreateReadyWithPacketDescriptions(kCFAllocatorDefault, block, soundFormat, (CMItemCount)count,
-                                                             CMTimeMake(samples, (int32_t)rate), NULL, &sample) == noErr) {
-        status = [sound appendSampleBuffer:sample] ? CRASTU_MEDIA_OK : crastuStatus(writer.error);
+        CMBlockBufferReplaceDataBytes(values, block, 0, bytes) == kCMBlockBufferNoErr) {
+        made = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            kCFAllocatorDefault, block, soundFormat, (CMItemCount)count, CMTimeMake(samples, (int32_t)rate), NULL, &sample);
     }
-    if (sample != NULL) CFRelease(sample);
     if (block != NULL) CFRelease(block);
-    if (status == CRASTU_MEDIA_OK) samples += (int64_t)count;
-    return status;
+    if (made != noErr || sample == NULL) return CRASTU_MEDIA_FAILED;
+    [sounds addObject:CFBridgingRelease(sample)];
+    samples += (int64_t)count;
+    return [self waitWhile:^BOOL(int still) {
+        (void)still;
+        if (self->sounds.count == 0) return NO;
+        CMTime first = CMSampleBufferGetPresentationTimeStamp((__bridge CMSampleBufferRef)self->sounds[0]);
+        return [self heard] - CMTimeGetSeconds(first) > kSoundInLine;
+    }];
 }
 
 - (int32_t)finish {
     if (writer.status != AVAssetWriterStatusWriting) return crastuStatus(writer.error);
     if (frames == 0) return CRASTU_MEDIA_FAILED;
-    if (!pictureOver) [picture markAsFinished];
-    if (!soundOver) [sound markAsFinished];
+    // An input that has nothing left ends at once, so that the other does not wait for it.
+    int32_t status = [self waitWhile:^BOOL(int still) {
+        (void)still;
+        if (!self->pictureOver && self->pictures.count == 0) {
+            self->pictureOver = YES;
+            [self->picture markAsFinished];
+        }
+        if (self->sound != nil && !self->soundOver && self->sounds.count == 0) {
+            self->soundOver = YES;
+            [self->sound markAsFinished];
+        }
+        return self->pictures.count > 0 || self->sounds.count > 0;
+    }];
+    if (status != CRASTU_MEDIA_OK) return status;
     // The last picture stays for a whole frame, and sound that is longer stays whole.
     CMTime end = CMTimeMake(frames * fpsDen, (int32_t)fpsNum);
     if (sound != nil) end = CMTimeMaximum(end, CMTimeMake(samples, (int32_t)rate));

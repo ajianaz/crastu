@@ -25,6 +25,10 @@ AVURLAsset *crastuAsset(const uint8_t *path, size_t length, int32_t *status);
 // Our number for an error of a reader or writer.
 int32_t crastuStatus(NSError *error);
 
+// For a run that is looked into: a line to the standard error when CRASTU_MEDIA_TRACE is set. Numbers
+// only, never a path.
+void crastuTrace(const char *format, ...) __attribute__((format(printf, 1, 2)));
+
 AVAssetTrack *crastuTrack(AVAsset *asset, AVMediaType type);
 CMFormatDescriptionRef crastuFormat(AVAssetTrack *track);
 // Clockwise degrees that turn the stored picture into the one shown.
