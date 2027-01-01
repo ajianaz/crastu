@@ -154,6 +154,9 @@ pub shareable service Asked {
     /// play when the user has gone on already: only then the player is for projects, and for nothing else.
     fn at_editor(on: bool);
     fn is_at_editor() -> bool;
+    /// One at a time: who may have the player is asked and the player told without anyone in between. Not from
+    /// inside of `go`.
+    fn alone(go: || -> ());
     fn is_to_play() -> bool;
     /// While the microphone is open nothing plays. Turning it on pauses, and nothing goes on by itself later.
     fn hush(on: bool);
@@ -162,10 +165,13 @@ pub shareable service Asked {
 
 struct Wanted { clip: Option<str> = .None, take: Option<i64> = .None, playing: bool = false, hushed: bool = false, editing: bool = false }
 
+fn free_turn() -> std.sync.Mutex<u8> { std.sync.Mutex.new(0) }
 fn nobody_asked() -> std.sync.Mutex<Wanted> { std.sync.Mutex.new(Wanted {}) }
 
 pub layer AskedLive: Asked {
     let a: std.sync.Mutex<Wanted> = nobody_asked()
+    let turn: std.sync.Mutex<u8> = free_turn()
+    fn alone(go: || -> ()) { turn.with { mut _ => go() } }
     fn put(clip: str) { a.with { mut w => w = Wanted { clip: .Some(clip.clone()), playing: !w.hushed, hushed: w.hushed, editing: w.editing } } }
     fn pause() -> bool { a.with { mut w => if w.take is .None { w.playing = false; true } else { false } } }
     fn last() -> (Option<str>, bool) { a.with { mut w => (w.clip.clone(), w.playing && w.take is .None) } }
@@ -234,15 +240,17 @@ pub layer NotedFilms: clips.Films needs { clips.Films, Asked } {
     fn judge(piece: clips.Piece) -> check.Report fails { ports.Failure } { clips.Films.judge(piece)? }
     fn still(piece: clips.Piece, width: u32, height: u32) -> Option<clips.Picture> fails { ports.Failure } { clips.Films.still(piece, width, height)? }
     fn play(clip: str, piece: clips.Piece) -> bool {
-        if Asked.is_at_editor() { return true }
-        Asked.put(clip)
-        let may = clips.Films.play(clip, piece)
-        // Asked last, so a microphone that opened in between is seen here or pauses the player itself.
-        if !Asked.is_hushed() { return may }
-        clips.Films.pause()
-        false
+        let may = true
+        Asked.alone() {
+            if Asked.is_at_editor() { return }
+            Asked.put(clip)
+            may = clips.Films.play(clip, piece)
+            // Asked last, so a microphone that opened in between is seen here or pauses the player itself.
+            if Asked.is_hushed() { clips.Films.pause(); may = false }
+        }
+        may
     }
-    fn pause() { if Asked.pause() { clips.Films.pause() } }
+    fn pause() { Asked.alone() { if Asked.pause() { clips.Films.pause() } } }
     fn now() -> clips.Playing {
         // A take is none of the clips' business.
         if Asked.last_take().0 is .Some(_) { return clips.Playing { elsewhere: true } }
