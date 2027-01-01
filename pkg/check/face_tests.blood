@@ -33,8 +33,9 @@ test "a face that walks out of a still crop is missed, one that the crop goes wi
 }
 
 test "nobody is missed for a moment, beside somebody in the picture, or far in the background" {
-    assert missed([third(0.0, 0.0)], [there(0.0, 3.0, 0.1, 0.1), there(3.0, 3.9, 0.6, 0.1), there(3.9, 7.0, 0.1, 0.1)]).findings.is_empty()
-    assert missed([third(0.0, 0.0)], [there(0.0, 3.0, 0.1, 0.1), there(3.0, 4.2, 0.6, 0.1), there(4.2, 7.0, 0.1, 0.1)]).findings.len() == 1
+    // Half out of the crop and back.
+    assert missed([third(0.0, 0.0)], [there(0.0, 3.0, 0.05, 0.2), there(3.0, 3.9, 0.2, 0.2), there(3.9, 7.0, 0.05, 0.2)]).findings.is_empty()
+    assert missed([third(0.0, 0.0)], [there(0.0, 3.0, 0.05, 0.2), there(3.0, 4.2, 0.2, 0.2), there(4.2, 7.0, 0.05, 0.2)]).findings.len() == 1
     assert missed([third(0.0, 0.0)], [there(0.0, 7.0, 0.1, 0.1), there(0.0, 7.0, 0.6, 0.2)]).findings.is_empty()
     assert missed([third(0.0, 0.0)], [there(0.0, 2.0, 0.1, 0.1), there(0.0, 7.0, 0.6, 0.02)]).findings.is_empty()
     // Nobody at all, all of the picture, and a face that is larger than the crop.
@@ -50,4 +51,41 @@ test "under another layer nobody is missed, and without facts nobody knows" {
     let clip = clean()
     clip.facts.done = [.Cuts, .Words, .Texts]
     assert check_moving(clip).skipped.any { s => s.rule is .FaceOutOfPicture }
+}
+
+/// The same with the left of the source above and its right below, and a shot without a cut.
+priv fn halves(faces: [ports.FaceSpan], below: f64) -> Vec<Finding> {
+    let clip = clean()
+    clip.facts.faces = faces.to_vec()
+    clip.facts.cuts_us = []
+    clip.comp.layers = [render.Layer.new(0.0, LENGTH, .Video { asset: "talk", area: render.Rect.new(0.0, y, 1.0, 0.5), source_start: 100.0, crop: [third(0.0, x)] }) for (x, y) in [(0.0f64, 0.0f64), (below, 0.5)]]
+    let r = Report { findings: [], skipped: [] }
+    check_faces(Subject { composition: clip.comp, words: .None, faces: .None, sources: [Source { asset: "talk", facts: clip.facts }] }, Preset.new(), mut r)
+    r.findings
+}
+
+test "whoever one half of a split screen shows is not missed in the other" {
+    // Nobody was ever seen on the left.
+    let right = [there(0.0, 7.0, 0.8, 0.1)]
+    assert halves(right, 0.7).is_empty()
+    // Neither half shows the one on the right.
+    assert halves(right, 0.35).len() == 2
+    // The third, in the middle, is missed while the one on the right is seen.
+    assert halves([there(0.0, 7.0, 0.5, 0.1), there(0.0, 7.0, 0.8, 0.1)], 0.7).len() == 1
+}
+
+test "one who sits in the crop and looks away is still there, one who walked off is not" {
+    let other = there(0.0, 7.0, 0.8, 0.1)
+    let away = [there(0.0, 2.0, 0.1, 0.1), other]
+    assert halves(away, 0.0).is_empty()
+    // In steps of half a face out of the crop.
+    let off = [there(0.0, 2.0, 0.1, 0.1), there(2.0, 2.4, 0.15, 0.1), there(2.4, 2.8, 0.2, 0.1), there(2.8, 7.0, 0.25, 0.1)]
+    let gone = halves(off, 0.0)
+    assert gone.len() == 2 && (to_seconds(gone[0].start_us) - 2.8).abs() < 0.11
+    // Before the clip began counts, and another shot does not. `missed` has a cut at 4.
+    assert halves([there(-5.0, -1.0, 0.1, 0.1), other], 0.0).is_empty()
+    let cut = missed([third(0.0, 0.0)], away).findings
+    assert cut.len() == 1 && cut[0].start_us == 4_000_000
+    // The crop left where somebody was last seen.
+    assert missed([third(0.0, 0.0), third(1.0, 0.0), third(1.5, 0.4)], away).findings.len() == 1
 }

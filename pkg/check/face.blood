@@ -6,8 +6,20 @@ priv const FACE_STEP: f64 = 0.1
 /// Less of a face than this, of what could show of it, is no face in the picture.
 priv const FACE_IN: f64 = 0.6
 
-/// A layer that shows nobody although the source has somebody at that moment, beside what is shown.
-/// Somebody else in the picture is a choice, and so is one who is small beside the largest in the shot.
+/// Somebody who walks is seen again at most so many seconds later, at most so many face sizes away, and
+/// so many more for every second of a short look. Only dense looks tell who is on the way.
+priv const AGAIN: f64 = 1.5
+priv const WALKS: f64 = 1.0
+priv const FACE_STRIDE: f64 = 5.0
+priv const SHORT_LOOK: f64 = 0.5
+
+/// A face of the source, in seconds of the clip, and when the same person is seen again.
+@derive(Copy)
+priv struct Sighting { from: f64, to: f64, area: ports.Area, again: f64 = std.f64.INFINITY }
+
+/// A layer that shows nobody although the source has somebody at that moment, beside what is shown, whom
+/// no other layer shows either. Somebody else in the picture is a choice, and so is one who is small
+/// beside the largest in the shot. Who was last seen inside the crop sits there and looks away.
 priv fn check_faces(s: Subject, p: Preset, mut report: Report) {
     if !all_have(s, .Faces) { skip(mut report, .FaceOutOfPicture, "where the faces are in the source"); return }
     let unsure = false
@@ -17,16 +29,7 @@ priv fn check_faces(s: Subject, p: Preset, mut report: Report) {
         let .Video { asset, source_start, area, .. } = l.kind else { continue }
         let .Some(k) = facts_of(s, asset) else { continue }
         let facts: view ports.Facts = s.sources[k].facts
-        let faces: Vec<(f64, f64, ports.Area)> = []
-        let largest: f64 = 0.0
-        for f in facts.faces {
-            let (from, to) = (clip_time(l, source_start, f.start_us), clip_time(l, source_start, f.end_us))
-            if to <= l.start || from >= l.start + l.duration { continue }
-            faces.push((from, to, f.area))
-            largest = std.f64.max(largest, size_of(f.area))
-        }
-        faces.retain { f => size_of(f.2) >= largest / 2.0 }
-        faces.sort_by({ (a: (f64, f64, ports.Area), b: (f64, f64, ports.Area)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+        let faces = sightings(facts, l, source_start)
         let on = area_of(area)
         let tracker = Tracker { least: p.face_out, gap: p.face_out }
         let active: Vec<u64> = []
@@ -34,9 +37,12 @@ priv fn check_faces(s: Subject, p: Preset, mut report: Report) {
         for n in 0..std.f64.ceil(l.duration / FACE_STEP - 1.0e-6).to_u64() {
             let (from, to) = (n.to_f64() * FACE_STEP, std.f64.min((n + 1).to_f64() * FACE_STEP, l.duration))
             let t = l.start + (from + to) / 2.0
-            while next < faces.len() && faces[next].0 <= t { active.push(next); next += 1 }
-            active.retain { f => faces[f].1 > t }
-            if active.is_empty() || active.any({ f => is_in(placed(faces[f].2, s, l, facts, t), on) }) { continue }
+            while next < faces.len() && faces[next].from <= t { active.push(next); next += 1 }
+            active.retain { f => faces[f].to > t }
+            if active.is_empty() || active.any({ f => is_in(placed(faces[f].area, s, l, facts, t), on) }) { continue }
+            if active.all({ f => shown_elsewhere(faces[f].area, s, i, asset, source_start, facts, t) }) { continue }
+            let shot = shot_start(facts, l, source_start, t)
+            if faces.any({ f => f.to <= t && f.from >= shot && f.again > t && is_in(placed(f.area, s, l, facts, t), on) }) { continue }
             let h = hidden(s.composition.layers, i, on, t)
             if h is .Maybe { unsure = true }
             if h is .No { track(mut tracker, l.start + from, l.start + to, .Some(Hit { place: on, worst: 0.0 })) }
@@ -46,6 +52,60 @@ priv fn check_faces(s: Subject, p: Preset, mut report: Report) {
         }
     }
     if unsure { skip(mut report, .FaceOutOfPicture, BEHIND_IMAGE) }
+}
+
+/// When the shot began that layer `l` shows at `t`, a little early for rounding. Before it nobody counts.
+priv fn shot_start(facts: ports.Facts, l: render.Layer, source_start: f64, t: f64) -> f64 {
+    let start = std.f64.NEG_INFINITY
+    for us in facts.cuts_us { if clip_time(l, source_start, us) <= t { start = std.f64.max(start, clip_time(l, source_start, us) - 0.001) } }
+    start
+}
+
+/// The faces in a layer that are not small beside the largest, and those of its first shot from before the
+/// layer, by their start.
+priv fn sightings(facts: ports.Facts, l: render.Layer, source_start: f64) -> Vec<Sighting> {
+    let out: Vec<Sighting> = []
+    let largest: f64 = 0.0
+    let shot = shot_start(facts, l, source_start, l.start)
+    for f in facts.faces {
+        let (from, to) = (clip_time(l, source_start, f.start_us), clip_time(l, source_start, f.end_us))
+        if from < shot || from >= l.start + l.duration { continue }
+        out.push(Sighting { from, to, area: f.area })
+        if to > l.start { largest = std.f64.max(largest, size_of(f.area)) }
+    }
+    out.retain { f => size_of(f.area) >= largest / 2.0 }
+    out.sort_by({ (a: Sighting, b: Sighting) -> Ordering => if a.from < b.from { .Less } else if a.from > b.from { .Greater } else { .Equal } })
+    for i in 0..out.len() {
+        for k in i + 1..out.len() {
+            if out[k].from > out[i].to + AGAIN { break }
+            if out[k].from >= out[i].to - 0.001 && may_go_on(out[i], out[k]) { out[i].again = out[k].from; break }
+        }
+    }
+    out
+}
+
+/// Whether somebody may have gone from `a` to `b`, and not one sits here and another one there.
+priv fn may_go_on(a: Sighting, b: Sighting) -> bool {
+    let on_the_way = (if a.to - a.from <= SHORT_LOOK { (a.to - a.from) / 2.0 } else { 0.0 }) + (if b.to - b.from <= SHORT_LOOK { (b.to - b.from) / 2.0 } else { 0.0 })
+    let (wide, high) = (std.f32.max(a.area.width, b.area.width), std.f32.max(a.area.height, b.area.height))
+    let x = ((b.area.x + b.area.width / 2.0 - a.area.x - a.area.width / 2.0) / wide).to_f64()
+    let y = ((b.area.y + b.area.height / 2.0 - a.area.y - a.area.height / 2.0) / high).to_f64()
+    std.f64.sqrt(x * x + y * y) <= WALKS + on_the_way * FACE_STRIDE
+}
+
+/// Whether another layer than `i` shows this face of the same moment of the source at `t`.
+priv fn shown_elsewhere(face: ports.Area, s: Subject, i: u64, asset: str, source_start: f64, facts: ports.Facts, t: f64) -> bool {
+    let layers: [render.Layer] = s.composition.layers
+    let moment = t - layers[i].start + source_start
+    for k in 0..layers.len() {
+        let l = layers[k]
+        if k == i || !is_visible(l) || !l.is_active(t) { continue }
+        let .Video { asset: other, source_start: begin, area, .. } = l.kind else { continue }
+        if other != asset || (t - l.start + begin - moment).abs() > FACE_STEP { continue }
+        let on = area_of(area)
+        if is_in(placed(face, s, l, facts, t), on) && !(hidden(layers, k, on, t) is .Yes) { return true }
+    }
+    false
 }
 
 priv fn size_of(a: ports.Area) -> f64 { std.f64.sqrt(std.f64.max(a.width.to_f64() * a.height.to_f64(), 0.0)) }
