@@ -1,0 +1,94 @@
+/// One very file, for work that may read nothing else. `ports.Media` takes a path, and another file can be
+/// put there while it opens it. So the file is looked at around every opening. Who puts another file there
+/// and the first one back between two looks is not noticed: only reading through one open file could
+/// tell, and neither FFmpeg nor Apple's readers are given one.
+namespace ingest
+
+/// The file of an asset as it was when its content was read. No `Show`, for the path.
+@derive(Eq)
+pub struct Pinned {
+    pub path: str
+    priv file: Identity
+    /// The hash of everything, once it is known.
+    priv full: Option<str> = .None
+}
+
+/// The file at `path`, when it was imported and has this content. It may not be there any more.
+pub fn pinned(path: str, fingerprint: str) -> Option<Pinned> needs { sql.Db } fails { sql.Error } {
+    let .Some(a) = asset_at(path)? else { return .None }
+    if a.fingerprint != fingerprint { return .None }
+    let full: Option<str> = .None
+    for c in sql"SELECT fingerprint, full_hash FROM contents WHERE fingerprint = $fingerprint".query_as<ContentRow>()? { full = c.full_hash.clone() }
+    .Some(Pinned { path: a.path.clone(), file: a.file, full })
+}
+
+/// Whether nothing was put in its place, and nothing written to it.
+pub fn is_unchanged(p: Pinned) -> bool needs { std.sys.Fs } { (try identity(p.path)) is .Ok(now) && now == p.file }
+
+/// The file as it is now, for one that was touched, or put back from a copy or on another disk: it has to
+/// have the same content then, which means reading all of it. Fails when it has not, and is `.None` when
+/// `go_on` says stop.
+pub fn same_content(p: Pinned, go_on: f32 -> bool) -> Option<Pinned> needs { std.sys.Fs } fails { ports.Failure } {
+    let file = identity(p.path)?
+    if file == p.file { return .Some(p.clone()) }
+    let .Some(known) = p.full.clone() else { fail changed() }
+    if file.size != p.file.size { fail changed() }
+    let .Some(full) = full_hash(p.path, file, go_on)? else { return .None }
+    let now = Pinned { path: p.path.clone(), file, full: .Some(full.clone()) }
+    if full != known || !is_unchanged(now) { fail changed() }
+    .Some(now)
+}
+
+priv fn no_readers() -> std.sync.Mutex<Set<u64>> { std.sync.Mutex.new(Set.new()) }
+
+priv fn must_be(p: Pinned, path: str) needs { std.sys.Fs } fails { ports.Failure } { if path != p.path || !is_unchanged(p) { fail changed() } }
+
+/// Reads `only` and no other file. It is looked at before and after each opening, and again when the
+/// first data come: a program that reads for us may open the file only then.
+pub layer OnlyThis(only: Pinned): ports.Media needs { ports.Media, std.sys.Fs } {
+    /// The readers that gave nothing yet.
+    let fresh: std.sync.Mutex<Set<u64>> = no_readers()
+
+    fn probe(path: str) -> ports.MediaInfo fails { ports.Failure } {
+        must_be(only, path)?
+        let info = try ports.Media.probe(path)
+        must_be(only, path)?
+        info?
+    }
+    fn open_video(path: str, want: ports.VideoWant) -> u64 fails { ports.Failure } {
+        must_be(only, path)?
+        let id = opened(only, try ports.Media.open_video(path, want))?
+        fresh.with { mut f => let _ = f.insert(id) }
+        id
+    }
+    fn next_frame(reader: u64, mut pixels: Vec<u8>) -> Option<ports.FrameInfo> fails { ports.Failure } {
+        let frame = try ports.Media.next_frame(reader, mut pixels)
+        if fresh.with({ mut f => f.remove(reader) }) { must_be(only, only.path)? }
+        frame?
+    }
+    fn open_audio(path: str, rate: u32, channels: u32, start_us: u64) -> u64 fails { ports.Failure } {
+        must_be(only, path)?
+        let id = opened(only, try ports.Media.open_audio(path, rate, channels, start_us))?
+        fresh.with { mut f => let _ = f.insert(id) }
+        id
+    }
+    fn read_audio(reader: u64, mut out: Vec<f32>, most: u64) -> u64 fails { ports.Failure } {
+        let n = try ports.Media.read_audio(reader, mut out, most)
+        if fresh.with({ mut f => f.remove(reader) }) { must_be(only, only.path)? }
+        n?
+    }
+    fn close(id: u64) {
+        fresh.with { mut f => let _ = f.remove(id) }
+        ports.Media.close(id)
+    }
+    ..
+}
+
+/// Closes a reader of another file again.
+priv fn opened(only: Pinned, reader: Result<u64, ports.Failure>) -> u64 needs { ports.Media, std.sys.Fs } fails { ports.Failure } {
+    if !is_unchanged(only) {
+        if reader is .Ok(id) { ports.Media.close(id) }
+        fail changed()
+    }
+    match reader { .Ok(id) => id, .Err(e) => fail e.clone() }
+}

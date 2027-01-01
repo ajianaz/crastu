@@ -1,0 +1,98 @@
+namespace ingest
+
+/// Puts `PATH.other` in the place of a file before its sound is opened, and the first one back once it is read.
+priv layer Swapper: ports.Media needs { ports.Media, std.sys.Fs } {
+    let path: std.sync.Mutex<str> = nowhere()
+
+    fn open_audio(file: str, rate: u32, channels: u32, start_us: u64) -> u64 fails { ports.Failure } {
+        path.with { mut p => p = file.clone() }
+        swap(file)
+        ports.Media.open_audio(file, rate, channels, start_us)?
+    }
+    fn read_audio(reader: u64, mut out: Vec<f32>, most: u64) -> u64 fails { ports.Failure } {
+        let n = ports.Media.read_audio(reader, mut out, most)?
+        path.with { mut p => swap_back(p) }
+        n
+    }
+    ..
+}
+
+priv fn nowhere() -> std.sync.Mutex<str> { std.sync.Mutex.new("") }
+
+priv fn swap(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.rename(path, "$path.was") ?? ()
+    std.sys.Fs.rename("$path.other", path) ?? ()
+}
+
+priv fn swap_back(path: str) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists("$path.was") ?? false) { return }
+    std.sys.Fs.rename(path, "$path.other") ?? ()
+    std.sys.Fs.rename("$path.was", path) ?? ()
+}
+
+test "what is read while another file lies there is not kept" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, sql.sqlite.Memory,
+        jobs.Queue.Live, Cinema, Swapper, Ears, Senses, Desk.Live, OtherWork, Ingester
+    } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("a.mp4")?
+        std.sys.write_text(path, "film 20")?
+        std.sys.write_text("$path.other", "film 50")?
+        scope {
+            let work = fork { serve() }
+            defer std.tasks.Task.join_ok(move work)
+            let queue = fork { jobs.run_jobs(.{ cpu: 1, gpu: 1 }) }
+            defer std.tasks.Task.join_ok(move queue)
+            defer jobs.Queue.close()
+            defer Desk.close()
+            let _ = import(path, .None)?
+            wait_idle()
+            let .Some(f) = facts(asset_at(path)?.map({ move a => a.fingerprint.clone() }) ?? "")? else { assert false; return }
+            assert !f.done.contains(.Words) && f.words.is_empty()
+            assert Booth.left_open() == 0
+        }
+    }
+}
+
+test "one very file is read, and the same content elsewhere on the disk counts as it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Cinema } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("a.mp4")?
+        std.sys.write_text(path, "film 20")?
+        let a = found(path)?
+        assert pinned(path, "another")? is .None && pinned("$path.x", a.fingerprint)? is .None
+        let assert .Some(only) = pinned(path, a.fingerprint)?
+        provide { OnlyThis(only) } {
+            assert ports.Media.probe(path)?.duration_us == 20_000_000
+            std.sys.write_text("$path.other", "film 50")?
+            assert (try ports.Media.probe("$path.other")) is .Err(_)
+            let pixels: Vec<u8> = []
+            let reader = ports.Media.open_video(path, ports.VideoWant { format: .Luma, width: 96 })?
+            // Only now does a program open it.
+            swap(path)
+            assert (try ports.Media.next_frame(reader, mut pixels)) is .Err(e) && e == changed()
+            assert (try ports.Media.probe(path)) is .Err(_) && (try ports.Media.open_audio(path, ports.SPEECH_RATE, 1, 0)) is .Err(_)
+            ports.Media.close(reader)
+            assert Booth.left_open() == 0
+        }
+        assert !is_unchanged(only) && (try same_content(only) { _ => true }) is .Err(_)
+        // Written again with the same words. Without the hash of everything nobody can tell.
+        std.sys.write_text(path, "film 20")?
+        assert (try same_content(only) { _ => true }) is .Err(_)
+        swap_back(path)
+        let _ = confirm(a.fingerprint) { _ => true }?
+        let assert .Some(known) = pinned(path, a.fingerprint)?
+        std.sys.write_text("$path.new", "film 20")?
+        std.sys.Fs.rename("$path.new", path)?
+        assert same_content(known) { _ => false }? is .None
+        let assert .Some(now) = same_content(known) { _ => true }?
+        assert is_unchanged(now) && !is_unchanged(known)
+        std.sys.write_text(path, "film 21")?
+        assert (try same_content(known) { _ => true }) is .Err(_)
+    }
+}

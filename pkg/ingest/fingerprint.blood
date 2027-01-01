@@ -12,7 +12,20 @@ priv struct Identity { size: u64, modified_ns: i64, device: u64, inode: u64 }
 priv fn identity(path: str) -> Identity needs { std.sys.Fs } fails { ports.Failure } {
     let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { e => fail unreadable(e.kind) }
     if !(s.kind is .File) { fail ports.Failure { kind: .Unsupported, message: "This is not a file" } }
-    Identity { size: s.len, modified_ns: s.modified.ns, device: s.dev, inode: s.inode }
+    identity_in(s)
+}
+
+priv fn identity_in(s: std.sys.Stat) -> Identity { Identity { size: s.len, modified_ns: s.modified.ns, device: s.dev, inode: s.inode } }
+
+/// Opens the file at `path`, which has to be `file`.
+priv fn open_same(path: str, file: Identity) -> std.os.Fd needs { std.sys.Fs } fails { ports.Failure } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail unreadable(e.kind) }
+    let now = (try std.sys.Fs.stat_fd(fd)).ok()
+    if !(now is .Some(s) && identity_in(s) == file) {
+        std.sys.close_quiet(move fd)
+        fail changed()
+    }
+    fd
 }
 
 priv fn unreadable(kind: std.sys.IoKind) -> ports.Failure {
@@ -20,11 +33,12 @@ priv fn unreadable(kind: std.sys.IoKind) -> ports.Failure {
     ports.Failure { kind: if kind is .Denied { .Permission } else { .Internal }, message: "The file could not be read: $why" }
 }
 
-/// The size and the first and the last MiB. Files with the same key are only probably the same.
-priv fn quick_key(path: str, size: u64) -> str needs { std.sys.Fs } fails { ports.Failure } {
+/// The size and the first and the last MiB of `file`, which is at `path`. Files with the same key are only probably the same.
+priv fn quick_key(path: str, file: Identity) -> str needs { std.sys.Fs } fails { ports.Failure } {
     let h = std.hash.Blake3.new()
+    let size = file.size
     h.update(std.bytes.of_str("$size:"))
-    let fd = std.sys.Fs.open(path, .Read) catch { e => fail unreadable(e.kind) }
+    let fd = open_same(path, file)?
     defer std.sys.close_quiet(move fd)
     let block = std.bytes.Bytes.new()
     let _ = read_block(fd, 0, std.num.min(size, MIB), mut block)?
@@ -38,9 +52,10 @@ priv fn quick_key(path: str, size: u64) -> str needs { std.sys.Fs } fails { port
 }
 
 /// The hash of everything, or `.None` when `go_on`, which gets the share that is done, says stop.
-priv fn full_hash(path: str, size: u64, go_on: f32 -> bool) -> Option<str> needs { std.sys.Fs } fails { ports.Failure } {
+priv fn full_hash(path: str, file: Identity, go_on: f32 -> bool) -> Option<str> needs { std.sys.Fs } fails { ports.Failure } {
     let h = std.hash.Blake3.new()
-    let fd = std.sys.Fs.open(path, .Read) catch { e => fail unreadable(e.kind) }
+    let size = file.size
+    let fd = open_same(path, file)?
     defer std.sys.close_quiet(move fd)
     let block = std.bytes.Bytes.with_capacity(MIB)
     let at: u64 = 0

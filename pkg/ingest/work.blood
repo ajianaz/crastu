@@ -222,13 +222,13 @@ priv fn do_job(job: jobs.Job) -> str needs {
 priv fn run_stage(r: Run, stage: ports.FactStage, order: Order) -> str needs {
     jobs.Queue, ports.Media, ports.WordFinder, ports.PictureSense, ports.SoundSense, sql.Db, std.sys.Fs
 } fails { ports.Failure, sql.Error } {
-    check_unchanged(order)?
+    let only = check_unchanged(order)?
     let known = facts(order.fingerprint)?
     if known is .Some(f) {
         // A copy of the file was faster.
         if f.done.contains(stage) { submit_missing(r, order, after(stage))?; return DONE }
     }
-    let found: Option<str> = try { find_facts(r, stage, order.path, known, order.language)? } catch {
+    let found: Option<str> = try { provide { OnlyThis(only) } { find_facts(r, stage, order.path, known, order.language)? } } catch {
         ports.Failure { kind, message } => {
             // The recogniser fails when it is told to stop in the middle.
             if jobs.Queue.is_cancelled(r.job) { return DONE }
@@ -240,7 +240,7 @@ priv fn run_stage(r: Run, stage: ports.FactStage, order: Order) -> str needs {
     }
     let .Some(data) = found else { return DONE }
     // What was read while the file changed belongs to no content.
-    check_unchanged(order)?
+    let _ = check_unchanged(order)?
     let _ = save_stage(order.fingerprint, stage, data)?
     submit_missing(r, order, after(stage))?
     DONE
@@ -272,7 +272,9 @@ priv fn submit_once(r: Run, kind: str, order: Order) needs { jobs.Queue } fails 
     if jobs.Queue.is_cancelled(r.job) { let _ = jobs.Queue.cancel(id) }
 }
 
-priv fn check_unchanged(order: Order) needs { sql.Db, std.sys.Fs } fails { ports.Failure, sql.Error } {
+/// The file whose content the order is about.
+priv fn check_unchanged(order: Order) -> Pinned needs { sql.Db, std.sys.Fs } fails { ports.Failure, sql.Error } {
     let .Some(a) = asset_at(order.path)? else { fail ports.Failure { kind: .Internal, message: "The file is not imported any more" } }
     if a.fingerprint != order.fingerprint || identity(order.path)? != a.file { fail changed() }
+    Pinned { path: a.path.clone(), file: a.file }
 }
