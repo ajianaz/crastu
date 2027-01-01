@@ -92,13 +92,20 @@ test "a proxy that cannot be read gives way to the original without a word" {
     provide { Machine, StageLive } { check_film("film 170 large", false, { film => .BadProxy { film: film.clone() } }, []) }
 }
 
-priv fn late_proxy(film: str) needs { Stage, shell.Clips, jobs.Queue, std.sys.Clock } {
+/// Paused by the page, or by the microphone, which tells only the player.
+priv fn late_proxy(film: str, by_mic: bool) needs { Stage, shell.Clips, jobs.Queue, std.sys.Clock } {
     let p = Page {}
     Stage.set(.HoldCopies { on: true })
     let clip = searched(mut p, film).sources[0].clips[0].id.clone()
     ask(mut p, .Play { clip, format: .Tall, captions: .Bold })
-    ask(mut p, .Pause)
+    if !by_mic { ask(mut p, .Pause) }
     let _ = settle(p)
+    if by_mic {
+        let now = Stage.props().playing
+        assert now.playing
+        now.playing = false
+        Stage.set(.Now { playing: now, piece: .None })
+    }
     assert Stage.props().pieces.len() == 1 && Stage.props().pieces[0].proxy is .None
     // The worker asks for the proxy when it looks around.
     for _ in 0..2000 { if jobs.Queue.active().any({ j => j.kind == proxy.KIND }) { break }; wait_ms(5) }
@@ -109,7 +116,11 @@ priv fn late_proxy(film: str) needs { Stage, shell.Clips, jobs.Queue, std.sys.Cl
 }
 
 test "a proxy that is ready later is used for the clip on screen, which stays paused" {
-    provide { Machine, StageLive } { check_film("film 170 large", false, { film => .LateProxy { film: film.clone() } }, []) }
+    provide { Machine, StageLive } { check_film("film 170 large", false, { film => .LateProxy { film: film.clone(), by_mic: false } }, []) }
+}
+
+test "a proxy that is ready after a dictation does not start the clip that the microphone paused" {
+    provide { Machine, StageLive } { check_film("film 170 large", false, { film => .LateProxy { film: film.clone(), by_mic: true } }, []) }
 }
 
 priv fn no_sound(film: str) needs { Stage, shell.Clips, jobs.Queue, std.sys.Clock } {
