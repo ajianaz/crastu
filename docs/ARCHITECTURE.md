@@ -10,7 +10,7 @@ A desktop app for macOS, written in [Blood](https://github.com/anomalyco/blood) 
 - **Auto-clipper**: find good moments in a long video and export them as short clips with captions.
 - **Agents**: an MCP server, so that an AI agent can use parts of Crastu within limits the user sets.
 
-It also builds and runs on Linux x64, mainly for tests. There the macOS shims are stubs that answer "unsupported". Voice is not built. Of the timeline editor everything but the page exists (`pkg/timeline`, `apps/film/project.blood`, `apps/editor`, `shell.Editor`); the app does not use it yet.
+It also builds and runs on Linux x64, mainly for tests. There the macOS shims are stubs that answer "unsupported". Of the timeline editor everything but the page exists (`pkg/timeline`, `apps/film/project.blood`, `apps/editor`, `shell.Editor`); the app does not use it yet.
 
 A Blood `service` is an interface, a `layer` is one implementation, and `provide { Layer } { .. }` makes it available to the code inside. Parts ask for services with `needs`. Tests provide fakes.
 
@@ -19,6 +19,8 @@ A Blood `service` is an interface, a `layer` is one implementation, and `provide
 ```
 apps/crastu            composition root: windows, threads, settings, database, agents
 apps/clips             joins ingest, clipper, proxy, jobs and apps/film
+apps/studio            the Voice page's worker: joins voice, apps/voiceover and jobs
+apps/voiceover         joins voice, the speech engines, mix, media and jobs
 apps/editor            projects: undo, autosave, media, exports, tools for agents
 apps/film              joins render, mix and check: preview and finished file
 pkg/views  pkg/design  what is drawn          pkg/shell  state of the pages, no ui
@@ -30,14 +32,15 @@ pkg/ports              contracts
 
 | Part | What it holds |
 |---|---|
-| `pkg/ports` | The contracts: `NetGate`, `Hotkey`, `Mic`, `Inserter`, `Permissions`, `Transcriber` (`ports.blood`), `Media` (`media.blood`), `WordFinder`, `PictureSense`, `SoundSense` and the `Facts` about a source (`facts.blood`), `MenuBar`, `Secrets` |
+| `pkg/ports` | The contracts: `NetGate`, `Hotkey`, `Mic`, `Inserter`, `Permissions`, `Transcriber` (`ports.blood`), `Media` (`media.blood`), `WordFinder`, `PictureSense`, `SoundSense` and the `Facts` about a source (`facts.blood`), `MenuBar`, `Secrets`, `Synthesizer` and `SpeechPace` (`voice.blood`) |
 | `pkg/core` | Ids, media time, asset kinds, and the offline gate (`net.blood`) |
 | `pkg/store`, `pkg/jobs`, `pkg/logs` | Data folder, settings, schema and history; the job queue; the log folder of each run |
-| `pkg/dictation`, `pkg/cleanup`, `pkg/provider` | The dictation state machine; cleanup rules; the user's own language model over HTTP |
+| `pkg/dictation`, `pkg/cleanup`, `pkg/provider` | The dictation state machine; cleanup rules; the user's own language model and voice server over HTTP |
+| `pkg/utterance`, `pkg/voice` | Sentences, numbers in words and joining of speech; voice projects, takes, captions, voice programs of the user, tools |
 | `pkg/models` | The model catalogue and the verified download |
 | `pkg/update` | Asks GitHub which release is the newest |
 | `pkg/ingest`, `pkg/proxy`, `pkg/clipper` | Facts about a video; smaller copies for the preview; suggestions and decisions |
-| `pkg/media`, `pkg/media_base` | `ports.Media` over an FFmpeg program; rules shared with `native/mac_media` |
+| `pkg/media`, `pkg/media_base` | `ports.Media` over an FFmpeg program, and a WAV as MP3 or M4A; rules shared with `native/mac_media` |
 | `pkg/render`, `pkg/mix`, `pkg/check` | Picture, sound, and the check of a clip |
 | `pkg/timeline` | The core of the editor: project, edits, undo, project file |
 | `pkg/agents`, `pkg/tools` | MCP, pairing, policy, activity log; two of the tools |
@@ -45,7 +48,7 @@ pkg/ports              contracts
 | `native/mac_audio` | Microphone (`ports.Mic`) and sound output (`mix.Speaker`) |
 | `native/mac_media`, `native/mac_vision` | AVFoundation; Vision and SoundAnalysis |
 | `native/mac_shell` | Menu bar item, reopening the app, Keychain |
-| `native/sherpa` | Speech to text: a C shim over sherpa-onnx |
+| `native/sherpa` | Speech to text (Whisper) and text to speech (Supertonic 3): C shims over sherpa-onnx |
 
 C and Objective-C live in `native/` only. `apps/crastu/main.blood` provides the layers that call them.
 
@@ -74,6 +77,7 @@ The interface's thread runs `apps/crastu/app.blood`. Each round polls the hotkey
 | desk | The app's database connection for history, agents and saved jobs | `desk_work.blood` |
 | cutting | Orders from the Clip page; a second task waits for the file dialog | `clip_desk.blood`, `apps/clips/work.blood` |
 | editing | The projects of the Edit page; a second task writes them, a third waits for the file dialog | `edit_desk.blood`, `apps/editor/work.blood` |
+| voices | Orders from the Voice page; one task for dialogs, one for the Keychain and tests of engines. The voice model itself has a thread of its own in the shim | `voice_desk.blood`, `apps/studio/work.blood` |
 | engines | Job slots (3 CPU, 1 GPU, 1 for copies), 2 readers of films with a connection each, 1 for speech in files | `engines.blood` |
 | addresses | Looks up the cleanup server's address when a recording starts | `text_model.blood` |
 | keys, trials | The Keychain; the "test" button of the cleanup model | `keys.blood`, `trials.blood` |
@@ -149,6 +153,8 @@ Exports run one after the other. After a restart nothing goes on by itself.
 | `export_render` | Change | yes | `apps/editor/tools.blood` |
 | `export_check` | Read | no | `pkg/check/tool.blood` |
 
+`voice_list` (Read), `tts_generate` and `voice_take_pick` (Change) are in `pkg/voice/tools.blood`, with what they need in `apps/voiceover/agents.blood`. They follow the same rules for asking as the other tools, and an engine of the user's only speaks for agents when the user allowed that.
+
 An agent sees only the jobs it started. What `transcribe_file` heard stays in memory and is never stored.
 
 An import and an export are orders to the worker of the Clip page (`apps/clips/errands.blood`), not jobs of their own beside it: same line, same check, shown on the page. Each gets an id of its own for `job_status` and `job_cancel`, because a film is read in several jobs and an export that waits has none yet.
@@ -163,6 +169,8 @@ An import and an export are orders to the worker of the Clip page (`apps/clips/e
 | Projects of the editor | `projects/` in that folder, one folder each | `apps/editor/folder.blood` |
 | The agents' socket | `crastu.sock` in that folder. Only `CRASTU_SOCKET` moves it, not `CRASTU_DATA` | `pkg/agents/ipc.blood` |
 | The language model's key | Keychain, with the server it belongs to. It is not sent to another one | `apps/crastu/keys.blood` |
+| Takes of voiceovers | `voices` in the data folder, private, until the take is deleted | `pkg/voice` |
+| Keys of voice servers | Keychain, one per engine, with the server it belongs to | `apps/voiceover/engines.blood`, `apps/studio/deeds.blood` |
 | Logs, one folder per run | `~/Library/Logs/Crastu`, or `CRASTU_LOG_DIR`. Home folder and secrets are masked | `pkg/logs` |
 | Finished clips and projects | `~/Movies/Crastu` | `apps/clips/work.blood` |
 
@@ -170,10 +178,11 @@ Crastu creates the database for the user only (0600). The recorded sound of a di
 
 ## Network and Offline
 
-There is no telemetry. The app opens connections for three things:
+There is no telemetry. The app opens connections for four things:
 
 - **Model downloads**, when the user asks (`pkg/models`): https only, also after redirects.
 - **The user's language model**, if one is set up (`pkg/provider`, `apps/crastu/text_model.blood`): for cleanup, for scoring clips and for the test in Settings. This includes looking up its address. Plain http is allowed only to this computer.
+- **Voice servers** that the user added (`pkg/provider/speech.blood`): the text of each paragraph that is spoken with one, and the test in Settings.
 - **The check for updates** (`pkg/update`, `apps/crastu/updates.blood`): one request to GitHub's releases when the user presses the button, or once a day when they turned that on (off by default). It carries nothing about the user, the version or the computer. The answer is a version number; nothing is downloaded, and the button opens a fixed page.
 
 Each request first asks `ports.NetGate`. With Offline on, the gate (`pkg/core/net.blood`) refuses, naming the purpose and the host only. Offline comes from `CRASTU_OFFLINE`, which locks the switch, else from the settings. Settings that cannot be read count as Offline. Turning it on cancels running downloads. A cleanup already on its way may finish.
@@ -190,10 +199,11 @@ Faces, text in pictures and named sounds come from macOS only. Elsewhere sounds 
 
 ## Models and licences
 
-- The catalogue (`pkg/models/builtin.blood`) has two models, both MIT: Whisper Small (376 MB, the default) and Whisper Large v3 Turbo (about 1 GB), as int8 builds. Every file is pinned by size and SHA-256.
+- The catalogue (`pkg/models/builtin.blood`) has three models. Whisper Small (376 MB, the default) and Whisper Large v3 Turbo (about 1 GB) are int8 builds under MIT. Supertonic 3 (about 400 MB) is under OpenRAIL-M, so it is Conditional: its restrictions are shown before the download, and the licence text comes with the files. Every file is pinned by size and SHA-256.
 - An entry must name its licence and whether it allows commercial use. A catalogue with a `Denied` entry does not load (`catalogue.blood`).
 - Downloads resume, and a file gets its final name only after its checksum matched (`download.blood`).
-- The model is loaded once and shared by dictation and files (`native/sherpa/engines.blood`).
+- The speech model is loaded once and shared by dictation and files (`native/sherpa/engines.blood`). The voice model is another one, with two threads of a low priority, and is freed when nobody has spoken for two minutes (`sherpa.VoiceModel`).
+- A take keeps the licence of the engine that made it, and an export lists them (`apps/voiceover/exporting.blood`).
 - `native/sherpa/pins.json` pins sherpa-onnx 2.0.1 (Apache-2.0) and ONNX Runtime 1.28.2 (MIT) with SHA-256. `scripts/bundle-mac.sh` puts the libraries, the fonts (OFL) and the licence texts into the app.
 
 ## Known limits

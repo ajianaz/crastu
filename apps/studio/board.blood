@@ -1,0 +1,163 @@
+/// What the threads share: the page asks and looks, the worker answers. Nobody holds the lock while
+/// working, so the interface never waits for a database or a file.
+namespace studio
+
+/// What the worker has to do next.
+priv enum Task {
+    Order { number: u64, order: shell.VoiceOrder }
+    /// The answer of the dialog for a script.
+    Script { path: Option<str>, failed: Option<str> }
+    /// And of the one for a folder.
+    Folder { path: Option<str>, failed: Option<str> }
+    /// A voice engine of the user was tried.
+    Tried { engine: i64, result: shell.EngineTest }
+    /// Something slow is done.
+    Done
+}
+
+/// What takes long or asks the user, and so has a thread of its own.
+priv enum Deed {
+    Try { engine: i64 }
+    SaveKey { engine: i64, key: shell.Secret }
+    ForgetKey { engine: i64 }
+    Remove { engine: i64 }
+    /// Takes what was deleted out of the database's files.
+    Scrub
+}
+
+priv enum Ask { Script, Folder, Show { path: str } }
+
+/// The player as the user asked for it, until the worker has told the player.
+@derive(Copy)
+priv struct Wanted { number: u64, take: Option<i64>, playing: bool }
+
+priv struct Notes {
+    seen: shell.VoiceSnapshot = shell.VoiceSnapshot {}
+    revision: u64 = 1
+    problems: Vec<str> = []
+    wanted: Option<Wanted> = .None
+    looks_at: (Option<i64>, Option<i64>)
+}
+
+/// Between the page, the worker and the slow threads. Provide it once, outside of them.
+pub shareable service Board {
+    /// Ends `work`, `ask_dialogs` and `do_deeds` after what they are at.
+    fn close();
+    fn is_closed() -> bool;
+    /// `work` has ended: whatever the user did is in the database. The other threads may still be busy with
+    /// a server or the Keychain.
+    fn is_stored() -> bool;
+
+    // For the page.
+    priv fn order(number: u64, o: shell.VoiceOrder);
+    priv fn revision() -> u64;
+    priv fn snapshot() -> shell.VoiceSnapshot;
+    priv fn wanted() -> Option<Wanted>;
+    priv fn looks_at(project: Option<i64>, paragraph: Option<i64>);
+    priv fn take_problem() -> Option<str>;
+
+    // For the worker.
+    priv fn next(wait_ms: u64) -> Option<Task>;
+    priv fn publish(seen: shell.VoiceSnapshot);
+    priv fn say(problem: str);
+    /// The player has been told what order `number` wants.
+    priv fn told_player(number: u64);
+    priv fn looked_at() -> (Option<i64>, Option<i64>);
+    /// Nothing more comes from the worker.
+    priv fn stored();
+
+    // For the slow threads.
+    priv fn tell(t: Task);
+    priv fn ask(a: Ask);
+    priv fn next_ask(wait_ms: u64) -> Option<Ask>;
+    priv fn give(d: Deed);
+    priv fn next_deed(wait_ms: u64) -> Option<Deed>;
+}
+
+pub layer Board.Live: Board {
+    let tasks: std.sync.Channel<Task> = open_tasks()
+    defer release_tasks(move tasks)
+    let asks: std.sync.Channel<Ask> = open_asks()
+    defer release_asks(move asks)
+    let deeds: std.sync.Channel<Deed> = open_deeds()
+    defer release_deeds(move deeds)
+    let notes: std.sync.Mutex<Notes> = blank_notes()
+
+    fn close() {
+        tasks.close()
+        asks.close()
+    }
+    fn is_closed() -> bool { tasks.is_closed() }
+    // The last orders can hold a key, so the line for the deeds is open until they are done.
+    fn stored() { deeds.close() }
+    fn is_stored() -> bool { deeds.is_closed() }
+
+    fn order(number: u64, o: shell.VoiceOrder) {
+        notes.with { mut n =>
+            match o {
+                .Play { take } => n.wanted = .Some(Wanted { number, take: .Some(take), playing: true })
+                .Pause => n.wanted = .Some(Wanted { number, take: .None, playing: false })
+                _ => ()
+            }
+        }
+        let _ = tasks.try_send(.Order { number, order: o.clone() })
+    }
+    fn revision() -> u64 { notes.with { mut n => n.revision } }
+    fn snapshot() -> shell.VoiceSnapshot { notes.with { mut n => n.seen.clone() } }
+    fn wanted() -> Option<Wanted> { notes.with { mut n => n.wanted } }
+    fn looks_at(project: Option<i64>, paragraph: Option<i64>) { notes.with { mut n => n.looks_at = (project, paragraph) } }
+    fn take_problem() -> Option<str> { notes.with { mut n => n.problems.try_remove(0) } }
+
+    fn next(wait_ms: u64) -> Option<Task> { tasks.recv_timeout(wait_ms * 1_000_000).ok() }
+    fn publish(seen: shell.VoiceSnapshot) {
+        // The copy is made before the lock is taken.
+        let own = seen.clone()
+        notes.with { mut n =>
+            if n.seen == own { return }
+            n.seen = std.mem.replace(mut own, shell.VoiceSnapshot {})
+            n.revision += 1
+        }
+    }
+    fn say(problem: str) { notes.with { mut n => if !n.problems.contains(problem) { n.problems.push(problem.clone()) } } }
+    fn told_player(number: u64) { notes.with { mut n => if n.wanted is .Some(w) && w.number <= number { n.wanted = .None } } }
+    fn looked_at() -> (Option<i64>, Option<i64>) { notes.with { mut n => n.looks_at } }
+
+    fn tell(t: Task) { let _ = tasks.try_send(t.clone()) }
+    fn ask(a: Ask) { let _ = asks.try_send(a.clone()) }
+    fn next_ask(wait_ms: u64) -> Option<Ask> { asks.recv_timeout(wait_ms * 1_000_000).ok() }
+    fn give(d: Deed) { let _ = deeds.try_send(d.clone()) }
+    fn next_deed(wait_ms: u64) -> Option<Deed> { deeds.recv_timeout(wait_ms * 1_000_000).ok() }
+}
+
+priv fn open_tasks() -> std.sync.Channel<Task> { std.sync.Channel.unbounded() }
+priv fn release_tasks(move line: std.sync.Channel<Task>) { std.sync.Channel.release(move line) }
+priv fn open_asks() -> std.sync.Channel<Ask> { std.sync.Channel.unbounded() }
+priv fn release_asks(move line: std.sync.Channel<Ask>) { std.sync.Channel.release(move line) }
+priv fn open_deeds() -> std.sync.Channel<Deed> { std.sync.Channel.unbounded() }
+priv fn release_deeds(move line: std.sync.Channel<Deed>) { std.sync.Channel.release(move line) }
+priv fn blank_notes() -> std.sync.Mutex<Notes> { std.sync.Mutex.new(Notes { looks_at: (.None, .None) }) }
+
+/// Opens the dialogs that the user asked for, until `Board.close`. It has a thread of its own, because the
+/// user may take their time.
+pub fn ask_dialogs() needs { Board, Dialogs } {
+    while !Board.is_closed() {
+        let .Some(a) = Board.next_ask(500) else { continue }
+        match a {
+            .Script => match try Dialogs.choose_script() {
+                .Ok(path) => Board.tell(.Script { path: path.clone(), failed: .None })
+                .Err(f) => Board.tell(.Script { path: .None, failed: .Some(f.message.clone()) })
+            }
+            .Folder => match try Dialogs.choose_folder() {
+                .Ok(path) => Board.tell(.Folder { path: path.clone(), failed: .None })
+                .Err(f) => Board.tell(.Folder { path: .None, failed: .Some(f.message.clone()) })
+            }
+            .Show { path } => if (try Dialogs.show(path)) is .Err(f) { Board.say("The file cannot be shown: ${sentence(f.message)}") }
+        }
+    }
+}
+
+/// With a full stop, as the page shows it.
+priv fn sentence(text: str) -> str {
+    let t = text.trim()
+    if t == "" || t.ends_with(".") || t.ends_with("?") { t.clone() } else { "$t." }
+}

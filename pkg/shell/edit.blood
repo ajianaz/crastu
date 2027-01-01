@@ -26,20 +26,27 @@ pub struct EditPart {
     /// The word under the cursor in the captions, with its place in `EditorState.words`.
     priv cursor: Option<SaidPlace> = .None
     priv typed_word: Option<str> = .None
-    priv export: Option<ExportForm> = .None
+    priv export: Option<EditExportForm> = .None
     /// The project that was open at the last exchange.
     priv project: Option<str> = .None
 }
 
 /// A new project, or another name for an old one.
 @derive(Eq)
-priv struct ProjectForm { id: Option<str> = .None, name: str = "", format: ClipFormat = .Tall }
+priv struct ProjectForm {
+    id: Option<str> = .None
+    name: str = ""
+    format: ClipFormat = .Tall
+    /// The order that carries it, and the project that was open then. The form stays until that is done, so
+    /// that a name is still there when it was refused.
+    sent: Option<(u64, Option<str>)> = .None
+}
 
 @derive(Copy, Eq)
 priv struct SaidPlace { index: u64, source: u64, word: u64 }
 
 @derive(Copy)
-priv struct ExportForm { format: ClipFormat, quality: ExportQuality = .P1080, rate: u64 = 0, rates_open: bool = false, rate_at: u64 = 0 }
+priv struct EditExportForm { format: ClipFormat, quality: ExportQuality = .P1080, rate: u64 = 0, rates_open: bool = false, rate_at: u64 = 0 }
 
 /// What the mouse holds on the timeline. The scale stays as it was when it went down: a project that
 /// becomes longer under the mouse would otherwise run away from it.
@@ -190,18 +197,44 @@ priv const DRAG_START: f64 = 3.0
 /// leaving the page pauses the player. True when the window has something new to show.
 pub fn exchange_edit(mut s: State) -> bool needs { Editor } {
     let moved = exchange_editor(mut s.editor)
-    for why in std.mem.take(mut s.editor.problems) { complain(mut s, why) }
+    let problems = std.mem.take(mut s.editor.problems)
+    answer_form(mut s, !problems.is_empty())
+    for why in problems { complain(mut s, why) }
     let now: Option<str> = match s.editor.known.open { .Some(p) => .Some(p.id.clone()), .None => .None }
     if now != s.edit.project {
         if now is .Some(_) {
-            s.edit = EditPart { look: s.edit.look }
+            s.edit = EditPart { look: s.edit.look, form: s.edit.form.clone() }
             s.editor.zoom = 0
         }
         s.edit.project = now
         s.edit.export = .None
     }
     if s.edit.track is .Some(t) && track_at(s.editor, t) is .None { s.edit.track = .None }
+    // An undo or an agent took the word away.
+    if s.edit.typed_word is .Some(_) && typed_place(s) is .None && std.mem.take(mut s.edit.typed_word) is .Some(text) {
+        complain(mut s, clean("The word that you were changing is not in the project any more. You had typed: $text", DETAIL_MAX))
+        moved = true
+    }
     moved
+}
+
+/// The app ends: what was typed and not saved goes along. Once, after the last turn of the loop.
+pub fn leave_editor(mut s: State) needs { Editor } {
+    keep_word(mut s)
+    let _ = exchange_edit(mut s)
+}
+
+/// Closes the form once its order is done. One that was refused stays, with what was typed.
+priv fn answer_form(mut s: State, refused: bool) {
+    let .Some(f) = s.edit.form.clone() else { return }
+    let .Some((number, before)) = f.sent.clone() else { return }
+    if s.editor.known.orders_seen < number { return }
+    let wanted = clean(f.name.trim(), PROJECT_NAME_MAX)
+    let done = match f.id {
+        .Some(id) => s.editor.known.projects.any({ p => p.id == id && p.name == wanted })
+        .None => open_id(s) is .Some(_) && open_id(s) != before
+    }
+    s.edit.form = if refused && !done { .Some(ProjectForm { sent: .None, ..f }) } else { .None }
 }
 
 /// The player belongs to the page on screen. Coming back loads the project again, because another page may
@@ -211,8 +244,8 @@ priv fn enter_edit(mut s: State) {
 }
 
 priv fn leave_edit(mut s: State) {
+    keep_word(mut s)
     s.edit.held = .None
-    s.edit.form = .None
     s.edit.export = .None
     if s.editor.playback.playing { s.editor.ask(.Pause); s.editor.playback.playing = false }
 }
@@ -280,7 +313,7 @@ priv fn do_edit_action(mut s: State, action: EditAction) {
             s.edit.form = .Some(ProjectForm {})
             s.focus = .Some(.ProjectName)
         }
-        .Projects => { s.editor.ask(.Close); s.edit.form = .None }
+        .Projects => { keep_word(mut s); s.editor.ask(.Close); s.edit.form = .None }
         .Import => s.editor.ask(.ImportMedia)
         .AddCaptions => { let look = s.edit.look; s.editor.ask(.AddCaptions { look }) }
         .Undo => s.editor.ask(.Undo)
@@ -337,16 +370,16 @@ priv fn update_edit(mut s: State, move msg: EditMsg) {
         .Slide { kind, value, starts } => slide(mut s, kind, value, starts)
         .PointAt { index } => point_at(mut s, index)
         .StepWord { on } => if word_cursor(s) is .Some(at) { point_at(mut s, if on { at + 1 } else { at.saturating_sub(1) }) }
-        .WordTyped { text } => if word_cursor(s) is .Some(_) { s.edit.typed_word = .Some(text.text.clone()) }
+        .WordTyped { text } => type_word(mut s, text.text)
         .SaveWord => save_said(mut s, false)
         .HeardWord => save_said(mut s, true)
-        other => if !update_projects(mut s, other) && !update_export(mut s, other) { update_rest(mut s, other) }
+        other => if !update_projects(mut s, other) && !update_edit_export(mut s, other) { update_rest(mut s, other) }
     }
 }
 
 priv fn update_projects(mut s: State, msg: EditMsg) -> bool {
     match msg {
-        .Open { id } => { s.edit.form = .None; s.editor.ask(.Open { project: id.clone() }) }
+        .Open { id } => { keep_word(mut s); s.edit.form = .None; s.editor.ask(.Open { project: id.clone() }) }
         .StartRename { id } => {
             let known = s.editor.known
             let name = match known.projects.find_index({ p => p.id == id }) { .Some(i) => known.projects[i].name.clone(), .None => "" }
@@ -355,12 +388,16 @@ priv fn update_projects(mut s: State, msg: EditMsg) -> bool {
         }
         .NameTyped { text } => if s.edit.form is .Some(f) { s.edit.form = .Some(ProjectForm { name: text.text.clone(), ..f.clone() }) }
         .SetShape { format } => if s.edit.form is .Some(f) { s.edit.form = .Some(ProjectForm { format, ..f.clone() }) }
-        .SaveForm => if std.mem.take(mut s.edit.form) is .Some(f) {
+        .SaveForm => if s.edit.form.clone() is .Some(f) && f.sent is .None {
             let name = clean(f.name.trim(), PROJECT_NAME_MAX)
-            match f.id {
-                .Some(id) => if !name.is_empty() { s.editor.ask(.Rename { project: id, name: Private { text: name } }) }
+            if f.id is .Some(_) && name.is_empty() { s.edit.form = .None; return true }
+            keep_word(mut s)
+            let before = open_id(s)
+            match f.id.clone() {
+                .Some(id) => s.editor.ask(.Rename { project: id, name: Private { text: name } })
                 .None => s.editor.ask(.Create { name: Private { text: if name.is_empty() { "New project" } else { name } }, format: f.format })
             }
+            s.edit.form = .Some(ProjectForm { sent: .Some((s.editor.last_order, before)), ..f })
         }
         .CloseForm => s.edit.form = .None
         .Duplicate { id } => s.editor.ask(.Duplicate { project: id.clone() })
@@ -373,7 +410,7 @@ priv fn update_projects(mut s: State, msg: EditMsg) -> bool {
 
 priv fn update_rest(mut s: State, msg: EditMsg) {
     match msg {
-        .ShowTab { tab } => s.edit.tab = tab
+        .ShowTab { tab } => { keep_word(mut s); s.edit.tab = tab }
         .AddMedia { id } => { let track = s.edit.track; s.editor.ask(.AddMedia { media: id.clone(), track: fitting(s, id, track), at_us: .None, ripple: .Off }) }
         .ForgetMedia { id } => s.editor.ask(.ForgetMedia { media: id.clone() })
         .FindMedia { id } => if !s.editor.known.choosing { s.editor.ask(.FindMedia { media: id.clone() }) }
@@ -412,6 +449,7 @@ priv fn seek(mut e: EditorState, us: u64) {
 priv fn edit_clip(mut s: State) {
     let .Some(x) = selected_clip(s.clips) else { return }
     let (format, captions) = (s.clips.format, s.clips.captions)
+    keep_word(mut s)
     s.edit.form = .None
     s.editor.ask(.FromClip { clip: x.id.clone(), format, captions })
 }

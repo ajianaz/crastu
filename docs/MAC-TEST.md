@@ -99,6 +99,20 @@ Use a talk or a podcast of ten minutes or more, with one or two people in the pi
 8. Send one file to your phone and look at it there: sound, captions, and the face in the picture.
 9. Quit while a clip is exported. Crastu is gone within a few seconds, and there is no half file in Movies, Crastu.
 
+## Voice
+
+1. Voice, Download: the size and the conditions are on the page before you press it. Afterwards the page offers New project.
+2. Type three paragraphs in your language and press Generate all. Note how long it took and how long the speech is. Does it sound natural?
+3. Dictate into Notes while it generates. The text comes about as fast as before.
+4. Play a take and dictate. The take pauses, the text has none of its words, and it does not go on by itself.
+5. Play a clip, go to Voice and play a take: only the take is heard.
+6. Change a paragraph, and the voice of another one. Both takes are marked as not up to date.
+7. Import script: the file dialog of macOS opens and takes a text file. Dictation stands still while it is open.
+8. Export as M4A, without FFmpeg, with SRT. The dialog asks for a folder, and Show in folder opens Finder with the file selected. Play it in QuickTime.
+9. Settings, Voice engines: add a server with a key and press Test. macOS may ask about the Keychain once. Quit, start again and test once more: the key is still there.
+10. Type a paragraph without pressing Add, press Generate all and quit at once. Crastu is gone within a few seconds, and after the next start the paragraph is there.
+11. Leave Crastu alone for three minutes after generating. In Activity Monitor its memory has gone down by some 400 MB.
+
 ## Edit
 
 Use two videos, one of them with somebody who talks, and a song.

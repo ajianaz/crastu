@@ -1,0 +1,328 @@
+/// Settings, Voice engines: servers and programs of the user that speak.
+namespace shell
+
+@derive(Copy, Eq, Show)
+pub enum EngineKind { Server, Program }
+
+/// The fields of the form.
+@derive(Copy, Eq, Show)
+pub enum EngineField { Name, Address, Model, Path, Args, Voices, Languages, Licence, LicenceUrl, Note }
+
+/// What is typed about an engine. A list is typed with commas.
+@derive(Eq)
+priv struct EngineForm {
+    /// `.None` for a new one.
+    id: Option<i64> = .None
+    kind: EngineKind = .Server
+    writes_file: bool = false
+    terms: VoiceTerms = .Unknown
+    key: Secret = Secret.new("")
+    name: str = ""
+    address: str = ""
+    model: str = ""
+    path: str = ""
+    args: str = ""
+    voices: str = ""
+    languages: str = ""
+    licence: str = ""
+    licence_url: str = ""
+    note: str = ""
+}
+
+@derive(Eq)
+priv struct EnginesState { form: Option<EngineForm> = .None }
+
+@derive(Eq, Show)
+pub enum EngineMsg {
+    Add
+    Change { id: i64 }
+    Close
+    SetKind { kind: EngineKind }
+    SetWritesFile { on: bool }
+    SetTerms { terms: VoiceTerms }
+    Typed { field: EngineField, text: Private }
+    KeyTyped { key: Secret }
+    Save
+    AskDelete { id: i64 }
+    ForgetKey { id: i64 }
+    LetAgents { id: i64, yes: bool }
+    Test { id: i64 }
+}
+
+priv const ENGINE_TERMS: [VoiceTerms; 4] = [.Unknown, .Allowed, .Conditional, .Denied]
+
+priv fn update_engines(mut s: State, move msg: EngineMsg) {
+    match move msg {
+        .Add => s.voice.engines.form = .Some(EngineForm {})
+        .Change { id } => for e in s.voice.known.own { if e.id == id { s.voice.engines.form = .Some(form_of(e)) } }
+        .Close => s.voice.engines.form = .None
+        .SetKind { kind } => on_form(mut s.voice) { mut f => f.kind = kind }
+        .SetWritesFile { on } => on_form(mut s.voice) { mut f => f.writes_file = on }
+        .SetTerms { terms } => on_form(mut s.voice) { mut f => f.terms = terms }
+        .Typed { field, text } => { let t = text.text.clone(); on_form(mut s.voice) { mut f => set_field(mut f, field, t) } }
+        .KeyTyped { key } => on_form(mut s.voice) { mut f => f.key = key.clone() }
+        .Save => if s.voice.engines.form.clone() is .Some(f) && form_problem(f) is .None {
+            let key: Option<Secret> = if f.kind == EngineKind.Server && !f.key.reveal().trim().is_empty() { .Some(Secret.new(f.key.reveal().trim())) } else { .None }
+            voice_order(mut s.voice, .SaveEngine { id: f.id, engine: facts_of(f), key })
+            s.voice.engines.form = .None
+        }
+        .AskDelete { id } => if s.voice.known.own.any({ e => e.id == id }) { ask(mut s, .DeleteEngine(id)) }
+        .ForgetKey { id } => voice_order(mut s.voice, .ForgetKey(id))
+        .LetAgents { id, yes } => voice_order(mut s.voice, .LetAgents { id, yes })
+        .Test { id } => if can_test_engine(s.voice.known, id) { voice_order(mut s.voice, .TestEngine(id)) }
+    }
+}
+
+/// One test at a time.
+priv fn can_test_engine(k: VoiceSnapshot, id: i64) -> bool { k.own.any({ e => e.id == id }) && !k.own.any({ e => e.trial is .Running }) }
+
+priv fn on_form(mut c: VoiceState, edit: |mut EngineForm| -> ()) {
+    let .Some(f) = c.engines.form.clone() else { return }
+    edit(mut f)
+    c.engines.form = .Some(move f)
+}
+
+priv fn set_field(mut f: EngineForm, field: EngineField, text: str) {
+    let t = text.clone()
+    match field {
+        .Name => f.name = move t
+        .Address => f.address = move t
+        .Model => f.model = move t
+        .Path => f.path = move t
+        .Args => f.args = move t
+        .Voices => f.voices = move t
+        .Languages => f.languages = move t
+        .Licence => f.licence = move t
+        .LicenceUrl => f.licence_url = move t
+        .Note => f.note = move t
+    }
+}
+
+priv fn form_of(e: UserEngine) -> EngineForm {
+    let x = e.facts
+    let f = EngineForm {
+        id: .Some(e.id), name: x.name.clone(), voices: std.text.join(x.voices, ", "), languages: std.text.join(x.languages, ", ")
+        licence: x.licence.name.clone(), licence_url: x.licence.url.clone(), note: x.licence.note.clone(), terms: x.licence.terms
+    }
+    match x.spec {
+        .Server { address, model } => { f.address = address.clone(); f.model = model.clone() }
+        .Program { path, args, writes_file } => { f.kind = .Program; f.path = path.clone(); f.args = join_args(args); f.writes_file = writes_file }
+    }
+    f
+}
+
+priv fn facts_of(f: EngineForm) -> EngineFacts {
+    EngineFacts {
+        name: f.name.trim().clone(), voices: listed(f.voices), languages: listed(f.languages)
+        licence: VoiceLicence { name: f.licence.trim().clone(), url: f.licence_url.trim().clone(), terms: f.terms, note: f.note.trim().clone() }
+        spec: match f.kind {
+            .Server => .Server { address: f.address.trim().clone(), model: f.model.trim().clone() }
+            .Program => .Program { path: f.path.trim().clone(), args: split_args(f.args), writes_file: f.writes_file }
+        }
+    }
+}
+
+priv fn listed(text: str) -> Vec<str> { [w.trim().clone() for w in text.split(",") if w.trim() != ""] }
+
+/// At spaces, except between double quotes. A backslash takes the next character as it is.
+priv fn split_args(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (word, quoted, begun, taken) = ("", false, false, false)
+    for c in text.chars() {
+        if taken { word.push_char(c); taken = false; continue }
+        if c == '\\' { taken = true; begun = true; continue }
+        if c == '"' { quoted = !quoted; begun = true; continue }
+        if c == ' ' && !quoted {
+            if begun { out.push(word.clone()) }
+            word = ""
+            begun = false
+            continue
+        }
+        word.push_char(c)
+        begun = true
+    }
+    if begun { out.push(move word) }
+    out
+}
+
+/// So that `split_args` gives the same again.
+priv fn join_args(args: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for a in args {
+        let safe = a.replace("\\", "\\\\").replace("\"", "\\\"")
+        out.push(if a == "" || a.contains(" ") { "\"$safe\"" } else { safe })
+    }
+    std.text.join(out, " ")
+}
+
+/// The first thing that is missing. The app checks it again, and more closely.
+priv fn form_problem(f: EngineForm) -> Option<str> {
+    if f.name.trim() == "" { return .Some("Give it a name.") }
+    match f.kind {
+        .Server => {
+            if f.address.trim() == "" { return .Some("Give the address of the server, such as http://localhost:8880/v1.") }
+            if read_address(f.address.trim()) is .Err(why) { return .Some(why.clone()) }
+            if f.model.trim() == "" { return .Some("Give the name of the model, as the server calls it.") }
+        }
+        .Program => {
+            if !f.path.trim().starts_with("/") { return .Some("Give the whole path of the program, starting with a slash.") }
+            if f.writes_file && !f.args.contains("{out}") { return .Some("Put {out} among the arguments, where the program takes the name of its file.") }
+        }
+    }
+    if listed(f.voices).is_empty() { return .Some("Name at least one voice.") }
+    if f.licence.trim() == "" { return .Some("Say under which licence its voices may be used.") }
+    .None
+}
+
+// What the page shows
+
+@derive(Eq)
+pub struct EngineCard {
+    pub id: i64
+    pub name: str
+    pub about: str
+    pub badges: Vec<Badge>
+    pub licence: str
+    pub licence_link: Option<Button>
+    pub note: Option<str>
+    pub agents: Switch
+    pub buttons: Vec<Button>
+    /// How the last test went.
+    pub result: Option<(Tone, str)>
+}
+
+/// A field of the form and which one it is.
+@derive(Eq)
+pub struct EngineInput { pub field: EngineField, pub text: TextField }
+
+@derive(Eq)
+pub struct EngineFormPart {
+    pub title: str
+    pub kind: Choices
+    /// What the kind means: a program runs with the user's rights.
+    pub notice: Notice
+    pub inputs: Vec<EngineInput>
+    pub key: Option<TextField>
+    pub writes_file: Option<Switch>
+    pub licence_title: str
+    pub licence: Vec<EngineInput>
+    pub terms: Choices
+    pub problem: Option<str>
+    pub save: Button
+    pub cancel: Button
+}
+
+@derive(Eq)
+pub struct EnginesPage {
+    pub about: str
+    pub add: Button
+    pub built_in: Option<ModelCard>
+    pub cards: Vec<EngineCard>
+    pub empty: Option<Empty>
+    pub form: Option<EngineFormPart>
+}
+
+priv fn engine_msg(move m: EngineMsg) -> Msg { .Voice(.Engines(move m)) }
+
+pub fn State.engines_page(s: State) -> EnginesPage {
+    let k = s.voice.known
+    EnginesPage {
+        about: "Besides the built-in voices, Crastu can speak through a server or a program of yours. They run on your terms: you say what their licence allows, and every export shows it."
+        add: Button { enabled: s.voice.engines.form is .None, ..button(.Secondary, "Connect an engine", engine_msg(.Add)) }
+        built_in: match find_model(s.models, BUILT_IN_ENGINE) { .Some(i) => .Some(model_card(s.models.rows[i], s.offline)), .None => .None }
+        cards: [engine_card(e, k) for e in k.own]
+        empty: if k.own.is_empty() && s.voice.engines.form is .None { .Some(Empty { title: "No engines of your own", text: "Connect a server with OpenAI's speech API, or a program that reads text and writes a WAV file." }) } else { .None }
+        form: match s.voice.engines.form { .Some(f) => .Some(form_part(f, k)), .None => .None }
+    }
+}
+
+priv fn terms_badge(t: VoiceTerms) -> Badge {
+    match t {
+        .Unknown => Badge { label: "Commercial use unknown", tone: .Warn }
+        .Allowed => Badge { label: "Commercial OK", tone: .Accent }
+        .Conditional => Badge { label: "Conditional", tone: .Warn }
+        .Denied => Badge { label: "Non-commercial", tone: .Danger }
+    }
+}
+
+priv fn licence_link(l: VoiceLicence) -> Option<Button> {
+    if l.url.starts_with("https://") || l.url.starts_with("http://") { .Some(button(.Ghost, "Read the licence", .Voice(.ReadLicence(l.url.clone())))) } else { .None }
+}
+
+priv fn engine_card(e: UserEngine, k: VoiceSnapshot) -> EngineCard {
+    let x = e.facts
+    let buttons: Vec<Button> = [
+        Button { enabled: can_test_engine(k, e.id), ..button(.Secondary, if e.trial is .Running { "Testing" } else { "Test" }, engine_msg(.Test(e.id))) },
+        button(.Ghost, "Change", engine_msg(.Change(e.id))),
+    ]
+    if e.has_key { buttons.push(button(.QuietDanger, "Remove key", engine_msg(.ForgetKey(e.id)))) }
+    buttons.push(button(.QuietDanger, "Delete", engine_msg(.AskDelete(e.id))))
+    EngineCard {
+        id: e.id, name: clean(x.name, LABEL_MAX)
+        about: match x.spec {
+            .Server { address, model } => "Server at ${clean(server_origin(address) ?? address.clone(), LABEL_MAX)}, model ${clean(model, LABEL_MAX)}${if e.has_key { ", with a key" } else { "" }}"
+            .Program { path, .. } => "Program ${clean(path, DETAIL_MAX)}, runs with your rights"
+        }
+        badges: [terms_badge(x.licence.terms), Badge { label: "User-installed", tone: .Neutral }]
+        licence: clean(x.licence.name, LABEL_MAX)
+        licence_link: licence_link(x.licence)
+        note: if x.licence.note == "" { .None } else { .Some(clean(x.licence.note, 4 * DETAIL_MAX)) }
+        agents: Switch { label: "Agents may use it", on: e.for_agents, enabled: true, msg: engine_msg(.LetAgents { id: e.id, yes: !e.for_agents }) }
+        buttons
+        result: match e.trial {
+            .Idle => .None
+            .Running => .Some((.Neutral, "Speaking a short sentence"))
+            .Ok { ms } => .Some((.Accent, "It works: ${seconds_text(ms)} of sound"))
+            .Failed { reason } => .Some((.Danger, clean(reason, 2 * DETAIL_MAX)))
+        }
+    }
+}
+
+priv fn input_of(field: EngineField, label: str, placeholder: str, text: str) -> EngineInput {
+    EngineInput { field, text: TextField { label: label.clone(), placeholder: placeholder.clone(), text: text.clone() } }
+}
+
+priv fn form_part(f: EngineForm, k: VoiceSnapshot) -> EngineFormPart {
+    let is_server = f.kind == EngineKind.Server
+    let has_key = match f.id { .Some(id) => k.own.any({ e => e.id == id && e.has_key }), .None => false }
+    let inputs: Vec<EngineInput> = [input_of(.Name, "Name", "Kokoro at home", f.name)]
+    if is_server {
+        inputs.push(input_of(.Address, "Address, up to /audio/speech", "http://localhost:8880/v1", f.address))
+        inputs.push(input_of(.Model, "Model", "kokoro", f.model))
+    } else {
+        inputs.push(input_of(.Path, "Program", "/opt/homebrew/bin/piper", f.path))
+        inputs.push(input_of(.Args, "Arguments, with {voice}, {language}, {speed} and {out}", "--model {voice} --output_file {out}", f.args))
+    }
+    inputs.push(input_of(.Voices, "Voices, with commas", "af_bella, am_adam", f.voices))
+    inputs.push(input_of(.Languages, "Languages, with commas. Empty when it does not matter", "id, en", f.languages))
+    let problem = form_problem(f)
+    EngineFormPart {
+        title: if f.id is .Some { "Change the engine" } else { "Connect an engine" }
+        kind: Choices {
+            title: "Kind", about: "", labels: ["Server", "Program"], selected: if is_server { 0 } else { 1 }
+            msgs: [engine_msg(.SetKind(.Server)), engine_msg(.SetKind(.Program))]
+        }
+        notice: if is_server {
+            Notice { tone: .Neutral, title: "The text goes to this server.", text: "Every paragraph you generate with it is sent there, with the key if you give one. Offline stops it, also when the server is on this computer." }
+        } else {
+            Notice { tone: .Warn, title: "A program runs with your rights.", text: "It can read, change and delete everything you can, and use the network. Crastu cannot limit it. Connect only a program that you trust." }
+        }
+        inputs
+        key: if is_server { .Some(TextField { label: if has_key { "New key. Empty keeps the saved one" } else { "Key, when the server wants one" }, placeholder: "Kept in the Keychain", text: f.key.reveal() }) } else { .None }
+        writes_file: if is_server { .None } else { .Some(Switch { label: "It writes a file instead of its output", on: f.writes_file, enabled: true, msg: engine_msg(.SetWritesFile(!f.writes_file)) }) }
+        licence_title: "Licence, as you read it"
+        licence: [
+            input_of(.Licence, "Name", "Apache-2.0", f.licence),
+            input_of(.LicenceUrl, "Link to its text", "https://", f.licence_url),
+            input_of(.Note, "Conditions, if there are any", "", f.note),
+        ]
+        terms: Choices {
+            title: "Commercial use", about: "", labels: ["Not sure", "Allowed", "With conditions", "Not allowed"]
+            selected: std.slice.find_index(ENGINE_TERMS, { t => t == f.terms }) ?? 0
+            msgs: [engine_msg(.SetTerms(t)) for t in ENGINE_TERMS]
+        }
+        save: Button { enabled: problem is .None, ..button(.Primary, "Save", engine_msg(.Save)) }
+        problem
+        cancel: button(.Secondary, "Cancel", engine_msg(.Close))
+    }
+}

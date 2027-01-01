@@ -57,3 +57,25 @@ test "a stopped process that holds the lock delays only the first opening" {
         assert ready(tmp.path())? == path
     }
 }
+
+test "a database from before the voice studio gets its tables and keeps what it has" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-database")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let old = store.database_file(tmp.path())?
+        let marker = ""
+        provide { sql.sqlite.Open(old, .{}) } {
+            for part in [Part.History, .Films, .Clips] {
+                check([part])?
+                for s in schemas_of(part) { marker.push("${s.part} ${s.steps.len()}\n") }
+            }
+            assert sql"SELECT count(*) FROM sqlite_master WHERE name LIKE 'voice_%'".scalar<i64>()? == 0
+            sql"CREATE TABLE of_before (word TEXT)".exec()?
+        }
+        std.sys.write_text("$old.opened", marker)?
+        provide { sql.sqlite.Open(ready(tmp.path())?, .{}) } {
+            assert sql"SELECT count(*) FROM sqlite_master WHERE name LIKE 'voice_%'".scalar<i64>()? > 4
+            assert sql"SELECT count(*) FROM sqlite_master WHERE name IN ('of_before', 'studio_keys')".scalar<i64>()? == 2
+        }
+    }
+}

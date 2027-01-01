@@ -101,6 +101,49 @@ test "a clip is paused before the microphone opens, and stays so" {
     }
 }
 
+test "a take and a clip share the player, and the microphone pauses a take too" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, jobs.Queue.Live, clips.Board.Live, FakePlayer, crastu.clip_outside.AskedLive, media.Ffmpeg(media.Programs { ffmpeg: "", ffprobe: "" }), Listens,
+        crastu.voice_outside.Takes(true),
+    } {
+        let assert .Some(fonts) = crastu.fonts.captions(.Some("apps/crastu/fonts"))
+        provide { clips.RealFilms(fonts) } { provide { crastu.clip_outside.NotedFilms, dictation.WarmMic, crastu.clip_outside.HushingMic } {
+            assert studio.Listen.now() == studio.Heard {}
+            assert clips.Films.play("one", piece())
+            // The take takes the player over, for the page of the clips as well.
+            assert studio.Listen.play(5, "/voices/a.wav", 2000)
+            assert clips.Films.now() == clips.Playing { elsewhere: true } && studio.Listen.now() == studio.Heard { take: .Some(5), playing: true }
+            provide { crastu.clip_outside.SeenFilms(true) } { assert clips.Films.now() == clips.Playing { elsewhere: true } && clips.Films.picture(0) is .None }
+            // A clip that is paused now does not stop the take.
+            clips.Films.pause()
+            assert film.Player.state().playing && studio.Listen.now().playing
+            // Nor is a take's trouble told as that of a clip.
+            Scene.put(film.PlayerState { playing: false, problem: .Some("it is broken") })
+            assert clips.Films.now().failed is .None && studio.Listen.now().failed == .Some("it is broken")
+            Scene.put(film.PlayerState { playing: true, position_us: 1_000_000, duration_us: 2_000_000 })
+            assert studio.Listen.now().at_ms == 1000
+
+            assert (try ports.Mic.start()).is_ok()
+            assert !film.Player.state().playing && !studio.Listen.now().playing
+            assert !studio.Listen.play(5, "/voices/a.wav", 2000) && !film.Player.state().playing
+            ports.Mic.stop()
+            assert !film.Player.state().playing && !studio.Listen.now().playing
+            assert studio.Listen.play(5, "/voices/a.wav", 2000)
+            // And the other way round.
+            assert clips.Films.play("one", piece())
+            assert studio.Listen.now() == studio.Heard {} && clips.Films.now().playing
+            studio.Listen.pause()
+            assert clips.Films.now().playing
+            clips.Films.pause()
+            assert !film.Player.state().playing
+            // At its end it is ready to begin again.
+            assert studio.Listen.play(5, "/voices/a.wav", 2000)
+            Scene.put(film.PlayerState { position_us: 2_000_000, duration_us: 2_000_000 })
+            assert studio.Listen.now() == studio.Heard { take: .Some(5) }
+        } }
+    }
+}
+
 shareable service Ended { fn put(code: u8); fn status() -> u8; }
 
 layer EndedLive: Ended {
@@ -129,12 +172,12 @@ test "quitting hears whether the log was ended in time" {
 
 @timeout(ms: 20000)
 test "a player that is stuck does not hold up quitting" {
-    provide { std.sys.Host, std.tasks.PoolTasks, crastu.journal.Live, EndedLive, NoExit } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, crastu.journal.Live, EndedLive, NoExit } {
         crastu.journal.Journal.close()
         let from = std.sys.Clock.now()
         scope {
             let player = fork { stuck() }
-            crastu.compose.join_or_leave(move player, 3)
+            crastu.compose.join_or_leave(move player, 3, crastu.app.QUIT_GRACE_MS)
         }
         assert Ended.status() == 3
         assert std.sys.Clock.now() - from < 5_000_000_000

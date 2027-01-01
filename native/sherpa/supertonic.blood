@@ -1,0 +1,182 @@
+/// Text to speech with Supertonic 3, through the sherpa-onnx C API. The app provides `sherpa.Tts` (the C
+/// shim) and one `sherpa.VoiceModel.Loaded(config)` outside its threads; a thread that speaks provides a
+/// `ports.SpeechPace` and `sherpa.Supertonic`, and asks for `ports.Synthesizer`.
+namespace sherpa
+
+@derive(Eq, Show)
+pub struct VoiceConfig {
+    /// The folder of the catalogue's `supertonic-3`. Two files are added to it on first use.
+    pub model_dir: str
+    /// 0 picks two: more are no faster, and dictation needs the others.
+    pub threads: u32 = 0
+    /// As `WhisperConfig.library_dir`.
+    pub library_dir: Option<str> = .None
+    /// Its memory, some 450 MB, is given back when nobody has spoken for this long. 0 keeps it.
+    pub idle_ms: u64 = 120_000
+}
+
+/// The C shim. The calls on one handle take turns, one sentence long at most. The model works on a thread of
+/// its own with a low priority, whoever asks.
+pub shareable extern service Tts {
+    fn open(library_dir: [u8], model_dir: [u8], threads: i32, idle_ms: u64) -> u64 = "crastu_tts_open"
+    fn load(h: u64) -> i32 = "crastu_tts_load"
+    fn is_loaded(h: u64) -> i32 = "crastu_tts_is_loaded"
+    fn speak(h: u64, text: [u8], language: [u8], voice: i32, steps: i32, speed: f32, seed: i32) -> u64 = "crastu_tts_speak"
+    fn count(sound: u64) -> u64 = "crastu_tts_count"
+    fn rate(sound: u64) -> i32 = "crastu_tts_rate"
+    fn take(sound: u64, mut out: [f32]) = "crastu_tts_take"
+    fn unload(h: u64) = "crastu_tts_unload"
+    fn close(h: u64) = "crastu_tts_close"
+}
+
+/// One sentence for the model. `voice` counts through `VOICE_FILES`, and `language` is one that it knows.
+@derive(Eq, Show)
+pub struct Line { pub text: str, pub language: str, pub voice: u32, pub steps: u32, pub speed: f32, pub seed: u32 }
+
+/// One loaded model for several threads.
+pub shareable service VoiceModel {
+    /// Loads it, unless it is loaded.
+    fn load() fails { ports.Failure };
+    /// The sound and its rate.
+    fn speak(line: Line) -> (Vec<f32>, u32) fails { ports.Failure };
+    /// Gives its memory back at once, after the sentence that is being spoken; `VoiceConfig.idle_ms` does it
+    /// later. It loads again when it is needed.
+    fn free();
+}
+
+/// Nothing is loaded before the first use. Frees the model with the layer.
+pub layer VoiceModel.Loaded(config: VoiceConfig): VoiceModel needs { Tts, std.sys.Fs } {
+    let h: u64 = open_voice(config)
+    defer close_voice(h)
+
+    fn load() fails { ports.Failure } { load_voice(h, config.model_dir)? }
+    fn speak(line: Line) -> (Vec<f32>, u32) fails { ports.Failure } {
+        // Somebody may free the model in between.
+        for _ in 0..3u64 {
+            load_voice(h, config.model_dir)?
+            if speak_line(h, line) is .Some(spoken) { return spoken }
+        }
+        fail ports.Failure { kind: .Internal, message: "The voice model could not speak this text" }
+    }
+    fn free() { Tts.unload(h) }
+}
+
+priv fn open_voice(config: VoiceConfig) -> u64 needs { Tts } {
+    Tts.open(std.bytes.of_str(config.library_dir ?? ""), std.bytes.of_str(config.model_dir), std.num.min(config.threads, 64).to_i32(), config.idle_ms)
+}
+
+priv fn close_voice(h: u64) needs { Tts } { Tts.close(h) }
+
+priv fn load_voice(h: u64, dir: str) needs { Tts, std.sys.Fs } fails { ports.Failure } {
+    if Tts.is_loaded(h) == 1 { return }
+    // sherpa-onnx ends the process over wrong settings, and the shim does not read them.
+    prepare_voice_files(dir)?
+    if voice_load_failure(Tts.load(h)) is .Some(failure) { fail failure }
+}
+
+/// The LOAD codes of csrc/tts_shim.c as failures. No message holds a path.
+pub fn voice_load_failure(code: i32) -> Option<ports.Failure> {
+    .Some(match code {
+        0 => return .None,
+        1 => missing_voice(),
+        2 | 7 => damaged_voice(),
+        5 => ports.Failure { kind: .Internal, message: "The speech library could not be opened" },
+        6 => ports.Failure { kind: .Internal, message: "The speech library has the wrong version" },
+        _ => ports.Failure { kind: .Internal, message: "The voice model could not be prepared" },
+    })
+}
+
+priv fn speak_line(h: u64, line: Line) -> Option<(Vec<f32>, u32)> needs { Tts } {
+    let sound = Tts.speak(
+        h, std.bytes.of_str(line.text), std.bytes.of_str(line.language), line.voice.to_i32(), line.steps.to_i32(), line.speed,
+        (line.seed % 0x7fff_ffff).to_i32(),
+    )
+    if sound == 0 { return .None }
+    let rate = Tts.rate(sound).to_u32()
+    let samples = Vec.filled(Tts.count(sound), 0.0f32)
+    Tts.take(sound, mut samples)
+    .Some((samples, rate))
+}
+
+/// The languages of Supertonic 3.
+priv const SPOKEN: [str; 31] = [
+    "ar", "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hi", "hr", "hu", "id", "it", "ja", "ko", "lt", "lv", "nl", "pl",
+    "pt", "ro", "ru", "sk", "sl", "sv", "tr", "uk", "vi",
+]
+
+priv const SLOWEST: f32 = 0.7
+priv const FASTEST: f32 = 1.5
+
+/// Speaks sentence by sentence and asks `ports.SpeechPace` before each. Numbers and short forms are written
+/// out first, in the languages that `pkg/utterance` knows.
+pub layer Supertonic: ports.Synthesizer needs { VoiceModel, ports.SpeechPace } {
+    fn features() -> ports.VoiceFeatures { supertonic_features() }
+    fn warm_up() fails { ports.Failure } { VoiceModel.load()? }
+    fn synthesize(want: ports.SpeechWant) -> ports.Speech fails { ports.Failure } { speak_all(want)? }
+}
+
+pub fn supertonic_features() -> ports.VoiceFeatures {
+    let voices: Vec<ports.Voice> = []
+    for id in VOICE_FILES {
+        let female = id.starts_with("F")
+        let name = "${if female { "Female" } else { "Male" }} ${id[1..2]}"
+        voices.push(ports.Voice { id: id.clone(), name, kind: if female { .Female } else { .Male } })
+    }
+    ports.VoiceFeatures {
+        voices, languages: [l.clone() for l in SPOKEN], slowest: SLOWEST, fastest: FASTEST, varies: true, grades: true,
+    }
+}
+
+priv fn unsupported(message: str) -> ports.Failure { ports.Failure { kind: .Unsupported, message: message.clone() } }
+
+/// The text without what nobody sees: a file that was pasted can have a zero or an escape in it, and the
+/// model stops at the first or stumbles. Tabs and line ends become spaces.
+fn printable(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let u: u32 = c
+        if u >= 9 && u <= 13 { out.push(" ") } else if u >= 0x20 && !(u >= 0x7f && u < 0xa0) { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+priv fn speak_all(want: ports.SpeechWant) -> ports.Speech needs { VoiceModel, ports.SpeechPace } fails { ports.Failure } {
+    if want.text.len() > ports.LONGEST_SPEECH_TEXT { fail unsupported("This text is too long for one piece of speech") }
+    let voice = std.slice.find_index(VOICE_FILES, { v => v == want.voice }) ?? fail unsupported("The voice model has no such voice")
+    let language = match want.language {
+        // The model's own word for a language that it is not told.
+        .None => "na"
+        .Some(tag) => {
+            let code = std.text.lower(tag.split("-")[0])
+            if !std.slice.any(SPOKEN, { l => l == code }) { fail unsupported("The voice model does not speak this language") }
+            code
+        }
+    }
+    let speed = std.f32.clamp(want.speed, SLOWEST, FASTEST)
+    // Measured: below 5 words get lost, above 12 nothing is gained.
+    let steps: u32 = match want.quality { .Draft => 5, .Balanced => 8, .Best => 12 }
+    let joined: Option<utterance.Joined> = .None
+    let parts: Vec<ports.SpokenPart> = []
+    for sentence in utterance.sentences(want.text) {
+        let said = utterance.spoken(printable(want.text[sentence.start..sentence.end].clone()), language)
+        let (first, last): (Option<u64>, u64) = (.None, 0)
+        // Numbers in words can make it much longer.
+        let lines = utterance.sentences(said, utterance.LONGEST * 3 / 2)
+        for i in 0..lines.len() {
+            let line = lines[i]
+            if !ports.SpeechPace.go_on(sentence.start.to_f32() / want.text.len().to_f32()) { fail ports.speech_stopped() }
+            let (sound, rate) = VoiceModel.speak(
+                Line { text: said[line.start..line.end].clone(), language: language.clone(), voice: voice.to_u32(), steps, speed, seed: want.take },
+            )?
+            let j = joined ?? utterance.Joined.new(rate)
+            let (start, end) = j.add(sound, if i + 1 < lines.len() { .Clause } else { sentence.after }, speed)
+            joined = .Some(j)
+            if start == end { continue }
+            if first is .None { first = .Some(start) }
+            last = end
+        }
+        if first is .Some(start) { parts.push(ports.SpokenPart { text_start: sentence.start, text_end: sentence.end, start, end: last }) }
+    }
+    if joined is .Some(j) && !j.samples.is_empty() { return ports.Speech { samples: j.samples, rate: j.rate, parts } }
+    fail unsupported("There is nothing to say in this text")
+}

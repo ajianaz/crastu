@@ -57,6 +57,34 @@ Until the first `exchange`, the pages do not show the parts that need it, so an 
 
 Send `.History(.Refresh)` after a deletion too: a text may have come in meanwhile.
 
+### The Voice page and Settings, Voice engines
+
+`voice_data.blood` has the service `Voices`, with a function of its own, `shell.exchange_voice(mut s)`. Call it once per turn of the loop, after `exchange`. Until the first call the window has no Voice page and no Voice engines settings. `shell.FakeVoice` provides it in memory; `FakeVoiceControl.step_voice` lets its work go on.
+
+| Call | When | The app |
+|---|---|---|
+| `Voices.revision()` | every turn | Another number whenever the snapshot would say something new: cheap, a counter |
+| `Voices.snapshot()` | when it changed | Hands over what the worker last published. Only the project on screen comes with its script, and only the paragraph on screen with its takes |
+| `Voices.looks_at(project, paragraph)` | another one comes on screen | Publishes their details |
+| `Voices.playback()` | every turn | The player: which take, whether it plays, and where |
+| `Voices.order(number, o)` | after a click | Starts the work on another thread and returns. `VoiceOrder` says what each one means |
+| `Voices.take_problem()` | every turn | Why something did not work, once, as a sentence without a path |
+
+- **Orders are numbered.** The page shows at once what an order does, and takes a snapshot only when its `orders_seen` has the last number. So an order that takes long has to count as seen when its work begins.
+- **A paragraph is saved with every key**, as an `Edit`. An empty one, or one that is too long, waits in the field.
+- **`PARAGRAPHS_SHOWN`** paragraphs are on screen at once, so that a script of 2000 stays quick.
+- **The model of the built-in voices** is the catalogue's `supertonic-3`. While it is missing the page shows its card, which downloads it through `Models` like any other.
+- **A typed key** is in the form only until it is saved, or until the page or the window is left.
+
+### Voice and Settings, Voice engines
+
+`voice_data.blood` has one more service, `Voices`, and `shell.exchange_voice(mut s)` to call once per turn of the loop, like `exchange_clips` below. Until the first call there is no Voice page. `apps/studio` has the real one and `shell.FakeVoice` one in memory.
+
+- Every order has a number. The page ignores snapshots from before its last one, so publish with `orders_seen` after every order, also when it did nothing.
+- Call `shell.leave_voice(mut s)` once when the app ends: it passes on the last orders, and adds the paragraph that was typed and not added.
+- Text is passed on with every key. A paragraph that is empty or over `LONGEST_PARAGRAPH` is not; the page says so.
+- `Fit` marks a take of older words, or of another voice or speed. Both stay playable. Only a take of the words of now can be exported.
+
 ### The Clipper and Settings, Storage
 
 `clips_data.blood` has two more services, `Clips` and `Storage`, with a function of their own:
@@ -136,7 +164,7 @@ Settings these pages write, through `Settings.put`:
 | `dictation.keep_microphone` | `true`: the microphone stays open between dictations. Missing is off |
 | `cleanup.rules` | `false`: paste the text as it was recognised, and ask no model either. Missing is on |
 | `cleanup.apps` | What the user chose for single apps, as a JSON list: `[{"id":"com.example.app","name":"App","style":"chat","model":false}]`. `style` is `prose`, `chat`, `terminal` or empty for automatic. Apps without a choice are not in it; `read_app_rules` reads it item by item. An item that cannot be read stays in the file and turns the language model off for every app that has no readable choice, until the user forgets it |
-| `dictation.vocabulary` | The dictionary, as a JSON list of words. `read_words` reads it; what is no word stays in the file |
+| `dictation.vocabulary` | The dictionary, as a JSON list of words. `read_words` reads it and `in_use` gives the first 200 of at most 60 characters, which are all that count; the rest, and what is no word, stays in the file |
 | `cleanup.provider` | `openai` or `anthropic` while the language model is on, missing while it is off |
 | `cleanup.format` | The same word, kept while it is off. The test uses it; missing is `openai` |
 | `cleanup.base_url`, `cleanup.model` | The server. They can be there while the model is off, and without a key: a local server often needs none |
@@ -158,7 +186,7 @@ Keys the views bind: ⌘K `.Palette(.Open)`, ⌘B `.Do(.ToggleSidebar)`, ⌥⌘B
 
 ## Different from the Rust version
 
-- **Left out**: Voice and Memory; on the Clip page the length and language filters; in the editor images, titles, rotation, effects and suggestions; the Settings pages without a v0.1 feature; the screen recording permission and YuNet in the setup; a warning toast and an action on a toast, which nothing used.
+- **Left out**: Memory; on the Clip page the length and language filters; in the editor images, titles, rotation, effects and suggestions; the Settings pages without a v0.1 feature; the screen recording permission and YuNet in the setup; a warning toast and an action on a toast, which nothing used.
 - **Left to the views and `ui.kit`**: column widths, text cursor, arrow keys in a row of choices, colours per state, sliders and selects.
 - **Shortcut**: the four keys of `ports.HotkeyKey` instead of Option+Space and its variants. The choice is stored and can be changed in Settings, Shortcuts. When `State.shortcut` changes, the app restarts its `ports.Hotkey`.
 - **Permissions**: `NotAsked` counts as an answer; the button reads the status before it asks, and asks nothing when access is already granted.
@@ -181,6 +209,9 @@ Keys the views bind: ⌘K `.Palette(.Open)`, ⌘B `.Do(.ToggleSidebar)`, ⌥⌘B
 | Dictation: filter, list, inspector | `s.dictation_page()` | `HistoryState` | `.History(HistoryMsg)` |
 | Settings sidebar | `s.settings_sidebar()` | `Nav` | `.Do(.OpenSettings(page))` |
 | Settings, Appearance | `s.appearance_page()` | `Appearance` | `.Do(.SetTheme(..))`, `.SetFont`, `.SetDensity`, `.SetMotion` |
+| Voice: projects, script, takes, how it is spoken | `s.voice_page()` | `VoiceState` | `.Voice(VoiceMsg)`, `.Do(.Voice(action))` |
+| Export of a voiceover, when open | `s.voice_export()` | `VoiceState` | `.Voice(.Form(ExportMsg))` |
+| Settings, Voice engines | `s.engines_page()` | `VoiceState` | `.Voice(.Engines(EngineMsg))` |
 | Clip: sources, candidates, player, export check | `s.clips_page()` | `ClipsState` | `.Clips(ClipsMsg)`, `.Do(.Clips(action))` |
 | Settings, Clipper | `s.clipper_settings()` | `Calibration` | `.Clips(.SetHideLow(on))` |
 | Settings, Storage | `s.storage_settings()` | `StorageUse` | `.Clips(.SetLimit(gb))`, `.Clips(.AskClearProxies)` |

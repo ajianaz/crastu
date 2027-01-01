@@ -18,6 +18,7 @@ pub struct State {
     pub agents: AgentsState = AgentsState {}
     pub cleanup: CleanupState = CleanupState {}
     pub approvals: ApprovalsState = ApprovalsState {}
+    pub voice: VoiceState = VoiceState {}
     pub clips: ClipsState = ClipsState {}
     pub editor: EditorState = EditorState {}
     pub edit: EditPart = EditPart {}
@@ -51,6 +52,7 @@ pub enum Msg {
     About { msg: AboutMsg }
     Cleanup { msg: CleanupMsg }
     Approvals { msg: ApprovalsMsg }
+    Voice { msg: VoiceMsg }
     Clips { msg: ClipsMsg }
     Edit { msg: EditMsg }
     /// The answer to the open question.
@@ -79,6 +81,10 @@ pub enum Question {
     ClearProxies
     /// Only from the trash.
     DeleteProject { id: str }
+    DeleteVoiceProject { id: i64 }
+    DeleteParagraph { id: i64 }
+    DeleteTake { id: i64 }
+    DeleteEngine { id: i64 }
 }
 
 /// Reads the settings and what the first screen shows.
@@ -111,7 +117,7 @@ pub fn start() -> State needs { ports.Permissions, Settings, Offline, Models, Ag
 }
 
 /// Whether something lies over the window and holds the focus.
-priv fn is_covered(s: State) -> bool { s.palette is .Some(_) || s.question is .Some(_) || s.edit.form is .Some(_) || s.edit.export is .Some(_) }
+priv fn is_covered(s: State) -> bool { s.palette is .Some(_) || s.question is .Some(_) || s.edit.form is .Some(_) && s.nav.page == Page.Edit || s.edit.export is .Some(_) }
 
 /// Applies one message. Returns where the focus has to go, when it has to move.
 pub fn update(
@@ -145,6 +151,7 @@ priv fn apply(mut s: State, move msg: Msg) needs { ports.Permissions, Settings, 
         .About { msg: m } => update_about(mut s, m)
         .Cleanup { msg: m } => update_cleanup(mut s, move m)
         .Approvals { msg: m } => update_approvals(mut s, m)
+        .Voice { msg: m } => update_voice(mut s, move m)
         .Clips { msg: m } => update_clips(mut s, move m)
         .Edit { msg: m } => {
             if m is .FromClip { go(mut s, Nav { page: .Edit, ..s.nav }) }
@@ -191,6 +198,7 @@ priv fn run(mut s: State, command: Command) needs { Settings, Offline, Models, A
         .SetHotkey { key } => { s.shortcut.key = key; save(mut s, HOTKEY_KEY, .Some(hotkey_word(key))) }
         .SetHold { on } => { s.shortcut.hold = on; save(mut s, HOLD_KEY, .Some("$on")) }
         .Clips { action } => do_clip_action(mut s, action)
+        .Voice { action } => do_voice_action(mut s, action)
         .Edit { action } => do_edit_action(mut s, action)
         .Perform { action } => try { Desktop.perform(action)? } catch {
             e => complain(mut s, "${action.label()} did not work: ${e.message}")
@@ -208,10 +216,12 @@ priv fn go(mut s: State, to: Nav) needs { Offline, Models, Agents, History, Desk
     leave(mut s)
     match to.page {
         .Clip => ()
+        // Whether the built-in voices are there.
+        .Voice => refresh_models(mut s)
         .Edit => enter_edit(mut s)
         .Dictation => refresh_history(mut s)
         .Settings => match to.settings {
-            .Dictation | .Models => refresh_models(mut s)
+            .Dictation | .VoiceEngines | .Models => refresh_models(mut s)
             .Agents => refresh_agents(mut s)
             .About => s.about = Desktop.about()
             .Appearance | .Clipper | .Shortcuts | .Storage | .Privacy => ()
@@ -219,9 +229,12 @@ priv fn go(mut s: State, to: Nav) needs { Offline, Models, Agents, History, Desk
     }
 }
 
-/// What no page may keep: a typed key, and sound that goes on.
+/// What no page may keep: typed keys, and sound that goes on.
 priv fn leave(mut s: State) {
     forget_typed_key(mut s.cleanup)
+    s.voice.engines.form = .None
+    s.voice.list = .None
+    pause_take(mut s.voice)
     pause(mut s.clips)
     leave_edit(mut s)
 }
@@ -251,6 +264,10 @@ priv fn confirm(mut s: State, q: Question) needs { Models, Agents, History } {
         .RemoveKey => remove_key(mut s)
         .ClearProxies => if can_clear(s.clips.storage) { s.clips.clear = true }
         .DeleteProject { id } => s.editor.ask(.DeleteForever { project: id.clone() })
+        .DeleteVoiceProject { id } => voice_order(mut s.voice, .DeleteProject(id))
+        .DeleteParagraph { id } => voice_order(mut s.voice, .Delete(id))
+        .DeleteTake { id } => { if s.voice.playback.take == Option.Some(id) { pause_take(mut s.voice) }; voice_order(mut s.voice, .DeleteTake(id)) }
+        .DeleteEngine { id } => voice_order(mut s.voice, .DeleteEngine(id))
     }
 }
 
@@ -299,6 +316,16 @@ priv fn question_text(s: State, q: Question) -> (str, str, str) {
             let trash = s.editor.known.trash
             let name = match trash.find_index({ p => p.id == id }) { .Some(i) => clean(trash[i].name, LABEL_MAX), .None => "this project" }
             ("Delete $name for good?", "The project is deleted from this computer. The videos it uses and the files you exported stay. This cannot be undone.", "Delete for good")
+        }
+        .DeleteVoiceProject { id } => {
+            let name = match s.voice.known.projects.find_index({ p => p.id == id }) { .Some(i) => clean(s.voice.known.projects[i].name, LABEL_MAX), .None => "this project" }
+            ("Delete $name?", "Its script and every take are deleted from this computer. Files you exported stay. This cannot be undone.", "Delete")
+        }
+        .DeleteParagraph { .. } => ("Delete this paragraph?", "Its text and its takes are deleted from this computer. This cannot be undone.", "Delete")
+        .DeleteTake { .. } => ("Delete this take?", "The sound is deleted from this computer. This cannot be undone.", "Delete")
+        .DeleteEngine { id } => {
+            let name = match s.voice.known.own.find_index({ e => e.id == id }) { .Some(i) => clean(s.voice.known.own[i].facts.name, LABEL_MAX), .None => "this engine" }
+            ("Delete $name?", "Crastu forgets its settings and its key. Takes that it made stay, with their licence. The server or program itself is not touched.", "Delete")
         }
         .RemoveKey => ("Remove the key?", "It is deleted from the system's key store. A server that asks for a key then refuses, and only the rules clean your text.", "Remove")
     }

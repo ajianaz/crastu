@@ -1,0 +1,239 @@
+/// The worker: the one thread that opens the database for the page. It does what the page ordered,
+/// follows the jobs, and leaves a new snapshot whenever something changed.
+namespace studio
+
+/// Nobody waits for this thread, so it can wait for another one that writes.
+priv const BUSY_MS: u64 = 5_000
+/// Between two looks at the jobs and the player.
+priv const LOOK_MS: u64 = 200
+priv const RETRY_MS: u64 = 1_000
+/// After the last deletion, so that several are one piece of work.
+priv const SCRUB_NS: u64 = 10_000_000_000
+priv const NO_DATABASE: str = "The database cannot be used, so nothing was changed."
+
+/// Works until `Board.close`, and has then stored everything the user did. Fork it once, next to
+/// `ask_dialogs` and `do_deeds`.
+pub fn work(place: voiceover.Place) needs {
+    Board, Listen, voiceover.Exports, jobs.Queue, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log
+} {
+    let b = Book { looked_at: (.None, .None) }
+    let told = false
+    while true {
+        let ended = try {
+            provide { sql.sqlite.Open(place.database, .{ busy_ms: BUSY_MS }) } {
+                let _ = store.migrate(voice.voice_schema())?
+                let _ = store.migrate(studio_schema())?
+                told = false
+                serve(mut b, place)?
+                true
+            }
+        } catch {
+            // `sql.Error` may name the statement, so only its kind is told.
+            store.NewerSchema { .. } => no_luck(mut told, "it is from a newer version of Crastu")
+            e => no_luck(mut told, if e is sql.Error.Busy { "it is busy" } else { "a statement failed" })
+        }
+        if ended || without_database(mut b) { break }
+    }
+    // One of the last orders may have started something.
+    be_quiet(b)
+    Board.stored()
+}
+
+priv fn be_quiet(b: Book) needs { Listen, jobs.Queue } {
+    Listen.pause()
+    if b.talk is .Some(t) { let _ = jobs.Queue.cancel(t.job) }
+    if b.export is .Some(x) && x.job is .Some(job) { let _ = jobs.Queue.cancel(job) }
+}
+
+/// Says it once per outage. Always false: the worker goes on.
+priv fn no_luck(mut told: bool, why: str) -> bool needs { std.Log } {
+    if !told { std.Log.log(.Warn, "voice", "the database does not work", [.Str("why", why)]) }
+    told = true
+    false
+}
+
+/// The part of `work` with a database. Returns when the board is closed.
+priv fn serve(mut b: Book, place: voiceover.Place) needs {
+    Board, Listen, voiceover.Exports, jobs.Queue, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random
+} fails { sql.Error } {
+    b.is_stale = true
+    while true {
+        let next = Board.next(if b.is_stale { 0 } else { LOOK_MS })
+        // Before the orders that wait, or the jobs would go on until the last is stored.
+        if Board.is_closed() { be_quiet(b) }
+        // Everything that waits is done before the page hears of it: it shows its own orders meanwhile.
+        while move next is .Some(t) {
+            do_task(mut b, place, t)
+            next = Board.next(0)
+        }
+        if Board.is_closed() {
+            // First, as it can take a sentence until the jobs have ended.
+            be_quiet(b)
+            // The last ones may have come in between.
+            while Board.next(0) is .Some(t) { do_task(mut b, place, t) }
+            return
+        }
+        follow_talk(mut b)?
+        follow_export(mut b)
+        follow_player(mut b)
+        let here = Board.looked_at()
+        let state = state_now()?
+        if here != b.looked_at || state != b.state { b.is_stale = true }
+        b.looked_at = here
+        b.state = state
+        if b.is_stale {
+            read_all(mut b, place)?
+            b.is_stale = false
+            // What the last run owes too.
+            if b.scrub_at is .None && scrubs_owed()? is .Some(_) { b.scrub_at = .Some(std.sys.Clock.now() + SCRUB_NS) }
+        }
+        next_levels(mut b, place)
+        if b.scrub_at is .Some(at) && std.sys.Clock.now() >= at && b.talk is .None && !is_exporting(b) {
+            b.scrub_at = .None
+            Board.give(.Scrub)
+        }
+        publish(mut b)
+    }
+}
+
+priv fn publish(mut b: Book) needs { Board } {
+    if !b.has_news { return }
+    b.has_news = false
+    Board.publish(seen_now(b))
+}
+
+priv fn do_task(mut b: Book, place: voiceover.Place, t: Task) needs {
+    Board, Listen, voiceover.Exports, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock
+} {
+    b.has_news = true
+    match t {
+        .Order { number, order } => {
+            try { carry_out(mut b, place, number, order)? } catch { ports.Failure { message, .. } => Board.say(sentence(message)), e => Board.say(unkept(e)) }
+            b.orders_seen = std.num.max(b.orders_seen, number)
+        }
+        .Script { path, failed } => {
+            b.choosing_script = false
+            if failed is .Some(why) { Board.say("The file dialog could not be opened: ${sentence(why)}") }
+            if path is .Some(p) {
+                try { import_script(mut b, p)? } catch { ports.Failure { message, .. } => Board.say(sentence(message)), e => Board.say(unkept(e)) }
+            }
+        }
+        .Folder { path, failed } => {
+            let order = std.mem.take(mut b.wants_folder)
+            if failed is .Some(why) { Board.say("The file dialog could not be opened: ${sentence(why)}") }
+            if path is .Some(folder) && order is .Some(o) { start_export(mut b, place, o, folder) }
+        }
+        .Tried { engine, result } => { b.trials.insert(engine, result.clone()) }
+        .Done => b.is_stale = true
+    }
+}
+
+/// What the page says when the database did not do it.
+priv fn unkept(e: sql.Error) -> str { if e is .Busy { "The database is busy, so nothing was changed." } else { NO_DATABASE } }
+
+/// Answers for a while without a database. True when the board was closed.
+priv fn without_database(mut b: Book) -> bool needs { Board, Listen, std.sys.Clock } {
+    // What was done before it failed.
+    publish(mut b)
+    let until = std.sys.Clock.now() + RETRY_MS * 1_000_000
+    while std.sys.Clock.now() < until {
+        let .Some(t) = Board.next(50) else {
+            if Board.is_closed() { return true }
+            continue
+        }
+        b.has_news = true
+        match t {
+            .Order { number, order } => {
+                if order is .Pause { Listen.pause() } else { Board.say(NO_DATABASE) }
+                Board.told_player(number)
+                b.orders_seen = std.num.max(b.orders_seen, number)
+            }
+            .Script { .. } => { b.choosing_script = false; Board.say(NO_DATABASE) }
+            .Folder { .. } => { b.wants_folder = .None; Board.say(NO_DATABASE) }
+            .Tried { engine, result } => { b.trials.insert(engine, result.clone()) }
+            .Done => ()
+        }
+        publish(mut b)
+    }
+    false
+}
+
+// What goes on
+
+priv fn follow_talk(mut b: Book) needs { Board, jobs.Queue, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(t) = b.talk.clone() else { return }
+    let status = match jobs.Queue.job(t.job) { .Some(j) => j.status.clone(), .None => jobs.Status.Cancelled }
+    if status is .Running { progress, .. } {
+        let total = t.paragraphs.len()
+        let done = std.num.min((progress * total.to_f32() + 0.001).to_u64(), total)
+        if done == t.done && progress == t.part { return }
+        b.has_news = true
+        for i in t.done..done { use_new_take(mut b, t.paragraphs[i])? }
+        b.talk = .Some(Talk { done, part: progress, ..t })
+        return
+    }
+    if !status.is_finished() { return }
+    for id in t.paragraphs { use_new_take(mut b, id)? }
+    b.talk = .None
+    b.is_stale = true
+    match status {
+        .Done { result } => {
+            let .Ok(r) = try std.json.decode<voiceover.SpeakResult>(result) else { return }
+            for f in r.failed { b.failed.insert(f.paragraph, f.message.clone()) }
+            // The marks may be on another page of a long script.
+            if !r.failed.is_empty() && t.paragraphs.len() > 1 {
+                // After some that failed the rest is left alone.
+                let left = [f.paragraph for f in r.failed if f.message.starts_with("Not tried")].len()
+                let rest = if left == 0 { "" } else if left == 1 { ", and 1 was not tried" } else { ", and $left were not tried" }
+                Board.say("${r.failed.len() - left} of ${t.paragraphs.len()} paragraphs could not be spoken$rest. ${sentence(r.failed[0].message)}")
+            }
+        }
+        .Failed { reason } => {
+            for id in t.paragraphs { b.failed.insert(id, reason.clone()) }
+            if t.paragraphs.len() > 1 { Board.say("The script could not be spoken. ${sentence(reason)}") }
+        }
+        _ => ()
+    }
+}
+
+/// The job picks a take only where none of the words was picked. The user asked for the voice of now, so its
+/// take takes the place of one in another voice.
+priv fn use_new_take(mut b: Book, paragraph: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(p) = voice.paragraph(paragraph)? else { return }
+    if p.heard != voice.Heard.OtherVoice { return }
+    let now = voice.choice_for(p) catch { ports.Failure { .. } => return, e => fail e }
+    let fitting: Option<i64> = .None
+    for t in voice.takes(paragraph)? { if t.text == p.text && t.choice == now { fitting = .Some(t.id) } }
+    if fitting is .Some(id) { let _ = voice.pick(id, .User)?; b.is_stale = true }
+}
+
+priv fn is_exporting(b: Book) -> bool { b.export is .Some(x) && x.job is .Some(_) }
+
+priv fn follow_export(mut b: Book) needs { jobs.Queue, voiceover.Exports } {
+    let .Some(x) = b.export.clone() else { return }
+    let .Some(job) = x.job else { return }
+    let status = match jobs.Queue.job(job) { .Some(j) => j.status.clone(), .None => jobs.Status.Cancelled }
+    let state: shell.VoiceExportState = match status {
+        .Queued => return
+        .Running { progress, .. } => if x.state is .Stopping { return } else { .Running(progress) }
+        .Done { .. } => {
+            let made = voiceover.exported(job) ?? voiceover.ExportResult { files: [], ms: 0, lufs: .None, licences: [] }
+            x.path = if made.files.is_empty() { .None } else { .Some(made.files[0].clone()) }
+            .Done { files: [std.path.file_name(f) ?? "" for f in made.files], licences: [(l.engine.clone(), licence_seen(l.licence)) for l in made.licences] }
+        }
+        .Failed { reason } => .Failed(reason.clone())
+        .Cancelled | .Interrupted => .Cancelled
+    }
+    if status.is_finished() { x.job = .None } else if state == x.state { return }
+    x.state = move state
+    b.export = .Some(move x)
+    b.has_news = true
+}
+
+/// Says once why a take does not play.
+priv fn follow_player(mut b: Book) needs { Board, Listen } {
+    let now = Listen.now().failed
+    if now == b.player_failed { return }
+    if now is .Some(why) { Board.say(sentence(why)) }
+    b.player_failed = move now
+}

@@ -27,7 +27,7 @@ fn captions() -> shell.CaptionLook needs { crastu.prefs.Prefs } {
 }
 
 @derive(Eq)
-pub enum Errand { Choose, ChooseMedia { missing: bool }, Show { path: str } }
+pub enum Errand { Choose, ChooseMedia { missing: bool }, ChooseScript, ChooseFolder, Show { path: str } }
 
 /// What came of an errand: the chosen files, or why it could not be done.
 @derive(Eq)
@@ -86,6 +86,10 @@ fn do_errand(e: Errand) -> Outcome needs { ui.desktop.Host } {
             .ChooseMedia { missing } => .Done { paths: ui.desktop.open_files(ui.desktop.OpenFileOptions {
                 title: .Some(if missing { "Where is the missing file now?" } else { "Choose videos and sound" }), allows_multiple: !missing,
             })? ?? [] }
+            .ChooseScript => .Done { paths: ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a text file"), allowed_extensions: ["txt", "md", "text"] })? ?? [] }
+            .ChooseFolder => .Done { paths: ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                title: .Some("Where should the voiceover go?"), prompt: .Some("Export here"), can_choose_files: false, can_choose_directories: true,
+            })? ?? [] }
             .Show { path } => { ui.desktop.reveal_file(path)?; .Done { paths: [] } }
         }
     } catch {
@@ -133,30 +137,44 @@ pub layer Screen: clips.Screen, MainWindow needs { Canvas } {
     }
 }
 
-/// The clip that the player was asked for last. The thread of the clips writes it, the interface reads it.
+/// What the one player was asked for last: a clip, or a take of the Voice page. The threads of the two write
+/// it, the interface reads it. Neither pauses or reports what belongs to the other.
 pub shareable service Asked {
     fn put(clip: str);
-    fn pause();
+    /// Pauses a clip. False while the player has something else.
+    fn pause() -> bool;
+    /// The clip, and whether it is to play. `.None` while the player has a take.
     fn last() -> (Option<str>, bool);
+    fn put_take(take: i64);
+    fn pause_take() -> bool;
+    fn last_take() -> (Option<i64>, bool);
+    /// The player gets a project: neither of the two is there any more.
+    fn forget();
+    fn is_to_play() -> bool;
     /// While the microphone is open nothing plays. Turning it on pauses, and nothing goes on by itself later.
     fn hush(on: bool);
     fn is_hushed() -> bool;
 }
 
-struct Wanted { clip: Option<str> = .None, playing: bool = false, hushed: bool = false }
+struct Wanted { clip: Option<str> = .None, take: Option<i64> = .None, playing: bool = false, hushed: bool = false }
 
 fn nobody_asked() -> std.sync.Mutex<Wanted> { std.sync.Mutex.new(Wanted {}) }
 
 pub layer AskedLive: Asked {
     let a: std.sync.Mutex<Wanted> = nobody_asked()
-    fn put(clip: str) { a.with { mut w => w.clip = .Some(clip.clone()); w.playing = !w.hushed } }
-    fn pause() { a.with { mut w => w.playing = false } }
-    fn last() -> (Option<str>, bool) { a.with { mut w => (w.clip.clone(), w.playing) } }
+    fn put(clip: str) { a.with { mut w => w = Wanted { clip: .Some(clip.clone()), playing: !w.hushed, hushed: w.hushed } } }
+    fn pause() -> bool { a.with { mut w => if w.take is .None { w.playing = false; true } else { false } } }
+    fn last() -> (Option<str>, bool) { a.with { mut w => (w.clip.clone(), w.playing && w.take is .None) } }
+    fn put_take(take: i64) { a.with { mut w => w = Wanted { take: .Some(take), playing: !w.hushed, hushed: w.hushed } } }
+    fn pause_take() -> bool { a.with { mut w => if w.take is .Some(_) { w.playing = false; true } else { false } } }
+    fn last_take() -> (Option<i64>, bool) { a.with { mut w => (w.take, w.playing && w.take is .Some(_)) } }
+    fn forget() { a.with { mut w => w = Wanted { hushed: w.hushed } } }
+    fn is_to_play() -> bool { a.with { mut w => w.playing } }
     fn hush(on: bool) { a.with { mut w => w.hushed = on; if on { w.playing = false } } }
     fn is_hushed() -> bool { a.with { mut w => w.hushed } }
 }
 
-/// What a clip played last is still on its way through the loudspeaker, the room and the microphone.
+/// What was played last is still on its way through the loudspeaker, the room and the microphone.
 const TAIL_MS: u64 = 500
 
 @derive(Copy)
@@ -170,7 +188,7 @@ fn Tail.echoes(mut t: Tail, now_ms: u64, sounding: bool) -> bool {
     t.in_air
 }
 
-/// The microphone, which would hear a clip or a project that plays: it is paused before the microphone opens.
+/// The microphone, which would hear a clip, a project or a take that plays: it is paused before the microphone opens.
 /// What it heard before the key is forgotten then.
 pub layer HushingMic: ports.Mic, dictation.Standby needs { ports.Mic, dictation.Standby, Asked, film.Player } {
     let tail: std.sync.Mutex<Tail> = no_tail()
@@ -193,12 +211,12 @@ pub layer HushingMic: ports.Mic, dictation.Standby needs { ports.Mic, dictation.
     fn dropped() -> u64 { ports.Mic.dropped() }
 }
 
-/// Whether a clip or a project plays now. `Asked` alone does not know that a clip has ended, and nothing of
-/// projects.
+/// Whether a clip, a project or a take plays now. `Asked` alone does not know that one has ended, and nothing
+/// of projects.
 fn is_sounding() -> bool needs { Asked, film.Player } {
     let s = film.Player.state()
     if s.project is .Some(_) { return s.playing }
-    if !Asked.last().1 { return false }
+    if !Asked.is_to_play() { return false }
     s.playing || s.loading
 }
 
@@ -217,8 +235,10 @@ pub layer NotedFilms: clips.Films needs { clips.Films, Asked } {
         clips.Films.pause()
         false
     }
-    fn pause() { Asked.pause(); clips.Films.pause() }
+    fn pause() { if Asked.pause() { clips.Films.pause() } }
     fn now() -> clips.Playing {
+        // A take is none of the clips' business.
+        if Asked.last_take().0 is .Some(_) { return clips.Playing { elsewhere: true } }
         let p = clips.Films.now()
         // The microphone pauses the player and not the films.
         p.playing = p.playing && Asked.last().1
@@ -236,15 +256,17 @@ pub layer SeenFilms(can_draw: bool): clips.Films needs { Asked, film.Player } {
     fn play(_clip: str, _piece: clips.Piece) -> bool { true }
     fn pause() {}
     fn now() -> clips.Playing {
-        let s = film.Player.state()
-        if s.project is .Some(_) { return clips.Playing { elsewhere: true } }
+        if film.Player.state().project is .Some(_) { return clips.Playing { elsewhere: true } }
         let (clip, wanted) = Asked.last()
+        if Asked.last_take().0 is .Some(_) { return clips.Playing { elsewhere: true, failed: if can_draw { .None } else { .Some(NO_FILMS) } } }
+        let s = film.Player.state()
         clips.Playing {
             clip, playing: wanted && s.problem is .None && (s.playing || s.loading), at_ms: s.position_us / 1000, picture: s.picture,
             failed: if can_draw { s.problem.clone() } else { .Some(NO_FILMS) },
         }
     }
     fn picture(after: u64) -> Option<clips.Picture> {
+        if Asked.last_take().0 is .Some(_) { return .None }
         let .Some(p) = film.Player.picture(after) else { return .None }
         .Some(clips.Picture { number: p.number, width: p.width, height: p.height, pixels: p.pixels.clone() })
     }

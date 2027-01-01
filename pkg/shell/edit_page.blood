@@ -3,7 +3,7 @@
 namespace shell
 
 @derive(Eq)
-pub struct ProjectRow {
+pub struct FilmProjectRow {
     pub id: str
     pub name: str
     pub detail: str
@@ -23,11 +23,11 @@ pub struct ProjectsPage {
     pub about: str
     pub create: Button
     pub notices: Vec<Notice>
-    pub rows: Vec<ProjectRow>
+    pub rows: Vec<FilmProjectRow>
     pub start: Option<Start>
     pub trash_title: str
     pub trash_about: str
-    pub trash: Vec<ProjectRow>
+    pub trash: Vec<FilmProjectRow>
 }
 
 @derive(Eq)
@@ -108,7 +108,7 @@ pub fn State.projects_page(s: State) -> Option<ProjectsPage> {
         title: "Projects"
         about: if k.projects.is_empty() { "Cut videos, add sound and captions, and export the result." } else { "The one that was changed last is first." }
         notices: if k.elsewhere { [Notice { tone: .Warn, title: "Another Crastu has the projects.", text: "They can be changed in one window at a time. Close the other Crastu on this computer to go on here." }] } else { [] }
-        rows: [project_row(s, p) for p in k.projects]
+        rows: [film_project_row(s, p) for p in k.projects]
         start: if k.projects.is_empty() && !k.elsewhere {
             .Some(Start { title: "No project yet", text: "Begin with an empty one, or open a clip of the Clip page as a project.", action: .Some(create.clone()) })
         } else { .None }
@@ -116,7 +116,7 @@ pub fn State.projects_page(s: State) -> Option<ProjectsPage> {
         trash_title: "Trash"
         trash_about: "Projects stay here until you delete them for good. Your videos are never deleted."
         trash: [
-            ProjectRow {
+            FilmProjectRow {
                 id: p.id.clone(), name: clean(p.name, ROW_NAME), detail: project_detail(p), problem: .None, open: .None
                 buttons: [
                     project_button(k, .Secondary, "Restore", .Restore(p.id.clone()))
@@ -136,9 +136,9 @@ priv const ROW_NAME: u64 = 60
 
 priv fn project_detail(p: ProjectEntry) -> str { "${shape_text(p.width, p.height)}, ${clock(p.length_us / 1000)}" }
 
-priv fn project_row(s: State, p: ProjectEntry) -> ProjectRow {
+priv fn film_project_row(s: State, p: ProjectEntry) -> FilmProjectRow {
     let k = s.editor.known
-    ProjectRow {
+    FilmProjectRow {
         id: p.id.clone(), name: clean(p.name, ROW_NAME), detail: project_detail(p)
         problem: match p.problem { .Some(why) => .Some(clean(why, DETAIL_MAX)), .None => .None }
         open: if p.problem is .None && !k.elsewhere { .Some(.Edit(.Open(p.id.clone()))) } else { .None }
@@ -152,7 +152,9 @@ priv fn project_row(s: State, p: ProjectEntry) -> ProjectRow {
 
 /// Present while its dialog is open.
 pub fn State.project_form(s: State) -> Option<ProjectFormPart> {
+    // On another page it waits for the user to come back.
     let .Some(f) = s.edit.form else { return .None }
+    if s.nav.page != Page.Edit { return .None }
     let is_new = f.id is .None
     .Some(ProjectFormPart {
         title: if is_new { "New project" } else { "Rename" }
@@ -160,7 +162,7 @@ pub fn State.project_form(s: State) -> Option<ProjectFormPart> {
         shape: if is_new { .Some(Choices {
             title: "Format", about: "", labels: [x.label() for x in FORMATS], selected: position(FORMATS, f.format), msgs: [Msg.Edit(.SetShape(x)) for x in FORMATS]
         }) } else { .None }
-        save: Button { enabled: is_new || !f.name.trim().is_empty(), ..button(.Primary, if is_new { "Create" } else { "Save" }, .Edit(.SaveForm)) }
+        save: Button { enabled: f.sent is .None && (is_new || !f.name.trim().is_empty()), ..button(.Primary, if is_new { "Create" } else { "Save" }, .Edit(.SaveForm)) }
         cancel: button(.Secondary, "Cancel", .Edit(.CloseForm))
     })
 }
@@ -296,6 +298,14 @@ priv const SAID_PAGE: u64 = 60
 priv fn word_cursor(s: State) -> Option<u64> {
     let all = s.editor.words
     if all.is_empty() { return .None }
+    if typed_place(s) is .Some(at) { return .Some(at) }
+    let at = s.editor.playback.at_us
+    .Some(all.find_index({ w => w.at_us + w.length_us > at }) ?? all.len() - 1)
+}
+
+/// The word that the cursor was put on, wherever it is now. `.None` when it was not, or the word is gone.
+priv fn typed_place(s: State) -> Option<u64> {
+    let all = s.editor.words
     if s.edit.cursor is .Some(c) {
         if c.index < all.len() && all[c.index].source == c.source && all[c.index].word == c.word { return .Some(c.index) }
         // An edit moved it: the same word, nearest to where it was.
@@ -305,10 +315,23 @@ priv fn word_cursor(s: State) -> Option<u64> {
             if best is .Some(b) && apart(b, c.index) <= apart(i, c.index) { continue }
             best = .Some(i)
         }
-        if best is .Some(_) { return best }
+        return best
     }
-    let at = s.editor.playback.at_us
-    .Some(all.find_index({ w => w.at_us + w.length_us > at }) ?? all.len() - 1)
+    .None
+}
+
+/// The word stays under the cursor while it is changed, also when the project plays on.
+priv fn type_word(mut s: State, text: str) {
+    let .Some(at) = word_cursor(s) else { return }
+    s.edit.cursor = .Some(SaidPlace { index: at, source: s.editor.words[at].source, word: s.editor.words[at].word })
+    s.edit.typed_word = .Some(text.clone())
+}
+
+/// Saves a word that was typed when the user goes on to something else. An empty field hides a word, and
+/// that takes the button.
+priv fn keep_word(mut s: State) {
+    if s.edit.typed_word is .Some(t) && !t.trim().is_empty() && typed_place(s) is .Some(_) { save_said(mut s, false) }
+    s.edit.typed_word = .None
 }
 
 priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
@@ -316,6 +339,7 @@ priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
 /// Puts the cursor on a word, and the playhead where it is said.
 priv fn point_at(mut s: State, index: u64) {
     if index >= s.editor.words.len() { return }
+    keep_word(mut s)
     let (source, word, at) = (s.editor.words[index].source, s.editor.words[index].word, s.editor.words[index].at_us)
     s.edit.cursor = .Some(SaidPlace { index, source, word })
     s.edit.typed_word = .None

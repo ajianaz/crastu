@@ -1,0 +1,49 @@
+namespace media
+
+/// A second of silence and noise, mono at 48 kHz in 16 bits.
+fn short_wav() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for n in [0x46464952u32, 96036, 0x45564157, 0x20746d66, 16, 0x00010001, 48000, 96000, 0x00100002, 0x61746164, 96000] { b.push_u32_le(n) }
+    for i in 0..24000u32 { b.push_u32_le((i.to_u64() * 2654435761 >> 4 & 0x0fff0fff).to_u32()) }
+    b.into_vec()
+}
+
+@tag("ffmpeg")
+@timeout(ms: 60000)
+test "a WAV becomes an MP3 and an M4A with the same length" {
+    provide { std.sys.Host } {
+        let assert .Some(programs) = installed()
+        let folder = std.r#test.TempDir.with_prefix("media-saved")?
+        defer folder.close() ?? ()
+        // Names that an option or a protocol could be.
+        let wav = std.path.join(folder.path(), "-i pipe:0.wav")
+        std.sys.Fs.write(wav, short_wav())?
+        for format in [SoundFormat.Mp3, SoundFormat.M4a] {
+            let to = std.path.join(folder.path(), "-y.${format.extension()}.part")
+            assert can_save_sound(programs.ffmpeg, format)
+            save_sound(programs.ffmpeg, wav, to, format)?
+            provide { Ffmpeg(programs) } {
+                let info = ports.Media.probe(to)?
+                assert info.audio is .Some && info.video is .None
+                assert info.duration_us > 950_000 && info.duration_us < 1_100_000
+            }
+        }
+    }
+}
+
+test "without a program that can do it nothing is left, and the message says what is missing" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("media-saved")?
+        defer folder.close() ?? ()
+        let (wav, to) = (std.path.join(folder.path(), "a.wav"), std.path.join(folder.path(), "a.mp3"))
+        std.sys.Fs.write(wav, short_wav())?
+        for program in ["/nowhere/ffmpeg", "/bin/false"] {
+            std.sys.Fs.write(to, b"half")?
+            let done = try save_sound(program, wav, to, .Mp3)
+            assert done is .Err(f) && f.kind is .Unsupported && f.message.contains("MP3 needs FFmpeg")
+        }
+        assert !std.sys.Fs.exists(to)?
+        assert !can_save_sound("/nowhere/ffmpeg", .Mp3)
+        assert apple_args("a", "b")[7] == "b"
+    }
+}

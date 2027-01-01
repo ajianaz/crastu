@@ -1,0 +1,414 @@
+/// The page's service over the real database, the real jobs and the real export. The voices are a server that
+/// is not real; `apps/crastu/voice_page_tests.blood` has the whole way with the page.
+namespace studio
+
+/// What the tests see and say of the world outside.
+@derive(Eq)
+struct Outside {
+    asked: Vec<str> = []
+    /// The answers of the dialogs.
+    script: Option<str> = .None
+    folder: Option<str> = .None
+    shown: Vec<str> = []
+    heard: Heard = Heard {}
+    path: str = ""
+    dictating: bool = false
+}
+
+service Stage { fn outside() -> Outside; fn change(o: Outside); }
+
+layer Staged: Stage, Listen, Dialogs, provider.SpeechServers {
+    let all: std.sync.Mutex<Outside> = blank()
+    fn outside() -> Outside { all.with { mut o => o.clone() } }
+    fn change(o: Outside) { all.with { mut x => x = o.clone() } }
+    fn play(take: i64, path: str, _ms: u64) -> bool {
+        all.with { mut o => o.heard = Heard { take: .Some(take), playing: !o.dictating }; o.path = path.clone(); !o.dictating }
+    }
+    fn pause() { all.with { mut o => o.heard.playing = false } }
+    fn now() -> Heard { all.with { mut o => o.heard.clone() } }
+    fn choose_script() -> Option<str> fails { ports.Failure } { all.with { mut o => o.script.clone() } }
+    fn choose_folder() -> Option<str> fails { ports.Failure } { all.with { mut o => o.folder.clone() } }
+    fn show(path: str) fails { ports.Failure } { all.with { mut o => o.shown.push(path.clone()) } }
+    /// A tone for a tenth of a second per byte.
+    fn speak(to: provider.Endpoint, want: ports.SpeechWant, go_on: f32 -> bool) -> ports.Speech fails { ports.Failure } {
+        all.with { mut o => o.asked.push("${want.voice} ${want.text}") }
+        if want.text.contains("berhenti") { while go_on(0.5) { } }
+        if !go_on(0.0) { fail ports.speech_stopped() }
+        if want.text.contains("mati") { fail ports.Failure { kind: .Offline, message: "Could not reach localhost" } }
+        if want.text.contains("rusak") { fail ports.Failure { kind: .Model, message: "The server sent only silence" } }
+        let n = want.text.len() * 2400
+        ports.Speech { samples: [(if i % 48 < 24 { 0.05f32 } else { -0.05 }) for i in 0..n], rate: 24000, parts: [] }
+    }
+}
+
+fn blank() -> std.sync.Mutex<Outside> { std.sync.Mutex.new(Outside {}) }
+
+layer NoWorker: jobs.Worker { fn run(_job: jobs.Job) -> str fails { ports.Failure } { fail cannot("no worker") } }
+
+layer NoVoiceModel: sherpa.VoiceModel {
+    fn load() fails { ports.Failure } { fail cannot("no model") }
+    fn speak(_line: sherpa.Line) -> (Vec<f32>, u32) fails { ports.Failure } { fail cannot("no model") }
+    fn free() {}
+}
+
+layer World = {
+    std.sys.Host, std.tasks.PoolTasks, std.Log.Null, store.Secrets.Memory, NoVoiceModel, voiceover.Turns.Free, jobs.Queue.Live, NoWorker, voiceover.Exports.Live, Board.Live, Staged,
+}
+
+fn place_in(dir: str) -> voiceover.Place needs { std.sys.Fs } fails { std.sys.IoError } {
+    store.make_data_dir(dir)?
+    voiceover.Place { data: dir.clone(), database: store.database_file(dir)?, models: std.path.join(dir, "models"), ffmpeg: "/nowhere/ffmpeg" }
+}
+
+fn server() -> shell.EngineFacts {
+    shell.EngineFacts {
+        name: "Kokoro", voices: ["ani", "budi"], languages: [], spec: .Server { address: "http://localhost:8880/v1", model: "kokoro" },
+        licence: shell.VoiceLicence { name: "Apache-2.0", terms: .Allowed },
+    }
+}
+
+/// Orders, and waits until it is done.
+fn order(o: shell.VoiceOrder) -> shell.VoiceSnapshot needs { shell.Voices, std.sys.Clock, std.r#test.Asserts } {
+    let number = shell.Voices.snapshot().orders_seen + 1
+    shell.Voices.order(number, o)
+    until("$o", { s => s.orders_seen >= number })
+}
+
+fn until(what: str, ready: shell.VoiceSnapshot -> bool) -> shell.VoiceSnapshot needs { shell.Voices, std.sys.Clock, std.r#test.Asserts } {
+    for _ in 0..20_000u64 {
+        let s = shell.Voices.snapshot()
+        if ready(s) { return s }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    std.r#test.fail_msg("$what: not in time")
+    shell.VoiceSnapshot {}
+}
+
+fn script(s: shell.VoiceSnapshot) -> Vec<str> { if s.open is .Some(x) { [p.text.clone() for p in x.paragraphs] } else { [] } }
+
+fn line(s: shell.VoiceSnapshot, at: u64) -> shell.VoiceParagraph {
+    let assert .Some(x) = s.open
+    x.paragraphs[at].clone()
+}
+
+fn note(text: str) -> shell.Private { shell.Private { text: text.clone() } }
+
+/// A project in the voice of the server, on screen.
+fn begin(texts: [str]) -> shell.VoiceSnapshot needs { shell.Voices, std.sys.Clock, std.r#test.Asserts } {
+    let s = order(.SaveEngine { id: .None, engine: server(), key: .None })
+    let engine = s.own[0].key.clone()
+    let id = order(.NewProject { name: note("Dana") }).projects[0].id
+    shell.Voices.looks_at(.Some(id), .None)
+    let _ = until("the project is on screen", { s => s.open is .Some(_) })
+    let now = order(.Choose { project: id, choice: shell.VoiceChoice { engine, voice: "ani", language: .None, speed: 1.0 } })
+    for t in texts { now = order(.Add { project: id, after: .None, text: note(t) }) }
+    now
+}
+
+/// Runs the threads of the page and of the jobs around `what`.
+fn live(place: voiceover.Place) needs {
+    Board, Listen, Dialogs, provider.SpeechServers, sherpa.VoiceModel, voiceover.Turns, voiceover.Exports, jobs.Queue, jobs.Worker, ports.Secrets,
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, std.tasks.Tasks
+} {
+    provide { media.Ffmpeg(media.Programs { ffmpeg: "/nowhere", ffprobe: "/nowhere" }), voiceover.VoiceJobs(place) } {
+        scope {
+            let (queue, slow, asking) = (fork { jobs.run_jobs(.{}) }, fork { do_deeds(place) }, fork { ask_dialogs() })
+            work(place)
+            jobs.Queue.close()
+            queue.join_ok()
+            slow.join_ok()
+            asking.join_ok()
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a script is written, changed, spoken, listened to, picked and exported" {
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("studio")? }
+    provide { World } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        provide { PageVoices } { scope {
+            let run = fork { live(place) }
+            defer std.tasks.Task.join_ok(move run)
+            defer Board.close()
+            let s = begin(["Halo dunia. Apa kabar?", "Selesai."])
+            let project = s.projects[0].id
+            assert script(s) == ["Halo dunia. Apa kabar?", "Selesai."] && s.projects[0].paragraphs == 2
+            s = order(.Split { paragraph: line(s, 0).id, first: note("Halo dunia."), second: note("Apa kabar?") })
+            assert script(s) == ["Halo dunia.", "Apa kabar?", "Selesai."]
+            s = order(.Move { paragraph: line(s, 2).id, to: 0 })
+            assert script(s) == ["Selesai.", "Halo dunia.", "Apa kabar?"]
+            s = order(.Merge { paragraph: line(s, 1).id })
+            assert script(s) == ["Selesai.", "Halo dunia. Apa kabar?"]
+            // Nothing is changed when one half says nothing.
+            s = order(.Split { paragraph: line(s, 1).id, first: note("..."), second: note("Halo.") })
+            assert script(s) == ["Selesai.", "Halo dunia. Apa kabar?"] && shell.Voices.take_problem() is .Some(_)
+
+            let ids: Vec<i64> = [line(s, 0).id, line(s, 1).id]
+            shell.Voices.looks_at(.Some(project), .Some(ids[1]))
+            s = order(.Speak { project, paragraphs: ids.clone(), again: false })
+            s = until("both are spoken", { s => s.speaking is .None && line(s, 0).takes == 1 && line(s, 1).takes == 1 })
+            assert line(s, 0).fit == .Some(shell.Fit.Current) && line(s, 1).ms > 2100 && line(s, 1).ms < 2300 && line(s, 1).work is .None
+            // Only the paragraph on screen has its takes, and the picture of their sound comes after.
+            s = until("the bars are there", { s => s.open is .Some(x) && !x.takes.is_empty() && !x.takes[0].levels.is_empty() })
+            let assert .Some(open) = s.open
+            assert open.paragraph == .Some(ids[1]) && open.takes.len() == 1 && open.takes[0].levels.len() == BARS
+            assert open.takes[0].engine_name == "Kokoro" && open.takes[0].licence.terms == .Allowed
+
+            // Another voice: the take stays and is marked, and the new one takes its place.
+            let first = open.takes[0].id
+            s = order(.SetOwn { paragraph: ids[1], own: shell.OwnVoice { voice: .Some("budi") } })
+            assert line(s, 1).fit == .Some(shell.Fit.OtherVoice) && line(s, 1).picked == .Some(first)
+            s = order(.Speak { project, paragraphs: [ids[1]], again: false })
+            s = until("the other voice is picked", { s => s.speaking is .None && line(s, 1).takes == 2 && line(s, 1).fit == .Some(shell.Fit.Current) })
+            assert line(s, 1).picked != .Some(first)
+
+            // Listening: one player, and nothing while the user dictates.
+            shell.Voices.order(900, .Play { take: first })
+            assert shell.Voices.playback().take == .Some(first) && shell.Voices.playback().playing
+            s = until("it plays", { s => s.orders_seen >= 900 })
+            assert Stage.outside().heard == Heard { take: .Some(first), playing: true } && std.sys.Fs.exists(Stage.outside().path)?
+            shell.Voices.order(901, .Pause)
+            s = until("it is paused", { s => s.orders_seen >= 901 })
+            assert !shell.Voices.playback().playing && shell.Voices.playback().take == .Some(first)
+            Stage.change(Outside { dictating: true, ..Stage.outside() })
+            shell.Voices.order(902, .Play { take: first })
+            s = until("it stays paused", { s => s.orders_seen >= 902 })
+            assert !shell.Voices.playback().playing && shell.Voices.take_problem() is .Some(why) && why.contains("while you dictate")
+
+            // Words are not exported in an old take.
+            s = order(.Edit { paragraph: ids[0], text: note("Tamat.") })
+            assert line(s, 0).fit == .Some(shell.Fit.OldWords)
+            s = order(.Edit { paragraph: ids[0], text: note("Selesai.") })
+            assert line(s, 0).fit == .Some(shell.Fit.Current)
+
+            let out = std.path.join(tmp.path(), "out")
+            std.sys.Fs.make_dir_all(out)?
+            // Nothing chosen: nothing happens.
+            s = order(.Export { project, file: .Wav, even_loudness: true, srt: true, vtt: false })
+            s = until("the dialog is closed", { s => !s.choosing })
+            assert s.export is .None
+            Stage.change(Outside { folder: .Some(out.clone()), ..Stage.outside() })
+            s = order(.Export { project, file: .Wav, even_loudness: true, srt: true, vtt: false })
+            s = until("it is exported", { s => s.export is .Some(x) && x.state is .Done { .. } })
+            assert s.export is .Some(x) && x.state is .Done { files, licences } && files == ["Dana.wav", "Dana.srt"] && licences == [("Kokoro", server().licence)]
+            let sound = audio.decode_wav_mono(std.sys.Fs.read(std.path.join(out, "Dana.wav"))?)?
+            assert sound.sample_rate == 48000 && sound.samples.len() > 48000 * 3
+            s = order(.ShowExport)
+            s = until("it is shown", { _ => !Stage.outside().shown.is_empty() })
+            assert Stage.outside().shown == [std.path.join(out, "Dana.wav")]
+            // MP3 says why not.
+            assert s.no_mp3 is .Some(_)
+
+            // A copy has the words and the voices, and no takes.
+            s = order(.Duplicate { project })
+            assert s.projects[0].name == "Dana copy" && s.projects[0].paragraphs == 2
+            shell.Voices.looks_at(.Some(s.projects[0].id), .None)
+            s = until("the copy is on screen", { s => s.open is .Some(x) && x.id != project })
+            assert script(s) == ["Selesai.", "Halo dunia. Apa kabar?"] && line(s, 1).own.voice == .Some("budi") && line(s, 1).takes == 0
+        } }
+    }
+}
+
+@timeout(ms: 60000)
+test "a text file becomes a project, and one that is no text says so" {
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("studio")? }
+    provide { World } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        let (good, bad) = (std.path.join(tmp.path(), "Dana darurat.v2.txt"), std.path.join(tmp.path(), "photo.txt"))
+        std.sys.Fs.write(good, std.bytes.of_str("\u{feff}Satu.\n\nDua\nlagi.\n"))?
+        std.sys.Fs.write(bad, [0xFF, 0xD8, 0x00, 0x41])?
+        provide { PageVoices } { scope {
+            let run = fork { live(place) }
+            defer std.tasks.Task.join_ok(move run)
+            defer Board.close()
+            Stage.change(Outside { script: .Some(good.clone()), ..Stage.outside() })
+            let s = order(.Import)
+            s = until("the project is there", { s => !s.projects.is_empty() })
+            assert s.projects[0].name == "Dana darurat.v2" && s.projects[0].paragraphs == 2 && !s.choosing
+            shell.Voices.looks_at(.Some(s.projects[0].id), .None)
+            s = until("its text is there", { s => s.open is .Some(_) })
+            assert line(s, 0).text == "Satu."
+            Stage.change(Outside { script: .Some(bad.clone()), ..Stage.outside() })
+            s = order(.Import)
+            s = until("the dialog is closed", { s => !s.choosing })
+            assert shell.Voices.take_problem() is .Some(why) && why.contains("plain text") && !why.contains("photo") && s.projects.len() == 1
+        } }
+    }
+}
+
+@timeout(ms: 60000)
+test "what cannot be spoken says why, the work can be stopped, and quitting stops it too" {
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("studio")? }
+    provide { World } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        provide { PageVoices } { scope {
+            let run = fork { live(place) }
+            defer std.tasks.Task.join_ok(move run)
+            defer Board.close()
+            let s = begin(["Halo.", "Ini rusak.", "Ini berhenti."])
+            let project = s.projects[0].id
+            let ids = [line(s, i).id for i in 0..3u64]
+            s = order(.Speak { project, paragraphs: [ids[0], ids[1]], again: false })
+            s = until("it ends", { s => s.speaking is .None && line(s, 1).work is .Some(.Failed { .. }) })
+            assert line(s, 0).work is .None && line(s, 0).takes == 1
+            assert shell.Voices.take_problem() is .Some(why) && why.starts_with("1 of 2 paragraphs could not be spoken")
+            // Other words are another try.
+            s = order(.Edit { paragraph: ids[1], text: note("Ini bagus.") })
+            assert line(s, 1).work is .None
+
+            s = order(.Speak { project, paragraphs: [ids[2], ids[1]], again: false })
+            s = until("it speaks", { s => line(s, 2).work is .Some(.Speaking) && line(s, 1).work is .Some(.Waiting) })
+            assert s.speaking is .Some(w) && w.total == 2 && w.done == 0
+            s = order(.Speak { project, paragraphs: [ids[0]], again: true })
+            assert shell.Voices.take_problem() is .Some(why) && why.contains("speaking already")
+            s = order(.StopSpeaking)
+            s = until("it stopped", { s => s.speaking is .None })
+            assert line(s, 2).work is .None && line(s, 1).takes == 0
+
+            // A server that is off is not asked again for the rest.
+            s = order(.Edit { paragraph: ids[1], text: note("Ini mati.") })
+            s = order(.Speak { project, paragraphs: [ids[0], ids[1], ids[2]], again: true })
+            s = until("it gave up", { s => s.speaking is .None && line(s, 2).work is .Some(.Failed { .. }) })
+            assert line(s, 0).takes == 2 && line(s, 1).work is .Some(.Failed { .. })
+            assert shell.Voices.take_problem() is .Some(why) && why == "1 of 3 paragraphs could not be spoken, and 1 was not tried. Could not reach localhost."
+
+            // The scope ends only when this is stopped.
+            s = order(.Speak { project, paragraphs: [ids[2]], again: false })
+            s = until("it speaks again", { s => line(s, 2).work is .Some(.Speaking) })
+        } }
+    }
+}
+
+@timeout(ms: 60000)
+test "an engine of the user has its key in the store, is tried, and is gone with its key" {
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("studio")? }
+    provide { World } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        provide { PageVoices } { scope {
+            let run = fork { live(place) }
+            defer std.tasks.Task.join_ok(move run)
+            defer Board.close()
+            let s = order(.SaveEngine { id: .None, engine: server(), key: .Some(shell.Secret.new("geheim")) })
+            let id = s.own[0].id
+            assert s.own[0].facts == server() && !s.own[0].for_agents && s.engines.len() == 2 && s.engines[0].id == shell.BUILT_IN_ENGINE
+            s = until("the key is kept", { s => s.own[0].has_key })
+            assert ports.Secrets.get("voice.own-$id.key")? == .Some("http://localhost:8880\ngeheim")
+            s = order(.TestEngine { id })
+            s = until("it was tried", { s => s.own[0].trial is .Ok { .. } })
+            assert Stage.outside().asked == ["ani $SAMPLE"] && !(std.sys.Fs.exists(voice.sound_folder(place.data))?)
+            s = order(.LetAgents { id, yes: true })
+            assert s.own[0].for_agents
+            // Another server: the key is not for it, and agents have to be allowed again.
+            let moved = shell.EngineFacts { spec: .Server { address: "http://localhost:9999/v1", model: "kokoro" }, ..server() }
+            s = order(.SaveEngine { id: .Some(id), engine: moved.clone(), key: .None })
+            assert !s.own[0].has_key && !s.own[0].for_agents && s.own[0].trial is .Idle
+            s = order(.TestEngine { id })
+            s = until("the key is not sent", { s => s.own[0].trial is .Failed { .. } })
+            assert s.own[0].trial is .Failed { reason } && reason.contains("another server") && Stage.outside().asked.len() == 1
+            s = order(.ForgetKey { id })
+            s = order(.TestEngine { id })
+            s = until("it works without one", { s => s.own[0].trial is .Ok { .. } })
+            assert ports.Secrets.get("voice.own-$id.key")? is .None
+            s = order(.SaveEngine { id: .Some(id), engine: moved, key: .Some(shell.Secret.new("neu")) })
+            s = until("the new key is kept", { s => s.own[0].has_key })
+            s = order(.DeleteEngine { id })
+            s = until("it is gone", { s => s.own.is_empty() && s.engines.len() == 1 })
+            assert ports.Secrets.get("voice.own-$id.key")? is .None
+        } }
+    }
+}
+
+@timeout(ms: 60000)
+test "what is deleted leaves no words in the files, and nothing else stops" {
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("studio")? }
+    provide { World } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        provide { PageVoices } { scope {
+            let run = fork { live(place) }
+            defer std.tasks.Task.join_ok(move run)
+            defer Board.close()
+            let s = begin(["Rahasia pertama.", "Kedua."])
+            let project = s.projects[0].id
+            let (a, b) = (line(s, 0).id, line(s, 1).id)
+            shell.Voices.looks_at(.Some(project), .Some(a))
+            s = order(.Speak { project, paragraphs: [a, b], again: false })
+            s = until("they are spoken", { s => s.speaking is .None && s.open is .Some(x) && x.takes.len() == 1 && line(s, 1).takes == 1 })
+            let assert .Some(open) = s.open
+            s = order(.DeleteTake { take: open.takes[0].id })
+            assert line(s, 0).takes == 0 && line(s, 0).picked is .None
+            s = order(.Delete { paragraph: a })
+            assert script(s) == ["Kedua."]
+            provide { sql.sqlite.Open(place.database, .{ busy_ms: 5000 }) } {
+                assert scrubs_owed()? == .Some(2)
+                // Not waiting for the ten seconds.
+                Board.give(.Scrub)
+                s = until("it is cleaned", { _ => (try scrubs_owed()) is .Ok(.None) })
+            }
+            let needle = std.bytes.of_str("Rahasia pertama")
+            let bytes = std.sys.Fs.read(place.database)?
+            let found = false
+            for i in 0..bytes.len().saturating_sub(needle.len()) { if bytes[i] == needle[0] && bytes[i..i + needle.len()] == needle[..] { found = true } }
+            assert !found
+            s = order(.DeleteProject { project })
+            assert s.projects.is_empty() && s.open is .None
+            assert std.sys.Fs.list(voice.sound_folder(place.data))?.is_empty()
+        } }
+    }
+}
+
+@timeout(ms: 60000)
+test "what was ordered last is stored when the app ends, a key too, and nothing speaks on" {
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("studio")? }
+    provide { World } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        provide { PageVoices } {
+            let (project, slow, engine) = (0i64, 0i64, 0i64)
+            scope {
+                let run = fork { live(place) }
+                let s = begin(["Ini berhenti."])
+                project = s.projects[0].id
+                slow = line(s, 0).id
+                engine = s.own[0].id
+                s = order(.Speak { project, paragraphs: [slow], again: false })
+                s = until("it speaks", { s => line(s, 0).work is .Some(.Speaking) })
+                let number = s.orders_seen
+                for i in 1..41i64 { shell.Voices.order(number + i.to_u64(), .Add { project, after: .None, text: note("Kalimat $i.") }) }
+                shell.Voices.order(number + 41, .Edit { paragraph: slow, text: note("Yang terakhir.") })
+                shell.Voices.order(number + 42, .SaveEngine { id: .Some(engine), engine: server(), key: .Some(shell.Secret.new("geheim")) })
+                // Nobody has looked at them yet.
+                Board.close()
+                run.join_ok()
+            }
+            assert Board.is_stored() && jobs.Queue.active().is_empty()
+            assert ports.Secrets.get("voice.own-$engine.key")? == .Some("http://localhost:8880\ngeheim")
+            provide { sql.sqlite.Open(place.database, .{}) } {
+                let all = voice.paragraphs(project)?
+                assert all.len() == 41 && all.any({ p => p.id == slow && p.text == "Yang terakhir." }) && all.any({ p => p.text == "Kalimat 40." })
+            }
+        }
+    }
+}
+
+test "without a database every order is answered" {
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("studio")? }
+    provide { World, PageVoices } {
+        defer std.r#test.TempDir.close(move tmp)?
+        // A file where the folder would be.
+        let file = std.path.join(tmp.path(), "file")
+        std.sys.Fs.write(file, b"no folder")?
+        scope {
+            let run = fork { work(voiceover.Place { data: file.clone(), database: std.path.join(file, "crastu.db"), models: "", ffmpeg: "" }) }
+            defer std.tasks.Task.join_ok(move run)
+            defer Board.close()
+            let s = order(.NewProject { name: note("Dana") })
+            assert s.projects.is_empty() && shell.Voices.take_problem() == .Some(NO_DATABASE)
+        }
+    }
+}

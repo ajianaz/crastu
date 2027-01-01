@@ -1,5 +1,5 @@
 /// The Edit page over the real parts of the app: two films and a song from the dialog of the system, cut,
-/// captioned and written to a file, with a dictation in between, and the Clip page at the same player.
+/// captioned and written to a file. In between a dictation, and the Clip and the Voice page at the same player.
 namespace crastu.edit_page_tests
 
 const WINDOW: u64 = 9
@@ -120,6 +120,112 @@ fn change_pages(mut s: shell.State) needs {
     assert !film.Player.state().playing && !s.editor.playback.playing
 }
 
+/// Nothing plays from now on, until somebody presses Play.
+fn stays_quiet(mut s: shell.State, what: str) needs { crastu.clip_desk.Page, film.Player, std.sys.Clock, std.sys.Stdio, std.r#test.Asserts } {
+    crastu.clip_page_tests.turn_until(mut s, what, { _ => !film.Player.state().playing })
+    for _ in 0..40 {
+        turn(mut s)
+        assert !film.Player.state().playing
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+fn is_take_heard(s: shell.State) -> bool needs { film.Player } {
+    s.voice.playback.playing && s.voice.playback.at_ms > 0 && film.Player.state().project is .None
+}
+
+fn is_project_heard(s: shell.State) -> bool needs { film.Player } {
+    let p = film.Player.state()
+    s.editor.playback.playing && p.playing && p.project is .Some(_)
+}
+
+/// A voiceover is made and heard while the other two pages want the player too, and comes into the project.
+fn speak(mut s: shell.State, dir: str) needs {
+    crastu.clip_desk.Page, film.Player, ports.Mic, dictation.Standby, ports.Permissions, shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
+    shell.Clips, ui.desktop.MemoryDesktopCtrl, std.sys.Clock, std.sys.Stdio, std.r#test.Asserts
+} {
+    let play = shell.Msg.Do(.Voice(.PlayPause))
+    let .Some(before) = s.editor.known.open.clone() else { return }
+    say(mut s, .Edit(.Act(.PlayPause)))
+    crastu.clip_page_tests.turn_until(mut s, "the project plays before Voice", { s => is_project_heard(s) })
+    say(mut s, .Do(.Go(.Voice)))
+    stays_quiet(mut s, "Voice is quiet")
+    say(mut s, .Voice(.Engines(.Add)))
+    for (field, text) in [(shell.EngineField.Name, "Kokoro"), (.Address, "http://localhost:8880/v1"), (.Model, "kokoro"), (.Voices, "ani"), (.Licence, "Apache-2.0")] {
+        say(mut s, .Voice(.Engines(.Typed { field, text: shell.Private { text: text.clone() } })))
+    }
+    say(mut s, .Voice(.Engines(.Save)))
+    crastu.clip_page_tests.turn_until(mut s, "the engine is there", { s => s.voice.known.own.len() == 1 })
+    say(mut s, .Do(.Voice(.NewProject)))
+    crastu.clip_page_tests.turn_until(mut s, "the script is there", { s => s.voice.known.open is .Some(_) })
+    let engine = s.voice.known.own[0].key.clone()
+    say(mut s, .Voice(.SetVoice { engine, voice: "ani" }))
+    say(mut s, .Voice(.FreshTyped(shell.Private { text: "Halo dunia. Apa kabar semua, hari ini kita belajar menabung sedikit demi sedikit." })))
+    say(mut s, .Voice(.Add))
+    crastu.clip_page_tests.turn_until(mut s, "the paragraph is there", { s => crastu.voice_page_tests.script(s).len() == 1 })
+    say(mut s, .Do(.Voice(.GenerateAll)))
+    crastu.clip_page_tests.turn_until(mut s, "the script is spoken", { s => crastu.voice_page_tests.script(s).all({ p => p.fit == .Some(shell.Fit.Current) }) })
+    let paragraph = crastu.voice_page_tests.script(s)[0].id
+    say(mut s, .Voice(.SelectParagraph(paragraph)))
+
+    // A take after the project, and a dictation into it.
+    say(mut s, play.clone())
+    crastu.clip_page_tests.turn_until(mut s, "the take plays", { s => is_take_heard(s) })
+    assert (try ports.Mic.start()).is_ok()
+    assert !film.Player.state().playing
+    ports.Mic.stop()
+    stays_quiet(mut s, "the take stays paused")
+
+    // From a take that plays to the editor, whose Play is not stopped by what Voice still had to do.
+    say(mut s, play.clone())
+    crastu.clip_page_tests.turn_until(mut s, "the take plays again", { s => is_take_heard(s) })
+    say(mut s, .Do(.Go(.Edit)))
+    say(mut s, .Edit(.Act(.PlayPause)))
+    crastu.clip_page_tests.turn_until(mut s, "the project plays after the take", { s => is_project_heard(s) })
+    for _ in 0..40 { turn(mut s); assert film.Player.state().playing; std.sys.Clock.sleep(std.time.millis(5)) }
+    assert !s.voice.playback.playing
+
+    // From the editor that plays to a take, and on to a clip and back.
+    say(mut s, .Do(.Go(.Voice)))
+    say(mut s, play.clone())
+    crastu.clip_page_tests.turn_until(mut s, "the take plays after the project", { s => is_take_heard(s) })
+    assert !s.editor.playback.playing
+    say(mut s, .Do(.Go(.Clip)))
+    stays_quiet(mut s, "Clip is quiet")
+    let .Some(clip) = crastu.clip_page_tests.first_clip(s) else { return }
+    shell.Clips.order(1_002, .Play { clip: clip.id.clone(), format: .Tall, captions: .Bold })
+    crastu.clip_page_tests.turn_until(mut s, "the clip plays after the take", { s => s.clips.playback.clip == .Some(clip.id.clone()) && s.clips.playback.playing && s.clips.playback.at_ms > 0 })
+    assert !s.voice.playback.playing
+    say(mut s, .Do(.Go(.Voice)))
+    say(mut s, play.clone())
+    crastu.clip_page_tests.turn_until(mut s, "the take plays after the clip", { s => is_take_heard(s) })
+    say(mut s, .Do(.Go(.Edit)))
+    crastu.clip_page_tests.turn_until(mut s, "the project has the player", { s => film.Player.state().project is .Some(_) && s.editor.playback.picture != 0 })
+    stays_quiet(mut s, "Edit is quiet")
+
+    // The voiceover is a file like any other.
+    say(mut s, .Do(.Go(.Voice)))
+    ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([dir.clone()]))
+    say(mut s, .Do(.Voice(.Export)))
+    say(mut s, .Voice(.Form(.Start)))
+    crastu.clip_page_tests.turn_until(mut s, "the voiceover is exported", { s => s.voice.known.export is .Some(e) && e.state is .Done { .. } | .Failed { .. } })
+    say(mut s, .Do(.Go(.Edit)))
+    ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([std.path.join(dir, "Voiceover.wav")]))
+    say(mut s, .Edit(.Act(.Import)))
+    crastu.clip_page_tests.turn_until(mut s, "the voiceover is read", { s => open_in(s, { p => p.media.any({ m => m.name == "Voiceover.wav" && m.state is .Ready }) }) })
+    let id = media_named(s, "Voiceover.wav")
+    say(mut s, .Edit(.AddMedia(id)))
+    crastu.clip_page_tests.turn_until(mut s, "the voiceover is in the project", { s => open_in(s, { p => on_track(p, .Voice).len() == 1 && p.saving is .Saved }) })
+    assert open_in(s, { p => p.length_us == before.length_us })
+}
+
+fn state_word(s: shell.ExportState) -> str {
+    match s {
+        .Running { part } => "running, ${(part * 10.0).to_u32() * 10}%"
+        .Waiting => "waiting", .Checking => "checking", .Done { .. } => "done", .Stopped => "stopped", .Cancelled => "cancelled", .Failed { reason } => "failed: $reason"
+    }
+}
+
 fn export_it(mut s: shell.State) -> str needs {
     crastu.clip_desk.Page, ports.Permissions, shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
     ui.desktop.MemoryDesktopCtrl, std.sys.Clock, std.sys.Stdio, std.r#test.Asserts
@@ -127,19 +233,29 @@ fn export_it(mut s: shell.State) -> str needs {
     say(mut s, .Edit(.Act(.Export)))
     assert s.edit_export() is .Some(_)
     say(mut s, .Edit(.StartExport(true)))
-    crastu.clip_page_tests.turn_until(mut s, "the project is exported", { s => open_in(s, { p => p.export is .Some(e) && e.state is .Done { .. } | .Failed { .. } | .Stopped }) })
+    let started = std.sys.Clock.now()
+    let told = ""
+    while !open_in(s, { p => p.export is .Some(e) && e.state is .Done { .. } | .Failed { .. } | .Stopped }) {
+        turn(mut s)
+        let now = match s.editor.known.open { .Some(p) => match p.export { .Some(e) => state_word(e.state), .None => "nothing" }, .None => "closed" }
+        if now != told {
+            told = now
+            std.sys.Stdio.eprintln("$told after ${(std.sys.Clock.now() - started) / 1_000_000} ms")
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
     say(mut s, .Edit(.ShowExport))
     crastu.clip_page_tests.turn_until(mut s, "the file is shown", { _ => !ui.desktop.MemoryDesktopCtrl.revealed_files().is_empty() })
     ui.desktop.MemoryDesktopCtrl.revealed_files()[0].clone()
 }
 
 @tag("ffmpeg") @timeout(ms: 900000)
-test "two films become one on the Edit page, with captions, music, a dictation and the Clip page in between" {
+test "two films become one on the Edit page, with captions, music, a dictation and the other pages in between" {
     provide {
-        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, sherpa.Stt, mac_media.MediaSys, mac_vision.SenseSys, ui.WindowHost,
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, sherpa.Stt, sherpa.Tts, mac_media.MediaSys, mac_vision.SenseSys, ui.WindowHost,
         std.Log.Null, jobs.Queue.Live, crastu.compose.Outer, crastu.engines.Shared, crastu.engines_tests.MadeUp, crastu.clip_page_tests.Quietly, ui.desktop.Host.Memory,
         crastu.prefs.Stored(store.Settings.in_memory(), true), core.NetGate(true), store.Secrets.Memory, crastu.keys.Live,
-        http.DnsLookup, crastu.text_model.Known, http.ClientFetch(provider.client_config()), crastu.clip_desk.Shared, clips.Board.Live, editor.Board.Live, crastu.edit_desk.SearchLive,
+        http.DnsLookup, crastu.text_model.Known, http.ClientFetch(provider.client_config()), crastu.clip_desk.Shared, clips.Board.Live, editor.Board.Live, studio.Board.Live, voiceover.Exports.Live, sherpa.VoiceModel.Loaded(crastu.voice_desk.model(.None)), crastu.voice_page_tests.Hums, crastu.edit_desk.SearchLive,
         proxy.Proxies.Off, film.Player.Live, crastu.clip_outside.AskedLive, shell.Fake, crastu.demo.DemoMic, dictation.WarmMic, crastu.clip_outside.HushingMic,
     } {
         let assert .Some(fonts) = crastu.fonts.captions(.Some("apps/crastu/fonts"))
@@ -150,25 +266,29 @@ test "two films become one on the Edit page, with captions, music, a dictation a
         crastu.engines_tests.make_film(std.path.join(dir, "city.mp4"), false, "320x180", 4)
         make_song(std.path.join(dir, "song.m4a"))
         let catalogue = models.Catalogue.builtin()?
-        provide { media.Ffmpeg(crastu.media_programs.find()), clips.RealFilms(fonts.clone()), editor.RealMakes(fonts.clone()) } { provide { crastu.clip_outside.NotedFilms } {
+        provide { media.Ffmpeg(crastu.media_programs.find()), clips.RealFilms(fonts.clone()), editor.RealMakes(fonts.clone()) } { provide { crastu.clip_outside.NotedFilms, crastu.voice_outside.Takes(true) } {
             let made = ""
             scope {
                 let cutting = fork { crastu.clip_desk.run(.Some(dir.clone()), std.path.join(dir, "out")) }
                 let editing = fork { crastu.edit_desk.run(.Some(dir.clone()), std.path.join(dir, "out")) }
+                let voices = fork { crastu.voice_desk.run(.Some(dir.clone())) }
                 let engines = fork { crastu.engines.run(catalogue, .Some(dir.clone())) }
                 let player = fork { film.run_player(fonts) }
                 provide {
-                    crastu.clip_page_tests.Counted, crastu.clip_outside.SeenFilms(true), crastu.clip_outside.Screen, clips.PageClips, clips.PageStorage, crastu.clip_desk.ClipPage(true),
+                    crastu.clip_page_tests.Counted, crastu.clip_outside.SeenFilms(true), crastu.clip_outside.Screen, clips.PageClips, clips.PageStorage, studio.PageVoices, crastu.clip_desk.ClipPage(true),
                     editor.PageEditor, crastu.edit_desk.AppEditor(true), crastu.edit_desk.EditPage(true),
                 } {
                     let s = shell.start()
                     cut_them(mut s, dir)
                     dictate(mut s)
                     change_pages(mut s)
+                    speak(mut s, dir)
                     made = export_it(mut s)
                 }
                 crastu.edit_desk.stop()
                 editing.join_ok()
+                crastu.voice_desk.stop()
+                voices.join_ok()
                 crastu.clip_desk.stop()
                 cutting.join_ok()
                 crastu.engines.stop()

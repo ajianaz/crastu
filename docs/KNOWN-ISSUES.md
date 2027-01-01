@@ -37,6 +37,15 @@ What does not work yet, or works differently than you may expect. [ARCHITECTURE.
 - A video that an earlier version read has its faces only coarsely, so the crop does not follow somebody who walks. "Look for faces again" on the Clip page reads them anew. Crastu cannot tell which videos need it.
 - HDR videos above 30 frames a second play at 30 in the preview until their smaller copy is made. Exports have every frame.
 
+## Voice
+
+- The time until a take is there depends on the computer and is not measured on a Mac yet.
+- A sentence that is being spoken is finished before a stop or a dictation takes effect on the voice model.
+- Offline also stops a voice server on your own computer.
+- MP3 needs FFmpeg. M4A needs macOS or FFmpeg.
+- A paragraph has at most 5,000 bytes and a project at most 2,000 paragraphs.
+- Import reads plain text only, in UTF-8.
+
 ## Edit
 
 - Images, titles and turning the picture are not there yet.

@@ -1,0 +1,125 @@
+/// What the user typed on the Edit page, and its dialogs, when something else comes in between.
+namespace shell
+
+priv fn name_film(mut s: State, name: str) needs { Cutting } { edit(mut s, .NameTyped(Private { text: name.clone() })) }
+
+priv fn form_name(s: State) -> str { if s.project_form() is .Some(f) { f.name.text.clone() } else { "" } }
+
+test "a name that was refused stays in the form" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = cutter(EditorWorld { broken: ["Create", "Rename"], ..cut_world() })
+        edit(mut s, .Act(.NewProject))
+        name_film(mut s, "Holiday")
+        edit(mut s, .SaveForm)
+        assert form_name(s) == "Holiday" && s.project_form() is .Some(f) && f.save.enabled && s.toasts.items.len() == 1
+        edit(mut s, .CloseForm)
+        edit(mut s, .StartRename("p"))
+        name_film(mut s, "Savings")
+        edit(mut s, .SaveForm)
+        assert form_name(s) == "Savings"
+        FakeEditorControl.set_editor_world(EditorWorld { broken: [], ..FakeEditorControl.editor_world() })
+        edit(mut s, .SaveForm)
+        assert s.project_form() is .None && s.editor.known.projects.any({ p => p.name == "Savings" })
+    }
+}
+
+test "a form is sent once, and closes when it is done" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = cutter(EditorWorld { is_slow: true, ..cut_world() })
+        edit(mut s, .Act(.NewProject))
+        name_film(mut s, "Holiday")
+        edit(mut s, .SaveForm)
+        assert s.project_form() is .Some(f) && !f.save.enabled
+        edit(mut s, .SaveForm)
+        assert [o.clone() for o in did() if o.contains("Create")].len() == 1
+    }
+}
+
+test "a name that is being typed waits while the user is on another page" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = cutter(cut_world())
+        edit(mut s, .StartRename("p"))
+        name_film(mut s, "Half a na")
+        tell(mut s, .Do(.Go(.Dictation)))
+        assert s.project_form() is .None && !is_covered(s)
+        tell(mut s, .Do(.Go(.Edit)))
+        assert form_name(s) == "Half a na"
+    }
+}
+
+/// How the last correction went out.
+priv fn corrected(s: State, word: u64, bytes: u64) -> bool needs { Cutting } {
+    did().any({ o => o.contains("Correct") && o.contains("word: $word") && o.contains("Private($bytes bytes)") }) && s.edit.typed_word is .None
+}
+
+test "a word that was typed is saved when the user goes on to another one, a page or a project" {
+    for leave in [EditMsg.PointAt(0), .StepWord(true), .ShowTab(.Media), .Act(.Projects), .Open("x")] {
+        provide { Fake, FakeClips, FakeEditor } {
+            let s = cutter(cut_world())
+            edit(mut s, .PointAt(1))
+            let word = s.editor.words[1].word
+            edit(mut s, .WordTyped(Private { text: "Typed" }))
+            edit(mut s, leave.clone())
+            assert corrected(s, word, 5)
+        }
+    }
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = cutter(cut_world())
+        edit(mut s, .PointAt(1))
+        let word = s.editor.words[1].word
+        edit(mut s, .WordTyped(Private { text: "Typed" }))
+        tell(mut s, .Do(.Go(.Clip)))
+        assert corrected(s, word, 5)
+        // An empty field would hide the word, which only its button does.
+        tell(mut s, .Do(.Go(.Edit)))
+        edit(mut s, .WordTyped(Private { text: " " }))
+        let n = did().len()
+        edit(mut s, .ShowTab(.Media))
+        assert did().len() == n
+        // The app ends in the middle of a word.
+        edit(mut s, .PointAt(0))
+        edit(mut s, .WordTyped(Private { text: "Last one" }))
+        let first = s.editor.words[0].word
+        leave_editor(mut s)
+        assert corrected(s, first, 8)
+    }
+}
+
+test "what is typed stays with its word while the project plays or an agent changes it" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = cutter(cut_world())
+        let word = s.editor.words[0].word
+        edit(mut s, .Seek(s.editor.words[0].at_us))
+        edit(mut s, .WordTyped(Private { text: "Typed" }))
+        edit(mut s, .Seek(s.editor.words[1].at_us + 1))
+        edit(mut s, .SaveWord)
+        assert corrected(s, word, 5)
+        // The word is cut away under the cursor: its text goes to no other word, and is not lost.
+        edit(mut s, .PointAt(1))
+        edit(mut s, .WordTyped(Private { text: "Mine" }))
+        let n = did().len()
+        let w = FakeEditorControl.editor_world()
+        let _ = w.words.try_remove(1)
+        if std.mem.take(mut w.known.open) is .Some(p) { p.words += 1; w.known.open = .Some(move p) }
+        FakeEditorControl.set_editor_world(w)
+        let _ = exchange_edit(mut s)
+        assert did().len() == n && s.edit.typed_word is .None
+        assert s.toasts.items.any({ t => t.text.contains("You had typed: Mine") })
+    }
+}
+
+test "the export dialog closes with its page, and gives the focus back to its button" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = cutter(cut_world())
+        let open = Msg.By { from: 7, msg: .Edit(.Act(.Export)) }
+        let _ = update(mut s, open.clone())
+        assert s.edit_export() is .Some(_)
+        assert update(mut s, .Edit(.CloseExport)) == .Some(.Control(7))
+        let _ = update(mut s, open)
+        let _ = update(mut s, .Palette(.Open))
+        tell(mut s, .Do(.Go(.Dictation)))
+        assert s.edit_export() is .None
+        tell(mut s, .Do(.Go(.Edit)))
+        assert s.edit_export() is .None
+    }
+}

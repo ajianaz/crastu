@@ -1,0 +1,69 @@
+/// What `apps/studio` asks of the app: the dialogs of the system and the one player.
+namespace crastu.voice_outside
+
+/// The errands of the Clip page, for the Voice page.
+pub layer Dialogs: studio.Dialogs needs { crastu.clip_outside.Errands } {
+    fn choose_script() -> Option<str> fails { ports.Failure } { one_of(.ChooseScript)? }
+    fn choose_folder() -> Option<str> fails { ports.Failure } { one_of(.ChooseFolder)? }
+    fn show(path: str) fails { ports.Failure } { let _ = crastu.clip_outside.Errands.ask(.Show { path: path.clone() })? }
+}
+
+fn one_of(e: crastu.clip_outside.Errand) -> Option<str> needs { crastu.clip_outside.Errands } fails { ports.Failure } {
+    let chosen = crastu.clip_outside.Errands.ask(e)?
+    chosen.try_remove(0)
+}
+
+const NO_PLAYER: str = "Takes cannot be played here: this copy of Crastu has no fonts, so its player does not run"
+
+/// Plays takes in the player of the clips, so that only one thing is ever heard, and nothing while the user
+/// dictates. `can_play` is false when that player does not run.
+pub layer Takes(can_play: bool): studio.Listen needs { crastu.clip_outside.Asked, film.Player } {
+    fn play(take: i64, path: str, ms: u64) -> bool {
+        crastu.clip_outside.Asked.put_take(take)
+        film.Player.load(.Some(order_for(path, ms)))
+        film.Player.play()
+        // Asked last, so a microphone that opened in between is seen here or pauses the player itself.
+        if !crastu.clip_outside.Asked.is_hushed() { return true }
+        film.Player.pause()
+        false
+    }
+    fn pause() {
+        // A project that came after the take keeps playing.
+        if crastu.clip_outside.Asked.pause_take() && film.Player.state().project is .None { film.Player.pause() }
+    }
+    fn now() -> studio.Heard {
+        let (take, wanted) = crastu.clip_outside.Asked.last_take()
+        if take is .None { return studio.Heard {} }
+        if !can_play { return studio.Heard { take, failed: .Some(NO_PLAYER) } }
+        let s = film.Player.state()
+        // The editor plays.
+        if s.project is .Some(_) { return studio.Heard {} }
+        let playing = wanted && s.problem is .None && (s.playing || s.loading)
+        // At its end it is ready to begin again.
+        let at_ms: u64 = if !playing && s.position_us >= s.duration_us { 0 } else { s.position_us / 1000 }
+        studio.Heard { take, playing, at_ms, failed: s.problem.clone() }
+    }
+}
+
+/// A recording is a film with nothing to see.
+fn order_for(path: str, ms: u64) -> film.FilmOrder {
+    film.FilmOrder {
+        source: path.clone(), start_us: 0, end_us: ms * 1000, captions: .Off, layout: .Whole
+        facts: ports.Facts {
+            version: 0, fingerprint: path.clone(), done: [], picture: .None, cuts_us: [], words: [], sounds: [], faces: [], texts: []
+            info: ports.MediaInfo { duration_us: ms * 1000, video: .None, audio: .Some(ports.AudioInfo { codec: "pcm", rate: voice.RATE, channels: 1 }) }
+        }
+    }
+}
+
+/// The voice servers of the user, which the system looks up when they are asked. The app's other client knows
+/// only the address of the cleanup model, because a dictation never waits for a lookup.
+pub layer Servers: provider.SpeechServers needs {
+    ports.NetGate, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
+} {
+    fn speak(to: provider.Endpoint, want: ports.SpeechWant, go_on: f32 -> bool) -> ports.Speech fails { ports.Failure } {
+        provide { http.DnsLookup, http.ClientFetch(provider.client_config()), provider.SpeechServers.Live } {
+            provider.SpeechServers.speak(to, want) { part => go_on(part) }?
+        }
+    }
+}

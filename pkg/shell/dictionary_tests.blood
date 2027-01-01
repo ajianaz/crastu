@@ -89,6 +89,8 @@ test "a word that cannot be saved stays in the field and not in the list" {
 test "what a person wrote into the file is read word by word, and the rest stays there" {
     assert read_words(r#"["Uteke"," ","uteke",7,"Crastu"]"#).words == ["Uteke", "Crastu"]
     assert read_words("null") == WordList {} && read_words(r#"["a\nb"]"#).words == ["a b"]
+    // Nothing that can be seen, and the same word with something hidden in it.
+    assert read_words(r#"["\u200b","Ute\u200bke","Uteke"," \u2060 "]"#).words == ["Uteke"]
     provide { Fake } {
         change() { mut w => w.settings.push(line(WORDS_KEY, r#"["Uteke",{"say":"krastu"}]"#)) }
         let s = open_words()
@@ -125,5 +127,31 @@ test "a word is added next to the dictation where it came out wrong" {
         assert update(mut s, w.buttons[0].msg.clone()) == .Some(.AddWord)
         assert start().cleanup.words.words == ["Uteke"] && only_toast(s).contains("Uteke")
         assert s.dictation_page().inspector is .Some(after) && after.word is .None
+    }
+}
+
+test "a list written by hand counts up to its limits, and the rest can be changed and removed" {
+    let long = std.text.repeat("x", 61)
+    let items = [std.json.encode("word$i") for i in 0..WORDS_MAX + 2]
+    items.insert(0, std.json.encode(long)) ?? ()
+    let text = "[${std.text.join(items, ",")}]"
+    let used = read_words(text).in_use()
+    assert used.len() == WORDS_MAX && used[0] == "word0" && used[WORDS_MAX - 1] == "word199"
+    provide { Fake } {
+        change() { mut w => w.settings.push(line(WORDS_KEY, text)) }
+        let s = open_words()
+        // Looking at it changes nothing.
+        assert stored(WORDS_KEY) == .Some(text) && rows(s).len() == WORDS_MAX + 3
+        assert book(s).note is .Some(why) && why.contains("not used")
+        assert [r.word.clone() for r in book(s).rows if !r.note.is_empty()] == ["word200", "word201", long.clone()]
+        write(mut s, "one more")
+        assert book(s).field.error is .Some(full) && full.contains("full")
+        // A change is possible although the list is too long.
+        send(mut s, .Cleanup(.EditWord("word201")))
+        write(mut s, "Uteke")
+        assert rows(s).contains("Uteke") && !rows(s).contains("word201")
+        for w in [long, "word3", "word4"] { send(mut s, .Cleanup(.RemoveWord(w.clone()))) }
+        assert book(s).note is .None && rows(s).len() == WORDS_MAX
+        assert read_words(stored(WORDS_KEY) ?? "").in_use().contains("Uteke")
     }
 }
