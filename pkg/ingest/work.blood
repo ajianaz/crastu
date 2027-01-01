@@ -21,6 +21,9 @@ pub struct Order {
     /// Empty until the file was found.
     pub asset: str = ""
     pub fingerprint: str = ""
+    /// What the user said yes to, until the file was found.
+    @std.Json(omit_empty: true)
+    agreed: Option<agents.AgreedFile> = .None
 }
 
 /// Reads the file at `path`, as far as that is not done. Poll `jobs.Queue` for the jobs whose `Order`
@@ -28,6 +31,17 @@ pub struct Order {
 pub fn import(path: str, language: Option<str>) -> core.Id<core.Job> needs { jobs.Queue } fails { ports.Failure } {
     let order = Order { path: path.clone(), language: language.clone() }
     if running(FIND, order) is .Some(id) { return id }
+    jobs.Queue.submit(FIND, .Cpu, std.json.encode(order))?
+}
+
+/// As `import`, for the file that the user allowed an agent to import. When another one is in its place
+/// by then, the job fails and nothing of it is kept.
+pub fn import_agreed(file: agents.AgreedFile) -> core.Id<core.Job> needs { jobs.Queue } fails { ports.Failure } {
+    let order = Order { path: file.path.clone(), agreed: .Some(file.clone()) }
+    if running(FIND, order) is .Some(id) {
+        if jobs.Queue.job(id) is .Some(j) && order_of(j) == .Some(order.clone()) { return id }
+        fail ports.Failure { kind: .Internal, message: "Crastu is looking at this file already. Try again in a moment" }
+    }
     jobs.Queue.submit(FIND, .Cpu, std.json.encode(order))?
 }
 
@@ -182,9 +196,10 @@ priv fn do_job(job: jobs.Job) -> str needs {
     let .Some(order) = order_of(job) else { fail ports.Failure { kind: .Internal, message: "The job has no order" } }
     if jobs.Queue.is_cancelled(job.id) { return DONE }
     if job.kind == FIND {
-        let .Some(a) = find_asset(order.path) { share => go_on(r, (share * 1000.0).to_u64(), 1000) }? else { return DONE }
+        let .Some(a) = find_agreed(order.path, order.agreed) { share => go_on(r, (share * 1000.0).to_u64(), 1000) }? else { return DONE }
         order.asset = a.id.uuid.text()
         order.fingerprint = a.fingerprint.clone()
+        order.agreed = .None
         submit_missing(r, order, [.Probe])?
         return std.json.encode(order)
     }

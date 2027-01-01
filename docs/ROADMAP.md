@@ -139,7 +139,7 @@ The spikes of this phase are in `docs/spikes/`: ONNX Runtime, video in the UI, m
 | Export | 9:16, 1:1 and 16:9, loudness at −14 LUFS, a check of every frame and sample | `apps/film`, `pkg/check` | #29 | Built, closed |
 | Clip page | Suggestions with reasons, preview, accept or reject, cut by words, batch export | `apps/clips`, `pkg/shell`, `pkg/views` | | Built |
 | Timeline projects | Each clip saved as an editable project | `pkg/timeline`, `apps/film` | | Core built: a clip becomes a project with the same picture and sound. The app does not save one yet |
-| MCP | `asset_facts`, `clip_suggest`, `clip_list`, `clip_accept`, `clip_reject`, `clip_move`, `export_check` | `pkg/ingest`, `pkg/clipper`, `pkg/check` | | Built. `clip_export` and `asset_import`: not started |
+| MCP | `asset_import`, `asset_facts`, `clip_suggest`, `clip_list`, `clip_accept`, `clip_reject`, `clip_move`, `export_check`, `clip_export` | `pkg/ingest`, `pkg/clipper`, `pkg/check`, `apps/clips` | | Built |
 
 **Exit criteria** (1 and 2 are covered by tests and the run on Linux, but not yet with a 60-minute video on a Mac; 3 is not started)
 

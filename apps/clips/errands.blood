@@ -1,0 +1,289 @@
+/// What agents start here and follow with `job_status`: reading a film and exporting a clip. They do the
+/// same as the orders of the page, in the same line, and the page shows them as its own. None of the two is
+/// one job of the queue: a film is read in several, and an export that waits has none yet. So each has an
+/// id of its own, and the worker says how it stands.
+namespace clips
+
+/// What an agent asks for, after the user's yes.
+priv enum Wish {
+    Import { file: agents.AgreedFile }
+    Export { clip: clipper.Exportable, format: shell.ClipFormat, captions: shell.CaptionLook }
+}
+
+priv enum Answer {
+    Refused { message: str }
+    /// `asset` is the id of the film, once it is known.
+    Going { state: agents.JobState, asset: Option<str> }
+}
+
+/// Something an agent follows that has not ended.
+priv struct Followed { id: std.Uuid, what: Errands, ended: Option<agents.JobState> = .None }
+
+priv enum Errands {
+    /// `shared` when the user wants the film read too. `asset` and `content` are empty until it was found.
+    Reading { find: core.Id<core.Job>, shared: bool, asset: str, content: str }
+    Exporting
+}
+
+priv const CHANGED: str = "The clip was changed while the question was open. Look at it again with clip_list, and ask again"
+priv const NOT_ACCEPTED: str = "The clip is not accepted. Accept it first, with clip_accept or in the window"
+priv const ONLY_USER: str = "The check found a serious problem, so there is no file. Only the user can export it anyway, in the window"
+
+// The worker's side
+
+priv fn serve_agent(mut b: Book, id: std.Uuid) needs { Board, jobs.Queue, sql.Db, std.sys.Clock, std.Log } {
+    let .Some(wish) = Board.take_wish(id) else { return }
+    if Board.is_closed() { return Board.put_answer(id, .Refused { message: "Crastu is closing" }) }
+    try {
+        let what = match wish {
+            .Import { file } => read_for_agent(mut b, file)?
+            .Export { clip, format, captions } => { export_for_agent(mut b, id, clip, format, captions)?; Errands.Exporting }
+        }
+        b.followed.push(Followed { id, what })
+        Board.put_answer(id, .Going { state: .Queued, asset: .None })
+    } catch {
+        ports.Failure { message, .. } => Board.put_answer(id, .Refused { message })
+        e => {
+            could_not_write(mut b, e)
+            Board.put_answer(id, .Refused { message: NO_DATABASE })
+        }
+    }
+}
+
+/// As `read_file`, for the very file that the user agreed to.
+priv fn read_for_agent(mut b: Book, file: agents.AgreedFile) -> Errands needs { jobs.Queue } fails { ports.Failure } {
+    let shared = if film_from(b, file.path) is .Some(at) { b.films[at].active && !b.films[at].stopped } else { false }
+    let find = ingest.import_agreed(file)?
+    begins(mut b, file.path, find)
+    .Reading { find, shared, asset: "", content: "" }
+}
+
+priv fn export_for_agent(mut b: Book, id: std.Uuid, wanted: clipper.Exportable, format: shell.ClipFormat, captions: shell.CaptionLook)
+    needs { jobs.Queue, sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    read_touched(mut b)?
+    let .Some(clip) = clip_id(b, wanted.clip) else { fail trouble(CHANGED) }
+    if exportable(b, clip, wanted.clip)? != wanted { fail trouble(CHANGED) }
+    let (at, _) = clip_at(b, clip)?
+    if !b.films[at].clips.any({ c => c.id == clip && c.decision is .Accepted }) { fail trouble(NOT_ACCEPTED) }
+    // On the page a new export takes the place of the last one. An agent does not stop the user's.
+    if b.line.any({ e => e.clip == clip }) || (if b.running is .Some(r) { r.errand.clip == clip && !r.dropped } else { false }) {
+        fail trouble("The clip is being exported already")
+    }
+    b.films[at].turn += 1
+    store_order(mut b, .Export { clips: [clip.clone()], format, captions, anyway: false })?
+    for e in mut b.line { if e.clip == clip { e.agent = .Some(id) } }
+}
+
+/// The clip as the person is asked about it.
+priv fn exportable(b: Book, id: str, number: i64) -> clipper.Exportable fails { ports.Failure } {
+    let (at, link) = clip_at(b, id)?
+    clipper.Exportable { clip: number, title: link.title.clone(), film: name_of(b.films[at].path), start_us: link.start_us, end_us: link.end_us }
+}
+
+/// The user chose a file that is being found for an agent: then the agent cannot stop it any more.
+priv fn wanted_by_user(mut b: Book, job: core.Id<core.Job>) {
+    for f in mut b.followed {
+        if f.what.clone() is .Reading { find, asset, content, .. } && find == job { f.what = .Reading { find, shared: true, asset, content } }
+    }
+}
+
+/// Takes in how finding a file ended. The films are read again by then.
+priv fn hear_find(mut b: Book, j: jobs.Job) {
+    for f in mut b.followed {
+        let .Reading { find, shared, .. } = f.what.clone() else { continue }
+        if find != j.id { continue }
+        match j.status {
+            .Queued | .Running { .. } => ()
+            .Failed { reason } => f.ended = .Some(.Failed { error: sentence(reason) })
+            .Cancelled | .Interrupted => f.ended = .Some(.Cancelled)
+            .Done { result } => {
+                let .Ok(found) = try std.json.decode<ingest.Order>(result) else { f.ended = .Some(.Cancelled); continue }
+                f.what = .Reading { find, shared, asset: found.asset.clone(), content: found.fingerprint.clone() }
+                // Its content can be a film that is there already, and that was stopped once.
+                for x in mut b.films { if x.fingerprint == .Some(found.fingerprint.clone()) && x.since != .Some(find) { begins_again(mut x, find) } }
+            }
+        }
+    }
+}
+
+/// Says how everything stands that agents follow. What has ended stays as it is.
+priv fn tell_agents(mut b: Book) needs { Board } {
+    for f in std.mem.take(mut b.followed) {
+        let state = f.ended.clone() ?? match f.what { .Exporting => export_state_for(b, f.id), .Reading { asset, content, .. } => reading_state(b, asset, content) }
+        let asset: Option<str> = if f.what is .Reading { asset, .. } && asset != "" { .Some(asset.clone()) } else { .None }
+        Board.put_answer(f.id, .Going { state: state.clone(), asset })
+        if !is_over(state) { b.followed.push(f.clone()) }
+    }
+}
+
+priv fn is_over(s: agents.JobState) -> bool { !(s is .Queued | .Running { .. }) }
+
+/// The stages as the page shows them.
+priv fn reading_state(b: Book, asset: str, content: str) -> agents.JobState {
+    if content == "" { return .Running { progress: 0.0, message: "Finding the file" } }
+    let .Some(at) = film_with(b, content) else { return .Failed { error: "Another file took the place of this one." } }
+    let f: view Film = b.films[at]
+    let stages = stages_for(f)
+    let part: f64 = 0.0
+    let going = false
+    for s in stages {
+        match s.state {
+            .Waiting => going = true
+            .Running { part: p } => { going = true; part += p.to_f64() }
+            _ => part += 1.0
+        }
+    }
+    if going { return .Running { progress: part / stages.len().to_f64(), message: "Reading" } }
+    if stages[0].state is .Failed { reason } { return .Failed { error: reason.clone() } }
+    if f.stopped || f.seen.any({ s => s is .Some(.Cancelled) }) { return .Cancelled }
+    .Done { result: json_of(ReadResult {
+        asset: asset.clone()
+        done: [stage_word(s.kind) for s in stages if s.state is .Done]
+        missing: [stage_word(s.kind) for s in stages if !(s.state is .Done)]
+    }) }
+}
+
+priv fn stage_word(s: ports.FactStage) -> str {
+    match s { .Probe => "format", .Cuts => "cuts", .Words => "words", .Sounds => "sounds", .Faces => "faces", .Texts => "texts" }
+}
+
+priv fn export_state_for(b: Book, id: std.Uuid) -> agents.JobState {
+    if b.line.any({ e => e.agent == .Some(id) }) { return .Queued }
+    if b.running is .Some(r) && r.errand.agent == .Some(id) && !r.dropped {
+        // It may still be finished: then there is a file.
+        if r.cancelled { return .Running { progress: 0.0, message: "Stopping" } }
+        return match r.state {
+            .Running { part } => .Running { progress: part.to_f64(), message: "Exporting" }
+            .Checking => .Running { progress: 1.0, message: CHECKING }
+            _ => .Queued
+        }
+    }
+    for e in b.ended { if e.errand.agent == .Some(id) { return ended_state(e) } }
+    .Failed { error: "The user changed the clip or exported it again, so this export ended." }
+}
+
+priv fn ended_state(e: Ended) -> agents.JobState {
+    let findings = [Found { severity: severity_word(p.severity), at_ms: p.at_ms, text: p.text.clone(), fix: p.fix.clone() } for p in e.findings]
+    match e.state {
+        "done" => .Done { result: json_of(ExportResult { exported: true, file: .Some(name_of(e.detail)), findings }) }
+        "stopped" => .Done { result: json_of(ExportResult { exported: false, why: .Some(ONLY_USER), findings }) }
+        "cancelled" => .Cancelled
+        _ => .Failed { error: e.detail.clone() }
+    }
+}
+
+priv fn severity_word(s: shell.Severity) -> str { match s { .P0 => "P0", .P1 => "P1", .P2 => "P2", .P3 => "P3" } }
+
+@derive(std.Json)
+priv struct ReadResult { asset: str, done: Vec<str>, missing: Vec<str> }
+
+@derive(std.Json)
+priv struct Found { severity: str, at_ms: Option<u64>, text: str, fix: str }
+
+@derive(std.Json)
+priv struct ExportResult {
+    exported: bool
+    /// Its name alone: where the clips go is the user's.
+    @std.Json(omit_empty: true)
+    file: Option<str> = .None
+    @std.Json(omit_empty: true)
+    why: Option<str> = .None
+    findings: Vec<Found>
+}
+
+priv fn json_of<T: std.Json>(v: T) -> std.json.Value { std.json.Value.parse(std.json.encode(v)) ?? .Null }
+
+/// Stops what the agent started, and nothing that the user wants too. It needs no database.
+priv fn stop_for_agent(mut b: Book, id: std.Uuid) needs { jobs.Queue } {
+    for i in 0..b.followed.len() {
+        if b.followed[i].id != id { continue }
+        match b.followed[i].what.clone() {
+            .Exporting => cancel_some(mut b) { e => e.agent == .Some(id) }
+            .Reading { find, shared, .. } => match b.films.find_index({ f => f.since == .Some(find) }) {
+                .Some(at) if !shared => {
+                    b.films[at].stopped = true
+                    ingest.cancel(b.films[at].path)
+                }
+                _ => b.followed[i].ended = .Some(.Cancelled)
+            }
+        }
+    }
+}
+
+// The agent's side
+
+/// How long a call waits for the worker, which may be at an order of the user.
+priv const TAKE_MS: u64 = 30_000
+/// How long an import waits for the id of its file. Only a file that looks like a known one takes longer.
+priv const ID_MS: u64 = 10_000
+
+/// Hands the wish to the worker. Returns once it is in its line.
+priv fn ask_worker(w: Wish) -> std.Uuid needs { Board, std.sys.Clock, std.sys.Random } fails { ports.Failure } {
+    let id = (core.new_id<core.Job>() catch { _ => fail trouble("No random numbers for an id") }).uuid
+    Board.put_wish(id, w)
+    Board.tell(.ForAgent { id })
+    let until = std.sys.Clock.now() + TAKE_MS * 1_000_000
+    while true {
+        match Board.answer(id) {
+            .Some(.Refused { message }) => fail trouble(message)
+            .Some(.Going { .. }) => return id
+            .None => if (Board.is_closed() || std.sys.Clock.now() > until) && Board.take_wish(id) is .Some(_) {
+                fail trouble("Crastu is busy or closing. Try again later")
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    id
+}
+
+pub layer AgentErrands: ingest.Imports, clipper.ClipExports needs { Board, Choices, core.NetSwitch, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn start(file: agents.AgreedFile) -> ingest.Importing fails { ports.Failure } {
+        let job = ask_worker(.Import { file: file.clone() })?
+        let until = std.sys.Clock.now() + ID_MS * 1_000_000
+        while std.sys.Clock.now() < until && !Board.is_closed() {
+            match Board.answer(job) {
+                .Some(.Going { asset: .Some(id), .. }) => return ingest.Importing { job, asset: .Some(id) }
+                .Some(.Going { state: .Failed { error }, .. }) => fail trouble(error)
+                .Some(.Going { state, .. }) => if is_over(state) { break }
+                _ => break
+            }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        ingest.Importing { job, asset: .None }
+    }
+    fn about(clip: i64) -> Option<clipper.Exportable> fails { ports.Failure } {
+        try {
+            let b = stored_book()?
+            let .Some(id) = clip_id(b, clip) else { return .None }
+            .Some(exportable(b, id, clip)?)
+        } catch { ports.Failure { kind, message } => fail ports.Failure { kind, message }, e => fail unread(e) }
+    }
+    fn look() -> clipper.ExportLook {
+        let (format, captions) = Choices.look()
+        clipper.ExportLook {
+            format: match format { .Tall => "9:16", .Square => "1:1", .Wide => "16:9" }
+            captions: match captions { .Bold => "bold", .Highlight => "highlight", .Karaoke => "karaoke", .Off => "none" }
+        }
+    }
+    fn export(clip: clipper.Exportable, look: clipper.ExportLook) -> std.Uuid fails { ports.Failure } {
+        ask_worker(.Export {
+            clip: clip.clone()
+            format: match look.format { "1:1" => .Square, "16:9" => .Wide, _ => .Tall }
+            captions: match look.captions { "highlight" => .Highlight, "karaoke" => .Karaoke, "none" => .Off, _ => .Bold }
+        })?
+    }
+}
+
+/// Adds what agents started here to the jobs of the queue.
+pub layer AgentJobs: agents.Jobs needs { agents.Jobs, Board } {
+    fn status(job: std.Uuid) -> Option<agents.JobState> {
+        if Board.answer(job) is .Some(.Going { state, .. }) { .Some(state) } else { agents.Jobs.status(job) }
+    }
+    fn cancel(job: std.Uuid) -> bool {
+        let .Some(.Going { state, .. }) = Board.answer(job) else { return agents.Jobs.cancel(job) }
+        if is_over(state) { return false }
+        Board.tell(.StopFor { id: job })
+        true
+    }
+    ..
+}

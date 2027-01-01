@@ -1,0 +1,139 @@
+/// What agents start here, with the page beside it.
+namespace clips
+
+/// The jobs of the queue, for a tool that asks about one. Here nothing but the errands are asked about.
+priv layer NoQueueJobs: agents.Jobs {
+    fn status(_job: std.Uuid) -> Option<agents.JobState> { .None }
+    fn cancel(_job: std.Uuid) -> bool { false }
+    fn own(_job: std.Uuid, _agent: str) {}
+    fn owner(_job: std.Uuid) -> Option<str> { .None }
+}
+
+/// How the errand ended, after at most 20 seconds.
+priv fn ended_as(job: std.Uuid) -> agents.JobState needs { agents.Jobs, std.sys.Clock } {
+    for _ in 0..4000 {
+        if agents.Jobs.status(job) is .Some(s) && is_over(s) { return s }
+        wait_ms(5)
+    }
+    .Queued
+}
+
+priv fn until_running(job: std.Uuid) needs { agents.Jobs, std.sys.Clock } {
+    for _ in 0..4000 { if agents.Jobs.status(job) is .Some(.Running { .. }) { return }; wait_ms(5) }
+    assert false
+}
+
+priv fn why_not(clip: clipper.Exportable) -> str needs { clipper.ClipExports } {
+    match try clipper.ClipExports.export(clip, clipper.ClipExports.look()) { .Ok(_) => "", .Err(e) => e.message }
+}
+
+priv fn about(clip: i64) -> clipper.Exportable needs { clipper.ClipExports } {
+    let assert .Ok(.Some(x)) = try clipper.ClipExports.about(clip)
+    x
+}
+
+priv fn result_of(s: agents.JobState) -> str { match s { .Done { result } => result.encode(), .Failed { error } => error.clone(), .Cancelled => "cancelled", _ => "goes on" } }
+
+priv fn for_agents(dir: str, film: str, other: str) needs {
+    Stage, Board, Choices, shell.Clips, jobs.Queue, core.NetSwitch, std.sys.Fs, std.sys.Clock, std.sys.Random
+} {
+    let p = Page {}
+    Stage.set(.Said { words: talk(30) })
+    let went: Result<(), str> = try {
+        provide { sql.sqlite.Open(std.path.join(dir, "crastu.db"), .{ busy_ms: 5_000 }), AgentClips, AgentErrands, NoQueueJobs, AgentJobs } {
+            // The page shows the film as one that the user chose.
+            let assert .Some(file) = agents.file_now(film)
+            let begun = ingest.Imports.start(file)?
+            let assert .Some(asset) = begun.asset
+            let read = result_of(ended_as(begun.job))
+            assert read == "{\"asset\":\"$asset\",\"done\":[\"format\",\"cuts\",\"words\",\"sounds\",\"faces\"],\"missing\":[\"texts\"]}"
+            assert !agents.Jobs.cancel(begun.job)
+            let source = until(p, is_read).sources[0].id.clone()
+            ask(mut p, .FindClips { source, brief: shell.Private { text: "" }, length: .Auto })
+            let page = until(p, has_clips).sources[0].clips[0].id.clone()
+            let list = clipper.Clips.list(asset, true)?.clips
+            let start = clip_named(shell.Clips.snapshot(true), page).start_ms
+            let assert .Some(one) = list.find({ c => c.span.start_us / 1000 == start })
+            let number = one.id
+
+            // Only what is accepted, as it was when the person was asked.
+            assert clipper.ClipExports.about(0)? is .None
+            let open = about(number)
+            assert open.film == "talk.mp4" && open.title != "" && why_not(open) == NOT_ACCEPTED
+            ask(mut p, .Decide { clip: page.clone(), decision: .Accepted })
+            let _ = settle(p)
+            let changed = open.clone()
+            changed.end_us -= 1
+            assert why_not(changed) == CHANGED
+
+            // In the line, where the user sees and can stop it. Cancelled from both sides.
+            Stage.set(.HoldMaking { on: true })
+            let look = clipper.ExportLook { format: "9:16", captions: "none" }
+            let first = clipper.ClipExports.export(open, look)?
+            until_running(first)
+            assert why_not(open).contains("already") && export_state(shell.Clips.snapshot(true), page) is .Some(.Running { .. })
+            assert agents.Jobs.cancel(first) && ended_as(first) is .Cancelled && !agents.Jobs.cancel(first)
+            let _ = until(p) { x => !(export_state(x, page) is .Some(.Running { .. })) }
+            let second = clipper.ClipExports.export(open, look)?
+            until_running(second)
+            ask(mut p, .CancelExport)
+            assert ended_as(second) is .Cancelled
+            // The user takes the clip back.
+            let third = clipper.ClipExports.export(open, look)?
+            until_running(third)
+            ask(mut p, .SetLayout { clip: page.clone(), layout: .Whole })
+            assert ended_as(third) is .Failed { error } && error.contains("changed")
+            Stage.set(.HoldMaking { on: false })
+
+            // A P0 finding stops it, and the user may still want it.
+            Stage.set(.Finding { severity: .Some(.P0) })
+            let bad = result_of(ended_as(clipper.ClipExports.export(open, look)?))
+            assert bad.starts_with("{\"exported\":false,\"why\":") && bad.contains("Only the user") && !bad.contains("\"file\"")
+            assert bad.contains(r#"{"severity":"P0","at_ms":1200,"text":"The clip ends in a word.","fix":"Move the end."}"#)
+            assert Stage.props().made.is_empty() && until(p) { x => export_state(x, page) is .Some(.Stopped) }.sources.len() == 1
+            Stage.set(.Finding { severity: .Some(.P2) })
+            let good = result_of(ended_as(clipper.ClipExports.export(open, look)?))
+            assert good.starts_with("{\"exported\":true,\"file\":\"") && good.contains(".mp4") && !good.contains("/") && good.contains("P2")
+            let assert .Some(piece) = last_of(Stage.props().pieces)
+            assert piece.format is .Tall && piece.captions is .Off
+            let _ = until(p) { x => export_state(x, page) is .Some(.Done { .. }) }
+            Stage.set(.Fails { on: true })
+            assert result_of(ended_as(clipper.ClipExports.export(open, look)?)).contains("The encoder is gone")
+
+            // Reading stops for the agent alone when the user wants the film too.
+            Stage.set(.HoldReading { on: true })
+            let assert .Some(next) = agents.file_now(other)
+            let stopped = ingest.Imports.start(next)?
+            assert stopped.asset is .Some(_) && agents.Jobs.cancel(stopped.job) && ended_as(stopped.job) is .Cancelled
+            Stage.set(.HoldReading { on: false })
+            wait_idle()
+            Stage.set(.HoldReading { on: true })
+            Stage.set(.Files { paths: [other.clone()] })
+            ask(mut p, .ChooseFiles)
+            let _ = until(p) { x => x.sources.any({ s => s.name == "other.mp4" && s.stages.any({ t => t.state is .Running { .. } }) }) }
+            let shared = ingest.Imports.start(next)?
+            assert agents.Jobs.cancel(shared.job) && ended_as(shared.job) is .Cancelled
+            Stage.set(.HoldReading { on: false })
+            let _ = until(p, { x => x.sources.len() == 2 && is_read(x) && x.sources.all({ s => stage_state(s, .Words) is .Done }) })
+
+            // Swapped after the yes: nothing of it is kept.
+            std.sys.Fs.rename(film, other)?
+            let gone = try ingest.Imports.start(next)
+            assert gone is .Err(e) && e.message.lower().contains(agents.UNUSABLE)
+        }
+        .Ok(())
+    } catch { ports.Failure { message, .. } => .Err(message), _ => .Err("the database failed") }
+    if went is .Err(e) { assert e == "" }
+}
+
+test "an agent's import and export are those of the page" {
+    provide { Machine, StageLive } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-clips")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let (film, other) = (std.path.join(dir, "talk.mp4"), std.path.join(dir, "other.mp4"))
+        std.sys.write_text(film, "film 170")?
+        std.sys.write_text(other, "film 90")?
+        run_crastu(dir, false, .ForAgents { film, other })
+    }
+}

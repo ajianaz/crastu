@@ -46,6 +46,7 @@ They add clips and mark clips that the user has not decided on. They never chang
 - Only the user settles a moment. What an agent accepted stays in the list, and other suggestions can come next to it.
 - What the user has decided on or moved is refused, and the answer says so.
 - What only an agent rejected is open again after the user's next run.
+- `clip_export` (`export_tool.blood`) asks for the file of an accepted clip. The person is asked each time, by title and film, and a clip that changed since the question is refused. The app fills `ClipExports`.
 
 ## What is stored
 

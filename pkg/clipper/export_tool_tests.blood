@@ -1,0 +1,44 @@
+namespace clipper
+
+priv layer Maker: ClipExports {
+    fn about(clip: i64) -> Option<Exportable> fails { ports.Failure } {
+        if clip == 9 { fail unusable() }
+        if clip == 7 { .Some(Exportable { clip, title: "The lesson", film: "talk.mp4", start_us: 1, end_us: 2 }) } else { .None }
+    }
+    fn look() -> ExportLook { ExportLook { format: "1:1", captions: "karaoke" } }
+    fn export(clip: Exportable, look: ExportLook) -> std.Uuid fails { ports.Failure } {
+        if clip.clip != 7 || clip.end_us != 2 || look.format != "9:16" || look.captions != "karaoke" { fail unusable() }
+        std.Uuid.parse(JOB) catch { _ => fail unusable() }
+    }
+}
+
+priv fn prepared(args: str) -> std.json.Value needs { agents.Toolbox } fails { agents.ToolError } { agents.Toolbox.prepare(EXPORT, value_of(args))? }
+
+priv fn refusal(args: str) -> str needs { agents.Toolbox } { match try prepared(args) { .Ok(_) => "", .Err(e) => e.text() } }
+
+test "the question about an export names the clip and its film, and the look of the page" {
+    provide { NoTools, Maker, ExportTool } {
+        let spec = agents.checked_specs(agents.Toolbox.specs())?[0].clone()
+        assert spec.name == EXPORT && spec.risk == .Change && spec.asks && spec.jobs is .Starts
+        let asked = prepared(r#"{"clip":7}"#)?.encode()
+        assert asked.starts_with(r#"{"clip":7,"title":"The lesson","film":"talk.mp4","format":"1:1","captions":"karaoke","#)
+        let full = prepared(r#"{"clip":7,"format":"9:16"}"#)?
+        assert agents.Toolbox.call(EXPORT, full)?.encode() == "{\"job\":\"$JOB\"}"
+        // The person is asked about a clip that is not there too.
+        let none = prepared(r#"{"clip":8}"#)?
+        assert none.encode() == r#"{"clip":8,"format":"1:1","captions":"karaoke"}"#
+        assert (try agents.Toolbox.call(EXPORT, none)) is .Err(e) && e.text() == "there is no such clip"
+        assert refusal(r#"{"clip":9}"#) == "it did not work"
+    }
+}
+
+test "an agent cannot choose the folder or the name, or export anyway" {
+    provide { NoTools, Maker, ExportTool } {
+        for more in [r#""anyway":true"#, r#""folder":"/tmp""#, r#""name":"x.mp4""#, r#""title":"x""#, r#""_held":{}"#] {
+            assert refusal("{\"clip\":7,$more}") != ""
+        }
+        assert refusal("{}") != "" && refusal(r#"{"clip":"x"}"#) != ""
+        assert refusal(r#"{"clip":7,"format":"4:3"}"#) == "invalid arguments: `format` is one of 9:16, 1:1, 16:9"
+        assert refusal(r#"{"clip":7,"captions":5}"#) == "invalid arguments: `captions` is one of bold, highlight, karaoke, none"
+    }
+}

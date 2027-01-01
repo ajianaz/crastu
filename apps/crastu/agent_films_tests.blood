@@ -1,0 +1,150 @@
+/// The whole way of an agent over the real socket, in the whole app: it imports a film, looks for clips,
+/// accepts one, exports it and reads what came of it. And everything on that way that is refused.
+///   blood test apps/crastu --tag ffmpeg
+namespace crastu.agent_films_tests
+
+/// The film of `make_film`, and others beside it.
+const FILM: str = "holiday.mp4"
+/// Words but no sound, which the check does not let through.
+const MUTE: str = "mute.mp4"
+const REFUSED: str = "refused.mp4"
+const SWAPPED: str = "swapped.mp4"
+
+fn make_films(folder: str) needs { std.sys.Process, std.sys.Fs } {
+    let film = std.path.join(folder, FILM)
+    crastu.engines_tests.make_film(film, false, "640x360", 8)
+    let command = std.sys.command(crastu.media_programs.find().ffmpeg)
+    command.args = [
+        "-hide_banner", "-loglevel", "error", "-y", "-i", film.clone(), "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
+        "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-shortest", std.path.join(folder, MUTE),
+    ]
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(command)
+    assert ran is .Some(_)
+    for name in [REFUSED, SWAPPED, "$SWAPPED.new"] { assert (std.sys.Fs.copy_file(film, std.path.join(folder, name)) ?? 0) > 0 }
+}
+
+/// The user: says no to one film, is slow while another one is swapped, and takes the agent's key away
+/// while it asks for a wide export.
+fn answer(dir: str) needs { crastu.approvals.Board, crastu.engines.Ending, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    while !crastu.engines.Ending.is_set() {
+        for id in crastu.approvals.Board.waiting() {
+            let .Some(q) = crastu.approvals.Board.details(id) else { continue }
+            assert !q.args.encode().contains("_held")
+            let path = crastu.engines_tests.text_of(q.args, "path")
+            if path.ends_with(SWAPPED) { std.sys.Fs.rename("$path.new", path) ?? () }
+            if q.tool == "clip_export" && crastu.engines_tests.text_of(q.args, "film") != "" {
+                assert crastu.engines_tests.text_of(q.args, "title") != "" && q.paired
+                if crastu.engines_tests.text_of(q.args, "format") == "16:9" { revoke(dir) }
+            }
+            crastu.approvals.Board.answer(id, !path.ends_with(REFUSED))
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+fn revoke(dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let done: Option<()> = try { provide { sql.sqlite.Open(crastu.database.ready(dir)?, .{}), agents.SqlStore } { agents.revoke_agent("helper")? } }
+    assert done is .Some(_)
+}
+
+/// The answer as text, or why there is none.
+fn asks(socket: str, who: str, name: str, args: str) -> str needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let assert .Ok(params) = try std.json.decode<std.json.Value>("{$who\"name\":\"$name\",\"args\":$args}")
+    let assert .Ok(client) = try agents.Client.connect(socket)
+    defer client.close()
+    let said = match try client.call(agents.TOOLS_CALL, params) { .Ok(v) => v.encode(), .Err(e) => "refused: ${e.text()}" }
+    std.sys.Stdio.eprintln("$name: $said")
+    said
+}
+
+fn named(folder: str, name: str) -> str { "{\"path\":\"${std.path.join(folder, name)}\"}" }
+
+fn by_agent(dir: str, folder: str, socket: str) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Stdio
+} {
+    assert crastu.engines_tests.wait_until({ => (try std.sys.Fs.exists(socket)) == .Ok(true) })
+    let stranger = r#""agent":"stranger","#
+    // Who has no key is not told what there is.
+    let nobody = asks(socket, stranger, "asset_import", named(folder, FILM))
+    assert nobody.starts_with("refused") && nobody == asks(socket, stranger, "asset_import", named(folder, "gone.mp4"))
+    assert asks(socket, stranger, "clip_export", r#"{"clip":1}"#).starts_with("refused")
+
+    let token = crastu.engines_tests.pair(dir)
+    let helper = "\"agent\":\"helper\",\"token\":\"$token\","
+    let no = asks(socket, helper, "asset_import", named(folder, REFUSED))
+    assert no.starts_with("refused") && !no.contains(agents.UNUSABLE)
+    for name in [SWAPPED, "gone.mp4"] { assert asks(socket, helper, "asset_import", named(folder, name)).contains(agents.UNUSABLE) }
+
+    let clip = accepted_clip(socket, helper, token, named(folder, FILM))
+    let made = follow(socket, token, "clip_export", "{\"clip\":$clip,\"format\":\"1:1\"}")
+    let assert .Some(result) = made.get_view("result")
+    assert result.get_view("exported") is .Some(.Bool { value: true }) && result.get_view("findings") is .Some(.List { .. })
+    let file = crastu.engines_tests.text_of(result.to_owned(), "file")
+    assert file.ends_with(".mp4") && !file.contains("/") && is_below(std.path.join(dir, "out"), file)
+
+    let bad = accepted_clip(socket, helper, token, named(folder, MUTE))
+    let stopped = follow(socket, token, "clip_export", "{\"clip\":$bad,\"format\":\"1:1\"}").encode()
+    assert stopped.contains(r#""exported":false"#) && stopped.contains("P0") && !stopped.contains(r#""file""#)
+
+    // The key is gone before the yes, and then nothing can be followed either.
+    let late = asks(socket, helper, "clip_export", "{\"clip\":$clip,\"format\":\"16:9\"}")
+    assert late.starts_with("refused") && !late.contains("job")
+    assert asks(socket, helper, "clip_export", "{\"clip\":$clip}").starts_with("refused")
+}
+
+/// Imports the film and accepts the first clip that is found in it. Returns its number.
+fn accepted_clip(socket: str, helper: str, token: str, film: str) -> str needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let read = follow(socket, token, "asset_import", film)
+    let assert .Some(result) = read.get_view("result")
+    let asset = crastu.engines_tests.text_of(result.to_owned(), "asset")
+    assert asset != "" && result.encode().contains(r#""words""#)
+    let _ = follow(socket, token, "clip_suggest", "{\"source\":\"$asset\"}")
+    let clips = crastu.engines_tests.call_tool(socket, token, "clip_list", "{\"source\":\"$asset\"}")
+    let assert .Some(.List { items }) = clips.get_view("clips")
+    let assert .Some(number) = items[0].get_view("clip")
+    let clip = number.encode()
+    assert asks(socket, helper, "clip_export", "{\"clip\":$clip}").contains("not accepted")
+    assert !asks(socket, helper, "clip_accept", "{\"clip\":$clip}").starts_with("refused")
+    clip
+}
+
+/// Starts it and waits for its end, which only the agent that started it sees.
+fn follow(socket: str, token: str, name: str, args: str) -> std.json.Value needs { std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let job = crastu.engines_tests.text_of(crastu.engines_tests.call_tool(socket, token, name, args), "job")
+    let ask = "{\"job\":\"$job\"}"
+    for tool in ["job_status", "job_cancel"] { assert !asks(socket, r#""agent":"stranger","#, tool, ask).contains("running") }
+    let now = std.json.Value.Null
+    assert crastu.engines_tests.wait_until({ =>
+        std.sys.Clock.sleep(std.time.millis(100))
+        now = crastu.engines_tests.call_tool(socket, token, "job_status", ask)
+        let state = crastu.engines_tests.text_of(now, "state")
+        state != "queued" && state != "running"
+    })
+    std.sys.Stdio.eprintln("$name: ${now.encode()}")
+    assert crastu.engines_tests.text_of(now, "state") == "done"
+    now
+}
+
+fn is_below(folder: str, name: str) -> bool needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if e.name == name || is_below(std.path.join(folder, e.name), name) { return true }
+    }
+    false
+}
+
+@tag("ffmpeg") @timeout(ms: 600000)
+test "an agent takes a film from the disk to a finished clip, and no further than the user lets it" {
+    provide {
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, sherpa.Stt, mac_media.MediaSys, mac_vision.SenseSys,
+        ui.WindowHost, std.Log.Null, jobs.Queue.Live, crastu.compose.Outer, crastu.engines_tests.MadeUp
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-agent")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let top = std.sys.Fs.resolve(tmp.path())?
+        // Nothing is imported from Crastu's own folder.
+        let (dir, folder) = (std.path.join(top, "data"), std.path.join(top, "films"))
+        for d in [dir.clone(), folder.clone()] { std.sys.Fs.create_dir(d)? }
+        make_films(folder)
+        let _ = crastu.engines_tests.run_crastu(dir, folder, .ByAgent)
+    }
+}

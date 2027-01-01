@@ -79,6 +79,11 @@ In a release build on the 4-core Linux machine of the CI sandbox, comparing cost
 
 Sound is read in pieces of 60 s that share 6 s with the next, 4 MB at a time. Words are joined at a word that both pieces heard, and one without a length gets up to 200 ms before the next; the test reads an hour with a word every half second and finds all 7,200 once and in order. Faces are looked for every 2 s and texts every second, at least once in every shot, with a seek when the next picture is more than half a second away.
 
+## For agents
+
+- `asset_facts` (`tools.blood`) lists the imported files and gives the facts of one in parts.
+- `asset_import` (`import_tool.blood`) takes the path of a video with one of `FILM_TYPES`, which the dialog of the page offers too. `agents.prepare_file` resolves it before the person is asked. `import_agreed` then reads that very file: when its device, number, size or time differ, the job fails and nothing is kept. Nothing is imported from Crastu's own folder. The app fills `Imports`.
+
 ## Limits
 
 - A stage that ends with `Unsupported` is tried again with the next import.

@@ -1,0 +1,78 @@
+/// `asset_import`: an agent names a film on this computer, and after a yes Crastu reads it as if the user
+/// had chosen it. `agents.prepare_file` has the rules for the path.
+namespace ingest
+
+/// The files that the dialog of the Clip page offers. An agent can import no others.
+pub const FILM_TYPES: [str; 18] = [
+    "mp4", "m4v", "mov", "qt", "mkv", "webm", "avi", "mpg", "mpeg", "ts", "mts", "m2ts", "vob", "3gp", "wmv", "flv", "mxf", "ogv"
+]
+
+/// What the tool needs from the app. A failure's message goes to the agent, and holds no path.
+pub service Imports {
+    /// Starts reading the file, and waits a little for its id. Another file at that path is not read.
+    fn start(file: agents.AgreedFile) -> Importing fails { ports.Failure };
+}
+
+/// `job` is for `job_status`, whose result has the id of the file too.
+pub struct Importing { pub job: std.Uuid, pub asset: Option<str> }
+
+priv const IMPORT: str = "asset_import"
+
+priv const ABOUT_IMPORT: str = "Import this video file and read it: cuts, words, sounds, faces and texts. It appears on the Clip page, and the file stays where it is. The agent learns whether the file can be used, and gets its id for asset_facts and clip_suggest, and a job: job_status has the progress, and at the end what was found."
+
+priv const IMPORT_ARGS: str = r#"{"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"string","description":"The full path of the video, starting with /."}}}"#
+
+/// Adds the tool to the ones below it. `own` is the folder of Crastu's data, from which nothing is imported.
+pub layer ImportTool(own: str): agents.Toolbox needs { agents.Toolbox, Imports, std.sys.Fs } {
+    fn specs() -> Vec<agents.ToolSpec> {
+        let all = agents.Toolbox.specs()
+        all.push(agents.ToolSpec {
+            name: IMPORT, description: ABOUT_IMPORT, risk: .Change, input_schema: std.json.Value.parse(IMPORT_ARGS) ?? std.json.Value.Null, asks: true, jobs: .Starts
+        })
+        all
+    }
+    fn prepare(name: str, args: std.json.Value) -> std.json.Value fails { agents.ToolError } {
+        if name != IMPORT { return agents.Toolbox.prepare(name, args)? }
+        let shown = agents.prepare_file(args)?
+        // By the name that was given. Where a link leads is not told before a yes.
+        if !is_film_name(agents.path_arg(args)?) { fail .InvalidArgs { message: "`path` has to name a video: ${std.text.join(FILM_TYPES.to_vec(), ", ")}" } }
+        shown
+    }
+    fn call(name: str, args: std.json.Value) -> std.json.Value fails { agents.ToolError } {
+        if name != IMPORT { return agents.Toolbox.call(name, args)? }
+        let file = agents.agreed_file(args)?
+        if !is_film_name(file.path) || is_inside(file.path, own) || agents.file_now(file.path) != .Some(file.clone()) {
+            fail .Failed { message: agents.UNUSABLE }
+        }
+        let begun = Imports.start(file) catch { f => fail .Failed { message: f.message } }
+        let answer = std.json.object()
+        answer.push("job", as_value(begun.job.text()))
+        if begun.asset is .Some(id) { answer.push("asset", as_value(id)) }
+        answer.finish()
+    }
+}
+
+priv fn is_film_name(path: str) -> bool {
+    let .Some(ending) = std.path.extension_view(path) else { return false }
+    let small = std.text.ascii_lower_str(ending.to_owned())
+    FILM_TYPES.any({ t => t == small })
+}
+
+/// Goes up from the file and compares folders, not names: a disk may not tell large letters from small ones.
+/// A folder that cannot be looked at counts as `folder`.
+priv fn is_inside(path: str, folder: str) -> bool needs { std.sys.Fs } {
+    let own = folder_id(folder)
+    let at = path.clone()
+    while std.path.parent_view(at) is .Some(up) {
+        let next = up.to_owned()
+        if next == at { break }
+        let here = folder_id(next)
+        if here is .None || here == own { return true }
+        at = next
+    }
+    own is .None
+}
+
+priv fn folder_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.file_id() } catch { std.sys.IoError { .. } => .None }
+}
