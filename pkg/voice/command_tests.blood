@@ -63,12 +63,15 @@ fn why(body: str, pick: |CommandSpec| -> CommandSpec) -> str
 test "what goes wrong is said, without the text" {
     provide { std.sys.Host, ports.SpeechPace.Always } {
         assert why("exit 3") { c => c.clone() }? == "The program of this voice ended with an error"
-        assert why("echo hello") { c => c.clone() }? == "The program of this voice did not make a WAV recording"
+        assert why("echo hello") { c => c.clone() }? == "The program of this voice did not make a WAV recording that Crastu can use"
         assert why("exit 0") { c => CommandSpec { sound: .File, args: ["{out}"], ..c.clone() } }?.starts_with("The program of this voice wrote no file")
         assert why("exit 0") { c => CommandSpec { program: "/nowhere/voice", ..c.clone() } }? == "The program of this voice is not there"
         assert why("exit 0") { c => CommandSpec { program: "voice", ..c.clone() } }?.starts_with("Give the whole path")
         assert why("exit 0") { c => CommandSpec { voices: ["budi"], ..c.clone() } }? == "This program has no such voice"
         assert why("exit 0") { c => CommandSpec { languages: ["en"], ..c.clone() } }? == "This program does not speak this language"
+        // A header that claims 200 MHz would take minutes to convert.
+        let fast = "printf 'RIFF\\050\\000\\000\\000WAVEfmt \\020\\000\\000\\000\\001\\000\\001\\000\\000\\302\\353\\013\\000\\204\\327\\027\\002\\000\\020\\000data\\004\\000\\000\\000\\000\\100\\000\\300'"
+        assert why(fast) { c => c.clone() }? == "The program of this voice did not make a WAV recording that Crastu can use"
         // Two megabytes, where only a file was asked for.
         assert why("head -c 2000000 /dev/zero") { c => CommandSpec { sound: .File, args: ["{out}"], ..c.clone() } }?.contains("more than a recording")
     }
@@ -96,14 +99,37 @@ test "a stopped voice ends the program and what it started" {
         provide { UntilFile("$dir/pid") } {
             assert ask(CommandSpec { program, args: [] }, dir, halo()) is .Err(f) && f == ports.speech_stopped()
         }
-        // `ps` may still list it for a moment, as ended.
-        let look = std.sys.command("/bin/ps")
-        look.args = ["-o", "stat=", "-p", std.sys.Fs.read_text("$dir/pid")?.trim().clone()]
-        let state = "unknown"
-        for _ in 0..1000u64 {
-            state = (std.sys.run_bytes(look, 100)?.stdout.to_str() ?? "").trim().clone()
-            if state == "" || state.starts_with("Z") { break }
+        assert is_gone(dir)?
+    }
+}
+
+/// Whether the process whose number is in `pid` ends. `ps` may still list it for a moment, as ended.
+fn is_gone(dir: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let look = std.sys.command("/bin/ps")
+    look.args = ["-o", "stat=", "-p", std.sys.Fs.read_text("$dir/pid")?.trim().clone()]
+    for _ in 0..1000u64 {
+        let state = (std.sys.run_bytes(look, 100)?.stdout.to_str() ?? "").trim().clone()
+        if state == "" || state.starts_with("Z") { return true }
+    }
+    false
+}
+
+@timeout(ms: 60000)
+test "a program that closed its output can be stopped, and what it started ends with it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-voice")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        let began = std.perf.now_ns()
+        let waits = script(dir, "exec >&-\necho 1 > $dir/closed\nsleep 50")?
+        provide { UntilFile("$dir/closed") } {
+            assert ask(CommandSpec { program: waits, args: [] }, dir, halo()) is .Err(f) && f == ports.speech_stopped()
         }
-        assert state == "" || state.starts_with("Z")
+        assert std.perf.now_ns() - began < 30_000_000_000
+        // It speaks, and leaves a helper that holds none of its output.
+        std.sys.Fs.write("$dir/tone.wav", tone(8000))?
+        let leaves = script(dir, "sleep 300 > /dev/null 2>&1 &\necho $$! > $dir/pid\ncat $dir/tone.wav")?
+        provide { ports.SpeechPace.Always } { assert ask(CommandSpec { program: leaves, args: [] }, dir, halo())?.samples.len() == 8000 }
+        assert is_gone(dir)?
     }
 }

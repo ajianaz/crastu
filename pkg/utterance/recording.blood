@@ -1,0 +1,38 @@
+/// WAV files from programs and servers that Crastu does not know.
+namespace utterance
+
+/// Sample rates that a voice can have. A header can claim any other, which would take hours to convert.
+pub const LOWEST_RATE: u32 = 8000
+pub const HIGHEST_RATE: u32 = 192_000
+
+/// `data` as mono sound. `.None` when it is no WAV, or has a sample rate that no voice has. A program that
+/// writes to a pipe cannot know the length yet and puts a very large one; then all that came is the sound.
+pub fn recording(data: [u8]) -> Option<audio.WavClip> {
+    let whole: Option<Vec<u8>> = with_true_length(data)
+    let clip = if whole is .Some(w) { try audio.decode_wav_mono(w) } else { try audio.decode_wav_mono(data) }
+    if clip is .Ok(c) && c.sample_rate >= LOWEST_RATE && c.sample_rate <= HIGHEST_RATE { .Some(c) } else { .None }
+}
+
+/// The file with lengths that fit, when it claims more sound than there is.
+priv fn with_true_length(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() < 12 || data[0..4] != b"RIFF" || data[8..12] != b"WAVE" { return .None }
+    let at: u64 = 12
+    let frame: u64 = 0
+    while at + 8 <= data.len() {
+        let length = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let left = data.len() - at - 8
+        if data[at..at + 4] == b"fmt " && left >= 16 { frame = data[at + 20].to_u64() + data[at + 21].to_u64() * 256 }
+        if data[at..at + 4] == b"data" {
+            if length <= left || frame == 0 { return .None }
+            // A last frame that is not whole is left out.
+            let usable = left - left % frame
+            let out = data[0..at + 8 + usable].to_vec()
+            out.put_u32_le(4, (out.len() - 8).to_u32())
+            out.put_u32_le(at + 4, usable.to_u32())
+            return .Some(out)
+        }
+        if length > left { return .None }
+        at += 8 + length + length % 2
+    }
+    .None
+}
