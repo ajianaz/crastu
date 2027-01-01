@@ -1,0 +1,95 @@
+/// Which part of a source an item of a project shows and plays, at any speed and any two frame rates.
+///
+/// An item at the source's own speed and frame rate shows whole frames of it, one for each of its own,
+/// and then nothing is calculated in seconds, see `ahead_by`. Any other asks for the moment of the source that
+/// belongs to each of its frames.
+namespace film
+
+/// An item on the frames of its project.
+struct Run {
+    /// In frames of the project.
+    first: u64
+    count: u64
+    beat: Beat
+    /// The second of the source at the first frame, and how many pass in one of the project.
+    from: f64
+    speed: f64
+    /// How much later than that a frame is asked for, in seconds of the source: see `Stretch.aim`.
+    aim: f64
+    /// The frames of the source it takes, on the beat of the source.
+    part: Stretch
+}
+
+/// Of one frame of the source. Not a simple fraction, so that no mix of usual speeds and frame rates
+/// asks for a time where one frame changes to the next.
+priv const AIM: f64 = 0.3719
+
+fn run_in(p: timeline.Project, own: Beat, start_us: u64, length_us: u64, from_us: u64, speed: u32) -> Run {
+    let beat = beat_in(p)
+    let first = p.frame_at(start_us)
+    let count = p.frame_at(start_us + length_us) - first
+    if speed == 100 && own == beat {
+        let part = Stretch { beat, first: (first.to_i64() + ahead_by(from_us, start_us, beat)).to_u64(), count }
+        return Run { first, count, beat, from: part.start(), speed: 1.0, aim: part.aim(), part }
+    }
+    let rate = speed.to_f64() / 100.0
+    let from = std.f64.max(from_us.to_f64() / 1.0e6 + (beat.seconds(first) - start_us.to_f64() / 1.0e6) * rate, 0.0)
+    let aim = AIM * std.f64.min(own.seconds(1), beat.seconds(1) * rate)
+    let begin = ((from + aim) * own.num.to_f64() / own.den.to_f64()).to_u64()
+    let last = ((from + aim + beat.seconds(count.saturating_sub(1)) * rate) * own.num.to_f64() / own.den.to_f64()).to_u64()
+    Run { first, count, beat, from, speed: rate, aim, part: Stretch { beat: own, first: begin, count: if count == 0 { 0 } else { last + 1 - begin } } }
+}
+
+priv fn beat_in(p: timeline.Project) -> Beat { Beat { num: p.fps_num.to_u64(), den: p.fps_den.to_u64() } }
+
+/// Whether a frame of the source is a frame of the project.
+fn Run.is_even(r: Run) -> bool { r.speed == 1.0 && r.part.beat == r.beat }
+
+/// When the source is at `seconds`, in seconds of the project.
+fn Run.time_of(r: Run, seconds: f64) -> f64 { r.beat.seconds(r.first) + (seconds - r.from) / r.speed }
+
+fn Run.end(r: Run) -> f64 { r.beat.seconds(r.first + r.count) }
+
+/// A layer of the film of `part`, where the project shows it. `.None` when no frame of the project falls
+/// into it.
+fn Run.placed(r: Run, l: render.Layer) -> Option<render.Layer> {
+    if r.is_even() { return .Some(render.Layer { start: r.beat.seconds(r.first) + l.start, ..l.clone() }) }
+    let a = if l.start <= 0.0 { 0 } else { r.frame_from(l.start) }
+    let b = if l.start + l.duration >= r.part.length() - 1.0e-6 { r.count } else { r.frame_from(l.start + l.duration) }
+    if b <= a { return .None }
+    let start = r.beat.seconds(r.first + a)
+    let out = render.Layer { start, duration: r.beat.seconds(r.first + b) - start, ..l.clone() }
+    if l.kind is .Video { asset, area, crop, .. } {
+        let shown = r.from + r.beat.seconds(a) * r.speed
+        // The keys stand at times of the film of `part`.
+        let keys = [render.CropKey { at: std.f64.max((r.part.start() + l.start + k.at - shown) / r.speed, 0.0), ..k } for k in crop]
+        out.kind = .Video { asset: asset.clone(), area, source_start: shown + r.aim, crop: keys, speed: r.speed }
+    }
+    .Some(out)
+}
+
+/// The first frame of the item that shows the source at or after `seconds` of the film of `part`.
+fn Run.frame_from(r: Run, seconds: f64) -> u64 {
+    // Times in the film of `part` belong to frames that are asked for by its own aim.
+    let at = r.part.start() + seconds + r.part.aim() - r.from - r.aim
+    std.num.min(std.f64.ceil(std.f64.max(at / r.speed / r.beat.seconds(1) - 1.0e-6, 0.0)).to_u64(), r.count)
+}
+
+/// How many steps of `rate` the source is ahead of the timeline. This one number, and not the start of
+/// an item, decides what shows in every frame: it is the same for both halves of a cut, wherever that is.
+///
+/// Halves go down and the start of an item goes up (`frame_at`), so the sum is never before the source,
+/// and never past its end by a whole frame.
+priv fn ahead_by(from_us: u64, start_us: u64, rate: Beat) -> i64 {
+    let away = from_us.to_i64() - start_us.to_i64()
+    let den = (1_000_000 * rate.den).to_i64()
+    // In two parts, because a source may be very long.
+    let whole = if away >= 0 { away / den } else { -((den - 1 - away) / den) }
+    let rest = away - whole * den
+    whole * rate.num.to_i64() + (2 * rest * rate.num.to_i64() + den - 1) / (2 * den)
+}
+
+/// When a frame begins, in whole microseconds.
+fn Beat.time_us(b: Beat, frame: u64) -> u64 { (frame * 1_000_000 * b.den + b.num / 2) / b.num }
+
+fn Beat.seconds(b: Beat, frame: u64) -> f64 { frame.to_f64() * b.den.to_f64() / b.num.to_f64() }

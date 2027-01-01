@@ -1,0 +1,32 @@
+/// Where finished files go.
+namespace film
+
+/// Gives a finished file the first free name in `folder`, and never takes that of another file. For who
+/// makes films in a folder of its own, so that a crash leaves nothing half made among the user's files.
+pub fn move_out(made: str, folder: str) -> str needs { std.sys.Fs } fails { ports.Failure } {
+    let name: str = match std.path.file_name_view(made) { .Some(n) => n.to_owned(), .None => made.clone() }
+    let ending = if std.path.extension_view(name) is .Some(x) { ".$x" } else { "" }
+    let stem = name[0..name.len() - ending.len()].clone()
+    for n in 1..10_000u64 {
+        let to = std.path.join(folder, if n == 1 { "$stem$ending" } else { "$stem $n$ending" })
+        // A second name for the file, which fails when somebody has it. Then the first name goes.
+        match try std.sys.Fs.link_os(std.path.OsPath.from_str(made), std.path.OsPath.from_str(to)) {
+            .Ok(_) => return to
+            .Err(e) => if e.kind is .Exists { continue }
+        }
+        // Some disks have no second names: an empty file holds this one.
+        let fd = std.sys.Fs.open(to, .CreateNew) catch { e => {
+            if e.kind is .Exists { continue }
+            fail not_placed(e.kind)
+        } }
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.rename(made, to) catch { e => {
+            let _ = try std.sys.Fs.remove(to)
+            fail not_placed(e.kind)
+        } }
+        return to
+    }
+    fail ports.Failure { kind: .Internal, message: "There are too many films of that name" }
+}
+
+priv fn not_placed(kind: std.sys.IoKind) -> ports.Failure { ports.Failure { kind: .Internal, message: "The finished film could not be put into its folder: ${kind.message()}" } }

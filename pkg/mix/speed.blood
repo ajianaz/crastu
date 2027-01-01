@@ -1,0 +1,80 @@
+/// A clip at another speed, as a tape plays it: twice as fast is also an octave higher. Blood's packages
+/// have nothing that keeps the pitch.
+///
+/// Every output sample is worked out from its place alone, so a seek gives what playing gives, and a
+/// source of any length stays with its picture to the sample.
+namespace mix
+
+pub const MIN_SPEED: u32 = 25
+pub const MAX_SPEED: u32 = 400
+
+/// Frames on each side of a place that count, for a source that is not played faster.
+priv const REACH: u64 = 16
+
+/// The weights around every place between two frames that a speed has. A faster source also loses what
+/// would be above half the sample rate, which is what a wider and lower filter does.
+@derive(Eq, Show)
+struct Kernel {
+    speed: u64
+    /// Frames before the place and from it on.
+    half: u64
+    /// Places between two frames, and the weights of each in turn, `2 * half` of them.
+    phases: u64
+    weights: Vec<f32>
+}
+
+fn Kernel.new(speed: u32) -> Kernel {
+    let ratio = speed.to_f64() / 100.0
+    let half = std.f64.ceil(REACH.to_f64() * std.f64.max(ratio, 1.0)).to_u64()
+    let phases = 100 / common_divisor(speed.to_u64(), 100)
+    // A little under half the rate, where the filter has come down.
+    let pass = if speed == 100 { 1.0 } else { 0.95 / std.f64.max(ratio, 1.0) }
+    let weights: Vec<f32> = Vec.with_capacity(phases * 2 * half)
+    for phase in 0..phases {
+        let at = phase.to_f64() / phases.to_f64()
+        let row: Vec<f64> = []
+        let sum = 0.0
+        for j in 0..2 * half {
+            let x = j.to_f64() - (half - 1).to_f64() - at
+            let window = std.f64.cos(std.f64.PI * 0.5 * std.f64.min(x.abs() / half.to_f64(), 1.0))
+            let wave = std.f64.PI * x * pass
+            let w = (if wave.abs() < 1.0e-9 { 1.0 } else { std.f64.sin(wave) / wave }) * window * window
+            row.push(w)
+            sum += w
+        }
+        for w in row { weights.push((w / sum).to_f32()) }
+    }
+    Kernel { speed: speed.to_u64(), half, phases, weights }
+}
+
+/// The frames of the source that the frames `from` up to `to` of a clip need.
+fn Kernel.needs_of(k: Kernel, offset: u64, from: u64, to: u64) -> (u64, u64) {
+    let first = offset.saturating_add(from * k.speed / 100).saturating_sub(k.half - 1)
+    (first, offset.saturating_add(std.num.max(to, 1) * k.speed / 100).saturating_add(k.half + 1))
+}
+
+/// As `add_clip`, at the speed of `k`.
+fn add_at_speed(clip: Clip, k: Kernel, samples: [f32], channels: u64, begins: u64, pos: u64, mut bus: [f32]) {
+    let length = samples.len() / channels
+    let weights: [f32] = k.weights.view_of()
+    for n in 0..bus.len() / 2 {
+        let g = clip.gain_at(pos.saturating_add(n))
+        if g == 0.0 { continue }
+        let run = (pos - clip.start + n) * k.speed
+        // Frame `middle` of the source is `half - 1` weights into the row.
+        let middle = clip.source_offset.saturating_add(run / 100)
+        let row = run % 100 * k.phases / 100 * 2 * k.half
+        let (left, right) = (0.0f32, 0.0f32)
+        for j in 0..2 * k.half {
+            let at = middle.saturating_add(j)
+            if at < begins + k.half - 1 { continue }
+            let i = at - (begins + k.half - 1)
+            if i >= length { break }
+            let w = weights[row + j]
+            left += samples[i * channels] * w
+            right += samples[i * channels + channels - 1] * w
+        }
+        bus[2 * n] += left * g
+        bus[2 * n + 1] += right * g
+    }
+}

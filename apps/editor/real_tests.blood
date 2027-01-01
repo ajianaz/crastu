@@ -1,0 +1,134 @@
+/// The editor over the real reader, database, player and renderer, with films that FFmpeg makes and a
+/// loudspeaker that is made up.
+namespace editor
+
+priv layer Senses: ports.WordFinder, ports.SoundSense, ports.PictureSense {
+    fn words(_samples: [f32], _options: ports.SpeechOptions) -> Vec<ports.Word> fails { ports.Failure } { [ports.Word { text: "Hello.", start_us: 1_000_000, end_us: 1_600_000 }] }
+    fn sounds(_samples: [f32]) -> Vec<ports.SoundSpan> fails { ports.Failure } { [] }
+    fn faces(_width: u32, _height: u32, _rgba: [u8]) -> Vec<ports.Area> fails { ports.Failure } { [] }
+    fn texts(_width: u32, _height: u32, _rgba: [u8]) -> Vec<ports.TextBox> fails { ports.Failure } { [] }
+}
+
+priv layer NoChoices: clips.Choices {
+    fn chosen() -> clips.Chosen { .None }
+    fn prepare() fails { ports.Failure } {}
+    fn reply(_instructions: str, _input: str) -> str fails { ports.Failure } { fail trouble("No model") }
+    fn look() -> (shell.ClipFormat, shell.CaptionLook) { (.Tall, .Bold) }
+    fn proxy_limit_gb() -> Option<u64> { .None }
+}
+
+priv layer NoJobs: jobs.Worker { fn run(_job: jobs.Job) -> str fails { ports.Failure } { fail trouble("Nobody does such a job") } }
+
+/// The loudspeaker of a computer that plays ten times as fast.
+priv fn listen() needs { Board, mix.fakes.Control, std.sys.Clock } {
+    while !Board.is_closed() {
+        mix.fakes.Control.pull(4_800)
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn read_films(path: str) needs {
+    ingest.Desk, jobs.Queue, ports.Media, ports.WordFinder, ports.PictureSense, ports.SoundSense, std.sys.Fs, std.sys.Clock, std.sys.Random
+} {
+    let went: Result<(), sql.Error> = try { provide { sql.sqlite.Open(path, .{ busy_ms: 5_000 }) } { ingest.serve() }; .Ok(()) } catch { e => .Err(e) }
+    assert went is .Ok(_)
+}
+
+priv fn make_film(tools: media.Programs, args: Vec<str>) needs { std.sys.Process } fails { ports.Failure } {
+    let make = std.sys.command(tools.ffmpeg)
+    for a in ["-hide_banner", "-loglevel", "error", "-nostdin", "-y"] { std.sys.arg(mut make, a) }
+    for a in args { std.sys.arg(mut make, a) }
+    let _ = std.sys.Process.run(make) catch { _ => fail trouble("FFmpeg did not start") }
+}
+
+priv fn until_plays(is_so: shell.EditorPlayback -> bool) -> shell.EditorPlayback needs { shell.Editor, std.sys.Clock } {
+    for _ in 0..6000 {
+        let now = shell.Editor.playback()
+        if is_so(now) { return now }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    assert false
+    shell.Editor.playback()
+}
+
+priv fn real_way(mut u: User, dir: str) needs { Stage, shell.Editor, std.sys.Clock } {
+    let p = with_files(mut u, "Real", [file(dir, "talk.mp4"), file(dir, "music.m4a")])
+    for name in ["talk.mp4", "music.m4a"] { ask(mut u, .AddMedia { media: media_called(p, name), track: .None, at_us: .None, ripple: .Off }) }
+    ask(mut u, .Play)
+    let on = until_plays() { x => x.playing && x.at_us > 1_000_000 && x.picture > 0 }
+    // An edit while it plays: it goes on from there.
+    let item = items_on(now(u), "V1")[0].id
+    ask(mut u, .Trim { drag: 1, item, edge: .End, to_us: 12_000_000, ripple: .Off, reach_us: 0 })
+    let _ = settle(u)
+    let _ = until_plays() { x => x.playing && x.at_us > on.at_us }
+    ask(mut u, .Pause)
+    let _ = until_plays() { x => !x.playing }
+    ask(mut u, .Trim { drag: 2, item: items_on(now(u), "A1")[0].id, edge: .End, to_us: 12_000_000, ripple: .Off, reach_us: 0 })
+    ask(mut u, .Seek { us: 2_000_000 })
+    let _ = until_plays() { x => x.at_us == 2_000_000 && x.picture > 0 }
+    ask(mut u, .ExportProject { preset: shell.ExportPreset { format: .Wide, fps: .Some((24, 1)) }, anyway: true })
+    let done = until_open(u) { x => x.export is .Some(e) && !(e.state is .Waiting | .Running { .. }) }
+    assert done.export is .Some(e) && e.state == .Done { file: "Real 16x9.mp4" }
+}
+
+/// `run_editor` with the real parts.
+priv fn run_real(dir: str, tools: media.Programs, fonts: render.Fonts, act: Act) needs {
+    Stage, mix.Speaker, mix.fakes.Control, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, std.Log, std.test.Asserts
+} {
+    let path = std.path.join(dir, "crastu.db")
+    let place = Place { projects: projects_folder(dir), exports: std.path.join(dir, "out") }
+    let made: Result<u64, sql.Error> = try { provide { sql.sqlite.Open(path, .{}) } { .Ok(store.migrate(ingest.facts_schema())?) } } catch { store.NewerSchema { .. } => .Err(.Decode), e => .Err(e) }
+    assert made is .Ok(_)
+    provide {
+        media.Ffmpeg(tools), Senses, NoChoices, core.NetGate(false), jobs.Queue.Live, ingest.Desk.Live, Board.Live, FakeApp, FakeScreen, Library.In(path)
+        film.Player.Live, RealMakes(fonts.clone()), proxy.Proxies.Off, PageEditor, AgentTimelines, agents.NoJobs, AgentExports
+    } {
+        scope {
+            let player = fork { film.run_player(fonts) }
+            let ear = fork { listen() }
+            let reader = fork { read_films(path) }
+            let queue = fork { provide { NoJobs, EditorJobs, ingest.Ingester } { jobs.run_jobs(.{ cpu: 2, gpu: 1 }) } }
+            let dialog = fork { ask_files() }
+            let worker = fork { work(place) }
+            film.Player.fit(480, 270)
+            play_act(dir, act)
+            Board.close()
+            std.tasks.Task.join_ok(move worker)
+            std.tasks.Task.join_ok(move dialog)
+            for j in jobs.Queue.active() { let _ = jobs.Queue.cancel(j.id) }
+            jobs.Queue.close()
+            ingest.Desk.close()
+            film.Player.close()
+            std.tasks.Task.join_ok(move queue)
+            std.tasks.Task.join_ok(move reader)
+            std.tasks.Task.join_ok(move ear)
+            std.tasks.Task.join_ok(move player)
+        }
+    }
+}
+
+priv const PLACES: [str; 3] = ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"]
+
+priv fn programs() -> Option<media.Programs> needs { std.sys.Fs } {
+    for place in PLACES { if is_file("$place/ffmpeg") && is_file("$place/ffprobe") { return .Some(media.Programs { ffmpeg: "$place/ffmpeg", ffprobe: "$place/ffprobe" }) } }
+    .None
+}
+
+@tag("ffmpeg")
+@timeout(ms: 240000)
+test "real films are imported, edited while they play, and exported" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, StageLive, mix.fakes.World.Live([]) } {
+        let assert .Some(tools) = programs()
+        let fonts = render.Fonts.new("Inter", std.sys.Fs.read("pkg/render/fonts/Inter-SemiBold.ttf")?)?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-editor")?
+        defer std.r#test.TempDir.close(move tmp)?
+        make_film(tools, ["-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=20", "-f", "lavfi", "-i", "sine=f=220:r=48000:d=20", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", tmp.join("talk.mp4")?])?
+        make_film(tools, ["-f", "lavfi", "-i", "sine=f=330:r=44100:d=30", "-c:a", "aac", tmp.join("music.m4a")?])?
+        run_real(tmp.path(), tools.clone(), fonts, .RealWay)
+        provide { media.Ffmpeg(tools) } {
+            let info = ports.Media.probe(tmp.join("out/Real 16x9.mp4")?)?
+            assert info.video is .Some(v) && (v.width, v.height, v.fps_num / v.fps_den) == (1920, 1080, 24) && info.audio is .Some(_)
+            assert info.duration_us > 11_900_000 && info.duration_us < 12_200_000
+        }
+    }
+}

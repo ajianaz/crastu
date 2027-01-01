@@ -1,0 +1,242 @@
+/// The files of the projects: where they are, what is known about them, and how they get onto a track.
+namespace editor
+
+/// A file the user brought into Crastu.
+@derive(Eq)
+pub struct Filed { pub path: str, pub fingerprint: str, pub stamp: proxy.Stamp }
+
+/// The films that Crastu has read. Only the worker asks, so it may wait for a database.
+pub shareable service Library {
+    /// Every file that is known, the newest last.
+    fn files() -> Vec<Filed> fails { ports.Failure };
+    fn facts(fingerprint: str) -> Option<ports.Facts> fails { ports.Failure };
+    /// Whether the file at `path` has that content.
+    fn has_content(path: str, fingerprint: str) -> bool fails { ports.Failure };
+    /// A clip of the Clip page.
+    fn clip(clip: str, format: shell.ClipFormat, captions: shell.CaptionLook) -> clips.ClipFilm fails { ports.Failure };
+}
+
+priv const NO_LIBRARY: str = "The database of Crastu cannot be used right now."
+priv const BUSY_MS: u64 = 5_000
+
+/// The library in the app's database, after its `database.ready`. A connection is opened for each
+/// question, as there are few.
+pub layer Library.In(database: str): Library needs { clips.Choices, core.NetSwitch, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn files() -> Vec<Filed> fails { ports.Failure } {
+        try { provide { sql.sqlite.Open(database, .{ busy_ms: BUSY_MS }) } {
+            [Filed { path: a.path.clone(), fingerprint: a.fingerprint.clone(), stamp: proxy.Stamp { bytes: a.bytes(), modified_ns: a.modified_ns() } } for a in ingest.assets()? if !a.lost]
+        } } catch { _ => fail trouble(NO_LIBRARY) }
+    }
+    fn facts(fingerprint: str) -> Option<ports.Facts> fails { ports.Failure } {
+        try { provide { sql.sqlite.Open(database, .{ busy_ms: BUSY_MS }) } { ingest.facts(fingerprint)? } } catch { _ => fail trouble(NO_LIBRARY) }
+    }
+    fn has_content(path: str, fingerprint: str) -> bool fails { ports.Failure } {
+        try { provide { sql.sqlite.Open(database, .{ busy_ms: BUSY_MS }) } { ingest.has_content(path, fingerprint)? } } catch {
+            ports.Failure { kind, message } => fail ports.Failure { kind, message }, _ => fail trouble(NO_LIBRARY)
+        }
+    }
+    fn clip(clip: str, format: shell.ClipFormat, captions: shell.CaptionLook) -> clips.ClipFilm fails { ports.Failure } {
+        try { provide { sql.sqlite.Open(database, .{ busy_ms: BUSY_MS }) } { clips.film_of_clip(clip, format, captions)? } } catch {
+            ports.Failure { kind, message } => fail ports.Failure { kind, message }, _ => fail trouble(NO_LIBRARY)
+        }
+    }
+}
+
+/// Endings of files that have a picture and no time. A project has no place for them yet.
+priv const IMAGES: [str; 11] = ["png", "jpg", "jpeg", "heic", "heif", "webp", "gif", "tif", "tiff", "bmp", "svg"]
+
+priv fn is_image(path: str) -> bool {
+    let .Some(ending) = std.path.extension_view(path) else { return false }
+    let small = ending.lower()
+    IMAGES.any({ x => x == small })
+}
+
+/// The answer of the file dialog.
+priv fn take_chosen(mut b: Book, paths: Vec<str>) needs { Board, Library, jobs.Queue, std.sys.Clock } {
+    let .Some(a) = std.mem.take(mut b.asking) else { return }
+    for path in paths {
+        try {
+            if a.relink is .Some(media) { relink(mut b, media, path)? } else { import_file(mut b, a.project, path)? }
+        } catch { ports.Failure { message, .. } => Board.say(clips.sentence(message)) }
+    }
+}
+
+priv fn import_file(mut b: Book, project: str, path: str) needs { jobs.Queue } fails { ports.Failure } {
+    if is_image(path) { fail trouble("Images cannot be used in a project yet: ${name_of(path)}") }
+    let job = ingest.import(path, .None)?
+    if !b.imports.any({ i => i.project == project && i.path == path }) { b.imports.push(Coming { project: project.clone(), path: path.clone(), job }) }
+}
+
+/// Takes only a file with the same content: what was cut, heard and seen in the project is about that.
+priv fn relink(mut b: Book, media: str, path: str) needs { Board, Library, jobs.Queue, std.sys.Clock } fails { ports.Failure } {
+    if !Library.has_content(path, media)? { fail trouble("${name_of(path)} is another file than the one that is missing, so nothing was changed.") }
+    // So that the library knows where it is too.
+    let _ = ingest.import(path, .None)?
+    moved_to(mut b, media, path)
+}
+
+/// Every project that is held uses the file from there.
+priv fn moved_to(mut b: Book, media: str, path: str) needs { Board, std.sys.Clock } {
+    if b.films.remove(media) is .Some(k) { k.path = path.clone(); k.gone = false; k.checked = .None; b.films.insert(media.clone(), move k) }
+    let changed: Vec<str> = []
+    for h in mut b.held {
+        if h.places.get_view(media) is .Some(old) && old != path { h.places.insert(media.clone(), path.clone()); changed.push(h.id.clone()) }
+    }
+    for e in mut b.entries {
+        let held = b.held.any({ h => h.id == e.id })
+        for m in mut e.about.media { if held && m.fingerprint == media && m.path != path { m.path = path.clone(); if !changed.contains(e.id) { changed.push(e.id.clone()) } } }
+    }
+    for id in changed { save(mut b, id, true) }
+    b.replay = true
+}
+
+priv fn forget_media(mut b: Book, media: str) needs { Board, std.sys.Clock } fails { ports.Failure } {
+    let id = open_id(b)?
+    if is_used(b.held[b.now()?].editor.project(), media) { fail trouble("This file is used in the project.") }
+    let at = b.entry(id)?
+    b.entries[at].about.media.retain { m => m.fingerprint != media }
+    save(mut b, id, false)
+}
+
+priv fn is_used(p: timeline.Project, fingerprint: str) -> bool {
+    for s in p.sources {
+        if s.fingerprint == fingerprint && p.tracks.any({ t => t.items.any({ i => if i.content is .Media { source, .. } { source == s.id } else { false } }) }) { return true }
+    }
+    false
+}
+
+/// Takes in what became of files that were chosen.
+priv fn follow_imports(mut b: Book) needs { Board, jobs.Queue, std.sys.Clock } {
+    let all = std.mem.take(mut b.imports)
+    for i in move all {
+        let state: jobs.Status = match jobs.Queue.job(i.job) { .Some(j) => j.status.clone(), .None => .Cancelled }
+        match state {
+            .Queued | .Running { .. } => b.imports.push(move i)
+            .Failed { reason } => Board.say("${name_of(i.path)}: ${clips.sentence(reason)}")
+            .Cancelled | .Interrupted => ()
+            .Done { result } => {
+                let .Ok(o) = try std.json.decode<ingest.Order>(result) else { continue }
+                if o.fingerprint == "" { continue }
+                let .Some(at) = b.entries.find_index({ e => e.id == i.project }) else { continue }
+                if !b.entries[at].about.media.any({ m => m.fingerprint == o.fingerprint }) {
+                    b.entries[at].about.media.push(KeptMedia { fingerprint: o.fingerprint.clone(), path: o.path.clone() })
+                    save(mut b, i.project, false)
+                }
+                b.looked_at = .None
+            }
+        }
+    }
+}
+
+/// The contents that the projects in memory need, with the path each was at.
+priv fn wanted(b: Book) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for h in b.held {
+        if b.entries.find_index({ e => e.id == h.id }) is .Some(at) { for m in b.entries[at].about.media { out.insert(m.fingerprint.clone(), m.path.clone()) } }
+        for f in h.places.keys_view() { if h.places.get_view(f) is .Some(p) { out.insert(f.clone(), p.to_owned()) } }
+    }
+    out
+}
+
+/// Now and then: whether the files are there, and what was found out about them.
+priv fn look_around(mut b: Book) needs { Board, Library, jobs.Queue, std.sys.Fs, std.sys.Clock } {
+    let want = wanted(b)
+    b.films.retain { f, _ => want.contains(f) }
+    if want.is_empty() { return }
+    let files = (try Library.files()).ok()
+    let busy: Set<str> = Set.new()
+    for j in jobs.Queue.active() { if j.kind != "ingest-hash" && ingest.order_of(j) is .Some(o) { let _ = busy.insert(o.path.clone()); let _ = busy.insert(o.fingerprint.clone()) } }
+    for fingerprint in want.keys() {
+        let path = want.lookup(fingerprint) ?? continue
+        let known = b.films.remove(fingerprint) ?? Known { path: path.clone() }
+        let before = (known.gone, known.reading, facts_done(known))
+        let is_busy = busy.contains(fingerprint) || busy.contains(known.path)
+        // Read again once more after its jobs are through.
+        if known.facts is .None || known.reading || is_busy {
+            if (try Library.facts(fingerprint)) is .Ok(.Some(f)) { known.facts = .Some(f) }
+        }
+        known.reading = is_busy
+        if files is .Some(all) { find_file(mut known, fingerprint, all) } else { known.gone = !is_file(known.path) }
+        if !known.filed && !known.gone && !known.asked && files is .Some(_) {
+            // For example a project that came from another computer together with its films.
+            known.asked = true
+            known.reading = (try ingest.import(known.path, .None)).is_ok()
+        }
+        let now = (known.gone, known.reading, facts_done(known))
+        let place = known.path.clone()
+        b.films.insert(fingerprint.clone(), move known)
+        if place != path { moved_to(mut b, fingerprint, place) }
+        if now != before { b.replay = true; b.respeak = true }
+    }
+}
+
+priv fn facts_done(k: Known) -> u64 { if k.facts is .Some(f) { f.done.len() } else { 0 } }
+
+/// Looks where the file is now: where it was, or where the library has a file with the same content.
+priv fn find_file(mut k: Known, fingerprint: str, files: [Filed]) needs { Library, std.sys.Fs } {
+    k.filed = files.any({ f => f.fingerprint == fingerprint })
+    if is_same(mut k, k.path, fingerprint, files) { k.gone = false; return }
+    for f in files {
+        if f.fingerprint == fingerprint && f.path != k.path && is_same(mut k, f.path, fingerprint, files) {
+            k.path = f.path.clone()
+            k.gone = false
+            return
+        }
+    }
+    k.gone = true
+}
+
+/// A file with the size and time it was read with is the same. Another one is looked into, once.
+priv fn is_same(mut k: Known, path: str, fingerprint: str, files: [Filed]) -> bool needs { Library, std.sys.Fs } {
+    let .Ok(s) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { return false }
+    if !(s.kind is .File) { return false }
+    let now = proxy.Stamp { bytes: s.len, modified_ns: s.modified.ns }
+    k.stamp = .Some(now)
+    if files.any({ f => f.fingerprint == fingerprint && f.path == path && f.stamp == now }) || k.checked == .Some(now) { return true }
+    if (try Library.has_content(path, fingerprint)) is .Ok(true) { k.checked = .Some(now); return true }
+    false
+}
+
+/// One that cannot be looked at counts as there.
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(s) => s.kind is .File, .Err(e) => !(e.kind is .NotFound) }
+}
+
+/// Puts a file on a track, see `shell.EditorOrder.AddMedia`.
+priv fn edits_for_media(mut b: Book, h: u64, media: str, track: Option<u64>, at_us: Option<u64>, ripple: shell.EditRipple) -> Vec<timeline.Edit> fails { ports.Failure } {
+    let Option.Some(k) = b.films.get_view(media) else { fail trouble("This file is not in the project any more.") }
+    let Option.Some(facts) = k.facts.clone() else { fail trouble("This file has not been read yet. Try again in a moment.") }
+    let path = k.path.clone()
+    let length = facts.info.duration_us
+    if length == 0 { fail trouble("This file has no length.") }
+    // The frames of the first video are those of the project.
+    if facts.info.video is .Some(v) && is_untouched(b.held[h].editor) && track is .None {
+        let p = b.held[h].editor.project().to_owned()
+        if v.fps_den > 0 && v.fps_num >= v.fps_den && v.fps_num / v.fps_den <= 60 { p.fps_num = v.fps_num; p.fps_den = v.fps_den }
+        if (try p.check()).is_ok() { b.held[h].editor = timeline.Editor.new(p) }
+    }
+    let p = b.held[h].editor.project()
+    let edits: Vec<timeline.Edit> = []
+    let next = p.next_id
+    let source = match p.sources.find_index({ s => s.fingerprint == media }) {
+        .Some(at) => p.sources[at].id
+        .None => { edits.push(.AddSource { fingerprint: media.clone(), path, length_us: length }); next += 1; next - 1 }
+    }
+    let kind: timeline.TrackKind = if facts.info.video is .Some(_) { .Video } else if facts.words.is_empty() { .Music } else { .Voice }
+    let there = match track { .Some(id) => p.tracks.find_index({ t => t.id == id }), .None => p.tracks.find_index({ t => t.kind == kind }) }
+    if there is .Some(at) { kind = p.tracks[at].kind }
+    if kind == .Video && facts.info.video is .None { fail trouble("This file has no picture, so it goes on a voice or music track.") }
+    if kind != .Video && facts.info.audio is .None { fail trouble("This file has no sound.") }
+    let (to, end) = match there {
+        .Some(at) => (p.tracks[at].id, if p.tracks[at].items.is_empty() { 0u64 } else { p.tracks[at].items[p.tracks[at].items.len() - 1].end_us() })
+        .None => { edits.push(.AddTrack { kind }); (next, 0u64) }
+    }
+    // Whole frames, so that what follows touches it.
+    let n = p.frame_at(std.num.min(length, timeline.MAX_TIME_US))
+    let whole = if p.time_of(n) <= length { p.time_of(n) } else { p.time_of(n.saturating_sub(1)) }
+    let start = match at_us { .Some(us) => p.time_of(p.frame_at(std.num.min(us, timeline.MAX_TIME_US))), .None => end }
+    edits.push(.Add { track: to, start_us: start, length_us: if whole == 0 { length } else { whole }, content: .Media { source, from_us: 0 }, ripple: ripple_of(ripple) })
+    edits
+}
+
+priv fn is_untouched(e: timeline.Editor) -> bool { !e.can_undo() && !e.can_redo() && e.project().tracks.all({ t => t.items.is_empty() }) }

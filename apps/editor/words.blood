@@ -1,0 +1,71 @@
+/// What is different between two states of a project, in words for the person who is asked about it.
+namespace editor
+
+/// One line for each track, item, source and word that differs: what goes, then what changes, then what
+/// comes, so that a long list never hides what would be lost at its end.
+priv fn in_words(old: timeline.Project, new: timeline.Project) -> Vec<str> {
+    let (lost, other, added): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    for i in 0..old.tracks.len() {
+        let t: view timeline.Track = old.tracks[i]
+        if !new.tracks.any({ x => x.id == t.id }) { lost.push("Remove the ${t.kind.name()} track ${i + 1}") }
+        for item in t.items {
+            match new.item(item.id) {
+                .None => lost.push("Remove ${named(old, item)} at ${seconds(item.start_us)}, ${seconds(item.length_us)} long")
+                .Some((at, now)) => {
+                    let what = differences(item, now, if new.tracks[at].id != t.id { .Some(new.tracks[at].kind) } else { .None })
+                    if !what.is_empty() { other.push("${named(old, item)} at ${seconds(item.start_us)}: ${std.text.join(what, ", ")}") }
+                }
+            }
+        }
+    }
+    for i in 0..new.tracks.len() {
+        let t: view timeline.Track = new.tracks[i]
+        if !old.tracks.any({ x => x.id == t.id }) { added.push("Add a ${t.kind.name()} track") }
+        for item in t.items { if old.item(item.id) is .None { added.push("Add ${named(new, item)} at ${seconds(item.start_us)}, ${seconds(item.length_us)} long, on ${t.kind.name()} track ${i + 1}") } }
+    }
+    for s in new.sources {
+        let before: Vec<timeline.Correction> = match old.source(s.id) { .Some(x) => x.corrections.clone(), .None => { added.push("Use the file ${stem_of(s.path)}"); [] } }
+        for c in s.corrections { if !before.any({ x => x.word == c.word && x.text == c.text }) { other.push("Word ${c.word} of ${stem_of(s.path)} is shown as \"${c.text}\"") } }
+        for c in before { if !s.corrections.any({ x => x.word == c.word }) { lost.push("Word ${c.word} of ${stem_of(s.path)} loses the correction \"${c.text}\"") } }
+    }
+    for x in move other { lost.push(move x) }
+    for x in move added { lost.push(move x) }
+    lost
+}
+
+priv fn named(p: timeline.Project, i: timeline.Item) -> str {
+    match i.content {
+        .Captions { .. } => "the captions"
+        .Media { source, .. } => if p.source(source) is .Some(s) { "\"${clips.plain_name(stem_of(s.path), 40)}\"" } else { "an item" }
+    }
+}
+
+/// `12.5 s`, or `1:05.0`.
+priv fn seconds(us: u64) -> str {
+    let tenths = (us + 50_000) / 100_000
+    if tenths < 600 { return "${tenths / 10}.${tenths % 10} s" }
+    let rest = tenths % 600
+    "${tenths / 600}:${if rest < 100 { "0" } else { "" }}${rest / 10}.${rest % 10}"
+}
+
+priv fn differences(a: timeline.Item, b: timeline.Item, to: Option<timeline.TrackKind>) -> Vec<str> {
+    let out: Vec<str> = []
+    if to is .Some(kind) { out.push("to another ${kind.name()} track") }
+    if a.start_us != b.start_us { out.push("start ${seconds(a.start_us)} -> ${seconds(b.start_us)}") }
+    if a.length_us != b.length_us { out.push("length ${seconds(a.length_us)} -> ${seconds(b.length_us)}") }
+    match (a.content, b.content) {
+        (.Media { from_us, speed, volume, fade_in_us, fade_out_us, framing, .. }, .Media { from_us: from_b, speed: speed_b, volume: volume_b, fade_in_us: in_b, fade_out_us: out_b, framing: framing_b, .. }) => {
+            if from_us != from_b { out.push("begins in the file ${seconds(from_us)} -> ${seconds(from_b)}") }
+            if speed != speed_b { out.push("speed $speed% -> $speed_b%") }
+            if volume != volume_b { out.push("volume ${shell.volume_text(volume)} -> ${shell.volume_text(volume_b)}") }
+            if fade_in_us != in_b { out.push("fade in ${seconds(fade_in_us)} -> ${seconds(in_b)}") }
+            if fade_out_us != out_b { out.push("fade out ${seconds(fade_out_us)} -> ${seconds(out_b)}") }
+            if framing != framing_b { out.push("framing ${framing_word(framing)} -> ${framing_word(framing_b)}") }
+        }
+        (.Captions { look }, .Captions { look: look_b }) => if look != look_b { out.push("another caption look") }
+        _ => out.push("something else")
+    }
+    out
+}
+
+priv fn framing_word(f: timeline.Framing) -> str { match f { .OneFace => "one face", .TwoFaces => "two faces", .Whole => "whole picture", .Crop { .. } => "by hand" } }

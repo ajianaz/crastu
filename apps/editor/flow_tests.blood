@@ -1,0 +1,370 @@
+/// The ways of a user through the editor, with the threads of the app.
+namespace editor
+
+priv enum Act {
+    Edits
+    FindsTheEdits
+    Projects
+    Exports
+    FromClip
+    Moves
+    FullDisk
+    LastEdit
+    SeesLastEdit
+    Two
+    Newer
+    ByAgent
+    AgentExports
+    Suggests
+    RealWay
+}
+
+priv fn play_act(dir: str, act: Act) needs { Stage, shell.Editor, Timelines, agents.Jobs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log, std.test.Asserts } {
+    let u = User {}
+    let went: Result<(), str> = try {
+        match act {
+            .Edits => edits(mut u, dir)?
+            .FindsTheEdits => finds_the_edits(mut u)?
+            .Projects => projects(mut u, dir)?
+            .Exports => exports(mut u, dir)?
+            .FromClip => from_clip(mut u, dir)?
+            .Moves => moves(mut u, dir)?
+            .FullDisk => full_disk(mut u, dir)?
+            .LastEdit => last_edit(mut u, dir)?
+            .SeesLastEdit => sees_last_edit(mut u)?
+            .Two => two(mut u, dir)?
+            .Newer => newer(mut u, dir)?
+            .ByAgent => by_agent(mut u, dir)?
+            .AgentExports => agent_exports(mut u, dir)?
+            .Suggests => suggests(mut u, dir)?
+            .RealWay => real_way(mut u, dir)
+        }
+        .Ok(())
+    } catch { ports.Failure { message, .. } => .Err(message), std.sys.IoError { kind, .. } => .Err(kind.message()), std.Malformed { .. } => .Err("no text") }
+    std.test.assert_eq("act", went, .Ok(()))
+}
+
+priv fn file(dir: str, name: str) -> str { std.path.join(dir, name) }
+
+priv fn edits(mut u: User, dir: str) needs { Stage, shell.Editor, std.sys.Clock } fails { ports.Failure, std.sys.IoError } {
+    let p = with_files(mut u, "Six months", [file(dir, "cam A.mp4"), file(dir, "cam B.mp4"), file(dir, "music.wav")])
+    assert p.name == "Six months" && (p.width, p.height) == (1080, 1920) && !p.can_undo && p.media.all({ m => !m.used })
+    let (a, b, music) = (media_called(p, "cam A.mp4"), media_called(p, "cam B.mp4"), media_called(p, "music.wav"))
+    for m in [a.clone(), b, music] { ask(mut u, .AddMedia { media: m.clone(), track: .None, at_us: .None, ripple: .Off }) }
+    p = now(u)
+    // The project has the frames of the first video; the sound got a track of its own.
+    assert (p.fps_num, p.fps_den) == (25, 1) && [t.label.clone() for t in p.tracks] == ["V1", "A1"] && p.length_us == 30_000_000
+    let v = items_on(p, "V1")
+    assert [i.label.clone() for i in v] == ["cam A", "cam B"] && v[1].start_us == 20_000_000 && p.media.all({ m => m.used })
+    // A drag is one step, jumps to an edge that is near, and stays where it can be.
+    for to in [9_000_000u64, 12_000_000, 14_960_000] { ask(mut u, .Trim { drag: 1, item: v[0].id, edge: .End, to_us: to, ripple: .Track, reach_us: 0 }) }
+    ask(mut u, .Trim { drag: 1, item: v[0].id, edge: .End, to_us: 99_000_000, ripple: .Track, reach_us: 0 })
+    p = now(u)
+    assert items_on(p, "V1")[0].length_us == 14_960_000 && items_on(p, "V1")[1].start_us == 14_960_000
+    ask(mut u, .Seek { us: 7_000_000 })
+    ask(mut u, .Move { drag: 2, item: items_on(p, "A1")[0].id, to_us: 6_900_000, track: .None, reach_us: 200_000 })
+    assert items_on(now(u), "A1")[0].start_us == 7_000_000
+    ask(mut u, .Undo)
+    ask(mut u, .Undo)
+    p = now(u)
+    assert items_on(p, "A1")[0].start_us == 0 && items_on(p, "V1")[0].length_us == 20_000_000 && p.can_redo
+    ask(mut u, .Redo)
+    // Values, a crop by hand, captions.
+    ask(mut u, .Set { drag: .None, item: v[1].id, value: .Speed { percent: 200, ripple: .Track } })
+    ask(mut u, .Set { drag: .None, item: v[0].id, value: .Volume { percent: 71 } })
+    ask(mut u, .Set { drag: .None, item: v[0].id, value: .Framing { framing: .ByHand { x: 6000, y: 5000, scale: 200 } } })
+    ask(mut u, .AddCaptions { look: .Bold })
+    ask(mut u, .Split { item: v[0].id, at_us: 5_010_000 })
+    p = now(u)
+    let v = items_on(p, "V1")
+    assert v.len() == 3 && v[0].length_us == 5_000_000 && v[0].label == "cam A, \u{2212}3.0 dB" && v[2].length_us == 5_000_000
+    assert v[0].content is .Media { framing: .Some(.ByHand { x, y, scale }), .. } && near(x, 6000) && near(y, 5000) && near(scale, 200)
+    assert items_on(p, "C1")[0].label == "one two"
+    // What cannot be is said in words without numbers of items.
+    ask(mut u, .Move { drag: 9, item: 999, to_us: 0, track: .None, reach_us: 0 })
+    ask(mut u, .AddMedia { media: a, track: .None, at_us: .Some(0), ripple: .Off })
+    let _ = settle(u)
+    assert shell.Editor.take_problem() == .Some(NO_ITEM) && shell.Editor.take_problem() == .Some("There is no room for it there.")
+    // Words are where the project says them, and a correction is an edit.
+    let said = shell.Editor.words()
+    assert said[0].text == "one" && said[0].at_us == 1_000_000 && !said[0].is_corrected
+    ask(mut u, .Correct { source: said[0].source, word: said[0].word, text: .Some(shell.Private { text: "ONE" }) })
+    let _ = settle(u)
+    assert shell.Editor.words()[0].text == "ONE" && shell.Editor.words()[0].is_corrected
+    // The player has the project as it is.
+    ask(mut u, .Play)
+    let _ = settle(u)
+    let _ = until(u) { _ => shell.Editor.playback().playing }
+    let assert .Some(last) = last_of(Stage.props().loaded)
+    assert last.project.sources[0].corrections.len() == 1 && last.known.len() == 3 && shell.Editor.playback().at_us == 7_000_000
+    ask(mut u, .Step { frames: -1 })
+    let _ = settle(u)
+    assert !shell.Editor.playback().playing && shell.Editor.playback().at_us == 6_960_000
+    // Images are refused, and a file that is no film says so.
+    Stage.change(.Chooses { paths: [file(dir, "still.png"), file(dir, "notes.txt")] })
+    ask(mut u, .ImportMedia)
+    let (first, second) = (next_problem(u), next_problem(u))
+    assert first == "Images cannot be used in a project yet: still.png." && second == "notes.txt: This is not a film."
+    let _ = until_open(u) { x => x.saving is .Saved }
+}
+
+/// The next thing that the user is told.
+priv fn next_problem(u: User) -> str needs { shell.Editor, std.sys.Clock } {
+    for _ in 0..4000 {
+        if shell.Editor.take_problem() is .Some(p) { return p }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    assert false
+    ""
+}
+
+priv fn last_of<T: Clone>(all: Vec<T>) -> Option<T> { if all.is_empty() { .None } else { .Some(all[all.len() - 1].clone()) } }
+
+/// After another start.
+priv fn finds_the_edits(mut u: User) needs { shell.Editor, std.sys.Clock } fails { ports.Failure, std.sys.IoError } {
+    let all = until(u) { s => s.projects.len() == 1 }
+    assert all.projects[0].name == "Six months" && all.projects[0].problem is .None && all.projects[0].length_us > 0 && all.open is .None
+    ask(mut u, .Open { project: all.projects[0].id.clone() })
+    let p = until_open(u) { x => x.media.all({ m => m.state is .Ready }) }
+    assert items_on(p, "V1").len() == 3 && !p.can_undo && shell.Editor.words()[0].text == "ONE" && p.media.len() == 3 && p.length_us == all.projects[0].length_us
+}
+
+test "a project is made, edited, played, stored, and there after another start" { provide { Machine, StageLive } { run_in_folder([.Edits, .FindsTheEdits])? } }
+
+priv fn near(a: u32, b: u32) -> bool { a <= b + 1 && b <= a + 1 }
+
+priv fn two_words() -> Vec<ports.Word> { [ports.Word { text: "one", start_us: 1_000_000, end_us: 1_400_000 }, ports.Word { text: "two", start_us: 1_500_000, end_us: 1_900_000 }] }
+
+priv fn projects(mut u: User, dir: str) needs { Stage, shell.Editor, std.sys.Fs, std.sys.Clock } fails { ports.Failure, std.sys.IoError } {
+    let p = with_files(mut u, "  A\nname ", [file(dir, "cam A.mp4")])
+    assert p.name == "Aname"
+    ask(mut u, .AddMedia { media: p.media[0].id.clone(), track: .None, at_us: .None, ripple: .Off })
+    ask(mut u, .Rename { project: p.id.clone(), name: shell.Private { text: "Trip" } })
+    ask(mut u, .Duplicate { project: p.id.clone() })
+    let s = settle(u)
+    assert s.projects.len() == 2 && s.projects.any({ x => x.name == "Trip copy" && x.length_us == 20_000_000 }) && s.open is .Some(o) && o.name == "Trip"
+    let copy = (s.projects.filter { x => x.name == "Trip copy" })[0].id.clone()
+    // What is deleted can be brought back as it was.
+    ask(mut u, .Delete { project: p.id.clone() })
+    s = settle(u)
+    assert s.projects.len() == 1 && s.trash.len() == 1 && s.open is .None
+    ask(mut u, .Open { project: p.id.clone() })
+    let _ = settle(u)
+    assert shell.Editor.take_problem() is .Some(_)
+    ask(mut u, .Restore { project: p.id.clone() })
+    ask(mut u, .Open { project: p.id.clone() })
+    assert items_on(now(u), "V1").len() == 1 && now(u).can_undo
+    // Only the trash deletes for good.
+    ask(mut u, .DeleteForever { project: copy.clone() })
+    assert settle(u).projects.len() == 2 && shell.Editor.take_problem() is .Some(_)
+    ask(mut u, .Delete { project: copy.clone() })
+    ask(mut u, .DeleteForever { project: copy.clone() })
+    s = settle(u)
+    assert s.projects.len() == 1 && s.trash.is_empty()
+    let folder = folder_of(projects_folder(dir), copy)
+    for _ in 0..2000 { if !std.sys.Fs.exists(folder)? { break }; std.sys.Clock.sleep(std.time.millis(5)) }
+    assert !std.sys.Fs.exists(folder)?
+}
+
+test "projects are renamed, copied, and deleted into a trash" { provide { Machine, StageLive } { run_in_folder([.Projects])? } }
+
+priv fn exports(mut u: User, dir: str) needs { Stage, shell.Editor, std.sys.Fs, std.sys.Clock } fails { ports.Failure, std.sys.IoError } {
+    let preset = shell.ExportPreset { format: .Square, quality: .P2160, fps: .Some((60, 1)) }
+    let p = with_files(mut u, "Trip", [file(dir, "cam A.mp4")])
+    ask(mut u, .ExportProject { preset, anyway: false })
+    let _ = settle(u)
+    assert shell.Editor.take_problem() == .Some("There is no picture in this project yet.")
+    ask(mut u, .AddMedia { media: p.media[0].id.clone(), track: .None, at_us: .None, ripple: .Off })
+    Stage.change(.HoldMaking { on: true })
+    ask(mut u, .ExportProject { preset, anyway: false })
+    let _ = until_open(u) { x => x.export is .Some(e) && e.state is .Running { .. } }
+    // What is changed meanwhile is not in the file, and the page says that it is old.
+    ask(mut u, .AddCaptions { look: .Bold })
+    let _ = until_open(u) { x => x.export is .Some(e) && e.old }
+    Stage.change(.HoldMaking { on: false })
+    let done = until_open(u) { x => x.export is .Some(e) && e.state is .Done { .. } }
+    assert done.export is .Some(e) && e.state == .Done { file: "Trip 1x1 4K.mp4" }
+    assert std.sys.Fs.exists(file(dir, "out/Trip 1x1 4K.mp4"))? && std.sys.Fs.list(file(dir, "out"))?.len() == 1
+    assert Stage.props().made[0].project.tracks.len() == 1 && (Stage.props().made[0].project.width, Stage.props().made[0].project.fps_num) == (2160, 60)
+    ask(mut u, .ShowExport)
+    let _ = settle(u)
+    assert Stage.props().shown == [file(dir, "out/Trip 1x1 4K.mp4")]
+    // A problem stops it, unless the user says so.
+    Stage.change(.Finding { on: true })
+    ask(mut u, .ExportProject { preset, anyway: false })
+    let stopped = until_open(u) { x => x.export is .Some(e) && e.state is .Stopped }
+    assert stopped.export is .Some(e) && e.findings.len() == 1 && !e.old
+    ask(mut u, .ExportProject { preset, anyway: true })
+    let _ = until_open(u) { x => x.export is .Some(e) && e.state == .Done { file: "Trip 1x1 4K 2.mp4" } }
+    Stage.change(.HoldMaking { on: true })
+    ask(mut u, .ExportProject { preset, anyway: true })
+    let _ = until_open(u) { x => x.export is .Some(e) && e.state is .Running { .. } }
+    ask(mut u, .CancelExport)
+    let _ = until_open(u) { x => x.export is .Some(e) && e.state is .Cancelled }
+    for _ in 0..2000 { if std.sys.Fs.list(file(dir, "out"))?.len() == 2 { break }; std.sys.Clock.sleep(std.time.millis(5)) }
+    assert std.sys.Fs.list(file(dir, "out"))?.len() == 2
+}
+
+test "a project is exported, cancelled, and stopped by the check" { provide { Machine, StageLive } { run_in_folder([.Exports])? } }
+
+priv fn from_clip(mut u: User, dir: str) needs { Stage, shell.Editor, std.sys.Clock } fails { ports.Failure, std.sys.IoError } {
+    Stage.change(.File { path: file(dir, "cam A.mp4"), content: "film 20" })
+    ask(mut u, .FromClip { clip: "c1", format: .Square, captions: .Bold })
+    let p = until_open(u) { x => x.media.len() == 1 && x.media[0].state is .Ready }
+    assert p.name == "The best part" && (p.width, p.height) == (1080, 1080) && p.length_us == 4_000_000 && [t.label.clone() for t in p.tracks] == ["V1", "C1"]
+    assert items_on(p, "V1")[0].content is .Media { from_us: 1_000_000, .. } && !p.can_undo
+    // The file is made of the same project as that of the clip; `film` compares those by their frames and
+    // samples.
+    ask(mut u, .ExportProject { preset: shell.ExportPreset { format: .Square }, anyway: false })
+    let _ = until_open(u) { x => x.export is .Some(e) && e.state is .Done { .. } && !e.old }
+    let order = film.FilmOrder { source: file(dir, "cam A.mp4"), facts: facts_of("film 20", two_words()), start_us: 1_000_000, end_us: 5_000_000, format: .Square, captions: .Bold }
+    assert Stage.props().made[0].project == film.project_of(order)?
+    ask(mut u, .FromClip { clip: "gone", format: .Tall, captions: .Off })
+    let _ = settle(u)
+    assert shell.Editor.take_problem() == .Some("This clip is not there any more.")
+}
+
+test "a clip becomes a project" { provide { Machine, StageLive } { run_in_folder([.FromClip])? } }
+
+priv fn moves(mut u: User, dir: str) needs { Stage, shell.Editor, std.sys.Fs, std.sys.Clock } fails { ports.Failure, std.sys.IoError } {
+    let (path, other, moved) = (file(dir, "cam A.mp4"), file(dir, "cam B.mp4"), file(dir, "moved.mp4"))
+    let p = with_files(mut u, "Trip", [path.clone(), other.clone()])
+    let (media, second) = (media_called(p, "cam A.mp4"), media_called(p, "cam B.mp4"))
+    for m in [media.clone(), second] { ask(mut u, .AddMedia { media: m.clone(), track: .None, at_us: .None, ripple: .Off }) }
+    let _ = settle(u)
+    std.sys.Fs.rename(path, moved)?
+    // Another file in its place is not it.
+    std.sys.write_text(path, "film 21")?
+    p = until_open(u) { x => x.media.any({ m => m.state is .Missing }) }
+    assert p.no_preview is .Some(why) && why.contains("cam A.mp4 is missing") && items_on(p, "V1")[0].content is .Media { missing: true, .. }
+    // The rest still plays, and nothing that lacks a file is exported.
+    let assert .Some(last) = last_of(Stage.props().loaded)
+    assert last.project.tracks[0].items.len() == 1 && last.project.length_us() == 30_000_000
+    ask(mut u, .ExportProject { preset: shell.ExportPreset { format: .Tall }, anyway: false })
+    let _ = settle(u)
+    assert shell.Editor.take_problem() is .Some(why) && why.contains("is missing")
+    Stage.change(.Chooses { paths: [other] })
+    ask(mut u, .FindMedia { media: media.clone() })
+    assert next_problem(u) == "cam B.mp4 is another file than the one that is missing, so nothing was changed."
+    Stage.change(.Chooses { paths: [moved.clone()] })
+    ask(mut u, .FindMedia { media })
+    p = until_open(u) { x => x.media.all({ m => m.state is .Ready }) && x.saving is .Saved }
+    assert p.media.any({ m => m.name == "moved.mp4" }) && p.no_preview is .None
+    // It is no step: undo takes back the last edit, and the file stays found.
+    ask(mut u, .Undo)
+    p = now(u)
+    assert items_on(p, "V1").len() == 1 && items_on(p, "V1")[0].content is .Media { missing: false, .. }
+    let stored = until(u) { s => s.open is .Some(x) && x.saving is .Saved }
+    let assert .Some(o) = stored.open
+    let kept = timeline.Project.open(std.path.join(folder_of(projects_folder(dir), o.id), PROJECT_FILE)) catch { e => fail trouble(e.message()) }
+    assert kept.sources[0].path == moved
+    // One that Crastu reads again somewhere else is found without asking.
+    let third = file(dir, "third.mp4")
+    std.sys.Fs.rename(moved, third)?
+    Stage.change(.File { path: third.clone(), content: "film 20" })
+    let _ = until_open(u) { x => x.media.any({ m => m.name == "third.mp4" && m.state is .Ready }) }
+}
+
+test "a file that was moved is missing, and found again by its content" { provide { Machine, StageLive } { run_in_folder([.Moves])? } }
+
+priv fn full_disk(mut u: User, dir: str) needs { Stage, shell.Editor, std.sys.Fs, std.sys.Clock } fails { ports.Failure, std.sys.IoError, std.Malformed } {
+    let p = with_files(mut u, "Trip", [file(dir, "cam A.mp4")])
+    let _ = until_open(u) { x => x.saving is .Saved }
+    let on_disk = std.path.join(folder_of(projects_folder(dir), p.id), PROJECT_FILE)
+    let before = std.sys.Fs.read_text(on_disk)?
+    Stage.change(.Full { on: true })
+    ask(mut u, .AddMedia { media: p.media[0].id.clone(), track: .None, at_us: .None, ripple: .Off })
+    let failed = until_open(u) { x => x.saving is .Failed { .. } }
+    assert items_on(failed, "V1").len() == 1 && std.sys.Fs.read_text(on_disk)? == before
+    assert shell.Editor.take_problem() is .Some(why) && why.contains("could not be stored")
+    // The user goes on, and everything is stored as soon as there is room.
+    ask(mut u, .AddCaptions { look: .Bold })
+    Stage.change(.Full { on: false })
+    let _ = until_open(u) { x => x.saving is .Saved }
+    assert std.sys.Fs.read_text(on_disk)?.contains("captions")
+    assert shell.Editor.take_problem() is .None
+}
+
+test "a full disk keeps the old file, and the edits are stored when there is room" { provide { Machine, StageLive } { run_in_folder([.FullDisk])? } }
+
+priv fn last_edit(mut u: User, dir: str) needs { Stage, shell.Editor, std.sys.Clock } fails { ports.Failure, std.sys.IoError } {
+    let p = with_files(mut u, "Trip", [file(dir, "cam A.mp4")])
+    let writes = Stage.props().writes
+    ask(mut u, .AddMedia { media: p.media[0].id.clone(), track: .None, at_us: .None, ripple: .Off })
+    // A drag of many steps, and the app is closed while the mouse is still down.
+    let item = items_on(now(u), "V1")[0].id
+    for i in 1..200u64 { ask(mut u, .Trim { drag: 1, item, edge: .End, to_us: i * 40_000, ripple: .Off, reach_us: 0 }) }
+    let _ = settle(u)
+    // Not a write for each.
+    assert Stage.props().writes < writes + 20
+}
+
+priv fn sees_last_edit(mut u: User) needs { shell.Editor, std.sys.Clock } fails { ports.Failure, std.sys.IoError } {
+    let all = until(u) { s => s.projects.len() == 1 }
+    ask(mut u, .Open { project: all.projects[0].id.clone() })
+    assert items_on(now(u), "V1")[0].length_us == 199 * 40_000
+}
+
+test "the last edit before quitting is stored" { provide { Machine, StageLive } { run_in_folder([.LastEdit, .SeesLastEdit])? } }
+
+priv fn two(mut u: User, dir: str) needs { Stage, shell.Editor, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log, std.test.Asserts } fails { ports.Failure, std.sys.IoError } {
+    let p = with_files(mut u, "Trip", [file(dir, "cam A.mp4")])
+    let _ = until_open(u) { x => x.saving is .Saved }
+    let _ = p
+    // Another Crastu over the same data can change nothing.
+    run_editor(dir, .Newer)
+    ask(mut u, .AddMedia { media: p.media[0].id.clone(), track: .None, at_us: .None, ripple: .Off })
+    assert items_on(now(u), "V1").len() == 1
+}
+
+/// As the second Crastu, or with a project of a newer one.
+priv fn newer(mut u: User, dir: str) needs { shell.Editor, std.sys.Fs, std.sys.Clock } fails { ports.Failure, std.sys.IoError, std.Malformed } {
+    let s = until(u) { x => x.elsewhere || !x.projects.is_empty() }
+    if s.elsewhere {
+        ask(mut u, .Create { name: shell.Private { text: "Mine" }, format: .Wide })
+        let after = settle(u)
+        assert after.elsewhere && after.projects.is_empty() && shell.Editor.take_problem() == .Some(ELSEWHERE)
+        return
+    }
+    let folder = folder_of(projects_folder(dir), s.projects[0].id)
+    let text = std.sys.Fs.read_text(std.path.join(folder, PROJECT_FILE))?
+    assert s.projects[0].problem is .Some(why) && why.contains("newer Crastu")
+    for o in [shell.EditorOrder.Open { project: s.projects[0].id.clone() }, .Rename { project: s.projects[0].id.clone(), name: shell.Private { text: "x" } }, .Duplicate { project: s.projects[0].id.clone() }, .Delete { project: s.projects[0].id.clone() }] {
+        ask(mut u, o)
+        let _ = settle(u)
+        assert shell.Editor.take_problem() is .Some(_)
+    }
+    assert settle(u).open is .None && settle(u).projects.len() == 1 && std.sys.Fs.read_text(std.path.join(folder, PROJECT_FILE))? == text
+}
+
+test "two Crastus do not write over each other" { provide { Machine, StageLive } { run_in_folder([.Two])? } }
+
+test "a project of a newer Crastu is left alone" {
+    provide { Machine, StageLive } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-editor")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let folder = folder_of(projects_folder(tmp.path()), core.new_id<core.Project>()?.uuid.text())
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text(std.path.join(folder, PROJECT_FILE), r#"{"version":99,"project":{"other":1}}"#)?
+        std.sys.write_text(std.path.join(folder, ABOUT_FILE), r#"{"name":"From the future","later":true}"#)?
+        run_editor(tmp.path(), .Newer)
+    }
+}
+
+priv fn suggests(mut u: User, dir: str) needs { Stage, shell.Editor, std.sys.Clock } fails { ports.Failure, std.sys.IoError } {
+    Stage.change(.Words { words: [ports.Word { text: "well", start_us: 6_600_000, end_us: 7_000_000 }] })
+    let p = with_files(mut u, "Trip", [file(dir, "cam A.mp4")])
+    ask(mut u, .AddMedia { media: p.media[0].id.clone(), track: .None, at_us: .None, ripple: .Off })
+    p = until_open(u) { x => x.suggestion is .Some(_) }
+    assert p.suggestion is .Some(s) && s.text == "Trim the first 6 seconds"
+    ask(mut u, .TakeSuggestion)
+    p = now(u)
+    assert items_on(p, "V1")[0].content is .Media { from_us: 6_000_000, .. } && items_on(p, "V1")[0].start_us == 0 && p.length_us == 14_000_000
+    let _ = until_open(u) { x => x.suggestion is .None }
+    ask(mut u, .Undo)
+    let _ = until_open(u) { x => x.suggestion is .Some(_) }
+    ask(mut u, .DismissSuggestion)
+    assert now(u).suggestion is .None && items_on(now(u), "V1")[0].length_us == 20_000_000
+}
+
+test "a long silence at the beginning is offered to go" { provide { Machine, StageLive } { run_in_folder([.Suggests])? } }
