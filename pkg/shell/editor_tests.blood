@@ -1,0 +1,90 @@
+/// The state of the Editor page over the fake service.
+namespace shell
+
+priv fn a_clip(id: u64, start_us: u64, length_us: u64) -> EditorItem {
+    EditorItem { id, label: "cam A", start_us, length_us, content: .Media { media: "a", from_us: 0, speed: 100, volume: 100, fade_in_us: 0, fade_out_us: 0, framing: .Some(.OneFace), missing: false } }
+}
+
+priv fn six_months() -> EditorWorld {
+    EditorWorld { known: EditorSnapshot {
+        orders_seen: 0
+        projects: [ProjectEntry { id: "p", name: "Six months of savings", width: 1080, height: 1920, length_us: 48_000_000, changed_ms: 5 }]
+        open: .Some(OpenProject {
+            id: "p", name: "Six months of savings", width: 1080, height: 1920, fps_num: 30, fps_den: 1, length_us: 48_000_000, words: 1
+            tracks: [EditorTrack { id: 1, label: "V1", name: "Main", kind: .Video, items: [a_clip(2, 0, 14_000_000), a_clip(3, 14_000_000, 34_000_000)] }]
+        })
+    } }
+}
+
+test "the page edits, drags as one step, and undoes" {
+    provide { FakeEditor } {
+        FakeEditorControl.set_editor_world(six_months())
+        let e = EditorState {}
+        assert exchange_editor(mut e) && !exchange_editor(mut e)
+        e.selected = .Some(3)
+        e.grab()
+        for x in [13u64, 12, 11] { e.drag_edge(3, .End, x * 1_000_000 + 10_000_000, 1000.0) }
+        assert e.is_waiting() && exchange_editor(mut e) && !e.is_waiting()
+        assert e.selection() is .Some((_, i)) && i.length_us == 7_000_000
+        // The next one is a step of its own.
+        e.grab()
+        e.slide(.Volume { percent: 50 })
+        let _ = exchange_editor(mut e)
+        e.ask(.Undo)
+        let _ = exchange_editor(mut e)
+        assert e.selection() is .Some((_, i)) && i.length_us == 7_000_000 && i.content is .Media { volume: 100, .. }
+        e.ask(.Undo)
+        let _ = exchange_editor(mut e)
+        assert e.selection() is .Some((_, i)) && i.length_us == 34_000_000
+        assert e.known.open is .Some(p) && !p.can_undo && p.can_redo
+        e.remove_selected()
+        let _ = exchange_editor(mut e)
+        assert e.selected is .None && e.selection() is .None
+    }
+}
+
+test "a slow service leaves the orders waiting, and a problem is told once" {
+    provide { FakeEditor } {
+        let w = six_months()
+        w.is_slow = true
+        FakeEditorControl.set_editor_world(w)
+        let e = EditorState {}
+        let _ = exchange_editor(mut e)
+        e.ask(.Play)
+        let _ = exchange_editor(mut e)
+        assert e.is_waiting() && !e.playback.playing
+        let w = six_months()
+        w.broken = ["Split"]
+        FakeEditorControl.set_editor_world(w)
+        e.ask(.Split { item: 2, at_us: 5 })
+        let _ = exchange_editor(mut e)
+        assert e.problems == ["Split is broken."] && !e.is_waiting()
+    }
+}
+
+test "the zoom begins with the whole project, and snapping reaches as far on screen at every zoom" {
+    let e = EditorState {}
+    e.known = six_months().known
+    assert (e.scale(960.0) - 20.0).abs() < 0.001
+    assert reach(e, 960.0) == 400_000
+    e.zoom = 100
+    assert (e.scale(960.0) - 400.0).abs() < 0.001 && reach(e, 960.0) == 20_000
+    e.snapping = false
+    assert reach(e, 960.0) == 0
+}
+
+test "times and volumes are written as on the board" {
+    assert timecode(14_200_000, 30, 1) == "00:00:14.06" && timecode(48_000_000, 30, 1) == "00:00:48.00"
+    assert timecode(3_661_000_000, 25, 1) == "01:01:01.00"
+    // No frame is skipped or said twice at a rate that is no whole number.
+    let seen: Set<str> = Set.new()
+    for n in 0..200u64 { assert seen.insert(timecode(n * 1_001_000_000 / 30_000, 30000, 1001)) }
+    assert volume_text(100) == "0.0 dB" && volume_text(71) == "\u{2212}3.0 dB" && volume_text(0) == "Silent" && volume_text(200) == "+6.0 dB"
+    for t in [-180i64, -30, 0, 60] { assert volume_text(volume_percent(t)) == volume_text(volume_percent(t)) && (volume_percent(t) == 100) == (t == 0) }
+    assert volume_percent(-30) == 71 && shape_text(1080, 1920) == "9:16" && shape_text(3840, 2160) == "16:9" && shape_text(100, 37) == "100 x 37"
+}
+
+test "what the user names is in no log" {
+    let o = EditorOrder.Create { name: Private { text: "Secret plan" }, format: .Tall }
+    assert !"$o".contains("Secret")
+}

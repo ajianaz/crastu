@@ -1,0 +1,358 @@
+/// The plain data of the editor, as its service reports it.
+///
+/// Names and words are the user's material: the types that hold them have no `Show`, so they cannot
+/// end up in a log line. Every time is in whole microseconds, as in `pkg/timeline`.
+namespace shell
+
+/// Projects, and the one that is open. Every call runs on the UI thread and returns at once: `order`
+/// starts work somewhere else, and `snapshot` tells how it goes.
+pub service Editor {
+    /// Another number whenever `snapshot` would say something new.
+    fn revision() -> u64;
+    fn snapshot() -> EditorSnapshot;
+    /// What is said in the open project. Asked only when `OpenProject.words` is another number.
+    fn words() -> Vec<SaidWord>;
+    /// The player, asked on every `exchange_editor`.
+    fn playback() -> EditorPlayback;
+    /// `number` counts up. A snapshot says in `orders_seen` that it has it. One that failed or did
+    /// nothing counts as seen too.
+    fn order(number: u64, o: EditorOrder);
+    /// Why something the user asked for did not happen, once, as a whole sentence without a path.
+    fn take_problem() -> Option<str>;
+}
+
+/// What the user asked for. Items, tracks and sources are named by the numbers of the snapshot.
+@derive(Eq, Show)
+pub enum EditorOrder {
+    // Projects. They name one by its `ProjectEntry.id`.
+
+    /// A new empty project, which opens.
+    Create { name: Private, format: ClipFormat }
+    /// A project that looks and sounds like this clip of the Clip page, which opens.
+    FromClip { clip: str, format: ClipFormat, captions: CaptionLook }
+    Open { project: str }
+    Close
+    Rename { project: str, name: Private }
+    Duplicate { project: str }
+    /// Into the trash, from which `Restore` brings it back as it was.
+    Delete { project: str }
+    Restore { project: str }
+    /// Only from the trash. Nothing brings it back.
+    DeleteForever { project: str }
+
+    // The open project. Each is one step of undo, except where it says something else.
+
+    Undo
+    Redo
+    /// Puts a medium on a track, with a new track when there is none for it. Without `track` it goes to
+    /// the first one of its kind; without `at_us` behind the last item there.
+    AddMedia { media: str, track: Option<u64>, at_us: Option<u64>, ripple: EditRipple }
+    /// Captions over the whole length, on a track of their own.
+    AddCaptions { look: CaptionLook }
+    AddTrack { kind: TrackSort }
+    /// With everything on it.
+    RemoveTrack { track: u64 }
+    Remove { item: u64, ripple: EditRipple }
+    Split { item: u64, at_us: u64 }
+    /// For an item under the mouse. All orders with the same `drag` are one step, and each takes the place
+    /// of the one before. Within `reach_us` an edge jumps to other edges and to the playhead; 0 for no
+    /// snapping.
+    Move { drag: u64, item: u64, to_us: u64, track: Option<u64>, reach_us: u64 }
+    /// For an edge under the mouse, in the same way.
+    Trim { drag: u64, item: u64, edge: EditEdge, to_us: u64, ripple: EditRipple, reach_us: u64 }
+    /// A value of an item. With `drag`, for a slider, as above.
+    Set { drag: Option<u64>, item: u64, value: ItemValue }
+    /// The captions show `text` for this word. `.None` is what was heard, empty hides it.
+    Correct { source: u64, word: u64, text: Option<Private> }
+    /// Does what `OpenProject.suggestion` says.
+    TakeSuggestion
+    DismissSuggestion
+
+    // The library of the open project. No steps of undo.
+
+    /// Opens the system's file dialog and reads what is chosen. Cancelling it changes nothing.
+    ImportMedia
+    /// Takes one that no item uses out of the list. The file stays.
+    ForgetMedia { media: str }
+    /// Opens the file dialog for a medium whose file is gone. Only a file with the same content is taken.
+    FindMedia { media: str }
+
+    // The player.
+
+    Play
+    Pause
+    Seek { us: u64 }
+    /// To another frame, paused.
+    Step { frames: i64 }
+
+    // The finished file.
+
+    /// Renders, checks and writes the open project as it is now. One with a P0 finding becomes
+    /// `.Stopped`, unless `anyway`.
+    ExportProject { preset: ExportPreset, anyway: bool }
+    CancelExport
+    /// Shows the exported file in the file manager.
+    ShowExport
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrackSort { Video, Voice, Music, Captions }
+
+@derive(Copy, Eq, Show)
+pub enum EditEdge { Start, End }
+
+/// What moves along when something becomes longer, shorter, or goes.
+@derive(Copy, Eq, Show)
+pub enum EditRipple {
+    Off
+    /// Everything later on the same track.
+    Track
+    /// Everything later on every track.
+    All
+}
+
+@derive(Copy, Eq, Show)
+pub enum ItemValue {
+    /// Percent, 25 to 400. The same part of the source, so the item becomes longer or shorter.
+    Speed { percent: u32, ripple: EditRipple }
+    /// Percent, 0 to 400, see `volume_text`.
+    Volume { percent: u32 }
+    FadeIn { us: u64 }
+    FadeOut { us: u64 }
+    Framing { framing: ItemFraming }
+    /// Of a caption.
+    Look { look: CaptionLook }
+}
+
+/// What shows of a picture that has another shape than the frame.
+@derive(Copy, Eq, Show)
+pub enum ItemFraming {
+    /// Follows the person who matters most in each shot.
+    OneFace
+    TwoFaces
+    /// All of it, with a plain ground around it.
+    Whole
+    /// By hand, standing still. At `scale` 100 the picture just fills the frame, at 200 it is twice as
+    /// large. `x` and `y` are where the middle of the frame is in the picture, in ten-thousandths of its
+    /// sides, as far as the picture reaches: 5000 and 5000 are its middle.
+    ByHand { x: u32, y: u32, scale: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExportQuality {
+    P1080
+    /// 4K: 2160 pixels on the shorter side.
+    P2160
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExportPreset {
+    pub format: ClipFormat
+    pub quality: ExportQuality = .P1080
+    /// Frames a second as a fraction, `.None` for those of the project.
+    pub fps: Option<(u32, u32)> = .None
+}
+
+@derive(Eq)
+pub struct EditorSnapshot {
+    /// The one that was changed last first.
+    pub projects: Vec<ProjectEntry> = []
+    /// What was deleted and can be restored.
+    pub trash: Vec<ProjectEntry> = []
+    pub open: Option<OpenProject> = .None
+    /// The number of the last order that is in here. No default: with a number that stays behind, the
+    /// page would wait for ever.
+    pub orders_seen: u64
+    /// The file dialog is open.
+    pub choosing: bool = false
+    /// Another Crastu on this computer has the projects, so nothing can be changed here.
+    pub elsewhere: bool = false
+}
+
+@derive(Eq)
+pub struct ProjectEntry {
+    pub id: str
+    pub name: str
+    pub width: u32
+    pub height: u32
+    pub length_us: u64
+    /// Since 1970.
+    pub changed_ms: i64
+    /// Why it cannot be opened, for example because a newer Crastu saved it.
+    pub problem: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct OpenProject {
+    pub id: str
+    pub name: str
+    pub width: u32
+    pub height: u32
+    pub fps_num: u32
+    pub fps_den: u32
+    pub length_us: u64
+    pub can_undo: bool = false
+    pub can_redo: bool = false
+    pub saving: Saving = .Saved
+    /// From the top one to the bottom one, as they are shown.
+    pub tracks: Vec<EditorTrack> = []
+    /// What can be put on a track, in the order it was added.
+    pub media: Vec<MediaEntry> = []
+    pub suggestion: Option<EditorSuggestion> = .None
+    /// Another number whenever `Editor.words` would answer something else.
+    pub words: u64 = 0
+    pub export: Option<ProjectExport> = .None
+    /// Why the player shows nothing, for example because a file is missing.
+    pub no_preview: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum Saving {
+    Saved
+    /// Changed a moment ago. It is stored by itself.
+    Soon
+    /// It is tried again until it works, so the user can make room on the disk.
+    Failed { reason: str }
+}
+
+@derive(Eq)
+pub struct EditorTrack {
+    pub id: u64
+    /// Such as `V1`.
+    pub label: str
+    /// Such as `Main`.
+    pub name: str
+    pub kind: TrackSort
+    /// By start; they never overlap.
+    pub items: Vec<EditorItem> = []
+}
+
+@derive(Eq)
+pub struct EditorItem {
+    pub id: u64
+    /// The file's name, or the first words of a caption.
+    pub label: str
+    pub start_us: u64
+    pub length_us: u64
+    pub content: ItemContent
+}
+
+@derive(Eq)
+pub enum ItemContent {
+    Media {
+        media: str
+        /// Where it begins in the source.
+        from_us: u64
+        speed: u32
+        volume: u32
+        fade_in_us: u64
+        fade_out_us: u64
+        /// `.None` on a track without pictures.
+        framing: Option<ItemFraming>
+        /// The file is not there.
+        missing: bool
+    }
+    Captions { look: CaptionLook }
+}
+
+/// A file that can be used in the open project.
+@derive(Eq)
+pub struct MediaEntry {
+    pub id: str
+    pub name: str
+    pub state: MediaState
+    /// 0 until it was read.
+    pub length_us: u64 = 0
+    /// Of its picture.
+    pub size: Option<(u32, u32)> = .None
+    /// Of its sound, samples a second.
+    pub sound_rate: Option<u32> = .None
+    /// An item uses it.
+    pub used: bool = false
+}
+
+@derive(Eq)
+pub enum MediaState {
+    /// It is being read. With a length it can be used already; captions need its words.
+    Reading { part: f32 }
+    Ready
+    Failed { reason: str }
+    /// The file is not where it was.
+    Missing
+}
+
+/// Something the page offers to do, as one step of undo.
+@derive(Eq)
+pub struct EditorSuggestion { pub text: str, pub why: str }
+
+@derive(Eq)
+pub struct ProjectExport {
+    pub preset: ExportPreset
+    pub state: ExportState
+    /// The worst first.
+    pub findings: Vec<Problem> = []
+    /// The project was changed since.
+    pub old: bool = false
+}
+
+/// A word where the project says it. No `Show`.
+@derive(Eq)
+pub struct SaidWord {
+    pub source: u64
+    /// For `EditorOrder.Correct`.
+    pub word: u64
+    pub at_us: u64
+    pub length_us: u64
+    /// As the captions show it.
+    pub text: str
+    pub is_corrected: bool
+}
+
+@derive(Eq)
+pub struct EditorPlayback {
+    pub playing: bool = false
+    pub at_us: u64 = 0
+    /// The `raw` of the `ui.ImageId` with the moving picture, or 0 while there is none.
+    pub picture: u32 = 0
+}
+
+/// Width by height in pixels.
+pub fn ExportPreset.size(p: ExportPreset) -> (u32, u32) {
+    let (w, h): (u32, u32) = match p.format { .Tall => (1080, 1920), .Square => (1080, 1080), .Wide => (1920, 1080) }
+    if p.quality is .P2160 { (w * 2, h * 2) } else { (w, h) }
+}
+
+/// What the export dialog offers as frames a second, after those of the project.
+pub const EXPORT_RATES: [(u32, u32); 6] = [(24, 1), (25, 1), (30000, 1001), (30, 1), (50, 1), (60, 1)]
+
+/// `9:16`, `1:1`, `16:9`, or the size in pixels.
+pub fn shape_text(width: u32, height: u32) -> str {
+    for f in FORMATS {
+        let (w, h) = f.shape()
+        if width.to_f32() * h == height.to_f32() * w { return f.label() }
+    }
+    "$width x $height"
+}
+
+/// `00:00:14.06`: hours, minutes, seconds and the frame in that second.
+pub fn timecode(us: u64, fps_num: u32, fps_den: u32) -> str {
+    let (num, den) = (std.num.max(fps_num, 1).to_u64(), std.num.max(fps_den, 1).to_u64())
+    let frame = (us * num + den * 500_000) / (den * 1_000_000)
+    let s = frame * den / num
+    // The first frame that is not before the second.
+    let first = (s * num + den - 1) / den
+    "${two(s / 3600)}:${two(s / 60 % 60)}:${two(s % 60)}.${two(frame - first)}"
+}
+
+/// `−3.0 dB` for a volume in percent, `Silent` for 0.
+pub fn volume_text(percent: u32) -> str {
+    if percent == 0 { return "Silent" }
+    let tenths = (std.f64.ln(percent.to_f64() / 100.0) / std.f64.ln(10.0) * 200.0).round().to_i64()
+    let n = tenths.abs()
+    "${if tenths < 0 { "\u{2212}" } else if tenths > 0 { "+" } else { "" }}${n / 10}.${n % 10} dB"
+}
+
+/// The percent for a volume in tenths of a decibel, for a slider that moves evenly.
+pub fn volume_percent(tenths: i64) -> u32 {
+    std.f64.clamp(std.f64.exp(tenths.to_f64() / 200.0 * std.f64.ln(10.0)) * 100.0, 0.0, 400.0).round().to_u32()
+}

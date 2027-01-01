@@ -1,0 +1,224 @@
+/// `Editor` in memory, for tests and for the demo. It knows the project list, the tracks and the player well
+/// enough to draw the page and to see what a click does. The rules of a real project are in `pkg/timeline`.
+namespace shell
+
+@derive(Eq)
+pub struct EditorWorld {
+    pub known: EditorSnapshot = EditorSnapshot { orders_seen: 0 }
+    pub words: Vec<SaidWord> = []
+    pub playback: EditorPlayback = EditorPlayback {}
+    /// What `Undo` goes back to, and `Redo` forward.
+    pub past: Vec<OpenProject> = []
+    pub future: Vec<OpenProject> = []
+    /// What `ImportMedia` adds, one each time.
+    pub files: Vec<MediaEntry> = []
+    pub complaints: Vec<str> = []
+    /// Every order, as text.
+    pub orders: Vec<str> = []
+    /// The words of `orders` that do nothing but complain, for example `Split`.
+    pub broken: Vec<str> = []
+    /// Orders stay unseen, as with a worker that has not come to them.
+    pub is_slow: bool = false
+    priv drag: Option<u64> = .None
+}
+
+pub service FakeEditorControl {
+    fn editor_world() -> EditorWorld;
+    fn set_editor_world(w: EditorWorld);
+    /// The player, an export and the reading of a file get `part` further.
+    fn step_editor(part: f32);
+}
+
+priv struct KeptEditor { world: EditorWorld, revision: u64 }
+
+pub layer FakeEditor: Editor, FakeEditorControl {
+    let state: std.sync.Shared<std.sync.Mutex<KeptEditor>> = std.sync.Shared.new_mutex(KeptEditor { world: EditorWorld {}, revision: 1 })
+
+    fn editor_world() -> EditorWorld { state.with_mutex { mut k => k.world.clone() } }
+    fn set_editor_world(w: EditorWorld) { state.with_mutex { mut k => k.world = w.clone(); k.revision += 1 } }
+    fn step_editor(part: f32) { state.with_mutex { mut k => step_editor_world(mut k.world, part); k.revision += 1 } }
+
+    fn revision() -> u64 { state.with_mutex { mut k => k.revision } }
+    fn snapshot() -> EditorSnapshot { state.with_mutex { mut k => k.world.known.clone() } }
+    fn words() -> Vec<SaidWord> { state.with_mutex { mut k => k.world.words.clone() } }
+    fn playback() -> EditorPlayback { state.with_mutex { mut k => k.world.playback.clone() } }
+    fn order(number: u64, o: EditorOrder) {
+        state.with_mutex { mut k =>
+            k.world.orders.push("$o")
+            if k.world.is_slow { return }
+            take_editor_order(mut k.world, o)
+            k.world.known.orders_seen = number
+            k.revision += 1
+        }
+    }
+    fn take_problem() -> Option<str> { state.with_mutex { mut k => k.world.complaints.try_remove(0) } }
+}
+
+priv fn take_editor_order(mut w: EditorWorld, o: EditorOrder) {
+    let text = "$o"
+    for word in w.broken { if text.contains(word) { w.complaints.push("$word is broken."); return } }
+    match o {
+        .Create { name, format } => {
+            let (width, height) = ExportPreset { format }.size()
+            let id = "project-${w.orders.len()}"
+            put_first(mut w.known.projects, ProjectEntry { id: id.clone(), name: name.text.clone(), width, height, length_us: 0, changed_ms: 0 })
+            open_fake(mut w, id)
+        }
+        .FromClip { clip, format, .. } => take_editor_order(mut w, .Create { name: Private { text: "Clip $clip" }, format })
+        .Open { project } => open_fake(mut w, project)
+        .Close => { w.known.open = .None; w.past.clear(); w.future.clear() }
+        .Rename { project, name } => {
+            for p in mut w.known.projects { if p.id == project { p.name = name.text.clone() } }
+            if std.mem.take(mut w.known.open) is .Some(p) { if p.id == project { p.name = name.text.clone() }; w.known.open = .Some(move p) }
+        }
+        .Duplicate { project } => if entry_at(w.known.projects, project) is .Some(at) {
+            let copy = w.known.projects[at].clone()
+            copy.id = "project-${w.orders.len()}"
+            copy.name = "${copy.name} copy"
+            put_first(mut w.known.projects, copy)
+        }
+        .Delete { project } => if entry_at(w.known.projects, project) is .Some(at) {
+            if w.known.projects.try_remove(at) is .Some(p) { put_first(mut w.known.trash, p) }
+            if w.known.open is .Some(p) && p.id == project { w.known.open = .None }
+        }
+        .Restore { project } => if entry_at(w.known.trash, project) is .Some(at) { if w.known.trash.try_remove(at) is .Some(p) { put_first(mut w.known.projects, p) } }
+        .DeleteForever { project } => w.known.trash.retain { p => p.id != project }
+        .Play => w.playback.playing = true
+        .Pause => w.playback.playing = false
+        .Seek { us } => w.playback.at_us = us
+        .Step { frames } => if w.known.open is .Some(p) {
+            let frame = 1_000_000 * p.fps_den.to_i64() / std.num.max(p.fps_num, 1).to_i64()
+            w.playback = EditorPlayback { playing: false, at_us: std.num.max(w.playback.at_us.to_i64() + frames * frame, 0).to_u64(), picture: w.playback.picture }
+        }
+        .Undo => fake_back(mut w)
+        .Redo => if (try w.future.pop()) is .Ok(next) { if std.mem.replace(mut w.known.open, .Some(next)) is .Some(p) { w.past.push(p) }; mark_steps(mut w) }
+        .ImportMedia => if w.files.try_remove(0) is .Some(m) { change_open(mut w) { mut p => p.media.push(m.clone()) } }
+        .ForgetMedia { media } => change_open(mut w) { mut p => p.media.retain { m => m.id != media || m.used } }
+        .FindMedia { media } => change_open(mut w) { mut p => for m in mut p.media { if m.id == media { m.state = .Ready } } }
+        .ExportProject { preset, .. } => change_open(mut w) { mut p => p.export = .Some(ProjectExport { preset, state: .Waiting }) }
+        .CancelExport => change_open(mut w) { mut p => if p.export is .Some(x) { p.export = .Some(ProjectExport { state: .Cancelled, ..x.clone() }) } }
+        .ShowExport => ()
+        other => fake_edit(mut w, other)
+    }
+}
+
+priv fn put_first(mut all: Vec<ProjectEntry>, move p: ProjectEntry) {
+    let now: Vec<ProjectEntry> = [move p]
+    let rest = std.mem.take(mut all)
+    for x in move rest { now.push(move x) }
+    all = move now
+}
+
+priv fn entry_at(all: [ProjectEntry], id: str) -> Option<u64> { all.to_vec().find_index { p => p.id == id } }
+
+priv fn open_fake(mut w: EditorWorld, id: str) {
+    let Option.Some(at) = entry_at(w.known.projects, id) else { return }
+    let e = w.known.projects[at].clone()
+    w.past.clear()
+    w.future.clear()
+    w.playback = EditorPlayback {}
+    w.known.open = .Some(OpenProject { id: e.id.clone(), name: e.name.clone(), width: e.width, height: e.height, fps_num: 30, fps_den: 1, length_us: e.length_us })
+}
+
+priv fn change_open(mut w: EditorWorld, change: (mut OpenProject) -> ()) {
+    if std.mem.take(mut w.known.open) is .Some(p) { change(mut p); w.known.open = .Some(move p) }
+}
+
+priv fn mark_steps(mut w: EditorWorld) {
+    let (undo, redo) = (!w.past.is_empty(), !w.future.is_empty())
+    change_open(mut w) { mut p => p.can_undo = undo; p.can_redo = redo }
+}
+
+priv fn fake_back(mut w: EditorWorld) {
+    let before = w.past.pop() ?? return
+    if std.mem.replace(mut w.known.open, .Some(before)) is .Some(p) { w.future.push(p) }
+    mark_steps(mut w)
+}
+
+/// Without the rules: an item goes where it is put.
+priv fn fake_edit(mut w: EditorWorld, o: EditorOrder) {
+    let .Some(before) = w.known.open.clone() else { return }
+    let drag: Option<u64> = match o { .Move { drag, .. } | .Trim { drag, .. } => .Some(drag), .Set { drag, .. } => drag, _ => .None }
+    let next = next_id(before)
+    change_open(mut w) { mut p => edit_open(mut p, o, next); p.length_us = fake_end(p) }
+    if w.known.open == Option.Some(before.clone()) { return }
+    if !(drag is .Some(_) && drag == w.drag) { w.past.push(before) }
+    w.drag = drag
+    w.future.clear()
+    mark_steps(mut w)
+}
+
+priv fn next_id(p: OpenProject) -> u64 {
+    let top: u64 = 0
+    for t in p.tracks { top = std.num.max(top, t.id); for i in t.items { top = std.num.max(top, i.id) } }
+    top + 1
+}
+
+priv fn fake_end(p: OpenProject) -> u64 {
+    let end: u64 = 0
+    for t in p.tracks { if !(t.kind is .Captions) { for i in t.items { end = std.num.max(end, i.start_us + i.length_us) } } }
+    end
+}
+
+priv fn edit_open(mut p: OpenProject, o: EditorOrder, next: u64) {
+    match o {
+        .AddTrack { kind } => p.tracks.push(EditorTrack { id: next, label: "T$next", name: "$kind", kind })
+        .RemoveTrack { track } => p.tracks.retain { t => t.id != track }
+        .Remove { item, .. } => for t in mut p.tracks { t.items.retain { i => i.id != item } }
+        .Split { item, at_us } => for t in mut p.tracks {
+            let second: Vec<EditorItem> = []
+            for i in mut t.items {
+                let end = i.start_us + i.length_us
+                if i.id != item || at_us <= i.start_us || at_us >= end { continue }
+                second.push(EditorItem { id: next, start_us: at_us, length_us: end - at_us, ..i.clone() })
+                i.length_us = at_us - i.start_us
+            }
+            for i in move second { t.items.push(move i) }
+            t.items.sort_by({ (a: EditorItem, b: EditorItem) -> Ordering => a.start_us.cmp(b.start_us) })
+        }
+        .Move { item, to_us, .. } => for t in mut p.tracks { for i in mut t.items { if i.id == item { i.start_us = to_us } } }
+        .Trim { item, edge, to_us, .. } => for t in mut p.tracks { for i in mut t.items {
+            if i.id != item { continue }
+            let end = i.start_us + i.length_us
+            if edge is .End && to_us > i.start_us { i.length_us = to_us - i.start_us }
+            if edge is .Start && to_us < end { i.start_us = to_us; i.length_us = end - to_us }
+        } }
+        .Set { item, value, .. } => for t in mut p.tracks { for i in mut t.items { if i.id == item { set_fake(mut i, value) } } }
+        .TakeSuggestion | .DismissSuggestion => p.suggestion = .None
+        _ => ()
+    }
+}
+
+priv fn set_fake(mut i: EditorItem, value: ItemValue) {
+    i.content = match (i.content.clone(), value) {
+        (.Media { media, from_us, speed, volume, fade_in_us, fade_out_us, framing, missing }, v) => .Media {
+            media, from_us, missing
+            speed: if v is .Speed { percent, .. } { percent } else { speed }
+            volume: if v is .Volume { percent } { percent } else { volume }
+            fade_in_us: if v is .FadeIn { us } { us } else { fade_in_us }
+            fade_out_us: if v is .FadeOut { us } { us } else { fade_out_us }
+            framing: if v is .Framing { framing: f } { .Some(f) } else { framing }
+        }
+        (.Captions { look }, v) => .Captions { look: if v is .Look { look: l } { l } else { look } }
+    }
+}
+
+priv fn step_editor_world(mut w: EditorWorld, part: f32) {
+    let length = match w.known.open { .Some(p) => p.length_us, .None => 0 }
+    if w.playback.playing {
+        w.playback.at_us = std.num.min(w.playback.at_us + (part * 3.0e6).to_u64(), length)
+        if w.playback.at_us == length { w.playback.playing = false }
+    }
+    change_open(mut w) { mut p =>
+        for m in mut p.media { if m.state is .Reading { part: done } { m.state = if done + part >= 1.0 { .Ready } else { .Reading { part: done + part } } } }
+        if p.export is .Some(x) {
+            let state: ExportState = match x.state {
+                .Waiting => .Running { part: 0.0 }
+                .Running { part: done } => if done + part >= 1.0 { .Checking } else { .Running { part: done + part } }
+                .Checking => .Done { file: "${p.name}.mp4" }
+                other => other.clone()
+            }
+            p.export = .Some(ProjectExport { state, ..x.clone() })
+        }
+    }
+}
