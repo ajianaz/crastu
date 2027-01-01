@@ -62,17 +62,18 @@ Seven open issues, at the same time. They meet in `pkg/ports/media.blood` (files
 | Offline and tools | `claude/blood-agents` | `pkg/agents`, `pkg/tools` | #22, and the P1 tools `dictation_history_search` and `transcribe_file` |
 | Pages | `claude/blood-shell` | `pkg/shell`, `pkg/views` | Clipper page, Settings Clipper and Storage |
 
-An issue counts as done when each line of its "Do" and "Done when" is met by code and a test, or is listed by name as something only a Mac or the owner can show. 
-Merged on 2026-12-31, each after an independent review and a green gate: mix (#33), proxies (#32), render (#35), offline and tools (#22), scoring (#31), check (#29), pages, and the gallery of every component (#6). Ingest is in its last review; media, senses and a round of fixes for dictation are being corrected after theirs.
+An issue counts as done when each line of its "Do" and "Done when" is met by code and a test, or is listed by name as something only a Mac or the owner can show.
 
-Two lanes join the parts:
+Merged on 2026-12-31, each after an independent review and a green gate: every lane in the table, and the gallery of every component (#6).
+
+Two lanes joined the parts, both merged:
 
 | Lane | Branch | Owns |
 |---|---|---|
 | Film | `claude/blood-render` | `apps/film`: from a clip to a composition, the player, and the finished file. Also #39 (preview and export show the same colours) and #40 (the frame rate of the preview, measured and stated) |
 | Clips | `claude/blood-shell` | `apps/clips`: the real services behind the Clipper page and Settings, Storage |
 
-Then `apps/crastu` provides both, and one run on macOS follows at the very end.
+`apps/crastu` provides both. One run on macOS follows at the very end, then the hands-on test in [MAC-TEST.md](MAC-TEST.md).
 
 ## Paused until something needs it
 
