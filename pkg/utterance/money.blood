@@ -1,0 +1,145 @@
+/// Units and money behind and before numbers.
+namespace utterance
+
+/// One of them in English gets its `s` in `many`.
+priv const UNITS: [(str, str, str); 22] = [
+    ("%", "persen", "percent"), ("°C", "derajat Celsius", "degrees Celsius"), ("°F", "derajat Fahrenheit", "degrees Fahrenheit"),
+    ("°", "derajat", "degrees"), ("km/jam", "kilometer per jam", "kilometers per hour"), ("km/h", "kilometer per jam", "kilometers per hour"),
+    ("m/s", "meter per detik", "meters per second"), ("km", "kilometer", "kilometer"), ("cm", "sentimeter", "centimeter"),
+    ("mm", "milimeter", "millimeter"), ("m²", "meter persegi", "square meters"), ("m2", "meter persegi", "square meters"),
+    ("kg", "kilogram", "kilogram"), ("mg", "miligram", "milligram"), ("ml", "mililiter", "milliliter"), ("gb", "gigabita", "gigabyte"),
+    ("mb", "megabita", "megabyte"), ("tb", "terabita", "terabyte"), ("kwh", "kilowatt jam", "kilowatt hour"), ("ghz", "gigahertz", "gigahertz"),
+    ("mph", "mil per jam", "miles per hour"), ("m", "meter", "meter"),
+]
+
+/// Takes the unit behind a number, and gives its name.
+fn Reader.unit(mut r: Reader) -> str {
+    let at = if r.peek(r.at) == ' ' { r.at + 1 } else { r.at }
+    for (written, indonesian, english) in UNITS {
+        // A lone `M` is no meter.
+        if written == "m" && r.peek(at) != 'm' { continue }
+        if r.stands(at, written) && !r.digit_at(at + written.len()) {
+            r.at = at + written.len()
+            return r.t.say(indonesian, english)
+        }
+    }
+    ""
+}
+
+fn many(unit: str, n: Number, t: Tongue) -> str {
+    let one = n.whole == "1" && n.fraction == ""
+    if t is .Indonesian || one || unit.ends_with("s") || unit.contains(" per ") || unit == "percent" || unit == "gigahertz" { return unit.clone() }
+    if unit.contains("degrees") { return unit.clone() }
+    "${unit}s"
+}
+
+/// What is written, and its name in Indonesian, for one in English and for more.
+priv const MONEY: [(str, str, str, str); 9] = [
+    ("Rp", "rupiah", "rupiah", "rupiah"), ("IDR", "rupiah", "rupiah", "rupiah"), ("US$", "dolar Amerika", "US dollar", "US dollars"),
+    ("USD", "dolar Amerika", "US dollar", "US dollars"), ("$", "dolar", "dollar", "dollars"), ("€", "euro", "euro", "euros"),
+    ("£", "pound", "pound", "pounds"), ("¥", "yen", "yen", "yen"), ("S$", "dolar Singapura", "Singapore dollar", "Singapore dollars"),
+]
+
+priv const LARGE: [str; 9] = ["ribu", "juta", "miliar", "triliun", "hundred", "thousand", "million", "billion", "trillion"]
+
+/// Short for a large number behind an amount of money: in rupiah, in other money in Indonesian, and in English.
+priv const SHORT_LARGE: [(str, str, str, str); 10] = [
+    ("rb", "ribu", "ribu", ""), ("jt", "juta", "juta", ""), ("K", "ribu", "ribu", "thousand"), ("k", "ribu", "ribu", "thousand"),
+    // `Rp 2 M` is two milliards, and `$2M` two millions, also in an Indonesian text.
+    ("M", "miliar", "juta", "million"), ("m", "", "", "million"), ("T", "triliun", "triliun", "trillion"), ("B", "miliar", "miliar", "billion"),
+    ("bn", "", "miliar", "billion"), ("b", "", "", "billion"),
+]
+
+/// One amount, as it is said with and without the name of the money.
+priv struct Amount { said: str, full: str, cents: bool }
+
+/// The sign or name of money `which` and what may stand before the digits. Gives the place of the first digit.
+priv fn Reader.sum_at(r: Reader, at: u64, written: str) -> Option<u64> {
+    let end = at + written.len()
+    if end >= r.text.len() || !r.text.is_char_boundary(end) || r.text[at..end] != written { return .None }
+    if written == "Rp" && r.peek(end) == '.' { end += 1 }
+    if r.peek(end) == ' ' { end += 1 }
+    if r.digit_at(end) { .Some(end) } else { .None }
+}
+
+/// `Rp 25.000`, `Rp2,5 juta`, `Rp25rb`, `$3.50`, `$5-10`
+fn Reader.money(mut r: Reader) -> bool {
+    if r.after_letter() { return false }
+    for (written, indonesian, one, more) in MONEY {
+        let .Some(at) = r.sum_at(r.at, written) else { continue }
+        let (name, names) = (r.t.say(indonesian, one), r.t.say(indonesian, more))
+        let first = r.amount_at(at, written, name, names)
+        if r.to_second(written) is .Some(second_at) {
+            let second = r.amount_at(second_at, written, name, names)
+            let whole = first.cents || second.cents
+            r.say("${if whole { first.full } else { first.said }} ${r.t.say("sampai", "to")} ${if r.t is .English && !whole { "${second.said} $more" } else { second.full }}")
+        } else { r.say(first.full) }
+        r.part()
+        return true
+    }
+    false
+}
+
+/// Behind the first of two amounts, where the second begins: `-10`, `-Rp 10.000`, ` - Rp 10.000`.
+priv fn Reader.to_second(r: Reader, written: str) -> Option<u64> {
+    let at = if r.peek(r.at) == ' ' { r.at + 1 } else { r.at }
+    let dash: u64 = if r.peek(at) == '-' { 1 } else if r.text[at..r.text.len()].starts_with("–") { 3 } else { return .None }
+    let next = at + dash
+    // `$5 - 3 left` need not be one.
+    if at == r.at && r.digit_at(next) { return .Some(next) }
+    if r.peek(next) == ' ' { next += 1 }
+    r.sum_at(next, written)
+}
+
+/// Reads the number at `at` and what belongs to it, and goes behind it.
+priv fn Reader.amount_at(mut r: Reader, at: u64, written: str, name: str, names: str) -> Amount {
+    let n = r.read_number(at)
+    r.at = n.end
+    if r.text[r.at..r.text.len()].starts_with(",-") { r.at += 2 }
+    let large = r.large(written == "Rp" || written == "IDR")
+    let cents = r.t is .English && n.fraction.len() == 2 && large == "" && (written == "$" || written == "€")
+    let said = amount(n.whole, if cents { "" } else { n.fraction }, r.t)
+    if large != "" { said.push(" $large") }
+    let single = n.whole == "1" && (n.fraction == "" || cents) && large == ""
+    let full = "$said ${if single { name } else { names }}"
+    if cents && n.fraction != "00" {
+        let count = std.text.parse_u64(n.fraction) ?? 0
+        full.push(" and ${cardinal(count, r.t)} ${if count == 1 { "cent" } else { "cents" }}")
+    }
+    Amount { said, full, cents: cents && n.fraction != "00" }
+}
+
+/// Takes `juta` and the like, or the short form of one.
+priv fn Reader.large(mut r: Reader, rupiah: bool) -> str {
+    let at = if r.peek(r.at) == ' ' { r.at + 1 } else { r.at }
+    for word in LARGE {
+        if r.stands(at, word) {
+            r.at = at + word.len()
+            return word.clone()
+        }
+    }
+    for (written, of_rupiah, other, english) in SHORT_LARGE {
+        let long = if r.t is .English { english } else if rupiah { of_rupiah } else { other }
+        let end = at + written.len()
+        // A small letter that stands alone is something else.
+        if long == "" || (at > r.at && std.text.is_ascii_lower(written.byte(0)) && written.len() == 1) { continue }
+        if r.stands(at, written) && r.text[at..end] == written && !r.digit_at(end) {
+            r.at = end
+            return long.clone()
+        }
+    }
+    ""
+}
+
+/// `25rb` and `1,5 jt` in Indonesian, where they mean nothing else. Gives the word.
+fn Reader.thousands(mut r: Reader) -> str {
+    if r.t is .English { return "" }
+    let at = if r.peek(r.at) == ' ' { r.at + 1 } else { r.at }
+    for (written, long) in [("rb", "ribu"), ("jt", "juta")] {
+        if r.stands(at, written) && !r.digit_at(at + 2) {
+            r.at = at + 2
+            return long.clone()
+        }
+    }
+    ""
+}

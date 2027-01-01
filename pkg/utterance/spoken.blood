@@ -7,12 +7,12 @@ pub fn spoken(text: str, language: str) -> str {
     let t = Tongue.of(language) ?? return text.clone()
     let r = Reader { text: text.clone(), t }
     while r.at < r.text.len() {
-        if !r.money() && !r.number() && !r.short() && !r.sign() { r.step() }
+        if !r.money() && !r.telephone_number() && !r.number() && !r.short() && !r.sign() { r.step() }
     }
     r.out
 }
 
-priv struct Reader {
+struct Reader {
     text: str
     t: Tongue
     at: u64 = 0
@@ -28,30 +28,33 @@ priv struct Reader {
 }
 
 /// The byte at `at`, or 0 after the end.
-priv fn Reader.peek(r: Reader, at: u64) -> u8 { if at < r.text.len() { r.text.byte(at) } else { 0 } }
+fn Reader.peek(r: Reader, at: u64) -> u8 { if at < r.text.len() { r.text.byte(at) } else { 0 } }
 
-priv fn Reader.digit_at(r: Reader, at: u64) -> bool { std.text.is_ascii_digit(r.peek(at)) }
+fn Reader.digit_at(r: Reader, at: u64) -> bool { std.text.is_ascii_digit(r.peek(at)) }
 
-/// Letters of any script: they are all the bytes above ASCII.
-priv fn Reader.letter_at(r: Reader, at: u64) -> bool { std.text.is_ascii_alpha(r.peek(at)) || r.peek(at) >= 0x80 }
+/// Letters of any script: they are all the bytes above ASCII, but for the dashes and quotes.
+fn Reader.letter_at(r: Reader, at: u64) -> bool { std.text.is_ascii_alpha(r.peek(at)) || (r.peek(at) >= 0x80 && !r.mark_at(at)) }
 
-priv fn Reader.after_letter(r: Reader) -> bool { r.at > 0 && r.letter_at(r.at - 1) }
+/// Whether a dash, a quote or another mark from U+2000 to U+203F begins at `at`.
+priv fn Reader.mark_at(r: Reader, at: u64) -> bool { r.peek(at) == 0xE2 && r.peek(at + 1) == 0x80 }
+
+fn Reader.after_letter(r: Reader) -> bool { r.at > 0 && r.letter_at(r.at - 1) && !(r.at >= 3 && r.mark_at(r.at - 3)) }
 
 /// Whether `what` stands at `at`, whatever its case, and is not the front of a longer word.
-priv fn Reader.stands(r: Reader, at: u64, what: str) -> bool {
+fn Reader.stands(r: Reader, at: u64, what: str) -> bool {
     at + what.len() <= r.text.len() && r.text.is_char_boundary(at + what.len()) && std.text.eq_ignore_ascii_case(r.text[at..at + what.len()], what)
         && !(r.letter_at(at + what.len()) && std.text.is_ascii_alpha(what.byte(what.len() - 1)))
 }
 
 /// Ends the word before and begins another.
-priv fn Reader.say(mut r: Reader, words: str) {
+fn Reader.say(mut r: Reader, words: str) {
     let last = if r.out == "" { ' ' } else { r.out.byte(r.out.len() - 1) }
-    if !is_space(last) && last != '(' && last != '"' { r.out.push(" ") }
+    if !is_space(last) && last != '(' && last != '"' && !r.out.ends_with("“") { r.out.push(" ") }
     r.out.push(words)
 }
 
 /// A letter or a digit cannot follow a number that became words.
-priv fn Reader.part(mut r: Reader) { if r.letter_at(r.at) || r.digit_at(r.at) { r.out.push(" ") } }
+fn Reader.part(mut r: Reader) { if r.letter_at(r.at) || r.digit_at(r.at) { r.out.push(" ") } }
 
 priv fn Reader.step(mut r: Reader) {
     let n = char_len(r.text, r.at)
@@ -65,11 +68,11 @@ priv fn Reader.step(mut r: Reader) {
 
 // Numbers
 
-priv struct Number { whole: str, fraction: str, end: u64, plain: bool }
+struct Number { whole: str, fraction: str, end: u64, plain: bool }
 
 /// The number that begins at `at`, with the signs that the language puts between thousands and before the
 /// fraction.
-priv fn Reader.read_number(r: Reader, at: u64) -> Number {
+fn Reader.read_number(r: Reader, at: u64) -> Number {
     let (thousands, comma): (u8, u8) = if r.t is .Indonesian { ('.', ',') } else { (',', '.') }
     let end = std.text.skip_bytes(r.text, at, std.text.is_ascii_digit)
     let whole = r.text[at..end].clone()
@@ -100,20 +103,22 @@ priv fn Reader.number(mut r: Reader) -> bool {
         r.at += 1
     }
     if !r.digit_at(r.at) { return false }
-    if r.date() || r.time() || r.share() { return true }
+    if r.date() || r.time() || r.telephone_number() || r.share() || r.version() { return true }
     r.was_clock = false
     let n = r.read_number(r.at)
     if r.ordinal(n) { return true }
     let begun = r.at
     r.at = n.end
+    let many_of = r.thousands()
     let unit = r.unit()
     let value = std.text.parse_u64(n.whole) ?? 0
-    let is_year = r.t is .English && n.plain && unit == "" && n.whole.len() == 4 && value >= 1100 && value < 2100
+    let is_year = r.t is .English && n.plain && unit == "" && many_of == "" && n.whole.len() == 4 && value >= 1100 && value < 2100
     r.telephone = r.telephone || (n.plain && n.whole.len() > 1 && n.whole.byte(0) == '0')
     let said = if is_year { year_en(value) } else if r.telephone { digit_by_digit(n.whole, r.t) } else { amount(n.whole, n.fraction, r.t) }
     // `COVID-19`, `A4`
     if begun > 0 && r.peek(begun - 1) == '-' && r.out.ends_with("-") { r.out = r.out[0..r.out.len() - 1].clone() }
     r.say(said)
+    if many_of != "" { r.say(many_of) }
     if unit != "" { r.say(many(unit, n, r.t)) }
     r.range()
     r.part()
@@ -121,7 +126,7 @@ priv fn Reader.number(mut r: Reader) -> bool {
 }
 
 /// `10-15`, and the groups of a telephone number.
-priv fn Reader.range(mut r: Reader) {
+fn Reader.range(mut r: Reader) {
     let telephone = r.telephone
     r.telephone = false
     let dash: u64 = if r.peek(r.at) == '-' { 1 } else if r.text[r.at..r.text.len()].starts_with("–") { 3 } else { return }
@@ -154,49 +159,6 @@ priv fn Reader.ordinal(mut r: Reader, n: Number) -> bool {
     false
 }
 
-/// `07:45`, and `07.45` after the Indonesian words for a time.
-priv fn Reader.time(mut r: Reader) -> bool {
-    let end = std.text.skip_bytes(r.text, r.at, std.text.is_ascii_digit)
-    let dotted = r.t is .Indonesian && r.peek(end) == '.' && (r.was_clock || listed(["pukul", "jam", "pkl"], r.word))
-    if end - r.at > 2 || !(r.peek(end) == ':' || dotted) { return false }
-    if !r.digit_at(end + 1) || !r.digit_at(end + 2) || r.digit_at(end + 3) || (r.peek(end + 3) == ':' && r.digit_at(end + 4)) { return false }
-    let hours = std.text.parse_u64(r.text[r.at..end]) ?? 99
-    let minutes = std.text.parse_u64(r.text[end + 1..end + 3]) ?? 99
-    if hours > 24 || minutes > 59 { return false }
-    r.say(clock(hours, minutes, r.t))
-    r.at = end + 3
-    r.was_clock = true
-    r.range()
-    r.part()
-    true
-}
-
-priv const MONTHS: [str; 12] = [
-    "Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember",
-]
-
-/// `17-08-2026` and `17/8/2026`. In English the order is not known, so the numbers are only said apart.
-priv fn Reader.date(mut r: Reader) -> bool {
-    let a = std.text.skip_bytes(r.text, r.at, std.text.is_ascii_digit)
-    let mark = r.peek(a)
-    if (mark != '-' && mark != '/') || a - r.at > 2 || !r.digit_at(a + 1) { return false }
-    let b = std.text.skip_bytes(r.text, a + 1, std.text.is_ascii_digit)
-    if r.peek(b) != mark || b - a > 3 || !r.digit_at(b + 1) { return false }
-    let end = std.text.skip_bytes(r.text, b + 1, std.text.is_ascii_digit)
-    if end - b != 5 { return false }
-    let first = std.text.parse_u64(r.text[r.at..a]) ?? 0
-    let second = std.text.parse_u64(r.text[a + 1..b]) ?? 0
-    let year = std.text.parse_u64(r.text[b + 1..end]) ?? 0
-    let first_said = cardinal(first, r.t)
-    if r.t is .English { r.say("$first_said ${cardinal(second, r.t)} ${year_en(year)}") } else {
-        let month = if second >= 1 && second <= 12 { MONTHS[second - 1].clone() } else { cardinal(second, r.t) }
-        r.say("$first_said $month ${cardinal(year, r.t)}")
-    }
-    r.at = end
-    r.part()
-    true
-}
-
 priv const SHARES: [(str, str, str); 5] = [
     ("1/2", "setengah", "one half"), ("1/3", "sepertiga", "one third"), ("2/3", "dua pertiga", "two thirds"),
     ("1/4", "seperempat", "one quarter"), ("3/4", "tiga perempat", "three quarters"),
@@ -215,89 +177,6 @@ priv fn Reader.share(mut r: Reader) -> bool {
     false
 }
 
-// Units and money
-
-/// One of them in English gets its `s` in `many`.
-priv const UNITS: [(str, str, str); 22] = [
-    ("%", "persen", "percent"), ("°C", "derajat Celsius", "degrees Celsius"), ("°F", "derajat Fahrenheit", "degrees Fahrenheit"),
-    ("°", "derajat", "degrees"), ("km/jam", "kilometer per jam", "kilometers per hour"), ("km/h", "kilometer per jam", "kilometers per hour"),
-    ("m/s", "meter per detik", "meters per second"), ("km", "kilometer", "kilometer"), ("cm", "sentimeter", "centimeter"),
-    ("mm", "milimeter", "millimeter"), ("m²", "meter persegi", "square meters"), ("m2", "meter persegi", "square meters"),
-    ("kg", "kilogram", "kilogram"), ("mg", "miligram", "milligram"), ("ml", "mililiter", "milliliter"), ("gb", "gigabita", "gigabyte"),
-    ("mb", "megabita", "megabyte"), ("tb", "terabita", "terabyte"), ("kwh", "kilowatt jam", "kilowatt hour"), ("ghz", "gigahertz", "gigahertz"),
-    ("mph", "mil per jam", "miles per hour"), ("m", "meter", "meter"),
-]
-
-/// Takes the unit behind a number, and gives its name.
-priv fn Reader.unit(mut r: Reader) -> str {
-    let at = if r.peek(r.at) == ' ' { r.at + 1 } else { r.at }
-    for (written, indonesian, english) in UNITS {
-        // A lone `M` is no meter.
-        if written == "m" && r.peek(at) != 'm' { continue }
-        if r.stands(at, written) && !r.digit_at(at + written.len()) {
-            r.at = at + written.len()
-            return r.t.say(indonesian, english)
-        }
-    }
-    ""
-}
-
-priv fn many(unit: str, n: Number, t: Tongue) -> str {
-    let one = n.whole == "1" && n.fraction == ""
-    if t is .Indonesian || one || unit.ends_with("s") || unit.contains(" per ") || unit == "percent" || unit == "gigahertz" { return unit.clone() }
-    if unit.contains("degrees") { return unit.clone() }
-    "${unit}s"
-}
-
-/// What is written, and its name in Indonesian, for one in English and for more.
-priv const MONEY: [(str, str, str, str); 9] = [
-    ("Rp", "rupiah", "rupiah", "rupiah"), ("IDR", "rupiah", "rupiah", "rupiah"), ("US$", "dolar Amerika", "US dollar", "US dollars"),
-    ("USD", "dolar Amerika", "US dollar", "US dollars"), ("$", "dolar", "dollar", "dollars"), ("€", "euro", "euro", "euros"),
-    ("£", "pound", "pound", "pounds"), ("¥", "yen", "yen", "yen"), ("S$", "dolar Singapura", "Singapore dollar", "Singapore dollars"),
-]
-
-priv const LARGE: [str; 9] = ["ribu", "juta", "miliar", "triliun", "hundred", "thousand", "million", "billion", "trillion"]
-
-/// `Rp 25.000`, `Rp2,5 juta`, `$3.50`
-priv fn Reader.money(mut r: Reader) -> bool {
-    if r.after_letter() { return false }
-    for (written, indonesian, one, more) in MONEY {
-        let end = r.at + written.len()
-        if end >= r.text.len() || !r.text.is_char_boundary(end) || r.text[r.at..end] != written { continue }
-        let at = end
-        if written == "Rp" && r.peek(at) == '.' { at += 1 }
-        if r.peek(at) == ' ' { at += 1 }
-        if !r.digit_at(at) { continue }
-        let n = r.read_number(at)
-        r.at = n.end
-        if r.text[r.at..r.text.len()].starts_with(",-") { r.at += 2 }
-        let large = r.large()
-        let cents = r.t is .English && n.fraction.len() == 2 && large == "" && (written == "$" || written == "€")
-        let said = amount(n.whole, if cents { "" } else { n.fraction }, r.t)
-        if large != "" { said.push(" $large") }
-        said.push(" ${r.t.say(indonesian, if n.whole == "1" && (n.fraction == "" || cents) && large == "" { one } else { more })}")
-        if cents && n.fraction != "00" {
-            let count = std.text.parse_u64(n.fraction) ?? 0
-            said.push(" and ${cardinal(count, r.t)} ${if count == 1 { "cent" } else { "cents" }}")
-        }
-        r.say(said)
-        r.part()
-        return true
-    }
-    false
-}
-
-priv fn Reader.large(mut r: Reader) -> str {
-    if r.peek(r.at) != ' ' { return "" }
-    for word in LARGE {
-        if r.stands(r.at + 1, word) {
-            r.at += 1 + word.len()
-            return word.clone()
-        }
-    }
-    ""
-}
-
 // Short forms
 
 /// How a short form has to be written to count.
@@ -309,6 +188,8 @@ priv enum Written {
     Stop
     /// In front of a number.
     Number
+    /// With a full stop and in front of a number.
+    StopNumber
 }
 
 priv const SHORT_ID: [(str, str, Written); 31] = [
@@ -324,7 +205,7 @@ priv const SHORT_ID: [(str, str, Written); 31] = [
 priv const SHORT_EN: [(str, str, Written); 15] = [
     ("dr", "Doctor", .Any), ("mr", "Mister", .Any), ("mrs", "Missus", .Any), ("ms", "Miz", .Stop), ("prof", "Professor", .Any),
     ("etc", "et cetera", .Any), ("e.g", "for example", .Any), ("i.e", "that is", .Any), ("vs", "versus", .Any), ("a.m", "A M", .Any),
-    ("p.m", "P M", .Any), ("approx", "approximately", .Any), ("no", "number", .Number), ("st", "Street", .Stop), ("ave", "Avenue", .Stop),
+    ("p.m", "P M", .Any), ("approx", "approximately", .Any), ("no", "number", .StopNumber), ("st", "Street", .Stop), ("ave", "Avenue", .Stop),
 ]
 
 priv fn Reader.short(mut r: Reader) -> bool {
@@ -337,8 +218,8 @@ priv fn Reader.short(mut r: Reader) -> bool {
     for (written, long, how) in known {
         if written != word { continue }
         let next = std.text.skip_bytes(r.text, end, { b => b == ' ' })
-        if how == .Stop && !with_stop { return false }
-        if how == .Number && !r.digit_at(next) { return false }
+        if (how == .Stop || how == .StopNumber) && !with_stop { return false }
+        if (how == .Number || how == .StopNumber) && !r.digit_at(next) { return false }
         // `St. Mary` is a saint, and `Baker St.` a street.
         let saint = word == "st" && std.text.is_ascii_upper(r.peek(next)) && !r.after_name()
         r.say(if saint { "Saint" } else { long })

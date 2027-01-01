@@ -1,0 +1,117 @@
+/// Times, dates, telephone numbers and the numbers of versions.
+namespace utterance
+
+/// `07:45`, and `07.45` after the Indonesian words for a time or before the name of a time zone.
+fn Reader.time(mut r: Reader) -> bool {
+    let end = std.text.skip_bytes(r.text, r.at, std.text.is_ascii_digit)
+    let dotted = r.t is .Indonesian && r.peek(end) == '.' && (r.was_clock || listed(["pukul", "jam", "pkl"], r.word) || r.before_zone(end))
+    if end - r.at > 2 || !(r.peek(end) == ':' || dotted) { return false }
+    if !r.digit_at(end + 1) || !r.digit_at(end + 2) || r.digit_at(end + 3) || (r.peek(end + 3) == ':' && r.digit_at(end + 4)) { return false }
+    let hours = std.text.parse_u64(r.text[r.at..end]) ?? 99
+    let minutes = std.text.parse_u64(r.text[end + 1..end + 3]) ?? 99
+    if hours > 24 || minutes > 59 { return false }
+    r.say(clock(hours, minutes, r.t))
+    r.at = end + 3
+    r.was_clock = true
+    r.range()
+    r.part()
+    true
+}
+
+/// Whether `WIB` and the like stand behind the time whose point is at `dot`, or behind the second of two.
+priv fn Reader.before_zone(r: Reader, dot: u64) -> bool {
+    let at = dot + 3
+    if at > r.text.len() || !r.text.is_char_boundary(at) { return false }
+    if r.text[at..r.text.len()].starts_with("-") || r.text[at..r.text.len()].starts_with(" - ") || r.text[at..r.text.len()].starts_with("–") {
+        let next = std.text.skip_bytes(r.text, at, { b => !std.text.is_ascii_digit(b) && !std.text.is_ascii_alpha(b) })
+        let end = std.text.skip_bytes(r.text, next, std.text.is_ascii_digit)
+        if end == next || r.peek(end) != '.' { return false }
+        at = end + 3
+    }
+    if r.peek(at) == ' ' { at += 1 }
+    at < r.text.len() && r.text.is_char_boundary(at) && (r.stands(at, "WIB") || r.stands(at, "WITA") || r.stands(at, "WIT"))
+}
+
+priv const MONTHS: [(str, str); 12] = [
+    ("Januari", "January"), ("Februari", "February"), ("Maret", "March"), ("April", "April"), ("Mei", "May"), ("Juni", "June"),
+    ("Juli", "July"), ("Agustus", "August"), ("September", "September"), ("Oktober", "October"), ("November", "November"), ("Desember", "December"),
+]
+
+/// `17-08-2026`, `17/8/2026`, `17.08.2026`, `17/8/26` and `2026-08-17`. In English the order of the first four
+/// is not known, so the numbers are only said apart.
+fn Reader.date(mut r: Reader) -> bool {
+    let a = std.text.skip_bytes(r.text, r.at, std.text.is_ascii_digit)
+    let mark = r.peek(a)
+    if (mark != '-' && mark != '/' && mark != '.') || !r.digit_at(a + 1) { return false }
+    let b = std.text.skip_bytes(r.text, a + 1, std.text.is_ascii_digit)
+    if r.peek(b) != mark || b - a > 3 || !r.digit_at(b + 1) { return false }
+    let end = std.text.skip_bytes(r.text, b + 1, std.text.is_ascii_digit)
+    let (first, second) = (std.text.parse_u64(r.text[r.at..a]) ?? 0, std.text.parse_u64(r.text[a + 1..b]) ?? 0)
+    let last = std.text.parse_u64(r.text[b + 1..end]) ?? 0
+    if r.peek(end) == mark && r.digit_at(end + 1) { return false }
+    if a - r.at == 4 {
+        if mark == '.' || end - b > 3 || second < 1 || second > 12 || last < 1 || last > 31 { return false }
+        let (indonesian, english) = MONTHS[second - 1]
+        r.say(if r.t is .English { "$english ${ordinal_en(last)}, ${year_en(first)}" } else { "${cardinal(last, r.t)} $indonesian ${cardinal(first, r.t)}" })
+    } else {
+        // `1.2.2026` is a date, and `1.2.26` the number of a version.
+        let short = mark == '/' && end - b == 3 && std.num.min(first, second) <= 12 && std.num.max(first, second) <= 31
+        if a - r.at > 2 || !(end - b == 5 || short) { return false }
+        let year = if !short { last } else if last < 40 { 2000 + last } else { 1900 + last }
+        if r.t is .English { r.say("${cardinal(first, r.t)} ${cardinal(second, r.t)} ${year_en(year)}") } else {
+            let month = if second >= 1 && second <= 12 { MONTHS[second - 1].0.clone() } else { cardinal(second, r.t) }
+            r.say("${cardinal(first, r.t)} $month ${cardinal(year, r.t)}")
+        }
+    }
+    r.at = end
+    r.part()
+    true
+}
+
+/// `+62 812-3456-7890`, `(021) 555-1234` and `0812 3456 7890`: digit by digit.
+fn Reader.telephone_number(mut r: Reader) -> bool {
+    if r.digit_at(r.at) && r.peek(r.at) != '0' { return false }
+    let at = r.at
+    let (plus, open) = (r.peek(at) == '+', r.peek(at) == '(')
+    if r.at > 0 && (r.after_letter() || r.digit_at(r.at - 1)) { return false }
+    if plus || open { at += 1 }
+    if !r.digit_at(at) || (open && r.peek(at) != '0') { return false }
+    let digits = ""
+    while true {
+        let end = std.text.skip_bytes(r.text, at, std.text.is_ascii_digit)
+        digits.push(r.text[at..end])
+        at = end
+        if open && r.peek(at) == ')' {
+            open = false
+            at += if r.digit_at(at + 1) { 0 } else { 1 }
+        }
+        // Behind a space, a short number is something else.
+        let least: u64 = if r.peek(at) == ' ' { 3 } else if r.peek(at) == '-' || r.peek(at) == ')' { 1 } else { break }
+        let next = at + 1
+        if std.text.skip_bytes(r.text, next, std.text.is_ascii_digit) - next < least { break }
+        at = next
+    }
+    if open || digits.len() < 8 || digits.len() > 15 || r.letter_at(at) { return false }
+    r.say("${if plus { "plus " } else { "" }}${digit_by_digit(digits, r.t)}")
+    r.at = at
+    r.part()
+    true
+}
+
+/// `1.2.3`, when the points are not the ones between thousands.
+fn Reader.version(mut r: Reader) -> bool {
+    let groups: Vec<str> = []
+    let at = r.at
+    while true {
+        let end = std.text.skip_bytes(r.text, at, std.text.is_ascii_digit)
+        groups.push(r.text[at..end].clone())
+        at = end
+        if r.peek(at) != '.' || !r.digit_at(at + 1) { break }
+        at += 1
+    }
+    if groups.len() < 3 || (r.t is .Indonesian && r.peek(at) != ',' && std.slice.all(groups[1..groups.len()], { g => g.len() == 3 })) { return false }
+    r.say(std.text.join([amount(g, "", r.t) for g in groups], r.t.say(" titik ", " point ")))
+    r.at = at
+    r.part()
+    true
+}
