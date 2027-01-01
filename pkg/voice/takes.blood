@@ -101,7 +101,13 @@ pub fn render(data: str, paragraph: Paragraph, choice: Choice, engine: EngineFac
     let name = sound_name(choice.engine, engine.version, want)
     let here = std.sys.Fs.exists(sound_file(data, name)) ?? false
     let known = sql"SELECT samples FROM voice_sounds WHERE name = $name".scalar_opt<i64>()? is .Some
-    if here && known { for t in same { if t.sound == name { return t.id } } }
+    if here && known {
+        for t in same {
+            if t.sound != name { continue }
+            sql.tx_write(|mut tx: sql.Tx| -> () { pick_when_none(mut tx, t.id, paragraph)? })?
+            return t.id
+        }
+    }
     let (samples, parts): (i64, str) = if here && known { (0, "") } else {
         let speech = ports.Synthesizer.synthesize(want)?
         let (n, parts) = write_sound(data, name, speech)?
@@ -116,17 +122,25 @@ pub fn render(data: str, paragraph: Paragraph, choice: Choice, engine: EngineFac
                 ON CONFLICT (name) DO UPDATE SET samples = excluded.samples, parts = excluded.parts")?
         } else if tx.scalar<i64>(sql"SELECT count(*) FROM voice_sounds WHERE name = $name")? == 0 { return -1 }
         // Its file was lost, or another job was quicker.
-        if tx.scalar_opt<i64>(sql"SELECT id FROM voice_takes WHERE paragraph = ${paragraph.id} AND sound = $name")? is .Some(id) { return id }
+        if tx.scalar_opt<i64>(sql"SELECT id FROM voice_takes WHERE paragraph = ${paragraph.id} AND sound = $name")? is .Some(id) {
+            pick_when_none(mut tx, id, paragraph)?
+            return id
+        }
         let id = tx.scalar<i64>(sql"INSERT INTO voice_takes (paragraph, sound, text, choice, number, engine_name, licence, made_by, created_ms)
             VALUES (${paragraph.id}, $name, ${paragraph.text}, $chosen, $number, ${engine.name}, $licence, ${by.name()}, $now) RETURNING id")?
-        let _ = tx.exec(sql"UPDATE voice_paragraphs SET picked = $id, picked_by = '' WHERE id = ${paragraph.id} AND NOT EXISTS
-            (SELECT 1 FROM voice_takes t WHERE t.id = voice_paragraphs.picked AND t.text = voice_paragraphs.text) AND text = ${paragraph.text}")?
+        pick_when_none(mut tx, id, paragraph)?
         id
     })?
     if made > 0 { return made }
     if sql"SELECT count(*) FROM voice_sounds WHERE name = $name".scalar<i64>()? == 0 { delete_files(data, [name]) }
     if made < 0 { fail broke("The recording was deleted in the meantime. Try again") }
     fail no("The paragraph was deleted")
+}
+
+/// Picks the take `id`, unless a take of the words is picked already, or the words changed meanwhile.
+priv fn pick_when_none(mut tx: sql.Tx, id: i64, paragraph: Paragraph) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE voice_paragraphs SET picked = $id, picked_by = '' WHERE id = ${paragraph.id} AND NOT EXISTS
+        (SELECT 1 FROM voice_takes t WHERE t.id = voice_paragraphs.picked AND t.text = voice_paragraphs.text) AND text = ${paragraph.text}")?
 }
 
 @derive(Copy, Eq, Show)
