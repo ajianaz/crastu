@@ -53,6 +53,9 @@ pub fn voice_schema() -> store.Schema {
             created_ms INTEGER NOT NULL
         )",
         "CREATE TABLE voice_last (id INTEGER PRIMARY KEY CHECK (id = 1), choice TEXT NOT NULL)",
+    ], [
+        // The one that the user picked for its words, which the paragraph may not have now.
+        "ALTER TABLE voice_takes ADD COLUMN users_pick INTEGER NOT NULL DEFAULT 0",
     ]] }
 }
 
@@ -325,12 +328,25 @@ priv fn check_text(text: str) fails { ports.Failure } {
 }
 
 /// Takes of the old words stay, but are not heard in the whole until the words are the same again: then the
-/// last take of them is picked.
+/// take is picked that the user had picked for them, or else their last one.
 pub fn edit_paragraph(id: i64, text: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
     check_text(text)?
-    let same = sql"SELECT t.id FROM voice_takes t WHERE t.paragraph = voice_paragraphs.id AND t.text = $text ORDER BY t.id = picked DESC, t.id DESC LIMIT 1"
-    change(id, sql"text = $text, picked = coalesce(($same), picked), picked_by = CASE WHEN coalesce(($same), picked) IS picked THEN picked_by ELSE '' END")?
+    let now = now_ms()
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let .Some(project) = tx.scalar_opt<i64>(sql"UPDATE voice_paragraphs SET text = $text WHERE id = $id RETURNING project")? else { return false }
+        let _ = tx.exec(sql"UPDATE voice_projects SET changed_ms = $now WHERE id = $project")?
+        let same = tx.query_opt<SameRow>(sql"SELECT t.id, t.users_pick, t.id IS p.picked AS is_picked FROM voice_takes t JOIN voice_paragraphs p ON p.id = t.paragraph
+            WHERE p.id = $id AND t.text = $text ORDER BY t.users_pick DESC, t.id IS p.picked DESC, t.id DESC LIMIT 1")?
+        if same is .Some(t) && !t.is_picked {
+            let by = if t.users_pick { Maker.User.name() } else { "" }
+            let _ = tx.exec(sql"UPDATE voice_paragraphs SET picked = ${t.id}, picked_by = $by WHERE id = $id")?
+        }
+        true
+    })?
 }
+
+@derive(Copy, sql.Row)
+priv struct SameRow { id: i64, users_pick: bool, is_picked: bool }
 
 pub fn set_own(id: i64, own: Own) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     change(id, sql"own = ${std.json.encode(own)}")?
