@@ -123,10 +123,10 @@ int crastu_pixels_read_deep(const crastu_p010 *in, uint32_t matrix, const uint16
 }
 
 int crastu_pixels_read_deep_packed(const uint16_t *p010, uint32_t in_width, uint32_t in_height, uint32_t matrix,
-                                   const uint16_t *table, uint32_t rotation, uint32_t rgba, uint32_t width, uint32_t height,
+                                   uint32_t video_range, const uint16_t *table, uint32_t rotation, uint32_t rgba, uint32_t width, uint32_t height,
                                    uint8_t *out) {
     const crastu_p010 in = {
-        p010, (size_t)in_width * 2, p010 + (size_t)in_width * in_height, ((size_t)in_width + 1) / 2 * 4, in_width, in_height, 0,
+        p010, (size_t)in_width * 2, p010 + (size_t)in_width * in_height, ((size_t)in_width + 1) / 2 * 4, in_width, in_height, video_range,
     };
     return crastu_pixels_read_deep(&in, matrix, table, rotation, rgba, width, height, out);
 }

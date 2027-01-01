@@ -9,7 +9,9 @@
 // first then: what an input does not take yet is kept in a line.
 static const NSUInteger kFramesInLine = 8;   // more only when nothing moves
 static const double kSoundInLine = 12.0;     // seconds
-static const size_t kMostInLine = 256000000; // bytes of pictures
+// Bytes of pictures. Only 4K comes near it: the writer wants the sound of about a second ahead, and
+// with less room it would never go on.
+static const size_t kMostInLine = 1000000000;
 // How far one may run ahead of the other before the writer has all it needs, in seconds. With 0.9 it
 // still waited for sound on macOS 15, although the sound was not behind.
 static const double kAhead = 2.0;
@@ -37,6 +39,7 @@ static const double kLateSeconds = 0.5;
     int64_t samples; // frames of sound given so far
     BOOL pictureOver, soundOver;
     int stalled;            // milliseconds of waiting since an input took something
+    NSUInteger line;        // pictures that may wait now; grows once and stays, so that it costs its wait once
     NSUInteger longestLine; // of pictures
 }
 @end
@@ -215,10 +218,16 @@ static void tag709(CVPixelBufferRef picture) {
     frames++;
     NSUInteger most = [self mostPictures];
     longestLine = MAX(longestLine, pictures.count);
+    line = MAX(line, kFramesInLine);
     return [self waitWhile:^BOOL {
         NSUInteger waiting = self->pictures.count;
+        if (waiting < self->line) return NO;
         // Without sound there is nobody else to wait for.
-        return waiting >= most || (waiting >= kFramesInLine && (self->sound == nil || self->stalled < kBusy));
+        if (self->sound != nil && self->line < most && self->stalled >= kBusy) {
+            self->line = MIN(self->line * 2, most);
+            return NO;
+        }
+        return YES;
     }];
 }
 

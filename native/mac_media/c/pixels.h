@@ -42,7 +42,7 @@ int crastu_pixels_read_deep(const crastu_p010 *in, uint32_t matrix, const uint16
                             uint32_t width, uint32_t height, uint8_t *out);
 /* The same for planes without padding, one after the other. The tests use it. */
 int crastu_pixels_read_deep_packed(const uint16_t *p010, uint32_t in_width, uint32_t in_height, uint32_t matrix,
-                                   const uint16_t *table, uint32_t rotation, uint32_t rgba, uint32_t width, uint32_t height,
+                                   uint32_t video_range, const uint16_t *table, uint32_t rotation, uint32_t rgba, uint32_t width, uint32_t height,
                                    uint8_t *out);
 
 /* RGBA to NV12, BT.709 in video range. Width and height are even. */

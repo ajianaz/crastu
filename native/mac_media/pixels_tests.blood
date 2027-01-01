@@ -7,8 +7,8 @@ shareable extern service PixelSys {
         @ptr mut out: [u8],
     ) -> i32 = "crastu_pixels_read_packed"
     fn read_deep(
-        @ptr p010: [u16], in_width: u32, in_height: u32, matrix: u32, @ptr table: [u16], rotation: u32, rgba: u32, width: u32,
-        height: u32, @ptr mut out: [u8],
+        @ptr p010: [u16], in_width: u32, in_height: u32, matrix: u32, video_range: u32, @ptr table: [u16], rotation: u32,
+        rgba: u32, width: u32, height: u32, @ptr mut out: [u8],
     ) -> i32 = "crastu_pixels_read_deep_packed"
     fn write(
         @ptr rgba: [u8], width: u32, height: u32, @ptr mut luma: [u8], luma_stride: u64, @ptr mut chroma: [u8],
@@ -166,7 +166,7 @@ test "ten bits and a table that changes nothing give what eight bits give" {
             let nv12 = plain(18, 10, stored(colour, 0.2627, 0.0593))
             for rotation in [0u32, 90u32, 180u32, 270u32] {
                 let out = Vec.filled(7 * 5 * 4 + 8, 77u8)
-                assert PixelSys.read_deep(deep(nv12), 18, 10, 3, same, rotation, 1, 7, 5, mut out) != 0
+                assert PixelSys.read_deep(deep(nv12), 18, 10, 3, 0, same, rotation, 1, 7, 5, mut out) != 0
                 for i in 0..7 * 5 * 4u64 { assert near(out[i], if i % 4 == 3 { 255.0 } else { colour[i % 4].to_f64() }, 2.5) }
                 for i in 7 * 5 * 4..out.len() { assert out[i] == 77 }
             }
@@ -180,7 +180,7 @@ test "ten bits and a table that changes nothing give what eight bits give" {
             for rgba in [0u32, 1u32] {
                 let step: u64 = if rgba == 1 { 4 } else { 1 }
                 let out = Vec.filled(24 * 32 * step, 0u8)
-                assert PixelSys.read_deep(deep(nv12), 64, 48, 2, same, rotation, rgba, 24, 32, mut out) != 0
+                assert PixelSys.read_deep(deep(nv12), 64, 48, 2, 0, same, rotation, rgba, 24, 32, mut out) != 0
                 for area in 0..4u64 {
                     assert near(out[((8 + area / 2 * 16) * 24 + 6 + area % 2 * 12) * step], want[area], 1.5)
                 }
@@ -200,12 +200,18 @@ test "HDR through the table is the sRGB it was made from" {
         for (transfer, stored_values, most) in films {
             let table = media_base.table_of(media_base.Colour { primaries: .Bt2020, transfer }, 1.0)
             for i in 0..4u64 {
-                let y = ((stored_values[i][0] - 64.0) * 1023.0 / 876.0 + 0.5).to_u16() * 64
-                let u = ((stored_values[i][1] - 512.0) * 1023.0 / 896.0 + 512.5).to_u16() * 64
-                let v = ((stored_values[i][2] - 512.0) * 1023.0 / 896.0 + 512.5).to_u16() * 64
-                let out = [0u8, 0, 0, 0].to_vec()
-                assert PixelSys.read_deep([y, y, y, y, u, v], 2, 2, 3, table, 0, 1, 1, 1, mut out) != 0
-                for c in 0..3u64 { assert near(out[c], want[i][c], most) }
+                let (y, u, v) = (stored_values[i][0], stored_values[i][1], stored_values[i][2])
+                // As stored, and as full range, where the rounding is another one.
+                let stored_so: Vec<u16> = []
+                for value in [y, y, y, y, u, v] { stored_so.push(value.to_u16() * 64) }
+                let luma = ((y - 64.0) * 1023.0 / 876.0 + 0.5).to_u16() * 64
+                let blue = ((u - 512.0) * 1023.0 / 896.0 + 512.5).to_u16() * 64
+                let red = ((v - 512.0) * 1023.0 / 896.0 + 512.5).to_u16() * 64
+                for (video_range, p010) in [(1u32, stored_so), (0u32, [luma, luma, luma, luma, blue, red].to_vec())] {
+                    let out = [0u8, 0, 0, 0].to_vec()
+                    assert PixelSys.read_deep(p010, 2, 2, 3, video_range, table, 0, 1, 1, 1, mut out) != 0
+                    for c in 0..3u64 { assert near(out[c], want[i][c], most) }
+                }
             }
         }
     }
