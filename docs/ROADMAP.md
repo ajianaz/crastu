@@ -1,95 +1,97 @@
 # Crastu roadmap
 
-> Crastu is moving to Blood (decision 42). The product phases and exit criteria below still hold; the crates, the P0 table and the order of work are replaced by [BLOOD-PLAN.md](BLOOD-PLAN.md).
-
-Last updated 2026-11-12. This page is the plan of record; [ARCHITECTURE.md](ARCHITECTURE.md) explains the crates it mentions and [DECISIONS.md](DECISIONS.md) records why.
+Last updated 2027-01-01. This page holds the phases, their state and their exit criteria. [ARCHITECTURE.md](ARCHITECTURE.md) explains the packages it names, [DECISIONS.md](DECISIONS.md) records why, [BLOOD-PLAN.md](BLOOD-PLAN.md) is the plan of the move from Rust to Blood (decision 42), and [LANES.md](LANES.md) says who works on what.
 
 Progress lives in the GitHub [milestones](https://github.com/ajianaz/crastu/milestones). Each phase below has one milestone.
 
+## How to read the states
+
+| State | Meaning |
+|---|---|
+| Built | The code is in the app and its automatic tests pass, on Linux and in the full macOS run of 2027-01-01 (commit `83282e1f`, 1442 tests) |
+| Partly | Some of it is built. The row says what is missing |
+| Parts only | Packages exist and are tested, but the app does not offer the feature |
+| Not started | No Blood code |
+| Paused, Cut | Left out on purpose, for now or for good |
+
+**Nothing has been tried by hand on a Mac yet**, whatever its state. "Built" says that the tests pass, not that it works in daily use. The steps for a person are in [MAC-TEST.md](MAC-TEST.md). On Linux the auto-clipper was tried by hand in its real window, from a video to a finished clip, without sound and without finding faces.
+
 ## How the plan works
 
-- **One phase at a time.** A phase ends when its exit criteria are met, not on a date. Dates are deliberately absent: Crastu is personal-first and free, and the order matters more than the calendar.
-- **Design before code** (decision 13). Every phase starts with its screens in the design canvas, reviewed against [DESIGN.md](DESIGN.md), before UI work begins.
+- **A phase ends when its exit criteria are met**, not on a date. Dates are deliberately absent: Crastu is personal-first and free, and the order matters more than the calendar.
+- **Order changed on 2026-12-31** ([BLOOD-PLAN.md](BLOOD-PLAN.md), section 5): what existed in Rust was ported first, in parallel, and the hands-on test on a Mac comes at the end. So P0, P1 and P3 are built next to each other, and none of them is closed.
+- **Design before code** (decision 13). Screens come from the design boards and are checked against [DESIGN.md](DESIGN.md).
 - **Spikes before bets.** Anything with an unknown that could change the architecture gets a time-boxed spike with a written result in `docs/spikes/`.
 - **Every module ships with its MCP tools** (decision 4). A feature is not done until an external agent can use it under the approval policy.
-- **Licence gate on every model and dependency** (decision 2). New entries in the model catalogue carry a licence id and a commercial flag; `cargo deny` guards code dependencies.
+- **Licence gate on every model and dependency** (decision 2). Entries in the model catalogue carry a licence id and a commercial flag, and the native engines are pinned with theirs in `native/sherpa/pins.json`.
 - **Releases start at P1.** P0 produces no release. Versions stay below 1.0 until the v1.0 criteria hold.
 
 ## Overview
 
-| Phase | Outcome | Release | Platform | Status |
+| Phase | Outcome | Release | State | Still open |
 |---|---|---|---|---|
-| [P0 Foundation](#p0-foundation) | Workspace, core, host and MCP, design system in GPUI, shell | none | macOS (CI: Linux, macOS) | In progress |
-| [P1 Dictation](#p1-dictation-macos--v01) | Hold a key, talk, text lands in any app | v0.1 | macOS | Next |
-| [P2 Voice](#p2-voice--v02) | Script to voiceover with presets and user engines | v0.2 | macOS | Planned |
-| [P3 Auto-clipper](#p3-auto-clipper--v03) | Long video to short captioned clips | v0.3 | macOS | Planned |
-| [P4 Editor](#p4-editor--v04) | Timeline editing, render and export | v0.4 | macOS | Planned |
-| [P5 Windows](#p5-windows--v05) | Everything above on Windows | v0.5 | macOS, Windows | Planned |
-| [v1.0](#v10) | Stable formats and tools, audited, documented | v1.0 | macOS, Windows | Planned |
-| [Later](#later) | Dub, meetings, plugins, Linux, mobile, sync, cloning | — | — | Ideas |
+| [P0 Foundation](#p0-foundation) | Workspace, core, agents, design system, shell | none | Built | Hands-on test on a Mac (#4, #7, #56) |
+| [P1 Dictation](#p1-dictation-macos--v01) | Hold a key, talk, text lands in any app | v0.1 | Partly | Hands-on test, latency, signed release, update check |
+| [P2 Voice](#p2-voice--v02) | Script to voiceover with presets and user engines | v0.2 | Not started, paused | Everything |
+| [P3 Auto-clipper](#p3-auto-clipper--v03) | Long video to short captioned clips | v0.3 | Partly | Hands-on test, moving crop, clips as timeline projects |
+| [P4 Editor](#p4-editor--v04) | Timeline editing, render and export | v0.4 | Parts only | Timeline, editor pages, tools |
+| [P5 Windows](#p5-windows--v05) | Everything above on Windows | v0.5 | Not started, paused | Everything |
+| [v1.0](#v10) | Stable formats and tools, audited, documented | v1.0 | Not started | |
+| [Later](#later) | Dub, meetings, plugins, Linux, mobile, sync, cloning | | Ideas | |
 
-```
-P0 ──► P1 ──► P2 ──► P3 ──► P4 ──► P5 ──► v1.0
-        │             ▲
-        └─ memory v1 ─┘ (memory grows with each phase)
-```
+Issues: #4, #7, #8 (the P0 epic) and #56 are open. #6, #22, #28, #29, #31, #32, #33, #35, #39 and #40 were closed on 2027-01-01.
 
 ## P0 Foundation
 
 **Goal:** the skeleton every feature plugs into, proven on macOS, with the risky unknowns answered.
 
-| Item | Crates or files | Issue | Status |
+| Item | Packages or files | Issue | State |
 |---|---|---|---|
-| Workspace, layering checks (`deps-check`, `build-matrix`, `mobile-check`), `cargo deny` | `xtask`, `deny.toml` | — | Done |
-| File and crate size limits (`size-check`, ceilings that only go down) | `xtask`, `xtask/size-allow.toml` | #23 | Done |
-| Core types, module registry, store, settings and secrets, jobs, model catalogue | `crastu-core`, `-module`, `-store`, `-settings`, `-jobs`, `-models` | — | Done |
-| UI-neutral view models (appearance, navigation, onboarding) | `crastu-app` | — | Done |
-| GitHub as primary, CI on Linux and macOS, Cora review | `.github/` | #11 | Done |
-| Contributing guide, security policy, issue forms, Dependabot | repo root | #12 | Done |
-| Headless host, local IPC, stdio MCP shim, approval policy, activity log | `crastu-host`, `-ipc`, `-mcp`, `crastu-cli` | #5 (#14) | Done |
-| Spike: one ONNX Runtime for sherpa-onnx and uteke | `docs/spikes/onnx-runtime.md` | #2 | Done: one shared runtime (decision 28) |
-| Spike: decoded video frames in GPUI on macOS | `docs/spikes/gpui-video.md` | #3 | Done: VideoToolbox into `surface()`; 60 fps and real-footage follow-ups (the colour matrix is the row below, #39) |
-| Spike: media backends behind one seam, and whether macOS needs FFmpeg | `docs/spikes/media-backends.md` | #30 | Done: native first, FFmpeg still ships as the fallback (decision 37); licence questions open for counsel |
-| Spike: push-to-talk hotkey and paste on macOS | `docs/spikes/macos-input.md` | #4 | Open (needs a Mac) |
-| Design tokens and components in GPUI, gallery window, bundled fonts | `crastu-ui`, `crastu-controls`, `crastu-widgets`, `crastu-gallery` | #6 | Built (#45, #46, #47, #49, decision 29); closes after the gallery is compared with the boards by hand |
-| Window, rail, sidebars, inspector, settings, onboarding with permission checks | `crastu-shell`, `crastu-desktop`, `crastu-os-perms` | #7 | Built (#54, #55, #56 code); #56 closes after the hands-on test on a Mac with clean permissions. Cmd+K opens a command palette (places and settings); searching memory comes with memory (P1) |
-| Model catalogue and a verified, resumable downloader (`crastu models list/download`) | `crastu-models`, `crastu-models-http`, `crastu-cli` | #68 | Done (#71) |
-| Settings > Models and licences: browse the catalogue, download, cancel and remove | `crastu-models-model`, `crastu-models-ui`, `crastu-desktop` | #86 | Done (#88); real downloads over HTTPS (the 640 MB Whisper archive) need a hands-on check on a Mac |
-| Offline mode: one gate, the setting, the Settings > Privacy switch, the refusal log API | `crastu-core::net`, `crastu-settings`, `crastu-models`, `crastu-app`, `crastu-host` | #22 | Built (#73, #79, host wiring in this change); open until a dictation session and every network-using tool run through the gate |
-| MCP agent pairing: tokens, `crastu agents`, stored approval policy, Settings > Agents | `crastu-host`, `crastu-cli`, `crastu-agents-ui` | #15 | Done (#72, #80); tokens stay in the client's `env` block, not in the Keychain (decision 25) |
-| Model session registry (one session per model per process) | `crastu-ml` | #26 | Built: registry (#74) and the ONNX factory `OrtFactory` behind the `ort` feature (#94, decision 36); Core ML, Windows and Linux runs are not tested yet |
-| Flight recorder: a local session folder per run, panic report, fatal-signal report, redaction, perf feed, Settings > About | `crastu-recorder`, `-logfiles`, `-redact`, `-crash`, `-host-perf`, `-diagnostics`, `-procmem` | #25, #90 | Built (#78 recorder, #84 crash handler, #89 perf feed and About, #91 memory on macOS and Windows); #25 and #90 are closed; the hands-on checks (frame numbers against another tool, Open logs, Copy diagnostics) are open |
-| Colour matrix per surface for BT.709 video, measured, with a vendored GPUI patch checked in CI | `vendor/`, `xtask-colour`, `xtask-vendor` | #39 | Built (#77); open until the media layer tags its buffers |
-| Rail icons (1.8 px stroke SVG) and the shader decision (decision 32) | `crastu-ui`, `crastu-shell-model` | #41 | Done (#76, #75); the rail icons are part of #7, which stays open |
-| Audio capture seam: `AudioSource` (file, synthetic, microphone behind `mic`), 16 kHz converter, level meter, ring buffer, voice gate; a safe WAV reader | `crastu-audio`, `crastu-audio-wav`, `crastu-audio-silero` | #85 | Built (#87, #96, Silero gate is off by default behind the `ort` feature and needs an ONNX Runtime library; checked against the real model on macOS arm64 only); the real microphone and the permission prompt need a hands-on check, and the hotkey-driven capture session comes with P1 |
-| Mixer graph: timeline to events, clip gain and fades, ducking, true-peak limiter, BS.1770 loudness and gain to target; one code path for preview and export (decision 40) | `crastu-mix`, `crastu-loudness` | #33 | Built (slice 1: tested without hardware on sines and noise; the device callback and real music and voice are not) |
+| Workspace, pinned compiler, one local gate, repository rules | `workspace.blood`, `scripts/ci/` | | Built |
+| CI: Linux on every push and pull request, macOS by hand or for a `mac-*` tag | `.github/workflows/ci.yml` | | Built |
+| Contracts between the parts | `pkg/ports` | | Built |
+| Ids and time, data folder, settings, history, job queue | `pkg/core`, `pkg/store`, `pkg/jobs` | | Built |
+| Keys in the Keychain | `native/mac_shell` | | Built |
+| Model catalogue with verified, resumable downloads, and its page in Settings | `pkg/models`, `pkg/models/cli`, `pkg/shell` | | Built |
+| One loaded speech model for dictation and files | `native/sherpa/engines.blood` | | Built |
+| Offline: one gate, the switch, the list of refusals | `pkg/core/net.blood`, `scripts/ci/network-rule.sh` | #22 | Built, closed |
+| Agents: local socket, stdio MCP, pairing, approval policy, approval window, activity log | `pkg/agents`, `pkg/agents/cli`, `apps/crastu` | | Built |
+| Log folder per run with redaction, crash note and diagnostics | `pkg/logs` | | Built |
+| Design tokens, components, a gallery of every component, fonts | `pkg/design`, `pkg/views`, `pkg/views/demo` | #6 | Built, closed |
+| Window, rail, sidebars, settings, onboarding, command palette, menu bar item | `pkg/shell`, `pkg/views`, `native/mac_shell`, `apps/crastu` | #7 | Built; the issue stays open until the hands-on test |
+| Permission checks in onboarding | `native/mac_input`, `pkg/shell` | #56 | Built; open until tried with clean permissions |
+| Hotkey and paste on macOS | `native/mac_input` | #4 | Built; open until tried by hand |
+| Mixer: fades, ducking, limiter, loudness, one path for preview and export | `pkg/mix`, output in `native/mac_audio` | #33 | Built, closed |
+| The same colours in preview, encoder and file | `pkg/render`, `apps/film` | #39 | Built, closed |
+| iOS and Android compile check | | | Paused (decision 42) |
 
-**Exit criteria** (status 2026-11-13 in brackets)
+The spikes of this phase are in `docs/spikes/`: ONNX Runtime, video in the UI, media backends, mixer, renderer, Pocket TTS. They were done for the Rust version.
 
-1. `crastu-desktop` opens on macOS with rail, left sidebar, content and inspector; theme (Graphite, Paper, Signal), font pairing and density switch live. [Met: #54, #57.]
-2. Onboarding runs end to end with real macOS permission checks. [Code merged (#58, #62); the hands-on test is open (#56).]
-3. `claude mcp add --transport stdio crastu -- crastu mcp` lists Crastu's tools in Claude Code, and a Change-tier call respects Ask, Auto and Deny. [Met: `crastu mcp` is answered by the desktop binary without a window (`crastu-cli` stays for headless machines); Claude Code, started with an MCP config that runs it, listed the tools and called `project_list`; Ask, Auto and Deny are covered by the policy tests (#44).]
-4. All three spikes have a written result and, where they change the plan, a decision in `DECISIONS.md`. [#2 and #3 done (decisions 27, 28); #4 needs a Mac, PR #37 is a draft.]
-5. CI is green on Linux and macOS, including the iOS and Android compile check. [Met.]
+**Exit criteria**
+
+1. The app opens on macOS with rail, left sidebar, content and inspector; theme (Graphite, Paper, Signal), font pairing and density switch live. [Built; not seen by a person on a Mac.]
+2. Onboarding runs end to end with real macOS permission checks. [Built; hands-on test open, #56.]
+3. `claude mcp add --transport stdio crastu -- crastu mcp` lists Crastu's tools in Claude Code, and a Change-tier call respects Ask, Auto and Deny. [Covered by tests of the Blood version, where Deny exists for Delete only (`pkg/agents/policy.blood`); Claude Code itself was tried with the Rust version only.]
+4. All spikes have a written result and, where they change the plan, a decision in `DECISIONS.md`. [Done, except hotkey and paste, #4.]
+5. CI is green on Linux and macOS. [Met. The iOS and Android compile check that belonged to this is paused.]
 
 ## P1 Dictation (macOS) — v0.1
 
 **Goal:** the first useful release. Hold a key, talk, and clean text lands in the focused app, fully on device unless the user adds a provider.
 
-| Area | Scope | Crates |
-|---|---|---|
-| Audio | Mic capture, resampling, Silero VAD, warm mic with pre-roll, level meter (capture seam, converter, meter and an energy gate are built, #87; the Silero gate, `crastu-audio-silero`, is built behind its `ort` feature and checked on macOS arm64, part of #85; warm mic and pre-roll are not) | `crastu-audio` |
-| Speech to text | `Transcriber` seam; sherpa-onnx adapter (Whisper Small, Large v3 Turbo; Parakeet where licence allows); streaming partials; cloud adapter (BYOK) | `crastu-stt` |
-| Input | Hold-to-talk and toggle hotkeys (modifier-only and Fn), focus capture, paste with clipboard restore, typing fallback | `crastu-os-input` |
-| Permissions | Microphone, Accessibility, Input Monitoring status and guides (status, requests and Settings links are built, see #56) | `crastu-os-perms` |
-| Cleanup | `TextModel` seam with Anthropic and OpenAI-compatible adapters (BYOK, keys in Keychain); rules fallback without a key; per-app styles; custom vocabulary | `crastu-llm`, `crastu-dictation` |
-| Models | Catalogue UI: download with progress and resume, sha256 check, licence badge, delete | `crastu-models`, `crastu-shell` |
-| Dictation UI | Floating pill with partials, history list with search, per-app settings | `crastu-dictation-ui` |
-| Memory v1 | Embedded uteke with EmbeddingGemma 300M; dictation history and preferences indexed; Cmd+K searches them | `crastu-memory` |
-| MCP | `dictation_history_search`, `transcribe_file`, `moments_search` | module tools |
-| Packaging | Signed and notarised `.dmg`, update check (no auto-install yet), crash logs kept local | `xtask`, CI |
+| Area | Scope | Packages | State |
+|---|---|---|---|
+| Audio | Microphone at 16 kHz mono, level meter, a lost microphone is noticed | `native/mac_audio`, `pkg/dictation` | Built. Warm microphone with pre-roll: not started. Silero voice detection was dropped from the catalogue |
+| Speech to text | Whisper Small and Large v3 Turbo through sherpa-onnx | `native/sherpa` | Built. Live partial text: cut (Whisper is not a streaming model). Cloud speech: not started |
+| Input | Hold or tap a key, paste with clipboard restore, typing as the fallback | `native/mac_input` | Built |
+| Permissions | Microphone, Accessibility, Input Monitoring: state and guides | `native/mac_input`, `pkg/shell` | Built |
+| Cleanup | Rules without a key; Anthropic or an OpenAI-compatible server with one; a style for the app in front; vocabulary | `pkg/cleanup`, `pkg/provider` | Built. The user cannot set a style per app |
+| Dictation UI | Pill, history with search, transcribe again, undo offer | `apps/crastu`, `pkg/shell`, `pkg/views` | Built. Settings per app: not started |
+| Memory | Full-text search over the history | `pkg/store` | Built. Embedded memory: cut |
+| MCP | `dictation_history_search`, `transcribe_file` | `pkg/tools` | Built. `moments_search`: not started |
+| Packaging | App bundle | `scripts/bundle-mac.sh` | Partly. Signed and notarised `.dmg` and the update check: not started |
 
-**Exit criteria**
+**Exit criteria** (none is met yet)
 
 1. Works in VS Code, Chrome, Slack, Terminal, Notes and Mail without losing the clipboard.
 2. Target latency: under 1 s from key-up to text for a 10-second utterance with Whisper Small on an M1 (measured and recorded; a miss is a decision, not a silent slip).
@@ -101,17 +103,19 @@ P0 ──► P1 ──► P2 ──► P3 ──► P4 ──► P5 ──► v1
 
 **Goal:** turn a script into a voiceover with built-in presets or an engine the user brings.
 
-**Before starting:** settle open question 3 (Supertonic upstream is archived: confirm the weights can be pinned and redistributed).
+**State:** not started in Blood, and paused until something needs it ([LANES.md](LANES.md)).
 
-| Area | Scope | Crates |
-|---|---|---|
-| TTS seam | `Synthesizer` with capabilities (presets, languages, streaming, cloning) | `crastu-tts` |
-| Built-in | Supertonic 3, 10 presets, through sherpa-onnx; labelled Conditional (OpenRAIL-M) | `crastu-tts`, `crastu-models` |
-| User engines | Local server (OpenAI speech API or Crastu engine protocol), cloud BYOK, command engine; user declares the licence, the UI shows it (decision 7) | `crastu-tts`, `crastu-sidecar` |
-| Voice studio | Script editor, per-paragraph voice and speed, takes with compare and pick, regenerate one line | `crastu-voice`, `crastu-voice-ui` |
-| Export | WAV and MP3, loudness normalisation, SRT from the script timing | `crastu-voice` |
-| Memory | Remembers preferred voices and settings per project | `crastu-memory` |
-| MCP | `tts_generate`, `voice_list`, `voice_take_pick` | module tools |
+**Before starting:** settle the licence question on the Supertonic weights (upstream is archived: confirm they can be pinned and redistributed).
+
+| Area | Scope |
+|---|---|
+| Contract | A synthesizer service with capabilities (presets, languages, streaming, cloning) |
+| Built-in | Supertonic 3, 10 presets, through sherpa-onnx; labelled Conditional (OpenRAIL-M) |
+| User engines | Local server (OpenAI speech API or Crastu engine protocol), cloud with the user's key, command engine; the user declares the licence, the UI shows it (decision 7) |
+| Voice studio | Script editor, voice and speed per paragraph, takes with compare and pick, regenerate one line |
+| Export | WAV and MP3, loudness normalisation, SRT from the script timing |
+| Memory | Remembers preferred voices and settings per project |
+| MCP | `tts_generate`, `voice_list`, `voice_take_pick` |
 
 **Exit criteria**
 
@@ -123,20 +127,21 @@ P0 ──► P1 ──► P2 ──► P3 ──► P4 ──► P5 ──► v1
 
 **Goal:** from a long video, suggest the best moments and export them as reframed, captioned short clips.
 
-**Before starting:** spike #3 (GPUI video) done; word timestamps confirmed (whisper.cpp DTW or a transducer model).
+| Area | Scope | Packages | Issue | State |
+|---|---|---|---|---|
+| Media | Read, write and copy: Apple first on macOS, an installed FFmpeg for the rest | `native/mac_media`, `pkg/media`, `pkg/media_base` | | Built. Crastu ships no FFmpeg of its own |
+| Reading a video | Cuts, words with times, sounds, faces, text in the picture | `pkg/ingest`, `native/mac_vision`, `native/sherpa` | #28 | Built, closed. Faces, text and named sounds need macOS |
+| Proxies | Smaller copies for the preview | `pkg/proxy` | #32 | Built, closed |
+| Scoring | The user's language model, or rules without one; earlier decisions count | `pkg/clipper` | #31 | Built, closed |
+| Framing | One or two faces, or the whole picture | `apps/film` | | Partly. One still crop per shot; a crop that follows a face is not started |
+| Captions | Three styles, word by word, clear of what apps cover | `pkg/render` | #35 | Built, closed. No coloured emoji, and no shaping for Arabic, Hindi or Thai |
+| Preview | Plays the clip as it will be exported, 30 frames a second or more | `apps/film` | #40 | Built, closed. Speed on a Mac is not measured ([PREVIEW.md](PREVIEW.md)) |
+| Export | 9:16, 1:1 and 16:9, loudness at −14 LUFS, a check of every frame and sample | `apps/film`, `pkg/check` | #29 | Built, closed |
+| Clip page | Suggestions with reasons, preview, accept or reject, cut by words, batch export | `apps/clips`, `pkg/shell`, `pkg/views` | | Built |
+| Timeline projects | Each clip saved as an editable project | | | Not started |
+| MCP | `asset_facts`, `clip_suggest`, `clip_list`, `clip_accept`, `clip_reject`, `clip_move`, `export_check` | `pkg/ingest`, `pkg/clipper`, `pkg/check` | | Built. `clip_export` and `asset_import`: not started |
 
-| Area | Scope | Crates |
-|---|---|---|
-| Media | One `Backend` seam (decision 37): AVFoundation and VideoToolbox first on macOS, FFmpeg 8 LGPL shared builds pinned by sha256 as the fallback and the Windows and Linux default: probe, decode, encode, waveforms, thumbnails | `crastu-media` |
-| Vision | YuNet face detection, scene cuts, tracking, smoothed crop path, hard cuts at scenes | `crastu-vision` |
-| Signals | Transcript with word timestamps, vocal energy, pauses, laughter | `crastu-clipper` |
-| Scoring | LLM rubric when a provider is set, heuristics otherwise; learns from accept and reject through memory | `crastu-clipper`, `crastu-memory` |
-| Captions | Caption model, styles, word-by-word animation, safe areas | `crastu-captions` |
-| Output | 9:16, 1:1 and 16:9 presets, loudness at −14 LUFS, each clip saved as an editable timeline project | `crastu-timeline` (minimal), `crastu-render` (minimal) |
-| Clipper UI | Candidate list with scores and reasons, preview, accept or reject, batch export | `crastu-clipper-ui` |
-| MCP | `clip_suggest`, `clip_list`, `clip_accept`, `clip_reject`, `clip_export`, `asset_import` | module tools |
-
-**Exit criteria**
+**Exit criteria** (1 and 2 are covered by tests and the run on Linux, but not yet with a 60-minute video on a Mac; 3 is not started)
 
 1. A 60-minute talking-head video yields ranked candidates; a 1-minute clip exports with reframing and captions.
 2. Without any provider, heuristics still produce usable suggestions.
@@ -146,14 +151,15 @@ P0 ──► P1 ──► P2 ──► P3 ──► P4 ──► P5 ──► v1
 
 **Goal:** a timeline editor for clips, voice, music and captions, also drivable by agents.
 
-| Area | Scope | Crates |
-|---|---|---|
-| Timeline | Tracks for video, voice, music and captions; trim, split, move, ripple, snapping; undo and redo; autosave | `crastu-timeline` |
-| Render | Pure `render_at(t)`, content-hash frame cache, preview at reduced resolution, music ducking under voice. Slice 1 (motion, caption and title composition, display list, software test rasterizer, frame key) is done; Slice 2 draws with Parley and `vello_cpu` as the reference renderer, Vello on wgpu as an optional preview backend (spike `docs/spikes/render-gpu-measurements.md`, decision 41) | `crastu-render` |
-| Export | Presets per platform, background export through jobs, progress and cancel | `crastu-render`, `crastu-jobs` |
-| Integration | Voiceovers from P2 and clips from P3 drop straight onto the timeline | `crastu-editor-ui` |
-| Editor UI | Timeline, viewer, media bin, inspector for the selected item | `crastu-editor-ui` |
-| MCP | `timeline_get` (resource), `timeline_apply_edits` (batch with dry-run diff), `export_render` | module tools |
+| Area | Scope | Packages | State |
+|---|---|---|---|
+| Timeline | Tracks for video, voice, music and captions; trim, split, move, ripple, snapping; undo and redo; autosave | | Not built |
+| Render | A composition and a time in, a picture out; frame cache; the same function for preview and export | `pkg/render` | Parts only: used by the clipper |
+| Sound | Clips, fades, music ducking under voice, limiter, loudness | `pkg/mix` | Parts only: used by the clipper |
+| Export | Presets per platform, in the background, with progress and cancel | `apps/film`, `pkg/jobs` | Parts only: for clips |
+| Integration | Voiceovers from P2 and clips from P3 drop straight onto the timeline | | Not started |
+| Editor UI | Timeline, viewer, media bin, inspector for the selected item | | Not started |
+| MCP | `timeline_get` (resource), `timeline_apply_edits` (batch with dry-run diff), `export_render` | | Not started |
 
 **Exit criteria**
 
@@ -165,12 +171,14 @@ P0 ──► P1 ──► P2 ──► P3 ──► P4 ──► P5 ──► v1
 
 **Goal:** everything from P1 to P4 on Windows 11.
 
+**State:** not started, and paused. Blood lists Windows as experimental, so its state is checked again before planning.
+
 | Area | Scope |
 |---|---|
 | Input | Low-level keyboard hook, `SendInput` paste and typing, focus capture |
 | Permissions | Microphone privacy settings, guidance where Windows needs it |
 | Audio | WASAPI capture and loopback |
-| Video | CPU frame copy for preview in v0.5; texture path later (open question 2) |
+| Video | Reading and writing with FFmpeg or Media Foundation |
 | Secrets | Windows Credential Manager |
 | Packaging | Signed installer, update check |
 | CI | Windows runner added to the required checks |
@@ -194,36 +202,36 @@ Not scheduled. Each idea gets a design and a decision before it moves into a pha
 
 | Idea | Note |
 |---|---|
-| Dub and translation | Transcript, translate with BYOK, re-voice with P2 engines, lip timing |
-| Meeting capture | System audio per app (`screencapturekit` on macOS), notes into memory |
-| On-device voice cloning | Only with a model whose weights allow commercial use (open question 4); Pocket TTS qualifies as an opt-in download with a consent dialog (decision 38, spike #27) |
-| Plugins | WebAssembly components (wasmtime, versioned WIT) for light plugins; command engines for heavy ones |
-| Linux | After Windows; Wayland input and paste need their own spike |
-| Mobile | New front end over `crastu-app` through flutter_rust_bridge (or UniFFI); host runs in process (decision 22) |
-| Optional sync | `crastu-sync` to a hosted memory service, off by default |
+| Dub and translation | Transcript, translate with the user's model, re-voice with P2 engines, lip timing |
+| Meeting capture | System audio per app (ScreenCaptureKit on macOS), notes into memory |
+| On-device voice cloning | Only with a model whose weights allow commercial use; Pocket TTS qualifies as an opt-in download with a consent dialog (decision 38, spike #27) |
+| Plugins | WebAssembly components for light plugins; command engines for heavy ones |
+| Linux | After Windows; Wayland input and paste need their own spike. Today it builds for tests |
+| Mobile | Paused with decision 42 until it is scheduled |
+| Memory | uteke is written in Rust, so it would be reached over MCP as a separate program ([BLOOD-PLAN.md](BLOOD-PLAN.md)) |
+| Optional sync | To a hosted memory service, off by default |
 | MCP over HTTP | Local Streamable HTTP on 127.0.0.1 with bearer token and Origin check, next to stdio |
-| Web | Last of all platforms (decision 26): a remote front end over the host and `crastu-app` state, not a WebAssembly port of the GPUI UI. Dictation stays desktop-only |
+| Web | Last of all platforms (decision 26). Dictation stays desktop-only |
 
 ## Work that runs through every phase
 
 | Track | In every phase |
 |---|---|
-| Design | Screens for the phase in the design canvas first; components added to `crastu-ui`, never styled ad hoc |
-| MCP | Each new module registers its tools, with risk tiers and tests through the stdio shim |
+| Design | Screens for the phase from the design boards first; components go into `pkg/design`, never styled ad hoc |
+| MCP | Each new module registers its tools, with risk tiers and tests |
 | Memory | Each module decides what it remembers and how agents can query it |
-| Licences | Model catalogue entries with licence and commercial flag; `cargo deny` on every pull request |
-| Mobile readiness | Domain and app crates keep compiling for iOS and Android (`cargo xtask mobile-check`) |
-| Quality | Unit tests in each crate, an end-to-end test per MCP tool, CI green before merge |
-| Docs | `ARCHITECTURE.md` and `DECISIONS.md` updated in the same pull request as the change |
+| Licences | Model catalogue entries and native pins with licence and commercial flag |
+| Quality | Tests in each package, the local gate green before merge, the macOS run before a hands-on test |
+| Docs | [ARCHITECTURE.md](ARCHITECTURE.md), this page and [DECISIONS.md](DECISIONS.md) change with the code |
 
 ## Risks
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| Two ONNX Runtimes in one process (sherpa-onnx and uteke) | Crashes or doubled memory | Spike #2; fallbacks: embedder out of process, or provider embeddings |
-| GPUI is pre-1.0 and changes often | Breaking upgrades | Pin `gpui-component` and `gpui-pre` together, upgrade on purpose, keep UI thin over `crastu-app` |
-| Supertonic upstream archived | Cannot update or redistribute | Confirm licence before P2; the `Synthesizer` seam allows a replacement |
-| FFmpeg packaging and LGPL duties | Licence breach or broken builds | Shared builds only, pinned by sha256, licence notice in the app |
-| macOS permissions (TCC) confuse users | Dictation looks broken | Onboarding checks each permission live and explains how to grant it |
-| Windows video preview performance | Choppy editor on Windows | CPU copy for v0.5, texture path researched in parallel |
-| No commercially clean cloning model | Feature gap against other apps | Keep cloning user-installed with licence badges (decision 7) |
+| Problems that only show on a Mac are found late | Rework across many parts | The macOS job tests every shim; [MAC-TEST.md](MAC-TEST.md) is the next step |
+| Blood is pre-alpha and changes between versions | Breaking upgrades, compiler bugs | Exact version pinned; upgrades in a change of their own, between phases |
+| macOS permissions confuse users, and macOS 27.3 split the one for pasting | Dictation looks broken | Onboarding checks each permission live; the 27.3 steps are in [MAC-TEST.md](MAC-TEST.md) |
+| The app is not signed with an Apple certificate | macOS blocks the first start and asks for permissions again after each build | A signing identity before v0.1 |
+| No FFmpeg is shipped | Some formats cannot be read on a Mac without it | Apple's frameworks first, a clear message otherwise; shipping an LGPL build is open (decision 37) |
+| Supertonic upstream archived | Cannot update or redistribute | Confirm the licence before P2; a synthesizer contract allows a replacement |
+| No commercially clean cloning model in the installer | Feature gap against other apps | Keep cloning user-installed with licence badges (decision 7) |

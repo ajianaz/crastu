@@ -1,6 +1,6 @@
 # Crastu in Blood: execution plan
 
-Status: **accepted** (2026-12-31). The owner decided that Crastu is rewritten entirely in [Blood](https://github.com/anomalyco/blood), and that a solo project does not need a strict pull request process. [ROADMAP.md](ROADMAP.md) and [ARCHITECTURE.md](ARCHITECTURE.md) still describe the Rust version; B2 rewrites them.
+Status: **accepted** (2026-12-31). The owner decided that Crastu is rewritten entirely in [Blood](https://github.com/anomalyco/blood), and that a solo project does not need a strict pull request process. [ARCHITECTURE.md](ARCHITECTURE.md) and [ROADMAP.md](ROADMAP.md) describe what is built; the layout in section 4 below is the plan from before the work and differs from it in places.
 
 The product does not change: scope, licence rules, no telemetry, bring-your-own-key and the approval policy are the same. What changes is the language, the order of work and the gate.
 

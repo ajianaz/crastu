@@ -42,7 +42,7 @@ Lanes on the integrator's machine are limited to four, so they do not slow each 
 | Wave | Lanes | Starts when |
 |---|---|---|
 | 3 | Merged: views, wiring, menu bar item, reopen, Keychain, model choice, cleanup provider, agent host switch, approval window, fonts | Waves 1 and 2 are merged |
-| 4 | Removal of the Rust code, ARCHITECTURE.md for Blood | The ports are merged and the owner agrees |
+| 4 | Removal of the Rust code. ARCHITECTURE.md and ROADMAP.md describe the Blood version since 2027-01-01 | The ports are merged and the owner agrees |
 | 5 | Next: the hands-on test on the owner's Mac, [MAC-TEST.md](MAC-TEST.md) | The app is assembled |
 
 ## Wave 6: the engines behind the clipper and the editor

@@ -35,7 +35,9 @@ Two parts stay outside Blood because nothing else exists: thin Objective-C shims
 | [docs/DESIGN.md](docs/DESIGN.md) | Design system v1: principles, tokens, components, screens |
 | [docs/design/](docs/design/README.md) | Design boards as HTML and screenshots, tokens as JSON |
 | [docs/BLOOD-PLAN.md](docs/BLOOD-PLAN.md) | The move to Blood: layout, module map, phases, risks |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Architecture of the Rust version: seams, MCP, data flows. Rewritten once the ports are in |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Architecture: layers and rules, threads, data flows, storage and network, known limits |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Phases with goals, state and exit criteria |
+| [docs/archive/ARCHITECTURE-rust.md](docs/archive/ARCHITECTURE-rust.md) | Architecture of the frozen Rust version, as a reference |
 | [docs/DECISIONS.md](docs/DECISIONS.md) | Decision log |
 | [docs/research/](docs/research/) | Research notes by topic (auto-clipper, MCP, media pipeline, speech, Rust ecosystem), each with a prior-art table and sources |
 
