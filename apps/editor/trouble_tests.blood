@@ -6,7 +6,8 @@ priv fn swapped(mut u: User, dir: str) needs { Stage, shell.Editor, std.sys.Fs, 
     let preset = shell.ExportPreset { format: .Tall }
     let (b, link) = (file(dir, "cam B.mp4"), file(dir, "link.mp4"))
     std.sys.write_text(file(dir, "cam C.mp4"), "film 25")?
-    std.sys.Fs.symlink(file(dir, "cam C.mp4"), link)?
+    std.sys.write_text(file(dir, "cam D.mp4"), "film 26")?
+    std.sys.Fs.symlink(file(dir, "cam D.mp4"), link)?
     Stage.change(.HoldMaking { on: true })
     for (name, path) in [("First", file(dir, "cam A.mp4")), ("Second", b.clone())] {
         let p = with_files(mut u, name, [path.clone()])
@@ -20,17 +21,35 @@ priv fn swapped(mut u: User, dir: str) needs { Stage, shell.Editor, std.sys.Fs, 
     let p = until_open(u) { x => x.export is .Some(e) && !(e.state is .Waiting | .Running { .. }) }
     assert p.export is .Some(e) && e.state is .Failed { reason } && reason.starts_with("cam B.mp4 was changed")
     assert Stage.props().made.len() == 1 && [e.name.clone() for e in std.sys.Fs.list(file(dir, "out"))?] == ["First 9x16.mp4"]
+    // The same content put back from a copy is still it.
+    let c = file(dir, "cam C.mp4")
+    p = with_files(mut u, "Copied", [c.clone()])
+    ask(mut u, .AddMedia { media: p.media[0].id.clone(), track: .None, at_us: .None, ripple: .Off })
+    ask(mut u, .Duplicate { project: p.id.clone() })
+    let copy = (settle(u).projects.filter { x => x.name == "Copied copy" })[0].id.clone()
+    Stage.change(.HoldMaking { on: true })
+    ask(mut u, .ExportProject { preset, anyway: false })
+    let _ = until_open(u) { x => x.export is .Some(e) && e.state is .Running { .. } && Stage.props().made.len() == 2 }
+    ask(mut u, .Open { project: copy })
+    ask(mut u, .ExportProject { preset, anyway: false })
+    let _ = until_open(u) { x => x.name == "Copied copy" && x.export is .Some(e) && e.state is .Waiting }
+    // Put there under the first export too, which ends that one: it was being read.
+    std.sys.write_text("$c.new", "film 25")?
+    std.sys.Fs.rename("$c.new", c)?
+    Stage.change(.HoldMaking { on: false })
+    p = until_open(u) { x => x.export is .Some(e) && !(e.state is .Waiting | .Running { .. }) }
+    assert p.export is .Some(e) && e.state == .Done { file: "Copied copy 9x16.mp4" }
     // While it is rendered, a link gets another file.
     p = with_files(mut u, "Third", [link.clone()])
     ask(mut u, .AddMedia { media: p.media[0].id.clone(), track: .None, at_us: .None, ripple: .Off })
     Stage.change(.HoldMaking { on: true })
     ask(mut u, .ExportProject { preset, anyway: false })
-    let _ = until_open(u) { x => x.export is .Some(e) && e.state is .Running { .. } && Stage.props().made.len() == 2 }
+    let _ = until_open(u) { x => x.export is .Some(e) && e.state is .Running { .. } && Stage.props().made.len() == 4 }
     std.sys.Fs.remove(link)?
     std.sys.Fs.symlink(b, link)?
     Stage.change(.HoldMaking { on: false })
     p = until_open(u) { x => x.export is .Some(e) && !(e.state is .Waiting | .Running { .. }) }
-    assert p.export is .Some(e) && e.state is .Failed { .. } && std.sys.Fs.list(file(dir, "out"))?.len() == 1
+    assert p.export is .Some(e) && e.state is .Failed { .. } && std.sys.Fs.list(file(dir, "out"))?.len() == 2
 }
 
 test "an export of a file that was changed after the order leaves no file" { provide { Machine, StageLive } { run_in_folder([.Swapped])? } }
@@ -90,6 +109,25 @@ priv fn snaps(mut u: User, dir: str) needs { Stage, shell.Editor, std.sys.Clock 
     ask(mut u, .Split { item: v[0].id, at_us: 5_030_000 })
     assert items_on(now(u), "V1")[0].length_us == 5_000_000
 }
+
+priv fn steps(mut u: User, dir: str) needs { Stage, shell.Editor, std.sys.Clock } {
+    let p = with_files(mut u, "Trip", [file(dir, "cam A.mp4")])
+    // On a track that is there already, so the project keeps its 30 frames.
+    ask(mut u, .AddTrack { kind: .Video })
+    ask(mut u, .AddMedia { media: p.media[0].id.clone(), track: .Some(now(u).tracks[0].id), at_us: .None, ripple: .Off })
+    ask(mut u, .Play)
+    p = now(u)
+    assert p.fps_num == 30
+    // Frame 1 begins at 33,333, which the player counts in whole samples.
+    Stage.change(.At { us: 33_312 })
+    ask(mut u, .Step { frames: 1 })
+    let _ = settle(u)
+    assert shell.Editor.playback().at_us == 66_667
+    ask(mut u, .Split { item: items_on(p, "V1")[0].id, at_us: 33_312 })
+    assert items_on(now(u), "V1")[0].length_us == 33_333
+}
+
+test "a step from where the player stopped goes to the next frame" { provide { Machine, StageLive } { run_in_folder([.Steps])? } }
 
 test "edges snap to what stays, and a playhead is on the frame that shows" { provide { Machine, StageLive } { run_in_folder([.Snaps])? } }
 
@@ -153,6 +191,26 @@ test "a description that cannot be read or is of a newer Crastu is not written o
     }
 }
 
+test "only bad content is set aside, and never over what was set aside before" {
+    provide { Machine } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-editor")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let folder = folder_of(tmp.path(), core.new_id<core.Project>()?.uuid.text())
+        let about = std.path.join(folder, ABOUT_FILE)
+        std.sys.Fs.make_dir_all(folder)?
+        timeline.Project.new(30, 1, 1080, 1920)?.save(std.path.join(folder, PROJECT_FILE))?
+        for text in ["{1", "{2"] {
+            std.sys.write_text(about, text)?
+            assert read_entries(tmp.path())?[0].problem is .None && !std.sys.Fs.exists(about)?
+        }
+        assert std.sys.Fs.read_text(std.path.join(folder, DAMAGED_FILE))? == "{1" && std.sys.Fs.read_text(std.path.join(folder, "about.damaged 2.json"))? == "{2"
+        // What is there cannot be read as a file, whatever is in it.
+        std.sys.Fs.make_dir_all(about)?
+        let all = read_entries(tmp.path())?
+        assert all.len() == 1 && all[0].problem is .Some(why) && why.contains(ABOUT_FILE) && std.sys.Fs.exists(about)?
+    }
+}
+
 /// Every project that is held, the one that goes last at the end.
 priv fn held_ids(b: Book) -> Vec<str> { [h.id.clone() for h in b.held] }
 
@@ -175,6 +233,20 @@ test "undo goes by when the user used a project last, and not for what agents re
         b.open = .Some("d")
         show_project(mut b, .Some("z"))
         assert held_ids(b) == ["f", "g", "h", "a", "y", "i", "d", "z"]
+    }
+}
+
+test "a change by an agent that the user agreed to is a use of the project" {
+    provide { Machine, StageLive, FakeLibrary, Board.Live } {
+        let b = Book {}
+        let p = timeline.Project.new(30, 1, 1080, 1920)?
+        for id in ["a", "b", "c"] { b.entries.push(Entry { id: id.clone(), about: About { name: id.clone() } }); let _ = keep_held(mut b, id, p, id != "b") }
+        for project in ["a", "b"] {
+            let id = core.new_id<core.Job>()?.uuid
+            Board.put_wish(id, .Apply { proposal: Proposal { project: project.clone(), name: project.clone(), version: version_of(p), edits: r#"[{"do":"add_track","kind":"video"}]"#, changes: [] } })
+            serve_agent(mut b, Place { projects: "", exports: "" }, id)
+            assert Board.answer(id) is .Some(.Done { .. }) && b.held[2].id == project && b.held[2].for_user && b.held[2].editor.can_undo()
+        }
     }
 }
 
@@ -235,7 +307,7 @@ test "at the end every project is tried, whatever the others do" {
         for n in 0..12u64 { Board.store(if n % 3 == 2 { "good$n" } else { "bad$n" }, Store { about: .Some(About { name: "$n" }) }, n, 0) }
         Board.end_saving()
         provide { BadPlaces } { keep(tmp.path()) }
-        for n in [2u64, 5, 8, 11] { assert read_about(tmp.join("good$n")?)? is .Some(a) && a.name == "$n" }
+        for n in [2u64, 5, 8, 11] { assert read_about(tmp.join("good$n")?)? is .Good { about } && about.name == "$n" }
         assert Stage.props().writes == 8 * LAST_TRIES
     }
 }
