@@ -1,0 +1,72 @@
+/// A project that is being edited, with undo and redo.
+namespace timeline
+
+/// Steps that can be undone. Each one keeps the whole project from before it, a few hundred kilobytes at
+/// the most items allowed, so that undo gives back exactly what was there.
+pub const MAX_STEPS: u64 = 100
+
+/// One list of edits is one step, whoever sent it.
+pub struct Editor {
+    priv project: Project
+    /// The states before each step, the last step at the end.
+    priv past: Vec<Project> = []
+    /// The states that were undone, the next one to redo at the end.
+    priv future: Vec<Project> = []
+    /// The last step belongs to this drag, which still goes on.
+    priv dragging: Option<u64> = .None
+}
+
+/// Takes a project as it is opened: nothing to undo.
+pub fn Editor.new(move project: Project) -> Editor { Editor { project } }
+
+pub fn Editor.project(e: Editor) -> view Project { e.project }
+
+pub fn Editor.can_undo(e: Editor) -> bool { !e.past.is_empty() }
+
+pub fn Editor.can_redo(e: Editor) -> bool { !e.future.is_empty() }
+
+/// Makes all of `edits` as one step, or none of them. Edits that change nothing are no step.
+pub fn Editor.apply(mut e: Editor, edits: [Edit]) -> Vec<Change> fails { EditError } {
+    let Edited { project, changes } = apply(e.project, edits)?
+    e.dragging = .None
+    if changes.is_empty() { return changes }
+    if e.past.len() == MAX_STEPS { let _ = e.past.try_remove(0) }
+    e.past.push(std.mem.replace(mut e.project, move project))
+    e.future.clear()
+    changes
+}
+
+/// For an edge or an item under the mouse. All calls with the same `drag` in a row are one step, and each
+/// takes the place of the one before: `edits` start from the project as it was when the drag began, so
+/// nothing adds up on the way. After a refusal the last position that worked stays.
+pub fn Editor.drag(mut e: Editor, drag: u64, edits: [Edit]) -> Vec<Change> fails { EditError } {
+    if e.dragging != Option.Some(drag) {
+        let changes = e.apply(edits)?
+        if !changes.is_empty() { e.dragging = .Some(drag) }
+        return changes
+    }
+    let Edited { project, changes } = apply(e.past[e.past.len() - 1], edits)?
+    e.project = project
+    // Back where it began: there is no step.
+    if changes.is_empty() {
+        e.project = e.past.pop() ?? return changes
+        e.dragging = .None
+    }
+    changes
+}
+
+/// False when there is nothing to undo.
+pub fn Editor.undo(mut e: Editor) -> bool {
+    e.dragging = .None
+    let before = e.past.pop() ?? return false
+    e.future.push(std.mem.replace(mut e.project, move before))
+    true
+}
+
+/// False when there is nothing to redo.
+pub fn Editor.redo(mut e: Editor) -> bool {
+    e.dragging = .None
+    let after = e.future.pop() ?? return false
+    e.past.push(std.mem.replace(mut e.project, move after))
+    true
+}

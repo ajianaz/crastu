@@ -1,0 +1,166 @@
+namespace timeline
+
+test "the fixture is what it says" {
+    let p = three()
+    p.check()?
+    assert at(p, 8) == (0.0, 10.0, 5.0) && at(p, 10) == (20.0, 10.0, 40.0) && at(p, 11) == (0.0, 30.0, 0.0)
+    assert p.length_us() == 30 * S && p.next_id == 12
+}
+
+test "remove leaves a gap, or closes it on one track or on all" {
+    let p = done(three(), [.Add { track: V2, start_us: 21 * S, length_us: S, content: media(TALK, 0) }])
+    let gap = done(p, [.Remove { item: 9 }])
+    assert gap.item(9).is_none() && at(gap, 10).0 == 20.0
+    let track = done(p, [.Remove { item: 9, ripple: .Track }])
+    assert at(track, 10).0 == 10.0 && at(track, 8).0 == 0.0 && at(track, 12).0 == 21.0
+    let all = done(p, [.Remove { item: 9, ripple: .All }])
+    assert at(all, 10).0 == 10.0 && at(all, 12).0 == 11.0 && at(all, 11).1 == 30.0
+}
+
+test "a ripple never reorders or overlaps another track" {
+    // Something short inside the gap that closes, and something later that would land on top of it or in front of it.
+    for length in [1u64, 5] {
+        let p = done(three(), [
+            .Add { track: MUSIC, start_us: 15 * S, length_us: 3 * S, content: media(SONG, 0) },
+            .Add { track: MUSIC, start_us: 20 * S, length_us: length * S, content: media(SONG, 0) },
+        ])
+        assert why(p, [.Remove { item: 9, ripple: .All }]) == "item 13 would overlap item 12"
+        assert why(p, [.Remove { item: 9, ripple: .Track }]) == ""
+    }
+}
+
+test "add needs room, or makes it" {
+    let p = three()
+    let new = Edit.Add { track: V1, start_us: 10 * S, length_us: 2 * S, content: media(TALK, 0) }
+    assert why(p, [new]) == "item 9 would overlap item 12"
+    let made = done(p, [.Add { track: V1, start_us: 10 * S, length_us: 2 * S, content: media(TALK, 0), ripple: .Track }])
+    assert at(made, 12).0 == 10.0 && at(made, 9).0 == 12.0 && at(made, 10).0 == 22.0 && at(made, 8).0 == 0.0
+}
+
+test "move goes to another time and track of the same kind" {
+    let p = three()
+    assert at(done(p, [.Move { item: 8, to_us: 30 * S }]), 8) == (30.0, 10.0, 5.0)
+    let up = done(p, [.Move { item: 9, to_us: 3 * S, track: .Some(V2) }])
+    assert up.tracks[1].items.len() == 1 && up.tracks[0].items.len() == 2 && at(up, 9) == (3.0, 10.0, 20.0)
+    // The sound of a film can go to a voice track.
+    assert why(p, [.Move { item: 9, to_us: 3 * S, track: .Some(VOICE) }]) == ""
+    assert why(p, [.Move { item: 8, to_us: 5 * S }]) == "item 9 would overlap item 8"
+    assert why(p, [.Move { item: 8, to_us: 0, track: .Some(CAPTIONS) }]) == "item 8 does not belong on a captions track"
+    assert why(p, [.Move { item: 11, to_us: 0, track: .Some(V2) }]) == "item 11 does not belong on a video track"
+    assert why(p, [.Move { item: 8, to_us: 0, track: .Some(99) }]) == "there is no track 99"
+}
+
+test "trim moves one edge and keeps the rest in place" {
+    let p = three()
+    assert at(done(p, [.Trim { item: 9, edge: .Start, to_us: 12 * S }]), 9) == (12.0, 8.0, 22.0)
+    assert at(done(p, [.Trim { item: 9, edge: .End, to_us: 17 * S }]), 9) == (10.0, 7.0, 20.0)
+    // Out again, as far as the source and the neighbours let it.
+    let alone = done(p, [.Remove { item: 8 }, .Remove { item: 10 }])
+    assert at(done(alone, [.Trim { item: 9, edge: .Start, to_us: 4 * S }]), 9) == (4.0, 16.0, 14.0)
+    assert why(p, [.Trim { item: 9, edge: .Start, to_us: 4 * S }]) == "item 9 would overlap item 8"
+    assert why(done(p, [.Move { item: 8, to_us: 30 * S }]), [.Trim { item: 8, edge: .End, to_us: 86 * S }]) == "item 8 would go past the end of source 1"
+    let early = done(p, [.Move { item: 8, to_us: 40 * S }])
+    assert why(early, [.Trim { item: 8, edge: .Start, to_us: 34 * S }]) == "item 8 would begin before its source"
+    assert why(p, [.Trim { item: 9, edge: .End, to_us: 10 * S }]) == "nothing of item 9 would be left"
+    assert why(p, [.Trim { item: 9, edge: .Start, to_us: 25 * S }]) == "nothing of item 9 would be left"
+}
+
+test "a ripple trim moves what follows by the same amount" {
+    let p = three()
+    let head = done(p, [.Trim { item: 9, edge: .Start, to_us: 12 * S, ripple: .Track }])
+    assert at(head, 9) == (10.0, 8.0, 22.0) && at(head, 10).0 == 18.0 && at(head, 8).0 == 0.0
+    let tail = done(p, [.Trim { item: 9, edge: .End, to_us: 23 * S, ripple: .Track }])
+    assert at(tail, 9) == (10.0, 13.0, 20.0) && at(tail, 10).0 == 23.0
+}
+
+test "split plays the same as before" {
+    let p = done(three(), [.Set { item: 9, fade_in_us: .Some(7), fade_out_us: .Some(9), volume: .Some(50), framing: .Some(.Whole) }])
+    let cut = done(p, [.Split { item: 9, at_us: 13 * S }])
+    assert at(cut, 9) == (10.0, 3.0, 20.0) && at(cut, 12) == (13.0, 7.0, 23.0)
+    let .Some((_, left)) = cut.item(9) else { assert false; return }
+    let .Some((_, right)) = cut.item(12) else { assert false; return }
+    assert left.content is .Media { fade_in_us: 7, fade_out_us: 0, volume: 50, framing: .Whole, .. }
+    assert right.content is .Media { fade_in_us: 0, fade_out_us: 9, volume: 50, framing: .Whole, .. }
+    for t in [10 * S, 13 * S - 1, 13 * S, 19 * S] {
+        assert cut.seen_at(t).map { move s => s.source_us } == p.seen_at(t).map { move s => s.source_us }
+    }
+    assert why(p, [.Split { item: 9, at_us: 10 * S }]) == "the cut is not inside item 9"
+    assert why(p, [.Split { item: 9, at_us: 20 * S }]) == "the cut is not inside item 9"
+}
+
+test "another speed plays the same part of the source" {
+    let p = three()
+    let fast = done(p, [.Set { item: 9, speed: .Some(200), ripple: .Track }])
+    assert at(fast, 9) == (10.0, 5.0, 20.0) && at(fast, 10).0 == 15.0
+    assert at(done(fast, [.Trim { item: 9, edge: .Start, to_us: 11 * S }]), 9) == (11.0, 4.0, 22.0)
+    assert why(p, [.Set { item: 9, speed: .Some(50) }]) == "item 10 would overlap item 9"
+    assert why(p, [.Set { item: 9, speed: .Some(0) }]) == "the speed of item 9 must be 25 to 400 percent"
+}
+
+test "a property only goes where it belongs" {
+    let p = three()
+    assert why(p, [.Set { item: 11, look: .Some(.Karaoke) }]) == ""
+    assert why(p, [.Set { item: 11, volume: .Some(3) }]) == "item 11 is a caption and has only a look"
+    assert why(p, [.Set { item: 9, look: .Some(.Bold) }]) == "item 9 has no caption look"
+    assert why(p, [.Set { item: 9, volume: .Some(401) }]) == "the volume of item 9 must be 0 to 400 percent"
+    assert why(p, [.Set { item: 9, framing: .Some(.Crop { x: 5000, y: 0, width: 5001, height: 1 }) }]) == "the crop of item 9 is not inside the picture"
+    assert why(p, [.Set { item: 9, framing: .Some(.Crop { x: 5000, y: 0, width: 5000, height: 1 }) }]) == ""
+}
+
+test "corrections stay sorted, one for a word" {
+    let p = done(tracks_only(), [
+        .Correct { source: TALK, word: 7, text: .Some("b") }, .Correct { source: TALK, word: 2, text: .Some("") },
+        .Correct { source: TALK, word: 7, text: .Some("c") },
+    ])
+    assert p.sources[0].corrections == [Correction { word: 2, text: "" }, Correction { word: 7, text: "c" }]
+    assert done(p, [.Correct { source: TALK, word: 2 }]).sources[0].corrections.len() == 1
+    assert why(p, [.Correct { source: 99, word: 2 }]) == "there is no source 99"
+}
+
+test "a list of edits is made whole or not at all, and says which one failed" {
+    let p = three()
+    let edits: Vec<Edit> = [.Remove { item: 8 }, .Split { item: 9, at_us: 12 * S }, .Remove { item: 8 }]
+    let .Err(e) = (try apply(p, edits)) else { assert false; return }
+    assert e == EditError { edit: .Some(2), reason: "there is no item 8" }
+    assert p == three()
+    // A later edit can use what an earlier one made.
+    assert at(done(p, [.Split { item: 9, at_us: 12 * S }, .Remove { item: 12 }]), 9) == (10.0, 2.0, 20.0)
+    let many: Vec<Edit> = []
+    for _ in 0..MAX_EDITS + 1 { many.push(.Remove { item: 8 }) }
+    assert why(p, many) == "more than 1000 edits at once"
+}
+
+test "numbers from outside cannot overflow" {
+    let p = three()
+    let big = std.u64.MAX
+    for edit in [
+        Edit.Add { track: V2, start_us: big, length_us: big, content: media(TALK, big), ripple: .All },
+        .Add { track: V2, start_us: 0, length_us: S, content: media(TALK, big) },
+        .Move { item: 8, to_us: big }, .Trim { item: 8, edge: .End, to_us: big, ripple: .All }, .Split { item: 8, at_us: big },
+        .Set { item: 8, speed: .Some(std.u32.MAX) }, .Set { item: 8, fade_in_us: .Some(big) },
+        .AddSource { fingerprint: "", path: "", length_us: big }, .Correct { source: TALK, word: big, text: .Some("") },
+        .Add { track: V2, start_us: MAX_TIME_US, length_us: S, content: media(TALK, 0) },
+        .Set { item: 8, framing: .Some(.Crop { x: 1, y: 1, width: std.u32.MAX, height: 1 }) },
+    ] { assert why(p, [edit.clone()]) != "" }
+}
+
+test "the changes name what is different" {
+    let edits: Vec<Edit> = [
+        .Remove { item: 8 }, .Move { item: 9, to_us: 2 * S, track: .Some(V2) }, .Set { item: 10, volume: .Some(80) },
+        .Split { item: 11, at_us: 5 * S }, .Correct { source: TALK, word: 3, text: .Some("Crastu") },
+    ]
+    let lines = apply(three(), edits)?.changes.map { c => c.text() }
+    assert lines == [
+        r#"item 8 removed: {"track":3,"start_us":0,"length_us":10000000,"content":{"is":"media","source":1,"from_us":5000000,"speed":100,"volume":100,"fade_in_us":0,"fade_out_us":0,"framing":{"is":"one_face"}}}"#,
+        "item 9.track: 3 -> 4", "item 9.start_us: 10000000 -> 2000000", "item 10.content.volume: 100 -> 80",
+        "item 11.length_us: 30000000 -> 5000000", r#"word 3 of source 1 added: "Crastu""#,
+        r#"item 12 added: {"track":7,"start_us":5000000,"length_us":25000000,"content":{"is":"captions","look":"bold"}}"#,
+    ]
+}
+
+test "edits are JSON for agents" {
+    let text = r#"[{"do":"trim","item":9,"edge":"end","to_us":17000000,"ripple":"track"},{"do":"set","item":10,"volume":40}]"#
+    let edits = std.json.decode<Vec<Edit>>(text)?
+    assert edits == [Edit.Trim { item: 9, edge: .End, to_us: 17 * S, ripple: .Track }, .Set { item: 10, volume: .Some(40) }]
+    assert (try std.json.decode<Vec<Edit>>(r#"[{"do":"remove","item":9,"ripples":"track"}]"#)).is_err()
+}

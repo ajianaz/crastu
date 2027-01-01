@@ -1,0 +1,106 @@
+/// The rules every project keeps, in one place. Edits and files go through `Project.check`.
+namespace timeline
+
+/// A day.
+pub const MAX_TIME_US: u64 = 86_400_000_000
+pub const MAX_SIDE: u32 = 16384
+pub const MAX_SPEED: u32 = 400
+pub const MIN_SPEED: u32 = 25
+pub const MAX_VOLUME: u32 = 400
+
+// Agents send edits and files come from anywhere, so the numbers and lengths have an end. They are far
+// above what a film needs.
+pub const MAX_ITEMS: u64 = 5000
+pub const MAX_TRACKS: u64 = 50
+pub const MAX_SOURCES: u64 = 500
+/// Of all sources together.
+pub const MAX_CORRECTIONS: u64 = 5000
+/// In bytes, as a path or a corrected word.
+priv const MAX_PATH: u64 = 4096
+priv const MAX_WORD: u64 = 1000
+/// Of a fraction of frames, as in `render`.
+priv const MAX_RATE: u32 = 1_000_000
+/// The largest integer that every JSON reader keeps.
+priv const MAX_ID: u64 = 9_007_199_254_740_991
+
+/// Why something is not done. It names ids and numbers, never a path or a word.
+@derive(Eq, Show)
+pub struct Refused { pub reason: str }
+
+/// Nothing overlaps, every stretch is inside its source, everything is on a track of its kind and in
+/// order, and all numbers are within their limits.
+pub fn Project.check(p: Project) fails { Refused } {
+    let rate = p.fps_den > 0 && p.fps_num >= p.fps_den && p.fps_num <= MAX_RATE && p.fps_num / p.fps_den <= 1000
+    if !rate { fail Refused { reason: "the frame rate must be 1 to 1000" } }
+    if p.width == 0 || p.height == 0 || p.width > MAX_SIDE || p.height > MAX_SIDE {
+        fail Refused { reason: "a side of the frame must be 1 to $MAX_SIDE" }
+    }
+    if p.next_id > MAX_ID { fail Refused { reason: "there are no more ids" } }
+    if p.sources.len() > MAX_SOURCES { fail Refused { reason: "more than $MAX_SOURCES sources" } }
+    if p.tracks.len() > MAX_TRACKS { fail Refused { reason: "more than $MAX_TRACKS tracks" } }
+
+    let ids: Vec<u64> = []
+    let corrections: u64 = 0
+    for i in 0..p.sources.len() {
+        let s = p.sources[i]
+        // `Project.source` relies on the order.
+        if i > 0 && s.id <= p.sources[i - 1].id { fail Refused { reason: "the sources are out of order" } }
+        ids.push(s.id)
+        check_source(s)?
+        corrections += s.corrections.len()
+    }
+    if corrections > MAX_CORRECTIONS { fail Refused { reason: "more than $MAX_CORRECTIONS corrected words" } }
+    let items: u64 = 0
+    for t in p.tracks {
+        ids.push(t.id)
+        items += t.items.len()
+        if items > MAX_ITEMS { fail Refused { reason: "more than $MAX_ITEMS items" } }
+        for i in 0..t.items.len() {
+            let item = t.items[i]
+            ids.push(item.id)
+            check_item(p, t.kind, item)?
+            if i > 0 && item.start_us < t.items[i - 1].end_us() {
+                fail Refused { reason: "item ${item.id} would overlap item ${t.items[i - 1].id}" }
+            }
+        }
+    }
+    ids.sort()
+    for i in 0..ids.len() {
+        let again = i > 0 && ids[i] == ids[i - 1]
+        if again || ids[i] == 0 || ids[i] >= p.next_id { fail Refused { reason: "the id ${ids[i]} is not sound" } }
+    }
+}
+
+priv fn check_source(s: Source) fails { Refused } {
+    if s.length_us == 0 { fail Refused { reason: "source ${s.id} is empty" } }
+    if s.length_us > MAX_ID { fail Refused { reason: "source ${s.id} is too long" } }
+    if s.path.len() > MAX_PATH || s.fingerprint.len() > MAX_PATH { fail Refused { reason: "the path or fingerprint of source ${s.id} is too long" } }
+    for i in 0..s.corrections.len() {
+        let c = s.corrections[i]
+        if c.text.len() > MAX_WORD { fail Refused { reason: "the text for word ${c.word} of source ${s.id} is over $MAX_WORD bytes" } }
+        if c.word > MAX_ID || (i > 0 && c.word <= s.corrections[i - 1].word) {
+            fail Refused { reason: "the corrected words of source ${s.id} are out of order" }
+        }
+    }
+}
+
+priv fn check_item(p: Project, kind: TrackKind, item: Item) fails { Refused } {
+    let id = item.id
+    if item.length_us == 0 { fail Refused { reason: "item $id would be empty" } }
+    if item.end_us() > MAX_TIME_US { fail Refused { reason: "item $id would end after a day" } }
+    if (item.content is .Captions { .. }) != (kind == .Captions) {
+        fail Refused { reason: "item $id does not belong on a ${kind.name()} track" }
+    }
+    let .Media { source, from_us, speed, volume, fade_in_us, fade_out_us, framing } = item.content else { return }
+    if speed < MIN_SPEED || speed > MAX_SPEED { fail Refused { reason: "the speed of item $id must be $MIN_SPEED to $MAX_SPEED percent" } }
+    if volume > MAX_VOLUME { fail Refused { reason: "the volume of item $id must be 0 to $MAX_VOLUME percent" } }
+    if fade_in_us > MAX_TIME_US || fade_out_us > MAX_TIME_US { fail Refused { reason: "a fade of item $id is too long" } }
+    if framing is .Crop { x, y, width, height } {
+        let inside = width > 0 && height > 0 && x <= FULL_SIDE && y <= FULL_SIDE && width <= FULL_SIDE - x && height <= FULL_SIDE - y
+        if !inside { fail Refused { reason: "the crop of item $id is not inside the picture" } }
+    }
+    let .Some(s) = p.source(source) else { fail Refused { reason: "item $id needs source $source, which does not exist" } }
+    if from_us.saturating_add(needed(item.length_us, speed)) > s.length_us {
+        fail Refused { reason: "item $id would go past the end of source $source" }
+    }
+}

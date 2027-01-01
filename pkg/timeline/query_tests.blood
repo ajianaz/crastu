@@ -1,0 +1,51 @@
+namespace timeline
+
+test "every frame has a time that leads back to it" {
+    for (num, den) in [(24000u32, 1001u32), (25, 1), (30000, 1001), (30, 1), (60000, 1001), (120, 1), (1000, 1), (29833, 1000)] {
+        let p = Project.new(num, den, 1080, 1920)?
+        for n in [0u64, 1, 2, 3, 29, 1799, 107_892, 1_000_003] { assert p.frame_at(p.time_of(n)) == n }
+        assert p.time_of(std.u64.MAX) <= MAX_TIME_US + 1_000_000 && p.frame_at(std.u64.MAX) > 0
+    }
+    assert (try Project.new(0, 1, 2, 2)).is_err() && (try Project.new(30, 0, 2, 2)).is_err() && (try Project.new(30, 1, 0, 2)).is_err()
+}
+
+test "the picture on top is the one of the last video track" {
+    let p = done(three(), [
+        .Add { track: V2, start_us: 12 * S, length_us: 2 * S, content: .Media { source: TALK, from_us: S, speed: 150 } },
+        .Add { track: VOICE, start_us: 40 * S, length_us: S, content: media(TALK, 0) },
+    ])
+    assert seen(p, 0) == (8, 5 * S) && seen(p, 10 * S - 1) == (8, 15 * S - 1) && seen(p, 10 * S) == (9, 20 * S)
+    assert seen(p, 13 * S) == (12, 2_500_000) && seen(p, 14 * S) == (9, 24 * S)
+    assert seen(p, 30 * S) == (0, 0) && seen(p, 40 * S) == (0, 0)
+}
+
+test "what is heard, by start and without what is silent" {
+    let p = done(three(), [
+        .Add { track: MUSIC, start_us: 0, length_us: 30 * S, content: .Media { source: SONG, from_us: 3, volume: 40, fade_out_us: S } },
+        .Add { track: VOICE, start_us: 2 * S, length_us: S, content: media(SONG, 0) },
+        .Set { item: 9, volume: .Some(0) },
+    ])
+    let all = p.sounds()
+    assert all.map { s => s.item } == [8, 12, 13, 10]
+    assert all.map { s => s.is_voice } == [true, false, true, true]
+    assert all[1] == Sound {
+        item: 12, is_voice: false, start_us: 0, length_us: 30 * S, source: SONG, from_us: 3, speed: 100, volume: 40, fade_in_us: 0, fade_out_us: S,
+    }
+}
+
+test "snapping finds the nearest edge in reach" {
+    let p = three()
+    assert p.snap([10 * S + 400], 500, .None, []) == .Some(Snap { edge: 10 * S + 400, to_us: 10 * S })
+    assert p.snap([10 * S + 400], 300, .None, []) == .None
+    assert p.snap([10 * S + 400], 500, .None, [10 * S + 300]) == .Some(Snap { edge: 10 * S + 400, to_us: 10 * S + 300 })
+    // An item that moves does not snap to itself, and either end may be the one that snaps.
+    let alone = done(p, [.Remove { item: 9 }, .Remove { item: 11 }])
+    assert alone.snap([10 * S + 100], 500, .Some(8), []) == .None
+    assert alone.snap([10 * S + 700, 20 * S + 200], 500, .Some(8), []) == .Some(Snap { edge: 20 * S + 200, to_us: 20 * S })
+    assert alone.snap([300], 300, .Some(8), []) == .Some(Snap { edge: 300, to_us: 0 })
+}
+
+/// The item on top and the time of its source.
+priv fn seen(p: Project, us: u64) -> (u64, u64) {
+    match p.seen_at(us) { .Some(s) => (s.item.id, s.source_us), .None => (0, 0) }
+}

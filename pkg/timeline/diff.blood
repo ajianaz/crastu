@@ -1,0 +1,75 @@
+/// What is different between two states of a project.
+namespace timeline
+
+/// One value that is different now, as JSON: `item 4.start_us`, from `0` to `1500000`. `.None` is "not
+/// there". No `Show`, see `Source`.
+@derive(Eq, std.Json)
+pub struct Change { pub at: str, pub from: Option<str>, pub to: Option<str> }
+
+pub fn Change.text(c: Change) -> str {
+    match (c.from, c.to) {
+        (.Some(a), .Some(b)) => "${c.at}: $a -> $b",
+        (.None, .Some(b)) => "${c.at} added: $b",
+        (.Some(a), .None) => "${c.at} removed: $a",
+        (.None, .None) => c.at.clone(),
+    }
+}
+
+@derive(std.Json)
+priv struct SourceFacts { fingerprint: str, path: str, length_us: u64 }
+
+@derive(Copy, std.Json)
+priv struct TrackFacts { kind: TrackKind }
+
+@derive(std.Json)
+priv struct ItemFacts { track: u64, start_us: u64, length_us: u64, content: Content }
+
+priv struct Part { name: str, value: std.json.Value }
+
+/// By id, so that an item is the same one on another track or after something in front of it is gone.
+priv fn changes_between(old: Project, new: Project) -> Vec<Change> {
+    let (before, after) = (parts_of(old), parts_of(new))
+    let places: Map<str, u64> = Map.new()
+    for i in 0..after.len() { places.insert(after[i].name.clone(), i) }
+    let out: Vec<Change> = []
+    for b in before {
+        if places.remove(b.name) is .Some(i) {
+            compare(b.value, after[i].value, b.name, mut out)
+        } else {
+            out.push(Change { at: b.name.clone(), from: .Some(b.value.encode()), to: .None })
+        }
+    }
+    for a in after {
+        if places.contains(a.name) { out.push(Change { at: a.name.clone(), from: .None, to: .Some(a.value.encode()) }) }
+    }
+    out
+}
+
+priv fn parts_of(p: Project) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for s in p.sources {
+        let facts = SourceFacts { fingerprint: s.fingerprint.clone(), path: s.path.clone(), length_us: s.length_us }
+        out.push(Part { name: "source ${s.id}", value: as_value(facts) })
+        for c in s.corrections { out.push(Part { name: "word ${c.word} of source ${s.id}", value: as_value(c.text) }) }
+    }
+    for t in p.tracks {
+        out.push(Part { name: "track ${t.id}", value: as_value(TrackFacts { kind: t.kind }) })
+        for i in t.items {
+            let facts = ItemFacts { track: t.id, start_us: i.start_us, length_us: i.length_us, content: i.content }
+            out.push(Part { name: "item ${i.id}", value: as_value(facts) })
+        }
+    }
+    out
+}
+
+priv fn as_value<T: std.Json>(value: T) -> std.json.Value { std.json.Value.parse(std.json.encode(value)) ?? .Null }
+
+/// Goes into objects with the same fields; they come from the same type, so the order is the same.
+priv fn compare(a: std.json.Value, b: std.json.Value, at: str, mut out: Vec<Change>) {
+    if a == b { return }
+    if a is .Object { keys, values: x } && b is .Object { keys: others, values: y } && keys == others {
+        for i in 0..x.len() { compare(x[i], y[i], "$at.${keys[i]}", mut out) }
+        return
+    }
+    out.push(Change { at: at.clone(), from: .Some(a.encode()), to: .Some(b.encode()) })
+}

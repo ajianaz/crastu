@@ -1,0 +1,116 @@
+/// Random edits, sensible and not.
+namespace timeline
+
+priv fn a_time(mut t: std.Tape) -> u64 {
+    match t.pick(12) { 0 => 0, 1 => t.pick_any(), 2 => MAX_TIME_US, 3 | 4 => t.pick(40 * S), _ => t.pick(40) * S }
+}
+
+/// Mostly one that exists.
+priv fn an_id(mut t: std.Tape, p: Project) -> u64 { t.pick(p.next_id + 2) }
+
+priv fn an_item(mut t: std.Tape, p: Project) -> u64 {
+    let ids: Vec<u64> = []
+    for track in p.tracks { for i in track.items { ids.push(i.id) } }
+    if ids.is_empty() || t.pick(10) == 0 { an_id(mut t, p) } else { ids[t.pick(ids.len())] }
+}
+
+priv fn a_ripple(mut t: std.Tape) -> Ripple { match t.pick(3) { 0 => .Off, 1 => .Track, _ => .All } }
+
+priv fn a_framing(mut t: std.Tape) -> Framing {
+    match t.pick(4) {
+        0 => .OneFace, 1 => .TwoFaces, 2 => .Whole,
+        _ => .Crop { x: t.pick(9000).to_u32(), y: t.pick(9000).to_u32(), width: t.pick(3000).to_u32(), height: t.pick(3000).to_u32() },
+    }
+}
+
+priv fn maybe(mut t: std.Tape, most: u64) -> Option<u64> { if t.bool() { .Some(t.pick(most)) } else { .None } }
+
+priv fn narrow(x: Option<u64>) -> Option<u32> { if x is .Some(n) { .Some(n.to_u32()) } else { .None } }
+
+priv fn an_edit(mut t: std.Tape, p: Project) -> Edit {
+    match t.pick(20) {
+        0 => .AddSource { fingerprint: t.utf8(8), path: t.utf8(20), length_us: a_time(mut t) },
+        1 => .AddTrack { kind: match t.pick(4) { 0 => .Video, 1 => .Voice, 2 => .Music, _ => .Captions } },
+        2 => .RemoveTrack { track: an_id(mut t, p) },
+        3 | 4 | 5 | 6 | 7 => {
+            let content: Content = if t.pick(5) == 0 { .Captions { look: .Karaoke } } else {
+                .Media {
+                    source: t.pick(3), from_us: a_time(mut t), speed: if t.bool() { 100 } else { t.pick(450).to_u32() }, volume: t.pick(410).to_u32(),
+                    fade_in_us: t.pick(S), fade_out_us: t.pick(S), framing: a_framing(mut t),
+                }
+            }
+            .Add { track: V1 + t.pick(5), start_us: a_time(mut t), length_us: if t.bool() { 1 + t.pick(5 * S) } else { a_time(mut t) }, content, ripple: a_ripple(mut t) }
+        }
+        8 | 9 => .Remove { item: an_item(mut t, p), ripple: a_ripple(mut t) },
+        10 | 11 => .Move { item: an_item(mut t, p), to_us: a_time(mut t), track: if t.bool() { .Some(V1 + t.pick(5)) } else { .None } },
+        12 | 13 => .Trim { item: an_item(mut t, p), edge: if t.bool() { .Start } else { .End }, to_us: a_time(mut t), ripple: a_ripple(mut t) },
+        14 | 15 => .Split { item: an_item(mut t, p), at_us: a_time(mut t) },
+        16 | 17 | 18 => .Set {
+            item: an_item(mut t, p), speed: narrow(maybe(mut t, 450)), volume: narrow(maybe(mut t, 410)), fade_in_us: maybe(mut t, S),
+            framing: if t.bool() { .Some(a_framing(mut t)) } else { .None },
+            look: if t.pick(4) == 0 { .Some(.Highlight) } else { .None }, ripple: a_ripple(mut t),
+        },
+        _ => .Correct { source: 1 + t.pick(3), word: t.pick(6), text: if t.bool() { .Some(t.utf8(6)) } else { .None } },
+    }
+}
+
+/// Independent of `check`: no two items of a track share a time, and nothing plays outside its source.
+priv fn is_sound(p: Project) -> bool {
+    for track in p.tracks {
+        for i in 0..track.items.len() {
+            let a = track.items[i]
+            for j in i + 1..track.items.len() { if track.items[j].start_us < a.start_us + a.length_us { return false } }
+            if (a.content is .Captions { .. }) != (track.kind == .Captions) || a.length_us == 0 { return false }
+            if a.content is .Media { source, from_us, speed, .. } {
+                let .Some(s) = p.source(source) else { return false }
+                if from_us * 100 + a.length_us * speed.to_u64() > s.length_us * 100 { return false }
+            }
+        }
+    }
+    true
+}
+
+test "after any edits the project is sound, undo and redo are exact, and a file gives it back" {
+    let made: u64 = 0
+    let refused: u64 = 0
+    verify.property(seed: 31, trials: 1000) { mut t =>
+        let e = Editor.new(tracks_only())
+        let states: Vec<Project> = [e.project().to_owned()]
+        for _ in 0..t.pick(25) {
+            let edits: Vec<Edit> = []
+            for _ in 0..=t.pick(3) { edits.push(an_edit(mut t, e.project())) }
+            let before = e.project().to_owned()
+            if (try e.apply(edits)) is .Ok(changes) {
+                made += 1
+                if changes.is_empty() != (e.project() == before) { return false }
+                if !changes.is_empty() { states.push(e.project().to_owned()) }
+            } else {
+                refused += 1
+                if e.project() != before { return false }
+            }
+            if !is_sound(e.project()) || (try e.project().check()).is_err() { return false }
+            if (Project.from_json(e.project().to_json()) ?? return false) != e.project() { return false }
+        }
+        for k in 1..states.len() { if !e.undo() || e.project() != states[states.len() - 1 - k] { return false } }
+        if e.undo() { return false }
+        for k in 1..states.len() { if !e.redo() || e.project() != states[k] { return false } }
+        !e.redo()
+    }
+    // The random edits are neither all nonsense nor all harmless.
+    assert made > 1000 && refused > 1000
+}
+
+test "a file with any damage opens as a sound project or says why not" {
+    let whole = std.bytes.of_str(FORMAT_1)
+    verify.property(seed: 32, trials: 1500) { mut t =>
+        let bytes = whole.clone()
+        if t.pick(4) == 0 { bytes.truncate(t.pick(bytes.len())) }
+        for _ in 0..t.pick(4) {
+            if bytes.is_empty() { break }
+            let i = t.pick(bytes.len())
+            bytes[i] = if t.bool() { 48 + t.pick(10).to_u8() } else { 32 + t.pick(95).to_u8() }
+        }
+        let text = bytes.to_str() ?? return true
+        match (try Project.from_json(text)) { .Ok(p) => is_sound(p), .Err(e) => !e.message().is_empty() }
+    }
+}

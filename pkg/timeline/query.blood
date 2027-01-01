@@ -1,0 +1,89 @@
+/// What is where: snapping, the picture at a time, and the sound.
+namespace timeline
+
+/// `edge` of what is dragged belongs on `to_us`.
+@derive(Copy, Eq, Show)
+pub struct Snap { pub edge: u64, pub to_us: u64 }
+
+/// The nearest place, at most `reach_us` away, where one of the dragged `edges` meets the beginning, the
+/// start or end of an item on any track, or one of `marks`, such as the playhead. `except` is the item
+/// that is dragged.
+pub fn Project.snap(p: Project, edges: [u64], reach_us: u64, except: Option<u64>, marks: [u64]) -> Option<Snap> {
+    let best: Option<Snap> = .None
+    let near = reach_us
+    let places = marks.to_vec()
+    places.push(0)
+    for t in p.tracks {
+        for i in t.items {
+            if except == Option.Some(i.id) { continue }
+            places.push(i.start_us)
+            places.push(i.end_us())
+        }
+    }
+    for edge in edges {
+        for to_us in places {
+            let away = std.num.max(edge, to_us) - std.num.min(edge, to_us)
+            if away < near || (away == near && best.is_none()) {
+                near = away
+                best = .Some(Snap { edge, to_us })
+            }
+        }
+    }
+    best
+}
+
+@derive(Eq, Show)
+pub struct Seen {
+    pub item: Item
+    pub source: u64
+    /// What the source shows then.
+    pub source_us: u64
+}
+
+/// The item whose picture is on top at `us`.
+pub fn Project.seen_at(p: Project, us: u64) -> Option<Seen> {
+    let out: Option<Seen> = .None
+    for t in p.tracks {
+        if t.kind != .Video { continue }
+        for item in t.items {
+            if us < item.start_us || us >= item.end_us() { continue }
+            if item.content is .Media { source, from_us, speed, .. } {
+                out = .Some(Seen { item, source, source_us: from_us + played(us - item.start_us, speed) })
+            }
+        }
+    }
+    out
+}
+
+/// A stretch of a source that is heard. Volume and speed are percent.
+@derive(Eq, Show)
+pub struct Sound {
+    pub item: u64
+    /// From a video track too. Otherwise it is music, which becomes quieter under voice.
+    pub is_voice: bool
+    pub start_us: u64
+    pub length_us: u64
+    pub source: u64
+    pub from_us: u64
+    pub speed: u32
+    pub volume: u32
+    pub fade_in_us: u64
+    pub fade_out_us: u64
+}
+
+/// Everything that is heard, by start. Silent items are left out.
+pub fn Project.sounds(p: Project) -> Vec<Sound> {
+    let out: Vec<Sound> = []
+    for t in p.tracks {
+        for i in t.items {
+            if i.content is .Media { source, from_us, speed, volume, fade_in_us, fade_out_us, .. } && volume > 0 {
+                out.push(Sound {
+                    item: i.id, is_voice: t.kind != .Music, start_us: i.start_us, length_us: i.length_us, source, from_us, speed,
+                    volume, fade_in_us, fade_out_us,
+                })
+            }
+        }
+    }
+    out.sort_by({ (a: Sound, b: Sound) -> Ordering => (a.start_us, a.item).cmp((b.start_us, b.item)) })
+    out
+}
