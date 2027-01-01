@@ -12,9 +12,10 @@ priv fn play_project(mut b: Book) needs { film.Player, proxy.Proxies } {
         let (ready, known) = ready_part(b, p)
         if ready.length_us() > 0 {
             let order = film.ProjectOrder { id: id.clone(), project: ready, known, proxies: stand_ins(mut b, p) }
-            let is_new = film.Player.state().project != .Some(id.clone())
+            let old = film.Player.state()
             film.Player.load_project(order)
-            if is_new { film.Player.seek(b.held[h].playhead) }
+            // Also when the player could not go as far as it was told before.
+            if old.project != .Some(id.clone()) || position_in(old, b.held[h].playhead) != old.position_us { film.Player.seek(b.held[h].playhead) }
         } else if mine { film.Player.load(.None) }
     } else if mine { film.Player.load(.None) }
     // Only now the last ones are closed.
@@ -65,11 +66,15 @@ priv fn preview_problem(b: Book, p: timeline.Project) -> Option<str> {
     b.player_problem.clone()
 }
 
+/// Where the page is. When the last files are missing the player has a shorter film and stops at its end, while
+/// the user may have gone further.
+priv fn position_in(s: film.PlayerState, playhead: u64) -> u64 { if s.position_us >= s.duration_us && playhead > s.duration_us { playhead } else { s.position_us } }
+
 /// Takes in where the player is, and why it does not play.
 priv fn follow_player(mut b: Book) needs { film.Player } {
     let s = film.Player.state()
     if s.project is .None || s.project != b.open { return }
-    if b.open is .Some(id) && b.place(id) is .Some(h) { b.held[h].playhead = s.position_us }
+    if b.open is .Some(id) && b.place(id) is .Some(h) { b.held[h].playhead = position_in(s, b.held[h].playhead) }
     b.player_problem = if s.problem is .Some(why) { .Some(clips.sentence(why)) } else { .None }
 }
 
@@ -90,7 +95,7 @@ pub layer PageEditor: shell.Editor needs { Board, film.Player, clips.Screen } {
         let (open, playhead) = Board.open_now()
         let s = film.Player.state()
         if open is .None || s.project != open { return shell.EditorPlayback { at_us: playhead } }
-        shell.EditorPlayback { playing: s.playing && s.problem is .None, at_us: s.position_us, picture: newest(screen, s.picture) }
+        shell.EditorPlayback { playing: s.playing && s.problem is .None, at_us: position_in(s, playhead), picture: newest(screen, s.picture) }
     }
     fn order(number: u64, o: shell.EditorOrder) { Board.order(number, o) }
     fn take_problem() -> Option<str> { Board.take_problem() }

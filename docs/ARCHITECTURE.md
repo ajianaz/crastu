@@ -142,7 +142,7 @@ An agent sees only the jobs it started. What `transcribe_file` heard stays in me
 
 An import and an export are orders to the worker of the Clip page (`apps/clips/errands.blood`), not jobs of their own beside it: same line, same check, shown on the page. Each gets an id of its own for `job_status` and `job_cancel`, because a film is read in several jobs and an export that waits has none yet.
 
-`transcribe_file` and `asset_import` take a path (`pkg/agents/files.blood`). Links are resolved before the question, and the identity of the file goes with it, so another file at that path is refused after the yes. An export or a check for an agent is tied to the file whose content was read (`apps/clips/own_file.blood`); one that was only touched or copied back is read as a whole to compare. `ingest.OnlyThis` looks at the file around every opening, and only a swap there and back between two looks stays unnoticed. What is missing or cannot be used is asked about too, and has one answer. So neither an unpaired agent nor one that is refused learns what is on the disk.
+`transcribe_file` and `asset_import` take a path (`pkg/agents/files.blood`). Links are resolved before the question, and the identity of the file goes with it, so another file at that path is refused after the yes. An export or a check for an agent is tied to the file whose content was read (`apps/clips/own_file.blood`); one that was only touched or copied back is read as a whole to compare. `ingest.OnlyThese` looks at the file around every opening, and only a swap there and back between two looks stays unnoticed. What is missing or cannot be used is asked about too, and has one answer. So neither an unpaired agent nor one that is refused learns what is on the disk.
 
 ## Where data is
 

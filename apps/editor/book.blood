@@ -4,7 +4,7 @@ namespace editor
 struct Book {
     /// All projects, in no order.
     entries: Vec<Entry> = []
-    /// Those that are in memory with their steps. The one that was used last is the last one.
+    /// Those that are in memory with their steps. The one that the user used last is the last one.
     held: Vec<Held> = []
     /// The one on the page, which is held.
     open: Option<str> = .None
@@ -55,6 +55,8 @@ struct Held {
     state: u64
     /// The suggestion that the user does not want.
     dismissed: bool = false
+    /// The user had it open or said yes to a change of it. Otherwise an agent only read it.
+    for_user: bool = true
 }
 
 /// A file with its facts.
@@ -70,6 +72,8 @@ priv struct Known {
     asked: bool = false
     /// The size and time of the file that was found to have this content.
     checked: Option<proxy.Stamp> = .None
+    /// By path: the size and time of files that were found to have another one.
+    others: Map<str, proxy.Stamp> = Map.new()
 }
 
 priv struct Coming { project: str, path: str, job: core.Id<core.Job> }
@@ -80,7 +84,7 @@ priv struct Unsaved { number: u64, problem: Option<str> = .None }
 
 /// An export that waits.
 @derive(Eq)
-priv struct Errand { project: str, state: u64, version: str, order: film.ProjectOrder, name: str, preset: shell.ExportPreset, anyway: bool, agent: Option<std.Uuid> = .None }
+priv struct Errand { project: str, state: u64, version: str, order: film.ProjectOrder, files: Vec<ingest.Pinned>, name: str, preset: shell.ExportPreset, anyway: bool, agent: Option<std.Uuid> = .None }
 
 priv struct Running { job: core.Id<core.Job>, ticket: u64, errand: Errand, work: str, state: shell.ExportState = .Waiting, cancelled: bool = false }
 
@@ -89,6 +93,8 @@ priv struct Ended { state: u64, version: str, preset: shell.ExportPreset, how: s
 
 /// How many projects stay in memory with their steps of undo.
 priv const MOST_HELD: u64 = 8
+/// And how many more that only agents read, so that those never push out the user's.
+priv const MOST_READ: u64 = 2
 
 priv const NO_PROJECT: str = "This project is not there any more."
 priv const NOTHING_OPEN: str = "No project is open."
@@ -121,23 +127,43 @@ priv fn version_of(p: timeline.Project) -> str {
     hex[0..16].clone()
 }
 
-/// Gets a project into memory. Its steps of undo begin there.
-priv fn hold(mut b: Book, projects: str, id: str) -> u64 needs { std.sys.Fs } fails { ports.Failure } {
-    if b.place(id) is .Some(at) { return at }
+/// Gets a project into memory. Its steps of undo begin there. Places in `held` from before are not good any
+/// more.
+priv fn hold(mut b: Book, projects: str, id: str, for_user: bool) -> u64 needs { std.sys.Fs } fails { ports.Failure } {
+    if b.place(id) is .Some(at) {
+        if !for_user && b.held[at].for_user { return at }
+        return used_now(mut b, at, for_user)
+    }
     let at = b.entry(id)?
     if b.entries[at].problem is .Some(why) { fail trouble(why) }
     let p = timeline.Project.open(std.path.join(folder_of(projects, id), PROJECT_FILE)) catch {
         e => { b.entries[at].problem = .Some(clips.sentence(e.message())); fail trouble(clips.sentence(e.message())) }
     }
-    keep_held(mut b, id, p)
+    keep_held(mut b, id, p, for_user)
 }
 
-priv fn keep_held(mut b: Book, id: str, p: timeline.Project) -> u64 {
-    // One that is not stored yet, is on the page or is being exported cannot be read from the disk again.
-    if b.held.len() >= MOST_HELD {
-        let old = b.held.find_index { h => !b.unsaved.contains(h.id) && b.open != .Some(h.id.clone()) && !is_exporting(b, h.id) }
-        if old is .Some(at) { let _ = b.held.try_remove(at) }
+/// Makes it the last one to go, and returns its new place.
+priv fn used_now(mut b: Book, at: u64, for_user: bool) -> u64 {
+    let Option.Some(h) = b.held.try_remove(at) else { return at }
+    h.for_user = h.for_user || for_user
+    let kind = h.for_user
+    make_room(mut b, kind)
+    b.held.push(move h)
+    b.held.len() - 1
+}
+
+/// The one of a kind that was used longest ago goes when there are too many. One that is not stored yet, is on
+/// the page or is being exported cannot be read from the disk again.
+priv fn make_room(mut b: Book, for_user: bool) {
+    while b.held.count({ h => h.for_user == for_user }) >= (if for_user { MOST_HELD } else { MOST_READ }) {
+        let old = b.held.find_index { h => h.for_user == for_user && !b.unsaved.contains(h.id) && b.open != .Some(h.id.clone()) && !is_exporting(b, h.id) }
+        let .Some(at) = old else { return }
+        let _ = b.held.try_remove(at)
     }
+}
+
+priv fn keep_held(mut b: Book, id: str, p: timeline.Project, for_user: bool) -> u64 {
+    make_room(mut b, for_user)
     let places: Map<str, str> = Map.new()
     for s in p.sources { places.insert(s.fingerprint.clone(), s.path.clone()) }
     b.states += 1
@@ -146,7 +172,7 @@ priv fn keep_held(mut b: Book, id: str, p: timeline.Project) -> u64 {
         if e.version == version_of(p) { e.state = b.states }
         b.exports.insert(id.clone(), move e)
     }
-    b.held.push(Held { id: id.clone(), editor: timeline.Editor.new(p.clone()), places, state: b.states })
+    b.held.push(Held { id: id.clone(), editor: timeline.Editor.new(p.clone()), places, state: b.states, for_user })
     b.looked_at = .None
     b.held.len() - 1
 }

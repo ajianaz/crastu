@@ -29,7 +29,7 @@ editor.project().save(path)?
 - **Captions are a look over a stretch of time.** The words are those of the sources that are heard then, with the corrections of the source. Captions so stay with the sound through cuts and moves, and a corrected word is corrected wherever the source is used.
 - **Ripple** is `Off`, `Track` or `All`. It moves what starts where time is taken out or put in, or later, and is refused when two items would meet. Trimming the start with `All` so keeps a voice-over on its picture. What starts before that place stays. After a change of speed, what lies over the item stays too, because its picture is elsewhere at every moment.
 - **A split alone changes nothing.** `pictures`, `sounds` and `captions` give the halves back as one until something makes them differ. A split is refused where a fade would take more than half of what is left, because it would then play faster.
-- **A drag** starts from the project as it was when the drag began, not from its last position, so rounding does not add up.
+- **A drag** starts from the project as it was when the drag began, not from its last position, so rounding does not add up. `before` gives that project, for `snap`, and `goes_along` the items that a trim with ripple moves along with the edge, which are no places to snap to.
 
 ## Limits
 

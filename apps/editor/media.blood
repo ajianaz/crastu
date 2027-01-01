@@ -12,6 +12,8 @@ pub shareable service Library {
     fn facts(fingerprint: str) -> Option<ports.Facts> fails { ports.Failure };
     /// Whether the file at `path` has that content.
     fn has_content(path: str, fingerprint: str) -> bool fails { ports.Failure };
+    /// That very file, for work that reads it later. `.None` when it has another content.
+    fn pin(path: str, fingerprint: str) -> Option<ingest.Pinned> fails { ports.Failure };
     /// A clip of the Clip page.
     fn clip(clip: str, format: shell.ClipFormat, captions: shell.CaptionLook) -> clips.ClipFilm fails { ports.Failure };
 }
@@ -32,6 +34,11 @@ pub layer Library.In(database: str): Library needs { clips.Choices, core.NetSwit
     }
     fn has_content(path: str, fingerprint: str) -> bool fails { ports.Failure } {
         try { provide { sql.sqlite.Open(database, .{ busy_ms: BUSY_MS }) } { ingest.has_content(path, fingerprint)? } } catch {
+            ports.Failure { kind, message } => fail ports.Failure { kind, message }, _ => fail trouble(NO_LIBRARY)
+        }
+    }
+    fn pin(path: str, fingerprint: str) -> Option<ingest.Pinned> fails { ports.Failure } {
+        try { provide { sql.sqlite.Open(database, .{ busy_ms: BUSY_MS }) } { ingest.pin(path, fingerprint)? } } catch {
             ports.Failure { kind, message } => fail ports.Failure { kind, message }, _ => fail trouble(NO_LIBRARY)
         }
     }
@@ -77,7 +84,7 @@ priv fn relink(mut b: Book, media: str, path: str) needs { Board, Library, jobs.
 
 /// Every project that is held uses the file from there.
 priv fn moved_to(mut b: Book, media: str, path: str) needs { Board, std.sys.Clock } {
-    if b.films.remove(media) is .Some(k) { k.path = path.clone(); k.gone = false; k.checked = .None; b.films.insert(media.clone(), move k) }
+    if b.films.remove(media) is .Some(k) { k.path = path.clone(); k.gone = false; k.checked = .None; k.others = Map.new(); b.films.insert(media.clone(), move k) }
     let changed: Vec<str> = []
     for h in mut b.held {
         if h.places.get_view(media) is .Some(old) && old != path { h.places.insert(media.clone(), path.clone()); changed.push(h.id.clone()) }
@@ -193,8 +200,10 @@ priv fn is_same(mut k: Known, path: str, fingerprint: str, files: [Filed]) -> bo
     let now = proxy.Stamp { bytes: s.len, modified_ns: s.modified.ns }
     k.stamp = .Some(now)
     if files.any({ f => f.fingerprint == fingerprint && f.path == path && f.stamp == now }) || k.checked == .Some(now) { return true }
-    if (try Library.has_content(path, fingerprint)) is .Ok(true) { k.checked = .Some(now); return true }
-    false
+    if k.others.lookup(path) == .Some(now) { return false }
+    let .Ok(same) = try Library.has_content(path, fingerprint) else { return false }
+    if same { k.checked = .Some(now) } else { k.others.insert(path.clone(), now) }
+    same
 }
 
 /// One that cannot be looked at counts as there.
@@ -202,9 +211,12 @@ priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
     match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(s) => s.kind is .File, .Err(e) => !(e.kind is .NotFound) }
 }
 
+priv const NO_MEDIA: str = "This file is not in the project any more."
+
 /// Puts a file on a track, see `shell.EditorOrder.AddMedia`.
 priv fn edits_for_media(mut b: Book, h: u64, media: str, track: Option<u64>, at_us: Option<u64>, ripple: shell.EditRipple) -> Vec<timeline.Edit> fails { ports.Failure } {
-    let Option.Some(k) = b.films.get_view(media) else { fail trouble("This file is not in the project any more.") }
+    if !may_use(b, h, media) { fail trouble(NO_MEDIA) }
+    let Option.Some(k) = b.films.get_view(media) else { fail trouble(NO_MEDIA) }
     let Option.Some(facts) = k.facts.clone() else { fail trouble("This file has not been read yet. Try again in a moment.") }
     let path = k.path.clone()
     let length = facts.info.duration_us

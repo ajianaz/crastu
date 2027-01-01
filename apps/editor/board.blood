@@ -19,7 +19,7 @@ priv enum Task {
 
 /// What an export works on. It never goes into the job itself: the queue is stored, and this is the
 /// user's material. Made in `work`, and then moved to `folder`.
-priv struct Load { order: film.ProjectOrder, folder: str, work: str, name: str, anyway: bool }
+priv struct Load { order: film.ProjectOrder, files: Vec<ingest.Pinned>, folder: str, work: str, name: str, anyway: bool }
 
 /// What waits to be written.
 struct Waiting {
@@ -239,20 +239,25 @@ pub fn ask_files() needs { Board, clips.FileDialog } {
     }
 }
 
-/// How often a last edit is tried again when Crastu is closed on a disk that takes nothing.
+/// How often each project is tried when Crastu is closed on a disk that takes nothing.
 priv const LAST_TRIES: u64 = 5
 
 /// Writes what the worker hands over, a moment after the last change. Ends after `Board.end_saving`, when
 /// all of it is written or cannot be.
 priv fn keep(projects: str) needs { Board, std.sys.Fs, std.sys.Clock, std.Log } {
-    let failures: u64 = 0
+    // At the end: what failed in this round of tries, and how many rounds there were.
+    let failed: Vec<(str, Waiting)> = []
+    let rounds: u64 = 0
     while true {
         // Before looking: what comes after it is not the last.
         let ends = Board.saving_ends()
         let (due, wait) = Board.take_due(std.sys.Clock.now())
         let .Some((id, w)) = due else {
-            if ends { return }
-            Board.wait_for_saving(wait)
+            if !ends { Board.wait_for_saving(wait); continue }
+            rounds += 1
+            if failed.is_empty() || rounds >= LAST_TRIES { return }
+            std.sys.Clock.sleep(std.time.millis(200))
+            for (project, again) in std.mem.take(mut failed) { Board.put_back(project, again) }
             continue
         }
         let wrote: Result<(), std.sys.IoError> = try write_store(projects, id, w.store)
@@ -262,12 +267,9 @@ priv fn keep(projects: str) needs { Board, std.sys.Fs, std.sys.Clock, std.Log } 
         }
         Board.tell(.Stored { id: id.clone(), number: w.number, problem: .Some(disk_says(e.kind)) })
         std.Log.log(.Warn, "editor", "a project was not stored", [.Str("why", e.kind.message())])
-        Board.put_back(id, Waiting { not_before: std.sys.Clock.now() + RETRY_NS, ..w })
-        if ends {
-            failures += 1
-            if failures >= LAST_TRIES { return }
-            std.sys.Clock.sleep(std.time.millis(200))
-        }
+        let again = Waiting { not_before: std.sys.Clock.now() + RETRY_NS, ..w }
+        // At the end everything is due at once, so one that fails must not stand before the others.
+        if ends { failed.push((id, again)) } else { Board.put_back(id, again) }
     }
 }
 

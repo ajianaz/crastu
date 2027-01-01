@@ -27,10 +27,13 @@ priv struct Entry {
     about: About
     /// Why it cannot be opened. Then nothing of it is changed.
     problem: Option<str> = .None
+    /// `about.json` could not be read. It was set aside as `DAMAGED_FILE`.
+    lost_about: bool = false
 }
 
 priv const PROJECT_FILE: str = "project.json"
 priv const ABOUT_FILE: str = "about.json"
+priv const DAMAGED_FILE: str = "about.damaged.json"
 /// Above what `about.json` can be.
 priv const MAX_ABOUT: u64 = 8 << 20
 priv const LOCK_FILE: str = "projects.lock"
@@ -60,16 +63,20 @@ priv fn read_entries(projects: str) -> Vec<Entry> needs { std.sys.Fs } fails { s
     for e in std.sys.Fs.list(projects)? {
         if !(e.kind is .Dir) || (try core.parse_id<core.Project>(e.name)).is_err() { continue }
         let folder = folder_of(projects, e.name)
-        let about = read_about(folder)
+        let (about, damaged): (Option<About>, bool) = match try read_about(folder) { .Ok(a) => (a, false), .Err(_) => (.None, true) }
         match try timeline.Project.open(std.path.join(folder, PROJECT_FILE)) {
             .Ok(p) => {
-                let kept = about ?? About {}
+                // The project still names the files that it uses.
+                let kept = about ?? About { media: [KeptMedia { fingerprint: s.fingerprint.clone(), path: s.path.clone() } for s in p.sources] }
                 if kept.name == "" { kept.name = UNNAMED }
                 describe(mut kept, p)
-                out.push(Entry { id: e.name.clone(), about: kept })
+                // The next change writes a new one, so the damaged one goes out of its way first.
+                let aside = !damaged || (try std.sys.Fs.rename(std.path.join(folder, ABOUT_FILE), std.path.join(folder, DAMAGED_FILE))).is_ok()
+                let problem: Option<str> = if aside { .None } else { .Some("Its $ABOUT_FILE is damaged and cannot be set aside.") }
+                out.push(Entry { id: e.name.clone(), about: kept, problem, lost_about: damaged })
             }
             // A crash before the first save leaves a folder without anything in it.
-            .Err(.Io { kind: .NotFound }) => if about is .Some(a) { out.push(Entry { id: e.name.clone(), about: a, problem: .Some("The project file is gone.") }) }
+            .Err(.Io { kind: .NotFound }) => if about is .Some(_) || damaged { out.push(Entry { id: e.name.clone(), about: about ?? About { name: UNNAMED }, problem: .Some("The project file is gone.") }) }
             .Err(why) => out.push(Entry { id: e.name.clone(), about: about ?? About { name: UNNAMED }, problem: .Some(clips.sentence(why.message())) })
         }
     }
@@ -78,10 +85,13 @@ priv fn read_entries(projects: str) -> Vec<Entry> needs { std.sys.Fs } fails { s
 
 priv const UNNAMED: str = "Untitled project"
 
-priv fn read_about(folder: str) -> Option<About> needs { std.sys.Fs } {
-    let bytes = std.sys.Fs.read_regular_bounded(std.path.join(folder, ABOUT_FILE), MAX_ABOUT) ?? return .None
-    let text = bytes.to_str() ?? return .None
-    (try std.json.decode<About>(text)).ok()
+/// `.None` when there is none. Fails when it is damaged.
+priv fn read_about(folder: str) -> Option<About> needs { std.sys.Fs } fails { ports.Failure } {
+    let bytes = std.sys.Fs.read_regular_bounded(std.path.join(folder, ABOUT_FILE), MAX_ABOUT) catch {
+        std.sys.IoError { kind, .. } => { if kind is .NotFound { return .None }; fail trouble(kind.message()) }
+    }
+    let text = bytes.to_str() ?? fail trouble("no text")
+    .Some(std.json.decode<About>(text) catch { _ => fail trouble("no such fields") })
 }
 
 priv fn describe(mut a: About, p: timeline.Project) {
