@@ -73,7 +73,7 @@ Two lanes joined the parts, both merged:
 | Film | `claude/blood-render` | `apps/film`: from a clip to a composition, the player, and the finished file. Also #39 (preview and export show the same colours) and #40 (the frame rate of the preview, measured and stated) |
 | Clips | `claude/blood-shell` | `apps/clips`: the real services behind the Clipper page and Settings, Storage |
 
-`apps/crastu` provides both. One run on macOS follows at the very end, then the hands-on test in [MAC-TEST.md](MAC-TEST.md).
+`apps/crastu` provides both. The full run on macOS passed on 2027-01-01 (commit `83282e1f`: 1442 tests, none failed). What is left is the hands-on test in [MAC-TEST.md](MAC-TEST.md).
 
 ## Paused until something needs it
 

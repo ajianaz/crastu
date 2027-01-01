@@ -15,7 +15,7 @@ Built in [Blood](https://github.com/anomalyco/blood). Runs locally, sends no tel
 
 ## Status
 
-Not released. Crastu moved from Rust and GPUI to Blood, a young language that is still pre-alpha, so the compiler version is pinned. The app is assembled with dictation and the auto-clipper. On Linux it was tried by hand in its real window, from a video to a finished clip, without sound and without finding faces, which need a Mac. Nobody has used it on a Mac yet; that test is described in [docs/MAC-TEST.md](docs/MAC-TEST.md). The plan is in [docs/BLOOD-PLAN.md](docs/BLOOD-PLAN.md) and what is being worked on is in [docs/LANES.md](docs/LANES.md).
+Not released. Crastu moved from Rust and GPUI to Blood, a young language that is still pre-alpha, so the compiler version is pinned. The app is assembled with dictation and the auto-clipper. On Linux it was tried by hand in its real window, from a video to a finished clip, without sound and without finding faces, which need a Mac. On a Mac with macOS 15 every automatic test passes, but nobody has used it there yet; that test is described in [docs/MAC-TEST.md](docs/MAC-TEST.md). The plan is in [docs/BLOOD-PLAN.md](docs/BLOOD-PLAN.md) and what is being worked on is in [docs/LANES.md](docs/LANES.md).
 
 | Part | State in Blood |
 |---|---|
