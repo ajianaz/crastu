@@ -1,0 +1,85 @@
+/// Text to speech. `native/sherpa` speaks with the built-in voices, `pkg/provider` asks a server of
+/// the user and `pkg/voice` runs a program of theirs.
+namespace ports
+
+@derive(Copy, Eq, Show)
+pub enum VoiceKind { Female, Male, Unknown }
+
+@derive(Eq, Show)
+pub struct Voice {
+    /// What `SpeechWant.voice` takes, such as `F2`. Unique within its synthesizer.
+    pub id: str
+    pub name: str
+    pub kind: VoiceKind = .Unknown
+}
+
+/// What a synthesizer can do. None of it needs the model.
+@derive(Eq, Show)
+pub struct VoiceFeatures {
+    /// Empty when the synthesizer does not say, as for a server that has to be told the name.
+    pub voices: Vec<Voice>
+    /// BCP 47 codes such as `id`. Empty when it does not say.
+    pub languages: Vec<str>
+    /// The highest and the lowest `SpeechWant.speed` it follows. The same twice means it has one speed.
+    pub slowest: f32 = 1.0
+    pub fastest: f32 = 1.0
+    /// It can give sound before the whole text is spoken.
+    pub streaming: bool = false
+    /// It can take on the voice of a recording.
+    pub cloning: bool = false
+    /// `SpeechWant.take` makes a difference.
+    pub varies: bool = false
+}
+
+pub const LONGEST_SPEECH_TEXT: u64 = 20_000
+
+@derive(Eq, Show)
+pub struct SpeechWant {
+    /// At most `LONGEST_SPEECH_TEXT` bytes.
+    pub text: str
+    pub voice: str
+    /// A BCP 47 code, or `.None` to leave it to the synthesizer.
+    pub language: Option<str> = .None
+    /// 1.0 is the voice's own.
+    pub speed: f32 = 1.0
+    /// The same want gives the same sound where the engine can do that, and another number here another
+    /// reading of it.
+    pub take: u32 = 0
+}
+
+/// Bytes `text_start..text_end` of the text are heard in the samples `start..end`.
+@derive(Copy, Eq, Show)
+pub struct SpokenPart { pub text_start: u64, pub text_end: u64, pub start: u64, pub end: u64 }
+
+/// No `Show`: it is long.
+@derive(Eq)
+pub struct Speech {
+    /// Mono.
+    pub samples: Vec<f32>
+    pub rate: u32
+    /// In order, about a sentence each. Empty when the synthesizer does not know.
+    pub parts: Vec<SpokenPart>
+}
+
+/// Asked before each piece of a text. It may wait, as long as somebody else needs the machine.
+pub service SpeechPace {
+    /// `done` is the share that is spoken, below 1. False ends the work, which then fails with
+    /// `speech_stopped()`.
+    fn go_on(done: f32) -> bool;
+}
+
+/// Goes on at once.
+pub layer SpeechPace.Always: SpeechPace { fn go_on(_done: f32) -> bool { true } }
+
+pub fn speech_stopped() -> Failure { Failure { kind: .Internal, message: "The voice was stopped" } }
+
+/// Speaks with one model, server or program. A layer may own a model, so it belongs to one thread.
+///
+/// A text that has nothing to say fails with kind `Unsupported`, and so does a voice or language that is
+/// not there. Messages never hold the text.
+pub service Synthesizer {
+    fn features() -> VoiceFeatures;
+    /// Loads what is needed, so that `synthesize` begins at once.
+    fn warm_up() fails { Failure };
+    fn synthesize(want: SpeechWant) -> Speech fails { Failure };
+}
