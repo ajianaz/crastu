@@ -1,0 +1,119 @@
+namespace sherpa
+
+/// Says each line as half a second of tone per word, and remembers what it was asked.
+layer FakeVoice(heard: std.sync.Shared<std.sync.Mutex<Vec<Line>>>): VoiceModel {
+    fn load() {}
+    fn speak(line: Line) -> (Vec<f32>, u32) {
+        heard.with_mutex { mut list => list.push(line.clone()) }
+        (Vec.filled((line.text.count(" ") + 1) * 500, 0.5f32), 1000)
+    }
+    fn free() {}
+}
+
+layer SilentVoice: VoiceModel {
+    fn load() {}
+    fn speak(_line: Line) -> (Vec<f32>, u32) { (Vec.filled(1000, 0.0f32), 1000) }
+    fn free() {}
+}
+
+/// Goes on until this share is done.
+layer Until(share: f32): ports.SpeechPace { fn go_on(done: f32) -> bool { done < share } }
+
+fn want(text: str) -> ports.SpeechWant { ports.SpeechWant { text: text.clone(), voice: "M2", language: .Some("id-ID") } }
+
+fn refusal(w: ports.SpeechWant) -> Option<ports.Failure> needs { VoiceModel, ports.SpeechPace } {
+    try { speak_all(w)?; Option<ports.Failure>.None } catch { ports.Failure { kind, message } => .Some(ports.Failure { kind, message }) }
+}
+
+test "a text is spoken by sentences, with numbers in words, and says where each is heard" {
+    let heard = std.sync.Shared.new_mutex<Vec<Line>>([])
+    defer { let _ = std.sync.Shared.release_mutex(move heard) }
+    provide { ports.SpeechPace.Always, FakeVoice(heard) } {
+        let text = "Ada 3 anak. 🙂 Mereka pulang!"
+        let speech = speak_all(ports.SpeechWant { take: 4, speed: 9.0, quality: .Draft, ..want(text) })?
+        let lines = heard.with_mutex { mut list => std.mem.take(mut list) }
+        assert lines.len() == 2
+        assert lines[0] == Line { text: "Ada tiga anak.", language: "id", voice: 6, steps: 5, speed: 1.5, seed: 4 }
+        assert lines[1].text == "🙂 Mereka pulang!"
+        assert speech.rate == 1000 && speech.parts.len() == 2
+        let (a, b) = (speech.parts[0], speech.parts[1])
+        assert text[a.text_start..a.text_end] == "Ada 3 anak."
+        assert a.start == 0 && a.end == 1500 && b.start > a.end && b.end == speech.samples.len()
+    }
+}
+
+test "what cannot be spoken is refused before the model is asked" {
+    let heard = std.sync.Shared.new_mutex<Vec<Line>>([])
+    defer { let _ = std.sync.Shared.release_mutex(move heard) }
+    provide { ports.SpeechPace.Always, FakeVoice(heard) } {
+        for bad in [
+            want(" ... "), ports.SpeechWant { voice: "F9", ..want("Halo") }, ports.SpeechWant { language: .Some("xx"), ..want("Halo") },
+            want("a".repeat(ports.LONGEST_SPEECH_TEXT + 1)),
+        ] { assert refusal(bad) is .Some(f) && f.kind == .Unsupported && !f.message.contains("Halo") }
+        assert heard.with_mutex { mut list => list.len() } == 0
+    }
+    provide { ports.SpeechPace.Always, SilentVoice } { assert refusal(want("Halo")) is .Some(f) && f.kind == .Unsupported }
+}
+
+test "the work stops between two sentences" {
+    let heard = std.sync.Shared.new_mutex<Vec<Line>>([])
+    defer { let _ = std.sync.Shared.release_mutex(move heard) }
+    provide { Until(0.4), FakeVoice(heard) } {
+        assert refusal(want("Satu satu. Dua dua dua. Tiga. Empat.")) == .Some(ports.speech_stopped())
+        assert heard.with_mutex { mut list => list.len() } == 2
+    }
+}
+
+test "the features name ten voices" {
+    let f = supertonic_features()
+    assert f.voices.len() == 10 && f.languages.any({ l => l == "id" })
+    assert f.voices[1] == ports.Voice { id: "F2", name: "Female 2", kind: .Female }
+    assert f.voices[9] == ports.Voice { id: "M5", name: "Male 5", kind: .Male }
+}
+
+test "a table of characters or a voice with other sizes is refused" {
+    assert (try indexer_bytes("[1,2]")) is .Err && (try indexer_bytes("no")) is .Err
+    let all: Vec<str> = [(if i == 1 { "-1" } else { "7" }) for i in 0..65536u64]
+    let bytes = indexer_bytes("[${std.text.join(all, ",")}]")?
+    assert bytes.len() == 65536 * 4 && bytes[0] == 7 && bytes[4] == 255 && bytes[7] == 255
+    assert (try voices_bytes([r#"{"style_ttl":{"data":[[[1.0]]],"dims":[1,1,1]},"style_dp":{"data":[[[1.0]]],"dims":[1,1,1]}}"#])) is .Err
+}
+
+const SETTINGS: str = r#"{"ae":{"sample_rate":44100,"base_chunk_size":512},"ttl":{"chunk_compress_factor":6,"latent_dim":24}}"#
+
+fn why() -> Option<ports.Failure> needs { VoiceModel } {
+    try { VoiceModel.load()?; Option<ports.Failure>.None } catch { ports.Failure { kind, message } => .Some(ports.Failure { kind, message }) }
+}
+
+/// A table of a voice file, full of halves.
+fn table(rows: u64, columns: u64) -> str {
+    let row = "[${std.text.join(Vec.filled(columns, "0.5"), ",")}]"
+    "{\"data\":[[${std.text.join(Vec.filled(rows, row), ",")}]],\"dims\":[1,$rows,$columns],\"type\":\"float32\"}"
+}
+
+// sherpa-onnx would end the process on any of these files. This opens the real library, which has to be there.
+@timeout(ms: 60000)
+test "missing and damaged files are an error, not the end of the program" {
+    provide { Tts, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("crastu-voice")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        provide { VoiceModel.Loaded(VoiceConfig { model_dir: root.clone(), library_dir: .Some("native/sherpa/vendor/lib") }) } {
+            std.r#test.assert_eq("empty folder", why(), .Some(missing_voice()))
+            std.sys.Fs.write_atomic("$root/tts.json", b"{}")?
+            std.r#test.assert_eq("settings", why(), .Some(damaged_voice()))
+            std.sys.Fs.write_atomic("$root/tts.json", std.bytes.of_str(SETTINGS))?
+            std.r#test.assert_eq("no characters", why(), .Some(missing_voice()))
+            std.sys.Fs.write_atomic("$root/unicode_indexer.json", std.bytes.of_str("[${std.text.join(Vec.filled(65536, "7"), ",")}]"))?
+            let voice = "{\"style_ttl\":${table(50, 256)},\"style_dp\":${table(8, 16)},\"metadata\":{}}"
+            for name in VOICE_FILES { std.sys.Fs.write_atomic("$root/$name.json", std.bytes.of_str(voice))? }
+            std.r#test.assert_eq("no models", why(), .Some(missing_voice()))
+            assert std.sys.Fs.stat("$root/voices.bin")?.len == 517168
+            for name in ["duration_predictor", "text_encoder", "vector_estimator", "vocoder"] {
+                // The header, and a graph that is cut off.
+                std.sys.Fs.write_atomic("$root/$name.onnx", b"\x08\x07\x3a\xff\xff\x03cut off")?
+            }
+            std.r#test.assert_eq("cut off", why(), .Some(damaged_voice()))
+        }
+    }
+}

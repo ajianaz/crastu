@@ -1,6 +1,4 @@
-// Whisper through the sherpa-onnx C API, behind a handle. The library is opened with `dlopen`
-// at load time and not linked, so a test binary needs no LD_LIBRARY_PATH or rpath, and a missing
-// library is an error instead of a program that does not start.
+// Whisper through the sherpa-onnx C API, behind a handle.
 //
 // sherpa-onnx ends the process on some bad input (an unknown language, an ONNX file that is not
 // Whisper, no samples), so everything it does not check itself is checked here first.
@@ -13,22 +11,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <unistd.h>
 #ifdef __APPLE__
-#include <limits.h>
-#include <mach-o/dyld.h>
 #include <sys/sysctl.h>
-#define LIBRARY_NAME "libsherpa-onnx-c-api.dylib"
-#else
-#include <linux/limits.h>
-#define LIBRARY_NAME "libsherpa-onnx-c-api.so"
 #endif
+#include "library.h"
 #include "sherpa-onnx/c-api/c-api.h"
 #include "word_model.h"
-
-// The version in pins.json. Another one may lay out the config structs differently.
-#define SHERPA_VERSION "2.0.1"
 
 // Kept in step with `load_failure` in sherpa.blood.
 enum {
@@ -108,14 +97,6 @@ static int is_loaded(Stt *h, int wanted) {
   return loaded >= wanted;
 }
 
-static char *copy_text(const uint8_t *s, size_t n) {
-  char *out = malloc(n + 1);
-  if (!out) return NULL;
-  if (n) memcpy(out, s, n);
-  out[n] = 0;
-  return out;
-}
-
 static void free_stt(Stt *h) {
   free(h->library_dir);
   free(h->encoder);
@@ -137,13 +118,13 @@ uint64_t crastu_stt_open(const uint8_t *library_dir, size_t library_dir_len, con
   if (!h) return 0;
   pthread_mutex_init(&h->turn, NULL);
   pthread_cond_init(&h->idle, NULL);
-  h->library_dir = copy_text(library_dir, library_dir_len);
-  h->encoder = copy_text(encoder, encoder_len);
-  h->decoder = copy_text(decoder, decoder_len);
+  h->library_dir = library_text(library_dir, library_dir_len);
+  h->encoder = library_text(encoder, encoder_len);
+  h->decoder = library_text(decoder, decoder_len);
   h->word_decoder = malloc(decoder_len + sizeof ".words");
   if (h->word_decoder && h->decoder) sprintf(h->word_decoder, "%s.words", h->decoder);
-  h->tokens = copy_text(tokens, tokens_len);
-  h->provider = copy_text(provider, provider_len);
+  h->tokens = library_text(tokens, tokens_len);
+  h->provider = library_text(provider, provider_len);
   h->threads = threads;
   if (!h->library_dir || !h->encoder || !h->decoder || !h->word_decoder || !h->tokens || !h->provider) {
     free_stt(h);
@@ -170,11 +151,6 @@ int32_t crastu_stt_default_threads(void) {
 #endif
   if (n < 1) n = sysconf(_SC_NPROCESSORS_ONLN) / 2;
   return n < 1 ? 1 : n > 4 ? 4 : (int32_t)n;
-}
-
-static int is_file(const char *path) {
-  struct stat st;
-  return stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, R_OK) == 0;
 }
 
 // The text value of `key` in ONNX metadata: `key 0x12 <length varint> <value>`. False if absent.
@@ -265,30 +241,6 @@ static int is_whisper_tokens(const char *path) {
   return ok && lines >= 50000;
 }
 
-static void *open_in(const char *dir, const char *below) {
-  char path[PATH_MAX + 64];
-  if (snprintf(path, sizeof path, "%s%s/%s", dir, below, LIBRARY_NAME) >= (int)sizeof path) return NULL;
-  return dlopen(path, RTLD_NOW | RTLD_LOCAL);
-}
-
-// The configured folder, or the program's own folder and the `Frameworks` folder of its bundle.
-static void *open_library(const char *dir) {
-  if (*dir) return open_in(dir, "");
-  char raw[PATH_MAX], path[PATH_MAX];
-#ifdef __APPLE__
-  uint32_t size = sizeof raw;
-  if (_NSGetExecutablePath(raw, &size) != 0) return NULL;
-#else
-  strcpy(raw, "/proc/self/exe");
-#endif
-  if (!realpath(raw, path)) return NULL;
-  char *slash = strrchr(path, '/');
-  if (!slash) return NULL;
-  *slash = 0;
-  void *lib = open_in(path, "");
-  return lib ? lib : open_in(path, "/../Frameworks");
-}
-
 static int bind_api(void *lib, Api *api) {
 #define BIND(field, name) (*(void **)&api->field = dlsym(lib, name)) != NULL
   return BIND(version, "SherpaOnnxGetVersionStr") && strcmp(api->version(), SHERPA_VERSION) == 0 &&
@@ -334,12 +286,12 @@ static int32_t create(Stt *h, int with_words) {
 static int32_t load(Stt *h, int words) {
   if (h->recognizer && (h->has_words || !words)) return LOAD_OK;
   if (words && h->refuses_words) return LOAD_NO_WORDS;
-  if (!is_file(h->encoder)) return LOAD_NO_ENCODER;
-  if (!is_file(h->decoder)) return LOAD_NO_DECODER;
-  if (!is_file(h->tokens)) return LOAD_NO_TOKENS;
+  if (!library_has(h->encoder)) return LOAD_NO_ENCODER;
+  if (!library_has(h->decoder)) return LOAD_NO_DECODER;
+  if (!library_has(h->tokens)) return LOAD_NO_TOKENS;
   if (!read_model_info(h) || !is_whisper_tokens(h->tokens)) return LOAD_NOT_WHISPER;
   if (!h->recognizer) {
-    void *lib = open_library(h->library_dir);
+    void *lib = library_open(h->library_dir);
     if (!lib) return LOAD_NO_LIBRARY;
     if (!bind_api(lib, &h->api)) {
       dlclose(lib);

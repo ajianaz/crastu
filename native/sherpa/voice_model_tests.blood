@@ -1,0 +1,100 @@
+/// Tests with the real voice model, which Whisper small listens to. They pass without doing anything when
+/// the models are not there, so the gate stays quick. To run them (800 MB):
+///   blood run models.cli.main -- download native/sherpa/test-voice supertonic-3
+///   blood run models.cli.main -- download native/sherpa/test-voice whisper-small
+///   BLOOD_NO_VERDICT_CACHE=1 blood test native/sherpa --tag model -k voice --show-output
+/// `CRASTU_VOICE_SAMPLES=<folder>` keeps what was spoken as WAV files.
+namespace sherpa
+
+const VOICES_AT: str = "native/sherpa/test-voice"
+
+fn voice_is_here() -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let here = (std.sys.Fs.exists("$VOICES_AT/supertonic-3/vocoder.onnx") ?? false) && (std.sys.Fs.exists("$VOICES_AT/whisper-small/small-tokens.txt") ?? false)
+    if !here { std.sys.Stdio.eprintln("not run: no test voice, see voice_model_tests.blood") }
+    here
+}
+
+fn voice_config() -> VoiceConfig { VoiceConfig { model_dir: "$VOICES_AT/supertonic-3", library_dir: .Some(VENDOR) } }
+
+fn ear() -> WhisperConfig { WhisperConfig { library_dir: .Some(VENDOR), ..WhisperConfig.for_release("$VOICES_AT/whisper-small", "small") } }
+
+/// The words without case and punctuation.
+fn words(text: str) -> Vec<str> {
+    let plain = ""
+    for c in std.text.lower(text).chars() {
+        let u: u32 = c
+        if (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') || u >= 0xC0 { plain.push(std.text.from_scalar(c)) } else { plain.push(" ") }
+    }
+    [w.clone() for w in plain.split(" ") if w != ""]
+}
+
+/// How many words have to change to get from one to the other.
+fn word_errors(said: [str], heard: [str]) -> u64 {
+    let row: Vec<u64> = [i for i in 0..heard.len() + 1]
+    for i in 0..said.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..heard.len() {
+            let change = corner + if said[i] == heard[j] { 0 } else { 1 }
+            corner = row[j + 1]
+            row[j + 1] = std.num.min(change, std.num.min(row[j], row[j + 1]) + 1)
+        }
+    }
+    row[heard.len()]
+}
+
+test "word errors are counted" {
+    assert word_errors(words("Satu, dua tiga."), words("satu dua TIGA")) == 0
+    assert word_errors(["a", "b", "c"], ["a", "x", "c", "d"]) == 2
+    assert word_errors(["a", "b"], []) == 2
+}
+
+/// Name, language, voice and text.
+const SPOKEN_TESTS: [(str, str, str, str); 4] = [
+    (
+        "dana-darurat", "id", "F2", "Banyak yang bilang dana darurat tiga bulan sudah cukup. Tapi bagaimana kalau kamu punya anak? Coba hitung lagi pengeluaranmu, lalu sisihkan sedikit setiap minggu.",
+    ),
+    ("harga-pagi", "id", "M1", "Selamat pagi. Pasar di Jl. Melati buka jam 08.30, dan harga beras naik 3,5 persen. Pak Dr. Budi membeli telur, sayur, dll. untuk keluarganya."),
+    ("morning-walk", "en", "F1", "Every morning she walks along the river before the city wakes up. The air is cold, the light is soft, and nobody asks her anything."),
+    ("quarter-results", "en", "M2", "Mr. Brown opened the shop in 1998. Today it sells bread to three thousand people every week, and the queue still goes around the corner."),
+]
+
+@tag("model") @timeout(ms: 600000)
+test "the voice says what was written, in Indonesian and English, and Whisper understands it" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, Stt, Tts, Gate.Live, Whisper(ear()), VoiceModel.Loaded(voice_config()), ports.SpeechPace.Always
+        Supertonic
+    } {
+        if !voice_is_here() { return }
+        ports.Synthesizer.warm_up()?
+        for (name, language, voice, text) in SPOKEN_TESTS {
+            let began = std.perf.now_ns()
+            let speech = ports.Synthesizer.synthesize(ports.SpeechWant { text: text.clone(), voice: voice.clone(), language: .Some(language.clone()), speed: 1.05 })?
+            let took = (std.perf.now_ns() - began).to_f64() / 1e9
+            let seconds = speech.samples.len().to_f64() / speech.rate.to_f64()
+            let heard = ports.Transcriber.transcribe(utterance.at_rate(speech.samples, speech.rate, ports.SPEECH_RATE), ports.SpeechOptions { language: .Some(language.clone()) })?.text
+            let said = words(utterance.spoken(text, language))
+            let errors = word_errors(said, words(utterance.spoken(heard, language)))
+            std.sys.Stdio.eprintln("$name $voice: ${speech.samples.len() * 1000 / speech.rate.to_u64()} ms in ${(took * 1000.0).to_u64()} ms, real-time factor ${(took / seconds).to_f32()}, $errors of ${said.len()} words wrong: $heard")
+            if std.sys.Env.var("CRASTU_VOICE_SAMPLES") is .Some(dir) { std.sys.Fs.write_atomic("$dir/$name-$voice.wav", audio.encode_wav_mono_i16(speech.samples, speech.rate)?)? }
+            assert errors * 10 <= said.len()
+            assert speech.parts.len() == utterance.sentences(text).len()
+        }
+    }
+}
+
+@tag("model") @timeout(ms: 300000)
+test "the voice model speaks the same twice, another take differently, and loads again after it was freed" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, Tts, VoiceModel.Loaded(voice_config()), ports.SpeechPace.Always, Supertonic } {
+        if !voice_is_here() { return }
+        let want = ports.SpeechWant { text: "Halo, apa kabar?", voice: "F3", language: .Some("id") }
+        let first = ports.Synthesizer.synthesize(want)?
+        std.sys.Stdio.eprintln("peak memory with the voice model alone: ${peak_mb()} MB")
+        VoiceModel.free()
+        assert ports.Synthesizer.synthesize(want)? == first
+        let other = ports.Synthesizer.synthesize(ports.SpeechWant { take: 1, ..want.clone() })?
+        assert other.samples != first.samples
+        let fast = ports.Synthesizer.synthesize(ports.SpeechWant { speed: 1.5, ..want.clone() })?
+        assert fast.samples.len() * 5 < first.samples.len() * 4
+    }
+}
