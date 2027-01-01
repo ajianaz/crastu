@@ -1,0 +1,87 @@
+namespace shell
+
+priv fn slack() -> SeenApp { SeenApp { id: "com.tinyspeck.slackmacgap", name: "Slack" } }
+priv fn mail() -> SeenApp { SeenApp { id: "com.apple.mail", name: "Mail" } }
+
+/// Settings, Dictation after the first `exchange`, with these apps in the history.
+priv fn open_apps(apps: Vec<SeenApp>) -> State needs { Ready } {
+    change() { mut w => w.apps = apps.clone() }
+    let s = open_window()
+    send(mut s, .Do(.OpenSettings(.Dictation)))
+    let _ = exchange(mut s, 0)
+    s
+}
+
+priv fn app_rows(s: State) -> Vec<AppRow> {
+    let assert .Some(p) = s.dictation_settings().cleanup
+    p.apps.rows
+}
+
+test "the style of an app is chosen, stored and read again, and automatic forgets it" {
+    provide { Fake } {
+        let s = open_apps([slack(), mail()])
+        assert [r.name.clone() for r in app_rows(s)] == ["Slack", "Mail"]
+        assert app_rows(s)[1].style.selected == 0
+        send(mut s, app_rows(s)[1].style.msgs[2].clone())
+        let want = AppRule { id: "com.apple.mail", name: "Mail", style: .Some(.Chat) }
+        assert s.cleanup.apps == [want.clone()] && start().cleanup.apps == [want]
+        // One with a rule comes first, and stays when its history is gone.
+        assert app_rows(s)[0].name == "Mail" && app_rows(s)[0].style.selected == 2
+        change() { mut w => w.apps = [] }
+        let later = start()
+        let _ = exchange(mut later, 0)
+        assert [r.name.clone() for r in app_rows(later)] == ["Mail"]
+        send(mut later, app_rows(later)[0].style.msgs[0].clone())
+        assert stored(APPS_KEY) is .None && app_rows(later).is_empty()
+    }
+}
+
+test "the language model is switched off for one app, and never on for commands" {
+    provide { Fake } {
+        let s = open_apps([slack()])
+        assert app_rows(s)[0].model.on
+        send(mut s, app_rows(s)[0].model.msg.clone())
+        assert !app_rows(s)[0].model.on && start().cleanup.apps == [AppRule { id: slack().id, name: "Slack", model: false }]
+        // The style does not touch that choice.
+        send(mut s, app_rows(s)[0].style.msgs[3].clone())
+        assert !app_rows(s)[0].model.on && !app_rows(s)[0].model.enabled
+        send(mut s, app_rows(s)[0].style.msgs[1].clone())
+        assert !app_rows(s)[0].model.on && app_rows(s)[0].model.enabled
+    }
+}
+
+test "the app that was in front before the window is the first row, once" {
+    provide { Fake } {
+        let s = open_apps([slack(), mail()])
+        assert s.show_front(.Some(mail())) && !s.show_front(.Some(mail()))
+        assert [r.name.clone() for r in app_rows(s)] == ["Mail", "Slack"]
+    }
+}
+
+test "a choice that cannot be saved is not shown as made" {
+    provide { Fake } {
+        let s = open_apps([slack()])
+        change() { mut w => w.broken = ["put"] }
+        send(mut s, app_rows(s)[0].style.msgs[2].clone())
+        assert app_rows(s)[0].style.selected == 0 && only_toast(s).contains("nothing changed")
+    }
+}
+
+test "stored rules: unknown styles are automatic, missing parts have defaults, and damage is no rule" {
+    let rules = read_app_rules(r#"[{"id":"a","style":"shouting"},{"id":"b","name":"B","style":"terminal","model":false},{"id":"a","style":"chat"},{"id":" "}]"#)
+    assert rules == [AppRule { id: "a", name: "" }, AppRule { id: "b", name: "B", style: .Some(.Terminal), model: false }]
+    for damaged in ["", "{}", "[1]", "null"] { assert read_app_rules(damaged).is_empty() }
+}
+
+test "deleting every dictation also forgets the apps" {
+    provide { Fake } {
+        change() { mut w => w.history = [entry("1", 1, 9, "Slack", "x")] }
+        let s = open_apps([slack()])
+        send(mut s, .History(.AskDeleteAll))
+        change() { mut w => w.apps = [] }
+        send(mut s, .Confirm)
+        let _ = exchange(mut s, 0)
+        let _ = exchange(mut s, 0)
+        assert app_rows(s).is_empty()
+    }
+}

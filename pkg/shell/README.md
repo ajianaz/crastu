@@ -108,6 +108,7 @@ Settings these pages write, through `Settings.put`:
 | `dictation.model` | The catalogue id of the speech model |
 | `dictation.language` | The BCP 47 code of the one language that is spoken, missing to detect it. The recogniser takes one or none, not a few |
 | `cleanup.rules` | `false`: paste the text as it was recognised, and ask no model either. Missing is on |
+| `cleanup.apps` | What the user chose for single apps, as a JSON list: `[{"id":"com.example.app","name":"App","style":"chat","model":false}]`. `style` is `prose`, `chat`, `terminal` or empty for automatic. Apps without a choice are not in it; `read_app_rules` reads it |
 | `cleanup.provider` | `openai` or `anthropic` while the language model is on, missing while it is off |
 | `cleanup.format` | The same word, kept while it is off. The test uses it; missing is `openai` |
 | `cleanup.base_url`, `cleanup.model` | The server. They can be there while the model is off, and without a key: a local server often needs none |

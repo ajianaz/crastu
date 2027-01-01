@@ -98,7 +98,7 @@ Only one app runs per data folder (`single.blood`, `app.lock`). A second start a
 1. Key down: `Inserter.focused` notes the app in front and the microphone opens. Without an installed model it refuses (`GuardedMic`, `speech.blood`).
 2. `pkg/dictation/driver.blood` collects samples, mono at 16 kHz. `machine.blood` holds the rules, without I/O.
 3. Key up: the recording goes to the speech thread and through Whisper (`native/sherpa`). There is no partial text.
-4. `Cleaner` applies the rules of `pkg/cleanup`, with a style for the app in front and the user's vocabulary. If the user has set up a language model, it is asked with a limit of 2 s. On any failure the rules' text is used.
+4. `Cleaner` applies the rules of `pkg/cleanup`, with a style for the app in front (the user's choice, else `Style.for_app`) and the user's vocabulary. If the user has set up a language model and allows it in this app, it is asked with a limit of 2 s. On any failure the rules' text is used.
 5. The text goes to the history first and is then inserted: paste with the clipboard restored, or typing (`native/mac_input`).
 
 A text that could not be inserted is kept for another try. A recording that gave no text stays in memory for a limited time, so that it can be transcribed again.

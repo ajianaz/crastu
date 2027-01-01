@@ -253,6 +253,18 @@ pub fn read(want: crastu.desk.Want) -> Vec<shell.HistoryEntry> needs { sql.Db, s
     out
 }
 
+@derive(sql.Row)
+priv struct AppRow { app_id: str, app_name: Option<str> }
+
+/// The apps that text went to, the last one first, each with the name it had last.
+pub fn apps() -> Vec<shell.SeenApp> needs { sql.Db } fails { sql.Error } {
+    let limit = shell.APPS_LISTED.to_i64()
+    // With `max` SQLite takes the other columns from the row that has it.
+    let rows = sql"SELECT app_id, app_name FROM (SELECT app_id, app_name, max(id) AS last FROM dictations
+        WHERE app_id IS NOT NULL GROUP BY app_id) ORDER BY last DESC LIMIT $limit".query_as<AppRow>()?
+    [shell.SeenApp { id: r.app_id.clone(), name: r.app_name.clone() ?? r.app_id.clone() } for r in rows]
+}
+
 /// UTC when the system does not know its time zone.
 priv fn local(created_ms: i64) -> std.time.DateTime needs { std.sys.Clock } {
     let at = std.time.Timestamp { ns: created_ms * 1_000_000 }
@@ -276,6 +288,7 @@ pub layer ShellHistory: shell.History needs { crastu.desk.Desk, std.sys.Clock } 
         let row = std.num.parse_i64(id) catch { _ => fail ports.Failure { kind: .Internal, message: "there is no such entry" } }
         let _ = crastu.desk.Desk.carry_out(.Delete { id: row })?
     }
+    fn apps() -> Vec<shell.SeenApp> { crastu.desk.Desk.apps() }
     fn today() -> std.time.Date { local(std.sys.Clock.wall().ns / 1_000_000).date }
 }
 

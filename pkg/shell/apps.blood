@@ -1,0 +1,139 @@
+/// Settings, Dictation: how the text looks in each app, and whether the language model may edit it there.
+///
+/// Only what the user chose is stored. An app without a choice follows `cleanup.Style.for_app`.
+namespace shell
+
+/// An app that text went to, or that was in front before this window.
+@derive(Eq, Show)
+pub struct SeenApp { pub id: str, pub name: str }
+
+/// The same three as `cleanup.Style`.
+@derive(Copy, Eq, Show)
+pub enum AppStyle { Prose, Chat, Terminal }
+
+/// What the user chose for one app. `style` is `.None` for "Automatic".
+@derive(Eq, Show)
+pub struct AppRule { pub id: str, pub name: str, pub style: Option<AppStyle> = .None, pub model: bool = true }
+
+/// As it is in settings.json: a list of these.
+@derive(std.Json)
+priv struct StoredRule {
+    id: str
+    name: str = ""
+    /// `prose`, `chat`, `terminal`, or empty for automatic.
+    style: str = ""
+    model: bool = true
+}
+
+/// The setting with the rules.
+pub const APPS_KEY: str = "cleanup.apps"
+
+/// How many apps without a rule the page lists.
+pub const APPS_LISTED: u64 = 8
+
+priv const APP_STYLES: [AppStyle; 3] = [.Prose, .Chat, .Terminal]
+
+priv fn app_style_word(s: AppStyle) -> str { match s { .Prose => "prose", .Chat => "chat", .Terminal => "terminal" } }
+
+/// The rules in the text of `APPS_KEY`. A damaged text has none, and an unknown style is automatic.
+pub fn read_app_rules(text: str) -> Vec<AppRule> {
+    let stored = std.json.decode<Vec<StoredRule>>(text) ?? Vec<StoredRule>.new()
+    let rules: Vec<AppRule> = []
+    for r in stored {
+        if r.id.trim().is_empty() || rules.any({ known => known.id == r.id }) { continue }
+        let i = APP_STYLES.find_index { s => app_style_word(s) == r.style }
+        let style: Option<AppStyle> = match i { .Some(at) => .Some(APP_STYLES[at]), .None => .None }
+        rules.push(AppRule { id: r.id.clone(), name: r.name.clone(), style, model: r.model })
+    }
+    rules
+}
+
+priv fn write_app_rules(rules: [AppRule]) -> str {
+    std.json.encode([StoredRule {
+        id: r.id.clone(), name: r.name.clone(), model: r.model
+        style: match r.style { .Some(s) => app_style_word(s), .None => "" }
+    } for r in rules])
+}
+
+/// One app with its two settings.
+@derive(Eq)
+pub struct AppRow { pub name: str, pub style: Choices, pub model: Switch }
+
+@derive(Eq)
+pub struct AppsPart { pub title: str, pub about: str, pub rows: Vec<AppRow>, pub empty: str }
+
+priv fn apps_part(s: State) -> AppsPart {
+    AppsPart {
+        title: "Style in each app"
+        about: "Automatic writes commands in terminals, leaves out the last full stop in chat apps, and writes full sentences everywhere else. The language model never edits a command."
+        rows: [app_row(s, app) for app in listed_apps(s)]
+        empty: "Apps appear here once you have dictated into them, or used one just before you opened this window."
+    }
+}
+
+/// The app that was in front, then those with a rule, then the last ones in the history.
+priv fn listed_apps(s: State) -> Vec<SeenApp> {
+    let out: Vec<SeenApp> = []
+    if s.front is .Some(app) { out.push(app.clone()) }
+    for r in s.cleanup.apps {
+        if !out.any({ a => a.id == r.id }) { out.push(SeenApp { id: r.id.clone(), name: r.name.clone() }) }
+    }
+    let more: u64 = 0
+    for app in s.history.apps {
+        if more == APPS_LISTED { break }
+        if !out.any({ a => a.id == app.id }) { out.push(app.clone()); more += 1 }
+    }
+    out
+}
+
+priv fn rule_of(s: State, app: SeenApp) -> AppRule {
+    match s.cleanup.apps.find_index({ r => r.id == app.id }) {
+        .Some(i) => s.cleanup.apps[i].clone()
+        .None => AppRule { id: app.id.clone(), name: app.name.clone() }
+    }
+}
+
+priv fn app_row(s: State, app: SeenApp) -> AppRow {
+    let r = rule_of(s, app)
+    let name = clean(if app.name.trim().is_empty() { app.id } else { app.name }, VALUE_MAX)
+    let msgs: Vec<Msg> = [.Cleanup(.SetAppRule(AppRule { style: .None, ..r.clone() }))]
+    for style in APP_STYLES { msgs.push(.Cleanup(.SetAppRule(AppRule { style: .Some(style), ..r.clone() }))) }
+    let terminal = r.style == Option.Some(AppStyle.Terminal)
+    AppRow {
+        style: Choices {
+            title: "Style in $name"
+            about: ""
+            labels: ["Automatic", "Sentences", "Chat", "Command"]
+            selected: match r.style { .Some(style) => 1 + position(APP_STYLES, style), .None => 0 }
+            msgs: move msgs
+        }
+        model: Switch {
+            label: "The language model may edit text for $name"
+            on: r.model && !terminal
+            enabled: !terminal
+            msg: .Cleanup(.SetAppRule(AppRule { model: !r.model, ..r.clone() }))
+        }
+        name: move name
+    }
+}
+
+/// Stores the rule, or takes it out when nothing in it differs from the default.
+priv fn set_app_rule(mut s: State, move rule: AppRule) needs { Settings } {
+    let rules = s.cleanup.apps.clone()
+    let at = rules.find_index { r => r.id == rule.id }
+    let plain = rule.style is .None && rule.model
+    match at {
+        .Some(i) if plain => { let _ = rules.try_remove(i) }
+        .Some(i) => rules[i] = move rule
+        .None => if !plain { rules.push(move rule) }
+    }
+    let value: Option<str> = if rules.is_empty() { .None } else { .Some(write_app_rules(rules)) }
+    if put(mut s, APPS_KEY, value) { s.cleanup.apps = move rules }
+}
+
+/// Tells the page which app was in front before this window. True when that is new.
+pub fn State.show_front(mut s: State, app: Option<SeenApp>) -> bool {
+    if s.front == app { return false }
+    s.front = app.clone()
+    true
+}
