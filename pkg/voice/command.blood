@@ -1,0 +1,151 @@
+/// A program of the user as a voice: the text goes to its standard input, and a WAV file comes back.
+/// No shell reads any of it.
+namespace voice
+
+/// Where the program leaves the recording.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SoundFrom { Stdout, File }
+
+/// The declaration of the user. In `args`, `{voice}`, `{language}` and `{speed}` stand for what is wanted, and
+/// `{out}` for the file to write when `sound` is `File`. An argument stays one argument, whatever is put in.
+@derive(Eq, std.Json)
+pub struct CommandSpec {
+    /// The whole path.
+    pub program: str
+    pub args: Vec<str>
+    pub sound: SoundFrom = .Stdout
+    /// The names that `{voice}` can be. Empty when the program has one voice.
+    pub voices: Vec<str> = []
+    /// Empty when the program does not say.
+    pub languages: Vec<str> = []
+    pub limit_ms: u64 = 300_000
+}
+
+/// Ten minutes of 48 kHz in 32 bits.
+priv const MOST_SOUND: u64 = 120_000_000
+
+/// How often `ports.SpeechPace` is asked while the program runs.
+priv const LOOK_NS: u64 = 100_000_000
+
+/// The first thing wrong with the declaration.
+pub fn CommandSpec.problem(c: CommandSpec) -> Option<str> {
+    if !c.program.starts_with("/") || c.program.contains("\0") { return .Some("Give the whole path of the program, from the first /") }
+    if c.args.any({ a => a.contains("\0") }) { return .Some("An argument holds a character that it cannot have") }
+    if c.sound is .File && !c.args.any({ a => a.contains("{out}") }) { return .Some("One argument has to hold {out}, the file to write") }
+    if c.limit_ms < 1000 || c.limit_ms > 3_600_000 { return .Some("The time limit is between a second and an hour") }
+    if c.voices.any({ v => v.trim() == "" }) { return .Some("A voice has no name") }
+    .None
+}
+
+/// Runs the program once per text. `folder` is for the file that it writes, and has to exist. The program is
+/// ended, with all that it started, when `ports.SpeechPace` says no or its time is over.
+pub layer CommandVoice(spec: CommandSpec, folder: str): ports.Synthesizer
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, ports.SpeechPace } {
+    fn features() -> ports.VoiceFeatures {
+        let follows = spec.args.any({ a => a.contains("{speed}") })
+        ports.VoiceFeatures {
+            voices: [ports.Voice { id: v.clone(), name: v.clone() } for v in spec.voices], languages: spec.languages.clone(),
+            slowest: if follows { 0.5 } else { 1.0 }, fastest: if follows { 2.0 } else { 1.0 }, varies: true,
+        }
+    }
+    fn warm_up() fails { ports.Failure } { check_program(spec)? }
+    fn synthesize(want: ports.SpeechWant) -> ports.Speech fails { ports.Failure } { run_program(spec, folder, want)? }
+}
+
+priv fn check_program(spec: CommandSpec) needs { std.sys.Fs } fails { ports.Failure } {
+    if spec.problem() is .Some(message) { fail no(message) }
+    let .Ok(found) = try std.sys.Fs.stat(spec.program) else { fail no("The program of this voice is not there") }
+    if !(found.kind is .File) { fail no("The program of this voice is not a file") }
+}
+
+fn no(message: str) -> ports.Failure { ports.Failure { kind: .Unsupported, message: message.clone() } }
+
+fn broke(message: str) -> ports.Failure { ports.Failure { kind: .Internal, message: message.clone() } }
+
+/// The arguments for `want`. Voice and language have to be declared, so nothing odd gets in through them.
+fn arguments(spec: CommandSpec, want: ports.SpeechWant, out: str) -> Vec<str> fails { ports.Failure } {
+    if !spec.voices.is_empty() && !spec.voices.contains(want.voice) { fail no("This program has no such voice") }
+    let language = want.language ?? ""
+    if language != "" && !spec.languages.is_empty() && !spec.languages.any({ l => l == language }) { fail no("This program does not speak this language") }
+    if !std.slice.all(std.bytes.of_str(language), { b => std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '-' }) || language.starts_with("-") {
+        fail no("This is not a language code")
+    }
+    let voice = if spec.voices.is_empty() { "" } else { want.voice.clone() }
+    [fill(a, [("{voice}", voice.clone()), ("{language}", language.clone()), ("{speed}", "${std.f32.clamp(want.speed, 0.5, 2.0)}"), ("{out}", out.clone())]) for a in spec.args]
+}
+
+/// Each name once, from left to right: what was put in is not looked at again.
+priv fn fill(arg: str, values: [(str, str)]) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < arg.len() {
+        let taken: u64 = 0
+        for (name, value) in values {
+            if arg[at..arg.len()].starts_with(name) {
+                out.push(value)
+                taken = name.len()
+                break
+            }
+        }
+        if taken == 0 {
+            taken = std.text.decode_char(arg, at).len
+            out.push(arg[at..at + taken])
+        }
+        at += taken
+    }
+    out
+}
+
+fn run_program(spec: CommandSpec, folder: str, want: ports.SpeechWant) -> ports.Speech
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, ports.SpeechPace } fails { ports.Failure } {
+    check_program(spec)?
+    if want.text.len() > ports.LONGEST_SPEECH_TEXT { fail no("This text is too long for one piece of speech") }
+    if utterance.sentences(want.text).is_empty() { fail no("There is nothing to say in this text") }
+    let number = std.rand.below(1_000_000_000_000) catch { _ => fail broke("No random numbers for a file name") }
+    let out = std.path.join(folder, "command-$number.wav")
+    defer { std.sys.Fs.remove(out) ?? () }
+    let args = arguments(spec, want, out)?
+    if !ports.SpeechPace.go_on(0.0) { fail ports.speech_stopped() }
+    let printed = run_for(spec, args, want.text, if spec.sound is .Stdout { MOST_SOUND } else { 1_000_000 })?
+    let sound = if spec.sound is .Stdout { printed } else {
+        std.sys.Fs.read_regular_bounded_nofollow(out, MOST_SOUND) catch { _ => fail broke("The program of this voice wrote no file, or a very large one") }
+    }
+    let clip = audio.decode_wav_mono(sound.view_of()) catch { _ => fail broke("The program of this voice did not make a WAV recording") }
+    let (from, to) = utterance.heard(clip.samples, clip.sample_rate)
+    if from == to { fail broke("The program of this voice made only silence") }
+    ports.Speech { samples: clip.samples[from..to].to_vec(), rate: clip.sample_rate, parts: [] }
+}
+
+/// Runs it to its end and gives what it printed.
+priv fn run_for(spec: CommandSpec, args: Vec<str>, text: str, most: u64) -> std.bytes.Bytes
+    needs { std.sys.Process, std.sys.Clock, ports.SpeechPace } fails { ports.Failure } {
+    let command = std.sys.command(spec.program)
+    command.args = args.clone()
+    command.timeout_ns = spec.limit_ms * 1_000_000
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options) catch { _ => fail broke("The program of this voice could not start") }
+    let until = std.sys.Clock.now() + spec.limit_ms * 1_000_000
+    // A program that does not read its input may still speak.
+    child.write_all(std.bytes.of_str(text)) ?? ()
+    child.close_stdin()
+    let got = std.bytes.Bytes.new()
+    let problem: Option<ports.Failure> = .None
+    while problem is .None {
+        match try child.read_stdout_within(mut got, LOOK_NS) {
+            .Ok(n) => {
+                if n == 0 { break }
+                if got.len() > most { problem = .Some(broke("The program of this voice sent more than a recording can have")) }
+            }
+            .Err(e) => if !(e.kind is .TimedOut) { problem = .Some(broke("The program of this voice could not be read")) }
+        }
+        if problem is .None && !ports.SpeechPace.go_on(0.0) { problem = .Some(ports.speech_stopped()) }
+        if problem is .None && std.sys.Clock.now() > until { problem = .Some(ports.Failure { kind: .Timeout, message: "The program of this voice took too long" }) }
+    }
+    if problem is .Some(f) {
+        child.abort()
+        fail f
+    }
+    let exit = child.close_exit() catch { _ => fail broke("The program of this voice took too long or was ended") }
+    if exit != (.Code { code: 0 }) { fail broke("The program of this voice ended with an error") }
+    got
+}
