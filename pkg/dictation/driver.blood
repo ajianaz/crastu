@@ -207,7 +207,7 @@ pub fn Driver.lost_samples(d: Driver) -> u64 { d.lost_samples }
 /// One round: answers from the worker, key events, audio, time. Returns the recordings to
 /// transcribe now; send them to `serve` in this order.
 pub fn Driver.turn(mut d: Driver, now_ms: u64, move replies: Vec<Reply>) -> Vec<Job>
-    needs { ports.Hotkey, ports.Mic, ports.Inserter }
+    needs { ports.Hotkey, ports.Mic, Standby, ports.Inserter }
 {
     let jobs: Vec<Job> = []
     if d.stopped {
@@ -253,7 +253,7 @@ pub fn Driver.turn(mut d: Driver, now_ms: u64, move replies: Vec<Reply>) -> Vec<
 /// Hands the queued key events to the machine. `before` is the focus before an insertion during
 /// which these events came.
 priv fn Driver.take_keys(mut d: Driver, now_ms: u64, before: Option<ports.FocusTarget>, mut jobs: Vec<Job>)
-    needs { ports.Hotkey, ports.Mic, ports.Inserter }
+    needs { ports.Hotkey, ports.Mic, Standby, ports.Inserter }
 {
     while d.key_ready {
         let .Some(edge) = ports.Hotkey.poll() else { break }
@@ -347,7 +347,7 @@ pub fn Driver.stop(mut d: Driver) needs { ports.Hotkey, ports.Mic } {
 pub fn Driver.pending(d: Driver) -> u64 { d.machine.pending() }
 
 priv fn Driver.start_key(mut d: Driver, now_ms: u64, mut jobs: Vec<Job>)
-    needs { ports.Hotkey, ports.Mic, ports.Inserter }
+    needs { ports.Hotkey, ports.Mic, Standby, ports.Inserter }
 {
     if d.key_ready || now_ms < d.next_key_try_ms { return }
     let key = d.key
@@ -371,7 +371,7 @@ priv fn Driver.start_key(mut d: Driver, now_ms: u64, mut jobs: Vec<Job>)
 
 /// Feeds one event to the machine and carries out what it asks for, including what follows from it.
 priv fn Driver.handle(mut d: Driver, now_ms: u64, move event: Event, mut jobs: Vec<Job>)
-    needs { ports.Mic, ports.Inserter }
+    needs { ports.Mic, Standby, ports.Inserter }
 {
     let todo: Vec<Command> = []
     d.machine.step(now_ms, move event, mut todo)
@@ -383,11 +383,12 @@ priv fn Driver.handle(mut d: Driver, now_ms: u64, move event: Event, mut jobs: V
         }
         todo = move next
     }
+    d.waits.open.retain { e => d.machine.find(e.id) is .Some(_) }
     d.tidy_clips()
 }
 
 priv fn Driver.carry_out(mut d: Driver, now_ms: u64, move command: Command, mut jobs: Vec<Job>) -> Option<Event>
-    needs { ports.Mic, ports.Inserter }
+    needs { ports.Mic, Standby, ports.Inserter }
 {
     match move command {
         .StartMic => {
@@ -395,6 +396,7 @@ priv fn Driver.carry_out(mut d: Driver, now_ms: u64, move command: Command, mut 
             d.first_sample_ms = .None
             d.started_ms = now_ms
             d.heard_ms = .None
+            Standby.pressed(since(now_ms, d.pressed_ms))
             let result: Result<(), ports.Failure> = try ports.Mic.start()
             match move result {
                 .Ok(_) => .None

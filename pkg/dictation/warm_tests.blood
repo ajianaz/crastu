@@ -1,12 +1,12 @@
 namespace dictation
 
 /// A microphone that counts: each sample is one more than the one before.
-priv struct Counting { next: f32 = 1.0, queue: Vec<f32> = [], running: bool = false, starts: u64 = 0, dropped: u64 = 0, broken: bool = false }
+priv struct Counting { next: f32 = 1.0, queue: Vec<f32> = [], running: bool = false, starts: u64 = 0, dropped: u64 = 0, broken: Option<ports.Failure> = .None }
 
 priv service Sound {
     fn hear(samples: u64);
     fn drop_some(count: u64);
-    fn break_it(on: bool);
+    fn break_it(why: Option<ports.Failure>);
     fn look() -> Counting;
 }
 
@@ -25,15 +25,15 @@ priv layer CountingMic: ports.Mic, Sound {
         }
     }
     fn drop_some(count: u64) { state.with { mut c => c.dropped += count } }
-    fn break_it(on: bool) { state.with { mut c => c.broken = on } }
+    fn break_it(why: Option<ports.Failure>) { state.with { mut c => c.broken = why.clone() } }
     fn look() -> Counting { state.with { mut c => c.clone() } }
     fn start() fails { ports.Failure } {
         let broken = state.with { mut c =>
             c.starts += 1
-            if !c.broken { c.running = true; c.dropped = 0; c.queue.clear() }
-            c.broken
+            if c.broken is .None { c.running = true; c.dropped = 0; c.queue.clear() }
+            c.broken.clone()
         }
-        if broken { fail no_device() }
+        if broken is .Some(why) { fail why }
     }
     fn drain(mut out: Vec<f32>) -> u64 {
         let taken = state.with { mut c => std.mem.take(mut c.queue) }
@@ -45,7 +45,7 @@ priv layer CountingMic: ports.Mic, Sound {
     fn stop() { state.with { mut c => c.running = false } }
 }
 
-priv layer Counted = { CountingMic, WarmMic }
+priv layer Counted = { std.sys.Clock.Test, CountingMic, WarmMic }
 
 /// Records `samples` at `now` and returns the whole recording.
 priv fn record(now: u64, want: bool, samples: u64) -> Vec<f32> needs { ports.Mic, Standby, Sound } {
@@ -149,6 +149,8 @@ test "a microphone that gives nothing is opened again, less and less often, and 
         assert Sound.look().starts == 1
         Standby.tend(MIC_SILENT_MS + RETRY_MS, true)
         assert Sound.look().starts == 2 && Sound.look().running
+        Sound.hear(10)
+        Standby.tend(MIC_SILENT_MS + RETRY_MS + 10, true)
         // Silent for a second only, but the key does not trust it.
         assert record(MIC_SILENT_MS + RETRY_MS + 1_000, true, 20).len() == 20
         assert Sound.look().starts == 3
@@ -157,31 +159,108 @@ test "a microphone that gives nothing is opened again, less and less often, and 
 
 test "a microphone that cannot be opened is tried again later, and the key says why" {
     provide { Counted } {
-        Sound.break_it(true)
+        Sound.break_it(.Some(no_device()))
         for now in 0..600u64 { Standby.tend(now * 1_000, true) }
         let tries = Sound.look().starts
         assert tries > 5 && tries < 20
         assert (try ports.Mic.start()) == .Err(no_device())
-        Sound.break_it(false)
+        Sound.break_it(.None)
         Standby.tend(600_000 + RETRY_MAX_MS, true)
         assert Sound.look().running
     }
 }
 
-test "after a sleep or a full queue the old sound is not put before the new" {
+test "after a hole or a full queue the old sound is not put before the new" {
     provide { Counted } {
         Standby.tend(0, true)
         Sound.hear(900)
         Standby.tend(10, true)
-        // The machine slept.
+        // Nothing came for an hour but this, and when that was nobody knows.
         Sound.hear(30)
-        assert record(3_600_000, true, 50)[0] == 901.0
+        assert record(3_600_000, true, 50)[0] == 931.0
         Sound.hear(900)
         Sound.drop_some(5)
         Standby.tend(3_600_100, true)
         Sound.hear(40)
         let heard = record(3_600_110, true, 50)
         assert heard.len() == 90 && whole(heard)
+    }
+}
+
+test "a press while the microphone still opens does not open it once more" {
+    provide { Counted } {
+        Standby.tend(0, true)
+        Standby.tend(1_500, true)
+        ports.Mic.start()?
+        assert Sound.look().starts == 1
+        Sound.hear(40)
+        let heard: Vec<f32> = []
+        assert ports.Mic.drain(mut heard) == 40
+        ports.Mic.stop()
+        // It did wake up, so silence means something now.
+        Standby.tend(2_500, true)
+        ports.Mic.start()?
+        assert Sound.look().starts == 2
+    }
+}
+
+test "what was said since the key went down is there, however late the round is" {
+    provide { Counted } {
+        Standby.tend(0, true)
+        for i in 1..20u64 { Sound.hear(800); Standby.tend(i * 50, true) }
+        // Something else held the thread for 700 ms, and the key went down early in that time.
+        Sound.hear(11_200)
+        Standby.tend(1_650, true)
+        Standby.pressed(650)
+        ports.Mic.start()?
+        let heard: Vec<f32> = []
+        let _ = ports.Mic.drain(mut heard)
+        ports.Mic.stop()
+        assert heard.len() == PRE_ROLL + 10_400 && whole(heard) && heard[heard.len() - 1] == 26_400.0
+        // The next press has an age of its own.
+        Sound.hear(9_000)
+        assert record(2_100, true, 10).len() == PRE_ROLL + 10
+    }
+}
+
+test "after a sleep only the sound since the key counts" {
+    provide { Counted } {
+        Standby.tend(0, true)
+        Sound.hear(900)
+        Standby.tend(50, true)
+        // The machine sleeps, and its clock stands still: only the date shows it.
+        Sound.hear(900)
+        std.sys.Clock.sleep(std.time.seconds(3_600))
+        Sound.hear(300)
+        Standby.tend(60, true)
+        Standby.pressed(10)
+        ports.Mic.start()?
+        let heard: Vec<f32> = []
+        let _ = ports.Mic.drain(mut heard)
+        ports.Mic.stop()
+        assert heard.len() == 160 && heard[0] == 1_941.0
+        // Without a press, the round after that has let go of it as well.
+        std.sys.Clock.sleep(std.time.seconds(3_600))
+        Sound.hear(300)
+        Standby.tend(70, true)
+        Sound.hear(50)
+        Standby.tend(80, true)
+        let later = record(90, true, 10)
+        assert later.len() == 60 && whole(later)
+    }
+}
+
+test "a start that ran into its time limit is not soon tried again by itself" {
+    provide { Counted } {
+        Sound.break_it(.Some(ports.Failure { kind: .Timeout, message: "stuck" }))
+        for now in 0..600u64 { Standby.tend(now * 1_000, true) }
+        assert Sound.look().starts == 1
+        // The key still tries, and that counts as well.
+        assert (try ports.Mic.start()).is_err()
+        for now in 600..1_199u64 { Standby.tend(now * 1_000, true) }
+        assert Sound.look().starts == 2
+        Standby.tend(1_199_000 + RETRY_STUCK_MS, true)
+        assert Sound.look().starts == 3
     }
 }
 
@@ -201,5 +280,24 @@ test "only what a recording lost itself counts as lost" {
         assert ports.Mic.dropped() == 3
         ports.Mic.start()?
         assert ports.Mic.dropped() == 0
+    }
+}
+
+test "the driver tells how long ago the key went down" {
+    provide { std.sys.Clock.Test, dictation.fakes.Fakes, WarmMic } {
+        let d = Driver.new(.RightOption)
+        d.set_key_clock(50_000)
+        for i in 0..20u64 {
+            Standby.tend(i * 50, true)
+            let _ = d.turn(i * 50, [])
+            let _ = dictation.fakes.Control.apply(.Hear { samples: 800, level: 0.3 })
+        }
+        let _ = dictation.fakes.Control.apply(.Hear { samples: 10_400, level: 0.3 })
+        let _ = dictation.fakes.Control.apply(.Key { event: .Down { at_ms: 51_000 } })
+        Standby.tend(1_650, true)
+        let _ = d.turn(1_650, [])
+        let _ = dictation.fakes.Control.apply(.Key { event: .Up { at_ms: 51_660 } })
+        let jobs = d.turn(1_660, [])
+        assert jobs.len() == 1 && jobs[0].samples.len() == PRE_ROLL + 10_400
     }
 }

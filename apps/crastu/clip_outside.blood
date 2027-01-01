@@ -153,16 +153,32 @@ pub layer AskedLive: Asked {
     fn is_hushed() -> bool { a.with { mut w => w.hushed } }
 }
 
+/// What a clip played last is still on its way through the loudspeaker, the room and the microphone.
+const TAIL_MS: u64 = 500
+
+struct Tail { ends_ms: u64 = 0, in_air: bool = false }
+
+fn no_tail() -> std.sync.Mutex<Tail> { std.sync.Mutex.new(Tail {}) }
+
+fn Tail.echoes(mut t: Tail, now_ms: u64, sounding: bool) -> bool {
+    if sounding { t.ends_ms = now_ms + TAIL_MS }
+    t.in_air = now_ms < t.ends_ms
+    t.in_air
+}
+
 /// The microphone, which would hear a clip that plays: the clip is paused before it opens.
 /// What it heard before the key is forgotten then.
 pub layer HushingMic: ports.Mic, dictation.Standby needs { ports.Mic, dictation.Standby, Asked, film.Player } {
+    let tail: std.sync.Mutex<Tail> = no_tail()
     fn tend(now_ms: u64, want: bool) {
         dictation.Standby.tend(now_ms, want)
-        if is_sounding() { dictation.Standby.forget() }
+        let sounding = is_sounding()
+        if tail.with({ mut t => t.echoes(now_ms, sounding) }) { dictation.Standby.forget() }
     }
     fn forget() { dictation.Standby.forget() }
+    fn pressed(age_ms: u64) { dictation.Standby.pressed(age_ms) }
     fn start() fails { ports.Failure } {
-        if is_sounding() { dictation.Standby.forget() }
+        if is_sounding() || tail.with({ mut t => t.in_air }) { dictation.Standby.forget() }
         Asked.hush(true)
         film.Player.pause()
         ports.Mic.start() catch { e => { Asked.hush(false); fail e } }
