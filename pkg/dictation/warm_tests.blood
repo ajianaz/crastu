@@ -301,3 +301,44 @@ test "the driver tells how long ago the key went down" {
         assert jobs.len() == 1 && jobs[0].samples.len() == PRE_ROLL + 10_400
     }
 }
+
+/// An insertion of 700 ms in which the key goes down after 100.
+priv layer SlowInserter: ports.Inserter needs { dictation.fakes.Control, std.sys.Clock } {
+    fn focused() -> Option<ports.FocusTarget> { .Some(dictation.fakes.notes_app()) }
+    fn insert(_text: str, _target: ports.FocusTarget) -> ports.InsertReport fails { ports.Failure } {
+        std.sys.Clock.sleep(std.time.millis(700))
+        let _ = dictation.fakes.Control.apply(.Hear { samples: 11_200, level: 0.3 })
+        let _ = dictation.fakes.Control.apply(.Key { event: .Down { at_ms: 52_100 } })
+        ports.InsertReport { how: .Paste, clipboard_restored: true, took_ms: 700 }
+    }
+}
+
+priv fn round(mut d: Driver, now: u64, move replies: Vec<Reply>) -> Vec<Job>
+    needs { ports.Hotkey, ports.Mic, Standby, ports.Inserter, std.sys.Clock }
+{
+    Standby.tend(now, true)
+    d.turn(now, move replies)
+}
+
+test "what was said since a key down during an insertion is in the recording" {
+    provide { std.sys.Clock.Test, dictation.fakes.FakeWorld, dictation.fakes.FakeHotkey, dictation.fakes.FakeMic, SlowInserter, WarmMic } {
+        let d = Driver.new(.RightOption)
+        d.set_key_clock(50_000)
+        let _ = round(mut d, 0, [])
+        let _ = dictation.fakes.Control.apply(.Key { event: .Down { at_ms: 50_010 } })
+        let _ = round(mut d, 10, [])
+        let _ = dictation.fakes.Control.apply(.Hear { samples: 16_000, level: 0.3 })
+        let _ = dictation.fakes.Control.apply(.Key { event: .Up { at_ms: 51_010 } })
+        let first = round(mut d, 1_010, [])
+        let _ = dictation.fakes.Control.apply(.Hear { samples: 8_000, level: 0.3 })
+        let _ = round(mut d, 1_500, [.Transcribed { id: first[0].id, result: .Ok(dictation.fakes.transcript("hello")) }])
+        let _ = dictation.fakes.Control.apply(.Hear { samples: 8_000, level: 0.3 })
+        // The insertion, from 2,000 to 2,700.
+        let _ = round(mut d, 2_000, [])
+        assert d.is_recording()
+        let _ = dictation.fakes.Control.apply(.Key { event: .Up { at_ms: 52_710 } })
+        let jobs = round(mut d, 2_710, [])
+        // 600 ms since the key, and what comes before every recording.
+        assert jobs.len() == 1 && jobs[0].samples.len() == PRE_ROLL + 9_600
+    }
+}
