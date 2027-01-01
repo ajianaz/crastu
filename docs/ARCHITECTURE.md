@@ -10,7 +10,7 @@ A desktop app for macOS, written in [Blood](https://github.com/anomalyco/blood) 
 - **Auto-clipper**: find good moments in a long video and export them as short clips with captions.
 - **Agents**: an MCP server, so that an AI agent can use parts of Crastu within limits the user sets.
 
-It also builds and runs on Linux x64, mainly for tests. There the macOS shims are stubs that answer "unsupported". Voice has its engine (`apps/voiceover`) but no page, and the app does not use it yet. Of the timeline editor everything but the page exists (`pkg/timeline`, `apps/film/project.blood`, `apps/editor`, `shell.Editor`); the app does not use it yet.
+It also builds and runs on Linux x64, mainly for tests. There the macOS shims are stubs that answer "unsupported". Of the timeline editor everything but the page exists (`pkg/timeline`, `apps/film/project.blood`, `apps/editor`, `shell.Editor`); the app does not use it yet.
 
 A Blood `service` is an interface, a `layer` is one implementation, and `provide { Layer } { .. }` makes it available to the code inside. Parts ask for services with `needs`. Tests provide fakes.
 
@@ -19,8 +19,9 @@ A Blood `service` is an interface, a `layer` is one implementation, and `provide
 ```
 apps/crastu            composition root: windows, threads, settings, database, agents
 apps/clips             joins ingest, clipper, proxy, jobs and apps/film
-apps/editor            projects: undo, autosave, media, exports, tools for agents
+apps/studio            the Voice page's worker: joins voice, apps/voiceover and jobs
 apps/voiceover         joins voice, the speech engines, mix, media and jobs
+apps/editor            projects: undo, autosave, media, exports, tools for agents
 apps/film              joins render, mix and check: preview and finished file
 pkg/views  pkg/design  what is drawn          pkg/shell  state of the pages, no ui
 pkg/<feature>          dictation, ingest, proxy, clipper, mix, render, check, ...
@@ -75,6 +76,7 @@ The interface's thread runs `apps/crastu/app.blood`. Each round polls the hotkey
 | speech | Loads the model, transcribes and cleans dictations | `speech.blood` |
 | desk | The app's database connection for history, agents and saved jobs | `desk_work.blood` |
 | cutting | Orders from the Clip page; a second task waits for the file dialog | `clip_desk.blood`, `apps/clips/work.blood` |
+| voices | Orders from the Voice page; one task for dialogs, one for the Keychain and tests of engines. The voice model itself has a thread of its own in the shim | `voice_desk.blood`, `apps/studio/work.blood` |
 | engines | Job slots (3 CPU, 1 GPU, 1 for copies), 2 readers of films with a connection each, 1 for speech in files | `engines.blood` |
 | addresses | Looks up the cleanup server's address when a recording starts | `text_model.blood` |
 | keys, trials | The Keychain; the "test" button of the cleanup model | `keys.blood`, `trials.blood` |
@@ -140,7 +142,7 @@ Exports run one after the other. After a restart nothing goes on by itself.
 | `clip_export` | Change | yes | `pkg/clipper/export_tool.blood` |
 | `export_check` | Read | no | `pkg/check/tool.blood` |
 
-`voice_list` (Read), `tts_generate` and `voice_take_pick` (Change) are in `pkg/voice/tools.blood`, with what they need in `apps/voiceover/agents.blood`. The app does not provide them yet.
+`voice_list` (Read), `tts_generate` and `voice_take_pick` (Change) are in `pkg/voice/tools.blood`, with what they need in `apps/voiceover/agents.blood`. They follow the same rules for asking as the other tools, and an engine of the user's only speaks for agents when the user allowed that.
 
 An agent sees only the jobs it started. What `transcribe_file` heard stays in memory and is never stored.
 
@@ -155,6 +157,8 @@ An import and an export are orders to the worker of the Clip page (`apps/clips/e
 | Settings, database, models, proxies | `~/Library/Application Support/Crastu`: `settings.json`, `crastu.db`, `models/`, `proxies/`. `CRASTU_DATA` moves it | `pkg/store/paths.blood` |
 | The agents' socket | `crastu.sock` in that folder. Only `CRASTU_SOCKET` moves it, not `CRASTU_DATA` | `pkg/agents/ipc.blood` |
 | The language model's key | Keychain, with the server it belongs to. It is not sent to another one | `apps/crastu/keys.blood` |
+| Takes of voiceovers | `voices` in the data folder, private, until the take is deleted | `pkg/voice` |
+| Keys of voice servers | Keychain, one per engine, with the server it belongs to | `apps/voiceover/engines.blood`, `apps/studio/deeds.blood` |
 | Logs, one folder per run | `~/Library/Logs/Crastu`, or `CRASTU_LOG_DIR`. Home folder and secrets are masked | `pkg/logs` |
 | Finished clips | `~/Movies/Crastu` | `apps/clips/work.blood` |
 
@@ -162,10 +166,11 @@ Crastu creates the database for the user only (0600). The recorded sound of a di
 
 ## Network and Offline
 
-There is no telemetry. The app opens connections for three things:
+There is no telemetry. The app opens connections for four things:
 
 - **Model downloads**, when the user asks (`pkg/models`): https only, also after redirects.
 - **The user's language model**, if one is set up (`pkg/provider`, `apps/crastu/text_model.blood`): for cleanup, for scoring clips and for the test in Settings. This includes looking up its address. Plain http is allowed only to this computer.
+- **Voice servers** that the user added (`pkg/provider/speech.blood`): the text of each paragraph that is spoken with one, and the test in Settings.
 - **The check for updates** (`pkg/update`, `apps/crastu/updates.blood`): one request to GitHub's releases when the user presses the button, or once a day when they turned that on (off by default). It carries nothing about the user, the version or the computer. The answer is a version number; nothing is downloaded, and the button opens a fixed page.
 
 Each request first asks `ports.NetGate`. With Offline on, the gate (`pkg/core/net.blood`) refuses, naming the purpose and the host only. Offline comes from `CRASTU_OFFLINE`, which locks the switch, else from the settings. Settings that cannot be read count as Offline. Turning it on cancels running downloads. A cleanup already on its way may finish.

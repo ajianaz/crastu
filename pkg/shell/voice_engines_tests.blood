@@ -1,0 +1,113 @@
+namespace shell
+
+priv fn engines_shown(s: State) -> EnginesPage { s.engines_page() }
+
+priv fn fill(mut s: State, field: EngineField, text: str) needs { Booth } { tell_voice(mut s, .Engines(.Typed { field, text: private(text) })) }
+
+priv fn form_shown(s: State) -> EngineFormPart {
+    let assert .Some(f) = engines_shown(s).form
+    f
+}
+
+priv fn connect_server(mut s: State) needs { Booth } {
+    press(mut s, engines_shown(s).add)
+    for (field, text) in [(EngineField.Name, "Kokoro"), (.Address, "http://localhost:8880/v1"), (.Model, "kokoro"), (.Voices, "bella, adam ,"), (.Licence, "Apache-2.0")] { fill(mut s, field, text) }
+    tell_voice(mut s, .Engines(.KeyTyped(Secret.new("top-secret"))))
+    press(mut s, form_shown(s).save)
+}
+
+test "a server is connected, tested, allowed for agents and deleted" {
+    provide { Fake, FakeVoice } {
+        let s = open_booth()
+        say(mut s, .Do(.OpenSettings(.VoiceEngines)))
+        assert engines_shown(s).empty is .Some && engines_shown(s).built_in is .Some
+        press(mut s, engines_shown(s).add)
+        assert !form_shown(s).save.enabled && form_shown(s).problem == Option<str>.Some("Give it a name.")
+        say(mut s, form_shown(s).cancel.msg.clone())
+        connect_server(mut s)
+        assert !voice_orders().any({ o => o.contains("top-secret") })
+        let card = engines_shown(s).cards[0]
+        assert card.name == "Kokoro" && card.about == "Server at http://localhost:8880, model kokoro, with a key"
+        assert card.badges[0].label == "Commercial use unknown" && !card.agents.on
+        say(mut s, card.agents.msg.clone())
+        assert engines_shown(s).cards[0].agents.on
+        press(mut s, named(engines_shown(s).cards[0].buttons, "Test"))
+        assert !engines_shown(s).cards[0].buttons[0].enabled
+        work_on(mut s, 1)
+        assert engines_shown(s).cards[0].result == Option.Some((Tone.Accent, "It works: 1.4 s of sound"))
+        press(mut s, named(engines_shown(s).cards[0].buttons, "Remove key"))
+        assert engines_shown(s).cards[0].about == "Server at http://localhost:8880, model kokoro"
+        press(mut s, named(engines_shown(s).cards[0].buttons, "Delete"))
+        say(mut s, .Confirm)
+        assert engines_shown(s).cards.is_empty()
+    }
+}
+
+test "its voices are on the Voice page with their licence" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        connect_server(mut s)
+        say(mut s, .Do(.Go(.Voice)))
+        let tile = s.voice_page().engines[0]
+        assert tile.about == "2 voices" && tile.badges[1].label == "User-installed"
+        say(mut s, tile.msg.clone())
+        let i = inspector_of(s)
+        assert i.about == "Kokoro" && i.voice.options == ["bella", "adam"] && i.quality is .None && i.facts[2].value == "http://localhost:8880"
+        let assert .Some(l) = i.licence
+        assert l.title == "Commercial use unknown" && l.link is .None
+        // It does not say that it speaks Indonesian, and an empty list means it does not say.
+        assert i.language.options == ["Automatic"] || i.language.options.len() == 1
+    }
+}
+
+test "a program comes with a plain warning and has to say where its sound is" {
+    provide { Fake, FakeVoice } {
+        let s = open_booth()
+        press(mut s, engines_shown(s).add)
+        say(mut s, form_shown(s).kind.msgs[1].clone())
+        assert form_shown(s).notice.title == "A program runs with your rights." && form_shown(s).key is .None
+        fill(mut s, .Name, "Piper")
+        fill(mut s, .Path, "piper")
+        assert form_shown(s).problem == Option<str>.Some("Give the whole path of the program, starting with a slash.")
+        fill(mut s, .Path, "/opt/piper")
+        let assert .Some(w) = form_shown(s).writes_file
+        say(mut s, w.msg.clone())
+        fill(mut s, .Args, "--model \"my voices/{voice}\" -f")
+        let assert .Some(why) = form_shown(s).problem
+        assert why.contains("{out}")
+        fill(mut s, .Args, "--model \"my voices/{voice}\" -f {out}")
+        fill(mut s, .Voices, "id_ID")
+        fill(mut s, .Licence, "MIT")
+        press(mut s, form_shown(s).save)
+        let assert .Program { args, writes_file, .. } = s.voice.known.own[0].facts.spec
+        assert args == ["--model", "my voices/{voice}", "-f", "{out}"] && writes_file
+        // The form opens with the same again.
+        press(mut s, named(engines_shown(s).cards[0].buttons, "Change"))
+        assert form_shown(s).inputs[2].text.text == "--model \"my voices/{voice}\" -f {out}"
+    }
+}
+
+test "arguments survive being shown and typed again" (seed: u64, mut t: std.Tape) {
+    let letters = ["a", " ", "\"", "\\", "{out}"]
+    let args: Vec<str> = []
+    for _ in 0..t.pick(4) { args.push(std.text.join([letters[t.pick(5)].clone() for _ in 0..t.pick(5)], "")) }
+    assert split_args(join_args(args)) == args
+}
+
+test "a typed key is gone when the page or the window is left, and the rest of the form is not" {
+    provide { Fake, FakeVoice } {
+        let s = open_booth()
+        say(mut s, .Do(.OpenSettings(.VoiceEngines)))
+        press(mut s, engines_shown(s).add)
+        for leaving in [Msg.Do(.Go(.Voice)), .WindowClosed] {
+            fill(mut s, .Name, "Kokoro")
+            tell_voice(mut s, .Engines(.KeyTyped(Secret.new("top-secret"))))
+            let assert .Some(k) = form_shown(s).key
+            assert k.text == "top-secret"
+            say(mut s, leaving.clone())
+            say(mut s, .Do(.OpenSettings(.VoiceEngines)))
+            let assert .Some(k) = form_shown(s).key
+            assert k.text == "" && form_shown(s).inputs[0].text.text == "Kokoro"
+        }
+    }
+}

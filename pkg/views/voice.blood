@@ -1,0 +1,327 @@
+/// The Voice page: projects and voices on the left, the script and the takes of one paragraph in the
+/// middle. `voice_inspector.blood` has the right side and the export.
+namespace views
+
+/// The takes have this part of the window's height, within limits. The script has the rest.
+priv const TAKES_SHARE: f32 = 0.22
+priv const TAKES_LEAST: f32 = 110.0
+priv const TAKES_MOST: f32 = 300.0
+priv const SCRIPT_HEIGHT: f32 = 340.0
+/// From this height of the window on, the script and the takes share the page.
+priv const ROOMY: f32 = 760.0
+/// From this width on, the bar over the script has room for its length.
+priv const LONG_BAR: f32 = 520.0
+priv const PICK_WIDTH: f32 = 76.0
+priv const WHOLE_HEIGHT: f32 = 96.0
+priv const NUMBER_WIDTH: f32 = 36.0
+priv const TAKE_NAME: f32 = 150.0
+priv const TAKE_TIME: f32 = 44.0
+priv const TAKE_WAVE: f32 = 32.0
+priv const TAKE_PLAY: f32 = 30.0
+/// Bars in the picture of a take.
+priv const TAKE_BARS: u64 = 60
+/// What a card of a take holds beside its picture.
+priv const TAKE_REST: f32 = 456.0
+priv const PROJECTS_HEIGHT: f32 = 220.0
+
+priv fn voice_page(mut v: ui.View<shell.Msg>, s: shell.State, l: Look) {
+    let page = s.voice_page()
+    if s.nav.sidebar_open { sidebar(mut v, l) { mut v => voice_sidebar(mut v, page, l) } }
+    let width = v.width() - design.SHELL_RAIL - LINE - design.SPACE_24 * 2.0
+        - (if s.nav.sidebar_open { design.SHELL_SIDEBAR + LINE } else { 0.0 })
+        - (if s.nav.inspector_open { design.SHELL_INSPECTOR + LINE } else { 0.0 })
+    let takes = std.num.min(std.num.max(v.height() * TAKES_SHARE, TAKES_LEAST), TAKES_MOST)
+    let room = ui.Box { h: .Fill, gap: design.SPACE_12, pad: ui.Insets.xy(design.SPACE_24, design.SPACE_16) }
+    if page.model is .Some(_) || v.height() < ROOMY {
+        // The conditions of the model need the room, and so does a low window, so the whole page scrolls.
+        v.scroll("content", room) { mut v =>
+            voice_head(mut v, page, l)
+            if page.model is .Some((n, card)) {
+                v.col("model", ui.Box { gap: design.SPACE_8 }) { mut v =>
+                    notice(mut v, "notice", n, l)
+                    model_card(mut v, card, l)
+                }
+            }
+            voice_body(mut v, page, .Fixed(SCRIPT_HEIGHT), takes, width, l)
+        }
+    } else {
+        v.col("content", room) { mut v =>
+            voice_head(mut v, page, l)
+            voice_body(mut v, page, .Fill, takes, width, l)
+        }
+    }
+    if s.nav.inspector_open {
+        upright(mut v, "inspector-edge", l)
+        voice_inspector(mut v, page.inspector, l)
+    }
+}
+
+priv fn voice_body(mut v: ui.View<shell.Msg>, page: shell.VoicePage, height: ui.Sizing, takes: f32, width: f32, l: Look) {
+    if page.working is .Some(w) { working(mut v, w, l) }
+    if page.start is .Some(e) { start_card(mut v, e, l) }
+    if page.script is .Some(p) { script(mut v, p, height, width, l) }
+    if page.takes is .Some(t) { takes_list(mut v, t, takes, width, l) }
+}
+
+priv fn voice_head(mut v: ui.View<shell.Msg>, page: shell.VoicePage, l: Look) {
+    v.col("top", ui.Box { gap: design.SPACE_8 }) { mut v =>
+        v.row("head", ui.Box { gap: design.SPACE_12, align: .Center }) { mut v =>
+            prose(mut v, "title", page.title, l.f.display(), l.t.text)
+            v.describe_heading()
+            v.row("tools", ui.Box { w: .Hug }) { mut v =>
+                for i in 0..page.tools.len() { v.row_ix(i, ui.Box { w: .Hug }) { mut v => button(mut v, "button", page.tools[i], l) } }
+            }
+        }
+        if page.name is .Some((text, save, cancel)) {
+            v.row("name", ui.Box { gap: design.SPACE_8, align: .End }) { mut v =>
+                text_field(mut v, "field", text, save, l) { move text => shell.Msg.Voice(.NameTyped(shell.Private { text })) }
+                button(mut v, "save", save, l)
+                button(mut v, "cancel", cancel, l)
+            }
+        }
+        button_row(mut v, "buttons", page.buttons, l)
+    }
+}
+
+priv fn voice_sidebar(mut v: ui.View<shell.Msg>, page: shell.VoicePage, l: Look) {
+    v.row("projects-head", ui.Box { align: .Center }) { mut v =>
+        prose(mut v, "title", "Projects", l.f.strong(), l.t.text)
+        v.describe_heading()
+        icon_button_in(mut v, "add", "plus", page.add, ADD_SIZE, button_style(.Secondary, l), l)
+    }
+    if page.no_projects is .Some(text) { hint(mut v, "no-projects", text, l) } else {
+        // The room around the rows is for the focus ring, which a scrolling list cuts off at its edge.
+        v.scroll("projects", ui.Box { h: .Hug, max_h: PROJECTS_HEIGHT, gap: design.SPACE_4 * 0.5, pad: ui.Insets.all(design.SPACE_4) }) { mut v =>
+            for p in page.projects { v.row_ix(p.id.to_u64(), ui.Box {}) { mut v => project_row(mut v, p, l) } }
+        }
+    }
+    divider_at(mut v, "line-1", l)
+    v.scroll("voices", ui.Box { h: .Fill, gap: design.SPACE_12, pad: ui.Insets.all(design.SPACE_4) }) { mut v =>
+        v.col("built-in", ui.Box { gap: design.SPACE_4 }) { mut v =>
+            v.row("head", ui.Box { align: .Center }) { mut v =>
+                prose(mut v, "title", "Built-in voices", l.f.strong(), l.t.text)
+                v.describe_heading()
+                badge(mut v, "badge", page.built_in_badge, l)
+            }
+            hint(mut v, "about", page.built_in_about, l)
+        }
+        v.grid("grid", ui.Box { gap: design.SPACE_4 }, [ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0)]) { mut v =>
+            for t in page.voices { voice_tile(mut v, t, l) }
+        }
+        divider_at(mut v, "line-2", l)
+        prose(mut v, "engines-title", "Your engines", l.f.strong(), l.t.text)
+        v.describe_heading()
+        for i in 0..page.engines.len() { v.row_ix(i, ui.Box {}) { mut v => engine_tile(mut v, page.engines[i], l) } }
+        button_wide(mut v, "connect", page.connect, .Fill, l)
+    }
+    hint(mut v, "footer", page.footer, l)
+}
+
+priv fn project_row(mut v: ui.View<shell.Msg>, p: shell.ProjectRow, l: Look) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: design.SPACE_8, bottom: 0.0 }, focus_for: v.scope_id().child("row"), ..row_style(p.selected, l) })
+    v.row("row", ui.Box { gap: design.SPACE_8, style: st }) { mut v =>
+        clickable(mut v, p.msg)
+        v.describe(if p.selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.describe_label("${p.name}, ${p.detail}")
+        let mark = v.style(ui.Style { bg: .Some(if p.selected { l.t.accent } else { ui.Color.clear() }) })
+        v.col("mark", ui.Box { w: .Fixed(MARK_WIDTH), h: .Fill, style: mark }) { mut _v => }
+        v.col("text", ui.Box { pad: ui.Insets.xy(0.0, design.SPACE_4) }) { mut v =>
+            prose(mut v, "name", p.name, if p.selected { l.f.strong() } else { l.f.body() }, l.t.text)
+            one_line(mut v, "detail", p.detail, l.f.label(), l.t.text_2)
+        }
+    }
+}
+
+priv fn voice_tile(mut v: ui.View<shell.Msg>, t: shell.VoiceTile, l: Look) {
+    let st = ui.Style {
+        font: ui.Font.aligned(design.TYPE_BODY, l.f.mono, .Center)
+        radius: design.RADIUS_CONTROL
+        bg: .Some(if t.selected { l.t.accent_soft } else { l.t.bg })
+        hover_bg: .Some(if t.selected { l.t.accent_soft } else { l.t.raised })
+        border_w: LINE
+        border: .Some(if t.selected { l.t.accent } else { l.t.border })
+        color: .Some(l.t.text)
+    }
+    pressable(mut v, t.label, t.label, .Fill, l.hit, st, if t.enabled { .Some(t.msg.clone()) } else { .None }, l)
+    v.describe_label(t.name)
+    v.describe_radio(t.selected)
+}
+
+priv fn engine_tile(mut v: ui.View<shell.Msg>, e: shell.EngineTile, l: Look) {
+    let st = v.style(ui.Style {
+        bg: .Some(l.t.bg)
+        hover_bg: .Some(l.t.raised)
+        border_w: LINE
+        border: .Some(if e.selected { l.t.accent } else { l.t.border })
+        radius: design.SPACE_8
+        pad: ui.Insets.all(design.SPACE_12)
+        focus_for: v.scope_id().child("engine")
+    })
+    v.col("engine", ui.Box { gap: design.SPACE_4, style: st }) { mut v =>
+        if e.enabled { clickable(mut v, e.msg) } else { v.describe(ui.DISABLED, "") }
+        v.describe_label("${e.name}, ${e.about}")
+        v.describe_radio(e.selected)
+        prose(mut v, "name", e.name, l.f.strong(), l.t.text)
+        prose(mut v, "about", e.about, l.f.label(), l.t.text_2)
+        for i in 0..e.badges.len() {
+            v.row_ix(i, ui.Box {}) { mut v => if i == 0 { badge(mut v, "badge", e.badges[i], l) } else { badge_outline(mut v, "badge", e.badges[i].label, l) } }
+        }
+    }
+}
+
+// The script
+
+priv fn script(mut v: ui.View<shell.Msg>, p: shell.ScriptPart, height: ui.Sizing, width: f32, l: Look) {
+    let st = v.style(ui.Style { bg: .Some(l.t.surface), border_w: LINE, border: .Some(l.t.border), radius: design.RADIUS_CARD, clip_children: true })
+    v.col("script", ui.Box { h: height, style: st }) { mut v =>
+        v.row("bar", ui.Box { gap: design.SPACE_16, align: .Center, pad: ui.Insets.xy(design.SPACE_16, design.SPACE_8) }) { mut v =>
+            for x in p.summary {
+                v.row(x.label, ui.Box { w: .Hug, gap: design.SPACE_8 }) { mut v =>
+                    words(mut v, "name", x.label, l.f.label(), l.t.text_2)
+                    words(mut v, "value", x.value, l.f.label(), l.t.text)
+                }
+            }
+            v.space()
+            if width >= LONG_BAR { words(mut v, "about", p.about, l.f.label(), l.t.text_2) }
+        }
+        if p.warning is .Some(why) { v.col("warning", ui.Box { pad: ui.Insets.xy(design.SPACE_16, design.SPACE_4) }) { mut v => prose(mut v, "text", why, l.f.label(), l.t.warn); v.describe_live_polite() } }
+        divider_at(mut v, "line-3", l)
+        // One key per part of the script, so that each one starts at its top.
+        v.scroll("rows-${p.page}", ui.Box { h: .Fill, pad: ui.Insets.all(design.SPACE_8), gap: design.SPACE_4 * 0.5 }) { mut v =>
+            if p.rows.is_empty() {
+                v.col("none", ui.Box { pad: ui.Insets.all(design.SPACE_8) }) { mut v => hint(mut v, "text", "Type the first paragraph below, or import a text file.", l) }
+            }
+            for i in 0..p.rows.len() {
+                let r = p.rows[i]
+                v.row_ix(r.id.to_u64(), ui.Box {}) { mut v =>
+                    if p.editor is .Some((at, e)) && at == i { paragraph_editor(mut v, r, e, l) } else { paragraph_row(mut v, r, l) }
+                }
+            }
+        }
+        if p.pages is .Some((text, back, next)) {
+            divider_at(mut v, "line-4", l)
+            v.row("pages", ui.Box { gap: design.SPACE_8, align: .Center, pad: ui.Insets.xy(design.SPACE_16, design.SPACE_4) }) { mut v =>
+                prose(mut v, "text", text, l.f.figures(), l.t.text_2)
+                v.describe_live_polite()
+                button(mut v, "back", back, l)
+                button(mut v, "next", next, l)
+            }
+        }
+        divider_at(mut v, "line-5", l)
+        v.row("fresh", ui.Box { gap: design.SPACE_8, align: .End, pad: ui.Insets.xy(design.SPACE_16, design.SPACE_12) }) { mut v =>
+            v.col("text", ui.Box { gap: design.SPACE_4 }) { mut v =>
+                words(mut v, "label", p.fresh.label, l.f.label(), l.t.text_2)
+                field(mut v, "field", p.fresh.label, p.fresh.placeholder, p.fresh.text, p.fresh.error is .Some(_), l) { move text => shell.Msg.Voice(.FreshTyped(shell.Private { text })) }
+                if p.add.enabled { v.on_key(.Enter, ui.Mods {}, p.add.msg.clone()) }
+                if p.fresh.error is .Some(why) { prose(mut v, "error", why, l.f.label(), l.t.danger) }
+            }
+            button(mut v, "add", p.add, l)
+        }
+    }
+}
+
+priv fn paragraph_row(mut v: ui.View<shell.Msg>, r: shell.ParagraphRow, l: Look) {
+    let st = v.style(ui.Style { hover_bg: .Some(l.t.raised), radius: design.RADIUS_CONTROL, pad: ui.Insets.all(design.SPACE_8), focus_for: v.scope_id().child("row") })
+    v.row("row", ui.Box { gap: design.SPACE_8, style: st }) { mut v =>
+        clickable(mut v, r.msg)
+        v.describe(ui.SELECTABLE, "")
+        v.describe_label(r.label)
+        number(mut v, r.number, l)
+        v.col("text", ui.Box { gap: design.SPACE_4 }) { mut v =>
+            prose(mut v, "words", r.text, l.f.script(), l.t.text)
+            prose(mut v, "detail", r.detail, l.f.label(), tone_ink(r.tone, l))
+        }
+    }
+}
+
+priv fn number(mut v: ui.View<shell.Msg>, text: str, l: Look) {
+    let st = v.style(ui.Style { font: l.f.figures(), color: .Some(l.t.text_3) })
+    v.text_box("number", text, .Fixed(NUMBER_WIDTH), .Hug, st)
+    v.decorative()
+}
+
+/// The field has one line, so the whole text is above it.
+priv fn paragraph_editor(mut v: ui.View<shell.Msg>, r: shell.ParagraphRow, e: shell.ParagraphEditor, l: Look) {
+    let st = v.style(ui.Style { bg: .Some(l.t.bg), border_w: LINE, border: .Some(l.t.accent), radius: design.SPACE_8, pad: ui.Insets.all(design.SPACE_12) })
+    v.col("editor", ui.Box { gap: design.SPACE_8, style: st }) { mut v =>
+        v.row("head", ui.Box { gap: design.SPACE_8 }) { mut v =>
+            number(mut v, r.number, l)
+            v.col("text", ui.Box { gap: design.SPACE_4 }) { mut v =>
+                v.scroll("whole", ui.Box { h: .Hug, max_h: WHOLE_HEIGHT }) { mut v => prose(mut v, "words", e.whole, l.f.script(), l.t.text) }
+                prose(mut v, "detail", r.detail, l.f.label(), tone_ink(r.tone, l))
+            }
+        }
+        if e.split is .Some(parts) {
+            for i in 0..parts.len() {
+                v.col_ix(i, ui.Box { gap: design.SPACE_4 }) { mut v =>
+                    prose(mut v, "part", parts[i].0, l.f.body(), l.t.text_2)
+                    if parts[i].1 is .Some(b) { button(mut v, "here", b, l); v.describe_label("Split after: ${parts[i].0}") }
+                }
+            }
+        } else {
+            field(mut v, "field", e.field.label, e.field.placeholder, e.field.text, e.problem is .Some(_), l) { move text => shell.Msg.Voice(.Typed(shell.Private { text })) }
+        }
+        if e.problem is .Some(why) { prose(mut v, "problem", why, l.f.label(), l.t.danger) }
+        button_row(mut v, "buttons", e.buttons, l)
+    }
+}
+
+// The takes
+
+priv fn takes_list(mut v: ui.View<shell.Msg>, t: shell.TakesPart, height: f32, width: f32, l: Look) {
+    v.col("takes", ui.Box { gap: design.SPACE_8 }) { mut v =>
+        section_title(mut v, "title", t.title, l)
+        if t.empty is .Some(text) { hint(mut v, "empty", text, l) }
+        if t.cards.is_empty() { return }
+        v.scroll("list", ui.Box { h: .Hug, max_h: height, gap: design.SPACE_8 }) { mut v =>
+            for c in t.cards { v.row_ix(c.id.to_u64(), ui.Box {}) { mut v => take_card(mut v, c, width, l) } }
+        }
+    }
+}
+
+priv fn take_card(mut v: ui.View<shell.Msg>, c: shell.TakeCard, width: f32, l: Look) {
+    let st = v.style(ui.Style {
+        bg: .Some(l.t.surface)
+        border_w: LINE
+        border: .Some(if c.picked { l.t.accent } else { l.t.border })
+        radius: design.RADIUS_CARD
+        pad: ui.Insets.xy(design.SPACE_12, design.SPACE_8)
+    })
+    v.row("take", ui.Box { gap: design.SPACE_12, align: .Center, style: st }) { mut v =>
+        let round = ui.Style { corners: .Circle, bg: .Some(l.t.text), hover_bg: .Some(l.t.text_2), pressed_bg: .Some(l.t.text_2), color: .Some(l.t.bg) }
+        icon_button_in(mut v, "play", if c.is_playing { "pause" } else { "play" }, c.play, TAKE_PLAY, round, l)
+        v.col("name", ui.Box { w: .Fixed(TAKE_NAME), gap: design.SPACE_4 * 0.5 }) { mut v =>
+            one_line(mut v, "title", c.name, l.f.strong(), l.t.text)
+            prose(mut v, "meta", c.meta, l.f.label(), l.t.text_2)
+            if c.badge is .Some(b) { badge(mut v, "badge", b, l) }
+        }
+        let room = width - TAKE_REST
+        if room >= TAKE_WAVE {
+            v.canvas("wave", ui.Size.new(room, TAKE_WAVE)) { mut x, _ => paint_take(c, ui.Size.new(room, TAKE_WAVE), l, mut x) }
+            v.decorative()
+        } else { v.space() }
+        let time = v.style(ui.Style { font: l.f.figures(), color: .Some(l.t.text_2) })
+        v.text_box("length", c.length, .Fixed(TAKE_TIME), .Hug, time)
+        v.row("picking", ui.Box { w: .Fixed(PICK_WIDTH), justify: .End }) { mut v =>
+            button(mut v, "pick", c.pick, l)
+            v.describe_label("${c.pick.label} ${c.name}")
+        }
+        button(mut v, "delete", c.delete, l)
+        v.describe_label("Delete ${c.name}")
+    }
+}
+
+/// What was heard has the colour of the accent, and so has a take that is picked.
+priv fn paint_take(t: shell.TakeCard, size: ui.Size, l: Look, mut c: ui.canvas.Ctx) {
+    if t.levels.is_empty() { return }
+    let step = size.w / TAKE_BARS.to_f32()
+    let middle = size.h * 0.5
+    for i in 0..TAKE_BARS {
+        let level = std.num.min(std.num.max(t.levels[i * t.levels.len() / TAKE_BARS], 0.0), 1.0)
+        let half = std.num.max(level * (middle - LINE), LINE)
+        let heard = t.heard > i.to_f32() / TAKE_BARS.to_f32()
+        let ink = if heard { l.t.text } else if t.picked { l.t.accent } else { l.t.wave }
+        let x = (i.to_f32() + 0.5) * step
+        c.line(ui.canvas.Pt.new(x, middle - half), ui.canvas.Pt.new(x, middle + half), ui.canvas.StrokeStyle { width: std.num.max(step * 0.6, LINE), ink, caps: ui.CAP_ROUND })
+    }
+}

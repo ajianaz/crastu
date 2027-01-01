@@ -1,0 +1,439 @@
+/// The state of the Voice page and what its buttons do. `voice_page.blood` says what the page shows.
+///
+/// Work runs elsewhere: the page sends numbered orders and takes a snapshot only when it has seen the last
+/// one, so that an older one never undoes what the user just did.
+namespace shell
+
+/// How many paragraphs are on screen at once, so that a long script stays quick.
+pub const PARAGRAPHS_SHOWN: u64 = 40
+
+/// Bytes of a paragraph that is deleted without a question.
+priv const QUICKLY_TYPED: u64 = 200
+
+/// The lists that can be open, one at a time.
+@derive(Copy, Eq, Show)
+pub enum VoiceList { Voice, Language, Quality }
+
+pub struct VoiceState {
+    /// The app calls `exchange_voice`, so there is a Voice page.
+    priv connected: bool = false
+    priv revision: u64 = 0
+    priv last_order: u64 = 0
+    priv orders: Vec<(u64, VoiceOrder)> = []
+    pub known: VoiceSnapshot = VoiceSnapshot {}
+    pub playback: TakePlayback = TakePlayback {}
+    pub project: Option<i64> = .None
+    pub paragraph: Option<i64> = .None
+    /// The first paragraph on screen is `page` times `PARAGRAPHS_SHOWN`.
+    priv page: u64 = 0
+    priv looked_at: Seen = Seen {}
+    /// The order whose project, or paragraph, comes on screen when it is there.
+    priv opens: Option<u64> = .None
+    priv comes: Option<u64> = .None
+    /// What is typed in a paragraph and cannot be one, and the new paragraph of each project.
+    priv drafts: Map<i64, str> = Map.new()
+    priv fresh: Map<i64, str> = Map.new()
+    priv unanswered: Vec<Unanswered> = []
+    priv answers: Vec<VoiceAnswer> = []
+    priv name: Option<str> = .None
+    priv splitting: bool = false
+    /// The voice settings are for the paragraph on screen and not for the whole project.
+    priv for_paragraph: bool = false
+    priv list: Option<(VoiceList, u64)> = .None
+    priv export: Option<ExportForm> = .None
+    priv engines: EnginesState = EnginesState {}
+}
+
+@derive(Copy, Eq)
+priv struct Seen { project: Option<i64> = .None, paragraph: Option<i64> = .None }
+
+@derive(Copy, Eq)
+priv struct ExportForm { file: VoiceFile = .Wav, even: bool = true, srt: bool = true, vtt: bool = false }
+
+/// What can also be done from the palette.
+@derive(Copy, Eq, Show)
+pub enum VoiceAction { NewProject, Import, Generate, GenerateAll, StopSpeaking, PlayPause, Export }
+
+priv const VOICE_ACTIONS: [VoiceAction; 7] = [.NewProject, .Import, .Generate, .GenerateAll, .StopSpeaking, .PlayPause, .Export]
+
+@derive(Eq, Show)
+pub enum VoiceMsg {
+    SelectProject { id: i64 }
+    SelectParagraph { id: i64 }
+    ShowPage { page: u64 }
+    Rename
+    NameTyped { text: Private }
+    SaveName
+    KeepName
+    Duplicate
+    AskDeleteProject
+    /// The text of the paragraph on screen.
+    Typed { text: Private }
+    /// Back to the text that is in the script.
+    Undo
+    FreshTyped { text: Private }
+    Add
+    /// One place up or down.
+    Move { down: bool }
+    Splitting { on: bool }
+    /// After this sentence of the paragraph on screen, counted from 0.
+    SplitAfter { sentence: u64 }
+    Merge
+    AskDeleteParagraph
+    SetScope { paragraph: bool }
+    SetVoice { engine: str, voice: str }
+    SetLanguage { code: Option<str> }
+    SetSpeed { speed: f32 }
+    SetQuality { quality: VoiceQuality }
+    UseProjectVoice
+    /// Opens a list with row `at` marked, or closes it.
+    OpenList { list: Option<VoiceList>, at: u64 }
+    Play { take: i64 }
+    Pause
+    Pick { take: i64 }
+    AskDeleteTake { take: i64 }
+    ReadLicence { url: str }
+    Form { msg: ExportMsg }
+    Engines { msg: EngineMsg }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExportMsg { Close, SetFile { file: VoiceFile }, SetEven { on: bool }, SetSrt { on: bool }, SetVtt { on: bool }, Start, Stop, Show }
+
+/// Passes on what the user asked for and reads the news, like `exchange`. Once per turn of the loop.
+/// True when the window has something new to show.
+pub fn exchange_voice(mut s: State) -> bool needs { Voices } {
+    let moved = !s.voice.connected
+    s.voice.connected = true
+    for (number, o) in std.mem.take(mut s.voice.orders) { Voices.order(number, o) }
+    let here = Seen { project: s.voice.project, paragraph: s.voice.paragraph }
+    if s.voice.looked_at != here {
+        s.voice.looked_at = here
+        Voices.looks_at(s.voice.project, s.voice.paragraph)
+    }
+    // Before the snapshot, which is then at least as new.
+    while Voices.take_answer() is .Some(a) { s.voice.answers.push(a) }
+    let revision = Voices.revision()
+    if revision != s.voice.revision {
+        let new = Voices.snapshot()
+        // Another one comes when the last order is seen.
+        if new.orders_seen >= s.voice.last_order {
+            s.voice.revision = revision
+            take_voice(mut s.voice, move new)
+            moved = true
+        }
+    }
+    if s.voice.revision == revision && !s.voice.answers.is_empty() {
+        for a in std.mem.take(mut s.voice.answers) { take_answer(mut s.voice, a) }
+        moved = true
+    }
+    let now = Voices.playback()
+    if now != s.voice.playback { s.voice.playback = now; moved = true }
+    while Voices.take_problem() is .Some(why) { complain(mut s, clean(why, 2 * DETAIL_MAX)); moved = true }
+    moved
+}
+
+/// The app ends: passes on what was not yet, and the paragraph that was typed and not added. Once, after the
+/// last turn of the loop.
+pub fn leave_voice(mut s: State) needs { Voices } {
+    if !s.voice.connected { return }
+    add_fresh(mut s.voice)
+    for (number, o) in std.mem.take(mut s.voice.orders) { Voices.order(number, o) }
+}
+
+/// Cleans what an engine wrote and keeps the choices that still exist.
+priv fn take_voice(mut c: VoiceState, move new: VoiceSnapshot) {
+    for e in mut new.engines {
+        e.name = clean(e.name, LABEL_MAX)
+        for v in mut e.features.voices { v.name = clean(v.name, LABEL_MAX) }
+    }
+    let newest: Option<i64> = if new.projects.is_empty() { .None } else { .Some(new.projects[0].id) }
+    c.known = move new
+    let gone = match c.project { .Some(id) => !c.known.projects.any({ p => p.id == id }), .None => true }
+    if gone { show_project(mut c, newest) }
+    take_drafts(mut c)
+    let .Some(x) = c.known.open else { return }
+    if c.project != Option.Some(x.id) { return }
+    let pages = page_count(x.paragraphs.len())
+    let lost = c.paragraph is .Some(id) && !x.paragraphs.any({ p => p.id == id })
+    if lost { show_paragraph(mut c, .None) }
+    if c.page >= pages { c.page = pages - 1 }
+}
+
+priv fn page_count(paragraphs: u64) -> u64 { std.num.max((paragraphs + PARAGRAPHS_SHOWN - 1) / PARAGRAPHS_SHOWN, 1) }
+
+priv fn show_project(mut c: VoiceState, project: Option<i64>) {
+    if c.project == project { return }
+    show_paragraph(mut c, .None)
+    c.project = project
+    c.page = 0
+    c.name = .None
+    c.comes = .None
+    c.for_paragraph = false
+    if c.export is .Some(_) { c.export = .None }
+}
+
+/// Brings a paragraph and its page on screen, or none.
+priv fn show_paragraph(mut c: VoiceState, paragraph: Option<i64>) {
+    if c.paragraph != paragraph {
+        pause_take(mut c)
+        // An empty one goes, and the script still has the words.
+        if c.paragraph is .Some(id) && c.drafts.lookup(id) is .Some(text) && text.trim() == "" { let _ = c.drafts.remove(id) }
+        c.splitting = false
+        c.list = .None
+        c.paragraph = paragraph
+        if paragraph is .None { c.for_paragraph = false }
+    }
+    if place_on_screen(c) is .Some(at) { c.page = at / PARAGRAPHS_SHOWN }
+}
+
+/// The open project, when it is the one on screen.
+priv fn open_voice(c: VoiceState) -> Option<view OpenVoice> from { c } {
+    match c.known.open { .Some(x) if c.project == Option.Some(x.id) => .Some(x), _ => .None }
+}
+
+/// Where the paragraph on screen stands in the script.
+priv fn place_on_screen(c: VoiceState) -> Option<u64> {
+    let .Some(x) = open_voice(c) else { return .None }
+    let .Some(id) = c.paragraph else { return .None }
+    x.paragraphs.find_index({ p => p.id == id })
+}
+
+/// How the paragraph on screen, or the project, is spoken.
+priv fn choice_on_screen(c: VoiceState) -> VoiceChoice {
+    let .Some(x) = open_voice(c) else { return VoiceChoice {} }
+    if c.for_paragraph && place_on_screen(c) is .Some(i) { return x.paragraphs[i].own.over(x.choice) }
+    x.choice.clone()
+}
+
+/// The paragraphs that still have to be spoken before the whole can be exported.
+priv fn unspoken(x: OpenVoice) -> Vec<i64> { [p.id for p in x.paragraphs if p.fit != Option.Some(Fit.Current)] }
+
+/// Why `choice` cannot speak now. The model of the built-in voices has to be on this computer.
+priv fn voice_problem(s: State, choice: VoiceChoice) -> Option<str> {
+    if choice.engine == BUILT_IN_ENGINE {
+        let .Some(i) = find_model(s.models, BUILT_IN_ENGINE) else { return .Some("The model of the built-in voices is not known to this version") }
+        return if s.models.rows[i].status is .Installed { .None } else { .Some("Download the model of the built-in voices first") }
+    }
+    if s.voice.known.engines.any({ e => e.id == choice.engine }) { .None } else { .Some("This voice engine was deleted. Choose another voice") }
+}
+
+priv fn can_voice(s: State, a: VoiceAction) -> bool {
+    let c = s.voice
+    if !c.connected { return false }
+    match a {
+        .NewProject => true
+        .Import => !c.known.choosing
+        .Generate => c.known.speaking is .None && place_on_screen(c) is .Some(i) && open_voice(c) is .Some(x)
+            && !c.drafts.contains(x.paragraphs[i].id) && voice_problem(s, x.paragraphs[i].own.over(x.choice)) is .None
+        .GenerateAll => c.known.speaking is .None && open_voice(c) is .Some(x) && voice_problem(s, x.choice) is .None
+            && x.paragraphs.any({ p => p.fit != Option.Some(Fit.Current) })
+        .StopSpeaking => c.known.speaking is .Some(w) && !w.stopping
+        .PlayPause => c.playback.playing || take_to_hear(c) is .Some
+        .Export => open_voice(c) is .Some(x) && !x.paragraphs.is_empty()
+    }
+}
+
+/// The picked take of the paragraph on screen.
+priv fn take_to_hear(c: VoiceState) -> Option<i64> {
+    let .Some(x) = open_voice(c) else { return .None }
+    let .Some(i) = place_on_screen(c) else { return .None }
+    x.paragraphs[i].picked
+}
+
+priv fn do_voice_action(mut s: State, a: VoiceAction) {
+    if !can_voice(s, a) { return }
+    match a {
+        .NewProject => {
+            add_fresh(mut s.voice)
+            voice_order(mut s.voice, .NewProject(Private { text: new_name(s.voice.known.projects) }))
+            s.voice.opens = .Some(s.voice.last_order)
+        }
+        .Import => { add_fresh(mut s.voice); voice_order(mut s.voice, .Import); s.voice.opens = .Some(s.voice.last_order) }
+        .Generate => if open_voice(s.voice) is .Some(x) && place_on_screen(s.voice) is .Some(i) {
+            let (project, id, now) = (x.id, x.paragraphs[i].id, x.paragraphs[i].own.over(x.choice))
+            // The same again would be the take that is there, so it has to be another reading.
+            let again = x.paragraph == Option.Some(id) && x.takes.any({ t => t.fit == Fit.Current && t.choice == now })
+            voice_order(mut s.voice, .Speak { project, paragraphs: [id], again })
+        }
+        .GenerateAll => if open_voice(s.voice) is .Some(x) {
+            let (project, paragraphs) = (x.id, unspoken(x))
+            voice_order(mut s.voice, .Speak { project, paragraphs, again: false })
+        }
+        .StopSpeaking => voice_order(mut s.voice, .StopSpeaking)
+        .PlayPause => if s.voice.playback.playing { pause_take(mut s.voice) } else if take_to_hear(s.voice) is .Some(take) { voice_order(mut s.voice, .Play(take)) }
+        .Export => { s.voice.export = .Some(ExportForm {}); s.focus = .Some(.ExportDialog) }
+    }
+}
+
+/// "Voiceover", or with the first number that is free.
+priv fn new_name(all: Vec<VoiceProject>) -> str {
+    let name = "Voiceover"
+    let n: u64 = 2
+    while all.any({ p => p.name == name }) { name = "Voiceover $n"; n += 1 }
+    name
+}
+
+priv fn update_voice(mut s: State, move msg: VoiceMsg) needs { Desktop } {
+    match move msg {
+        .SelectProject { id } => if s.voice.known.projects.any({ p => p.id == id }) {
+            if s.voice.project != Option.Some(id) { add_fresh(mut s.voice) }
+            s.voice.opens = .None
+            show_project(mut s.voice, .Some(id))
+        }
+        .SelectParagraph { id } => if open_voice(s.voice) is .Some(x) && x.paragraphs.any({ p => p.id == id }) {
+            s.voice.comes = .None
+            show_paragraph(mut s.voice, .Some(id))
+            s.focus = .Some(.Paragraph { id, page: s.voice.page })
+        }
+        .ShowPage { page } => if open_voice(s.voice) is .Some(x) && page < page_count(x.paragraphs.len()) { s.voice.page = page }
+        .Rename => if s.voice.project is .Some(id) {
+            for p in s.voice.known.projects { if p.id == id { s.voice.name = .Some(p.name.clone()) } }
+        }
+        .NameTyped { text } => if s.voice.name is .Some(_) { s.voice.name = .Some(text.text.clone()) }
+        .SaveName => if s.voice.name.clone() is .Some(name) && s.voice.project is .Some(project) && name.trim() != "" {
+            s.voice.name = .None
+            voice_order(mut s.voice, .Rename { project, name: Private { text: clean(name.trim(), LABEL_MAX) } })
+        }
+        .KeepName => s.voice.name = .None
+        .Duplicate => if s.voice.project is .Some(project) { add_fresh(mut s.voice); voice_order(mut s.voice, .Duplicate(project)); s.voice.opens = .Some(s.voice.last_order) }
+        .AskDeleteProject => if s.voice.project is .Some(id) { ask(mut s, .DeleteVoiceProject(id)) }
+        .Typed { text } => type_paragraph(mut s.voice, text.text)
+        .Undo => drop_draft(mut s.voice)
+        .FreshTyped { text } => if s.voice.project is .Some(project) { type_fresh(mut s.voice, project, text.text) }
+        .Add => add_fresh(mut s.voice)
+        .Move { down } => if place_on_screen(s.voice) is .Some(i) && open_voice(s.voice) is .Some(x) {
+            let count = x.paragraphs.len()
+            if (down && i + 1 == count) || (!down && i == 0) { return }
+            let paragraph = x.paragraphs[i].id
+            voice_order(mut s.voice, .Move { paragraph, to: if down { i + 1 } else { i - 1 } })
+            show_paragraph(mut s.voice, .Some(paragraph))
+        }
+        .Splitting { on } => s.voice.splitting = on && place_on_screen(s.voice) is .Some
+        .SplitAfter { sentence } => split_paragraph(mut s.voice, sentence)
+        .Merge => join_next_one(mut s)
+        .AskDeleteParagraph => if place_on_screen(s.voice) is .Some(i) && open_voice(s.voice) is .Some(x) {
+            let p = x.paragraphs[i]
+            let id = p.id
+            // A short one without a recording is quickly typed again.
+            if p.takes > 0 || text_shown(s.voice, p).len() > QUICKLY_TYPED { ask(mut s, .DeleteParagraph(id)) } else { voice_order(mut s.voice, .Delete(id)) }
+        }
+        .SetScope { paragraph } => s.voice.for_paragraph = paragraph && place_on_screen(s.voice) is .Some
+        .SetVoice { engine, voice } => { let (e, v) = (engine, voice); choose(mut s.voice) { mut c, mut o => c.engine = e.clone(); c.voice = v.clone(); o.engine = .Some(e.clone()); o.voice = .Some(v.clone()) } }
+        .SetLanguage { code } => choose(mut s.voice) { mut c, mut o => c.language = code.clone(); o.language = code.clone() }
+        .SetSpeed { speed } => choose(mut s.voice) { mut c, mut o => c.speed = speed; o.speed = .Some(speed) }
+        .SetQuality { quality } => { s.voice.for_paragraph = false; choose(mut s.voice) { mut c, mut _o => c.quality = quality } }
+        .UseProjectVoice => if s.voice.paragraph is .Some(paragraph) { voice_order(mut s.voice, .SetOwn { paragraph, own: OwnVoice {} }) }
+        .OpenList { list, at } => s.voice.list = match list { .Some(x) => .Some((x, at)), .None => .None }
+        .Play { take } => voice_order(mut s.voice, .Play(take))
+        .Pause => pause_take(mut s.voice)
+        .Pick { take } => voice_order(mut s.voice, .Pick(take))
+        .AskDeleteTake { take } => ask(mut s, .DeleteTake(take))
+        .ReadLicence { url } => if url.starts_with("https://") || url.starts_with("http://") {
+            try { Desktop.open_url(url)? } catch { e => complain(mut s, "Could not open the licence: ${e.message}") }
+        }
+        .Form { msg: m } => update_export(mut s, m)
+        .Engines { msg: m } => update_engines(mut s, move m)
+    }
+}
+
+/// Changes the voice of the paragraph on screen or of the project. A language that the new engine does not
+/// speak is left to it, and a speed comes into its range.
+priv fn choose(mut c: VoiceState, edit: |mut VoiceChoice, mut OwnVoice| -> ()) {
+    c.list = .None
+    let .Some(x) = open_voice(c) else { return }
+    let project = x.id
+    if c.for_paragraph && place_on_screen(c) is .Some(i) {
+        let (paragraph, own, unused) = (x.paragraphs[i].id, x.paragraphs[i].own.clone(), x.choice.clone())
+        let before = own.clone()
+        edit(mut unused, mut own)
+        fit_language(mut own, before, c.known.engines, x.choice)
+        let speed = own.over(x.choice).speed
+        let fitted = fit_choice(c.known.engines, own.over(x.choice))
+        if fitted.speed != speed { own.speed = .Some(fitted.speed) }
+        if own != before { voice_order(mut c, .SetOwn { paragraph, own }) }
+        return
+    }
+    let (choice, unused) = (x.choice.clone(), OwnVoice {})
+    edit(mut choice, mut unused)
+    choice = fit_choice(c.known.engines, choice)
+    if choice != x.choice { voice_order(mut c, .Choose { project, choice }) }
+}
+
+/// A paragraph without a language of its own has that of the project. When its new engine does not speak it, it
+/// gets the first one that the engine speaks, until it is in an engine that does.
+priv fn fit_language(mut own: OwnVoice, before: OwnVoice, engines: Vec<VoiceEngine>, project: VoiceChoice) {
+    let (was, now) = (before.over(project).engine, own.over(project).engine)
+    if was == now { return }
+    if own.language == first_language(engines, was) && !speaks(engines, was, project.language) { own.language = .None }
+    if !speaks(engines, now, own.over(project).language) { own.language = if speaks(engines, now, project.language) { .None } else { first_language(engines, now) } }
+}
+
+priv fn speaks(engines: Vec<VoiceEngine>, engine: str, language: Option<str>) -> bool {
+    let .Some(code) = language else { return true }
+    let .Some(i) = engines.find_index({ e => e.id == engine }) else { return true }
+    let all = engines[i].features.languages
+    all.is_empty() || all.any({ l => l == code })
+}
+
+priv fn first_language(engines: Vec<VoiceEngine>, engine: str) -> Option<str> {
+    let .Some(i) = engines.find_index({ e => e.id == engine }) else { return .None }
+    if engines[i].features.languages.is_empty() { .None } else { .Some(engines[i].features.languages[0].clone()) }
+}
+
+priv fn fit_choice(engines: Vec<VoiceEngine>, move choice: VoiceChoice) -> VoiceChoice {
+    let .Some(i) = engines.find_index({ e => e.id == choice.engine }) else { return choice }
+    let f = engines[i].features
+    if !speaks(engines, choice.engine, choice.language) { choice.language = .None }
+    choice.speed = std.num.min(std.num.max(choice.speed, f.slowest), f.fastest)
+    choice
+}
+
+/// Where a paragraph can be split: behind `.`, `!`, `?` or `…` with a space, and at the end of a line.
+priv fn sentences_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (open, ended) = ("", false)
+    for c in text.chars() {
+        if c == '\n' || (ended && c == ' ') {
+            if open.trim() != "" { out.push(open.trim().clone()) }
+            open = ""
+            ended = false
+            continue
+        }
+        open.push_char(c)
+        // A closing quote or bracket belongs to the sentence.
+        ended = c == '.' || c == '!' || c == '?' || c == 0x2026 || (ended && (c == '"' || c == ')' || c == 0x201D || c == 0x2019))
+    }
+    if open.trim() != "" { out.push(open.trim().clone()) }
+    out
+}
+
+priv fn update_export(mut s: State, m: ExportMsg) {
+    let .Some(f) = s.voice.export else { return }
+    match m {
+        .Close => s.voice.export = .None
+        .SetFile { file } => if file_problem(s.voice.known, file) is .None { s.voice.export = .Some(ExportForm { file, ..f }) }
+        .SetEven { on } => s.voice.export = .Some(ExportForm { even: on, ..f })
+        .SetSrt { on } => s.voice.export = .Some(ExportForm { srt: on, ..f })
+        .SetVtt { on } => s.voice.export = .Some(ExportForm { vtt: on, ..f })
+        .Start => if can_export(s.voice) && s.voice.project is .Some(project) {
+            voice_order(mut s.voice, .Export { project, file: f.file, even_loudness: f.even, srt: f.srt, vtt: f.vtt })
+        }
+        .Stop => voice_order(mut s.voice, .StopExport)
+        .Show => voice_order(mut s.voice, .ShowExport)
+    }
+}
+
+priv fn file_problem(k: VoiceSnapshot, file: VoiceFile) -> Option<str> {
+    match file { .Wav => .None, .Mp3 => k.no_mp3.clone(), .M4a => k.no_m4a.clone() }
+}
+
+priv fn is_exporting_voice(k: VoiceSnapshot) -> bool { k.export is .Some(e) && e.state is .Running { .. } | .Stopping }
+
+/// Every paragraph has a take of its words. One of another voice is exported too: the page marks it.
+priv fn can_export(c: VoiceState) -> bool {
+    let .Some(x) = open_voice(c) else { return false }
+    !x.paragraphs.is_empty() && !x.paragraphs.any({ p => lacks_take(p) }) && !is_exporting_voice(c.known) && !c.known.choosing
+}
+
+priv fn lacks_take(p: VoiceParagraph) -> bool { p.fit is .None | .Some(.OldWords) }

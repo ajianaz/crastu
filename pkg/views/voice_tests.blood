@@ -1,0 +1,228 @@
+/// The Voice page and its settings, with the pointer and the keyboard, over the fake services.
+namespace views
+
+priv layer Booth = { shell.Fake, shell.FakeVoice }
+
+priv const VOICE: str = "window/main/body/content"
+priv const PROJECTS: str = "window/main/body/sidebar"
+priv const VOICE_RIGHT: str = "window/main/body/inspector/voice"
+priv const ENGINES: str = "window/main/body/content/page"
+
+priv fn voice_turn(mut d: Desk) needs { Booth } {
+    for _ in 0..3u64 { let _ = shell.exchange_voice(mut d.state) }
+    show(mut d)
+}
+
+priv fn say(mut d: Desk, msg: shell.Msg) needs { Booth } { send(mut d, msg); voice_turn(mut d) }
+
+priv fn hit(mut d: Desk, path: str) -> bool needs { Booth } { let found = click(mut d, path); voice_turn(mut d); found }
+
+priv fn write(mut d: Desk, text: str) needs { Booth } { type_text(mut d, text); voice_turn(mut d) }
+
+priv fn enter(mut d: Desk) needs { Booth } { press_key(mut d, .Enter, ui.Mods {}); voice_turn(mut d) }
+
+priv fn work(mut d: Desk, steps: u64) needs { Booth } { for _ in 0..steps { shell.FakeVoiceControl.step_voice(1.0); voice_turn(mut d) } }
+
+priv fn sent_voice() -> Vec<str> needs { shell.FakeVoiceControl } { shell.FakeVoiceControl.voice_world().orders.clone() }
+
+priv fn last_voice(d: Desk) -> shell.VoicePage { d.state.voice_page() }
+
+priv fn booth(width: f32, height: f32, installed: bool) -> Desk needs { Booth } {
+    furnish()
+    change() { mut w =>
+        w.catalogue.push(shell.ModelInfo {
+            id: shell.BUILT_IN_ENGINE, name: "Supertonic 3", task: .TextToSpeech, licence: "OpenRAIL-M", licence_url: "https://example.com/licence"
+            terms: .Conditional("Recordings have to be disclosed as machine generated."), size: .Some(401_653_341), attribution: .None
+        })
+        if installed { w.installed.push(shell.BUILT_IN_ENGINE.clone()) }
+    }
+    let d = desk(width, height)
+    voice_turn(mut d)
+    say(mut d, .Do(.Go(.Voice)))
+    d
+}
+
+priv fn opened(d: Desk) -> shell.OpenVoice {
+    let assert .Some(o) = d.state.voice.known.open
+    o.clone()
+}
+
+priv fn rows_of(d: Desk) -> Vec<shell.ParagraphRow> {
+    let assert .Some(p) = last_voice(d).script
+    p.rows
+}
+
+priv fn first_row(d: Desk) -> i64 { rows_of(d)[0].id }
+
+test "a script is written, spoken, heard, picked and exported with the pointer and the keyboard" {
+    provide { shell.Fake, shell.FakeVoice } {
+        let d = booth(WIDTH, HEIGHT, true)
+        assert hit(mut d, "$VOICE/start/button")
+        assert is_shown(d, "$VOICE/script/rows-0/none")
+        assert hit(mut d, "$VOICE/script/fresh/text/field")
+        write(mut d, "Halo semuanya.")
+        enter(mut d)
+        let id = first_row(d)
+        assert is_shown(d, "$VOICE/script/rows-0/$id/editor/field")
+        // The next one can be typed at once.
+        assert has_focus(d, "$VOICE/script/fresh/text/field")
+        // Generate take is the last button.
+        assert hit(mut d, "$VOICE/top/buttons/3/button")
+        assert is_shown(d, "$VOICE/working")
+        work(mut d, 2)
+        assert hit(mut d, "$VOICE/top/buttons/3/button")
+        work(mut d, 2)
+        let assert .Some(takes) = last_voice(d).takes
+        assert takes.cards.len() == 2
+        let (one, two) = (takes.cards[0].id, takes.cards[1].id)
+        let (kept, other) = if takes.cards[0].picked { (one, two) } else { (two, one) }
+        assert hit(mut d, "$VOICE/takes/list/$other/take/play")
+        assert shell.FakeVoiceControl.voice_world().playback == shell.TakePlayback { take: .Some(other), playing: true, at_ms: 0 }
+        assert hit(mut d, "$VOICE/takes/list/$other/take/picking/pick")
+        let assert .Some(now) = last_voice(d).takes
+        for c in now.cards { assert c.picked == (c.id == other) }
+        assert hit(mut d, "$VOICE/takes/list/$kept/take/delete")
+        assert d.state.question is .Some(_) && has_focus(d, "window/question/place/panel/inside/buttons/cancel")
+        assert hit(mut d, "window/question/place/panel/inside/buttons/confirm")
+        let assert .Some(left) = last_voice(d).takes
+        assert left.cards.len() == 1
+        // Export opens a window of its own, which has the focus.
+        assert hit(mut d, "$VOICE/top/buttons/1/button")
+        let inside = "window/voice-export/place/panel/inside"
+        assert has_focus(d, "$inside/sound/choice/0/option")
+        assert hit(mut d, "$inside/switches/2/switch/track")
+        assert hit(mut d, "$inside/buttons/1/button")
+        assert is_shown(d, "$inside/part")
+        work(mut d, 2)
+        assert is_shown(d, "$inside/licences") && is_shown(d, "$inside/status")
+        assert sent_voice().any({ o => o.contains("Export") && o.contains("vtt: true") })
+        press_key(mut d, .Escape, ui.Mods {})
+        assert !is_shown(d, inside) && has_focus(d, "$VOICE/top/buttons/1/button")
+    }
+}
+
+test "the voice, its speed and its language are chosen for the project and for one paragraph" {
+    provide { shell.Fake, shell.FakeVoice } {
+        let d = booth(WIDTH, HEIGHT, true)
+        say(mut d, .Do(.Voice(.Import)))
+        assert hit(mut d, "$PROJECTS/voices/grid/M1")
+        assert opened(d).choice.voice == "M1"
+        let id = first_row(d)
+        assert hit(mut d, "$VOICE/script/rows-0/$id/row")
+        assert has_focus(d, "$VOICE/script/rows-0/$id/editor/field")
+        assert hit(mut d, "$VOICE_RIGHT/scope/1/option")
+        assert hit(mut d, "$PROJECTS/voices/grid/F3")
+        assert opened(d).choice.voice == "M1" && opened(d).paragraphs[0].own.voice == Option.Some("F3")
+        assert is_shown(d, "$VOICE_RIGHT/reset")
+        assert hit(mut d, "$VOICE_RIGHT/reset")
+        assert opened(d).paragraphs[0].own.is_empty()
+        assert !is_shown(d, "$VOICE_RIGHT/reset")
+    }
+}
+
+test "without the model the page offers the download with its conditions, and the script stays in reach" {
+    provide { shell.Fake, shell.FakeVoice } {
+        let d = booth(WIDTH, HEIGHT, false)
+        say(mut d, .Do(.Voice(.Import)))
+        let id = first_row(d)
+        assert is_shown(d, "$VOICE/model/notice") && is_shown(d, "$VOICE/script/rows-0/$id/row")
+        let before = d.sent.len()
+        let assert .Some((_, card)) = last_voice(d).model
+        say(mut d, card.action.msg)
+        assert d.sent.len() > before && is_shown(d, "$VOICE/model")
+        change() { mut w => w.installed.push(shell.BUILT_IN_ENGINE.clone()); w.events.push(shell.DownloadEvent.Done { id: shell.BUILT_IN_ENGINE.clone() }) }
+        say(mut d, .Tick(20))
+        assert !is_shown(d, "$VOICE/model")
+    }
+}
+
+/// Engines and projects with everything they can show, and long texts.
+priv fn crowd(mut w: shell.VoiceWorld) {
+    let licence = shell.VoiceLicence { name: LONG, url: "https://example.com", terms: .Denied, note: LONG }
+    let server = shell.EngineFacts { name: LONG, spec: .Server { address: "https://example.com/$LONG", model: LONG }, voices: [LONG.clone(), "b"], languages: ["id"], licence: licence.clone() }
+    w.known.own = [shell.UserEngine { id: 7, key: "own-7", facts: server, for_agents: true, has_key: true, trial: .Failed(LONG) }]
+    w.known.engines.push(shell.VoiceEngine { id: "own-7", name: LONG, licence, features: ports.VoiceFeatures { voices: [ports.Voice { id: LONG, name: LONG }, ports.Voice { id: "b", name: "b" }], languages: ["id"] } })
+    w.file = ["The first one. It has two sentences.", "$LONG $LONG $LONG", "Third."]
+    w.known.no_m4a = .Some(LONG)
+}
+
+/// The page in one state, or none when there is no more.
+priv fn voice_state(name: str, width: f32, height: f32, looks: Vec<shell.Msg>) -> Desk needs { Booth, std.test.Asserts } {
+    edit_booth() { mut w => crowd(mut w) }
+    let d = booth(width, height, name != "no model")
+    for m in looks { say(mut d, m) }
+    if name == "no project" { return d }
+    say(mut d, .Do(.Voice(.Import)))
+    let id = first_row(d)
+    say(mut d, .Voice(.SelectParagraph(id)))
+    if name == "no model" || name == "no take" { return d }
+    if name == "failed" { edit_booth() { mut w => w.broken = .Some(LONG) } }
+    say(mut d, .Do(.Voice(.GenerateAll)))
+    if name == "speaking" { return d }
+    work(mut d, 4)
+    match name {
+        "long name" => { say(mut d, .Voice(.Rename)); say(mut d, .Voice(.NameTyped(shell.Private { text: LONG }))); report(findings("the name", d)); say(mut d, .Voice(.SaveName)) }
+        "export" => say(mut d, .Do(.Voice(.Export)))
+        "question" => say(mut d, .Voice(.AskDeleteProject))
+        "list" => say(mut d, .Voice(.OpenList { list: .Some(.Voice), at: 0 }))
+        "unsaved" => say(mut d, .Voice(.Typed(shell.Private { text: "kata ".repeat(1200) })))
+        "too long" => { edit_booth() { mut w => w.file = ["Kalimat ini cukup panjang. ".repeat(20) for _ in 0..90u64] }; say(mut d, .Do(.Voice(.Import))) }
+        "split" => say(mut d, .Voice(.Splitting(true)))
+        "other voice" => say(mut d, .Voice(.SetVoice { engine: "own-7", voice: LONG }))
+        "engines" => say(mut d, .Do(.OpenSettings(.VoiceEngines)))
+        "server" | "program" => {
+            say(mut d, .Do(.OpenSettings(.VoiceEngines)))
+            say(mut d, .Voice(.Engines(.Add)))
+            if name == "program" { say(mut d, .Voice(.Engines(.SetKind(.Program)))) }
+            say(mut d, .Voice(.Engines(.Typed { field: .Name, text: shell.Private { text: LONG } })))
+        }
+        _ => ()
+    }
+    d
+}
+
+priv fn check_voice(width: f32, height: f32, looks: Vec<shell.Msg>) needs { std.test.Asserts } {
+    for name in ["no project", "no model", "no take", "speaking", "failed", "takes", "long name", "export", "question", "list", "split", "unsaved", "too long", "other voice", "engines", "server", "program"] {
+        provide { shell.Fake, shell.FakeVoice } { report(findings(name, voice_state(name, width, height, looks))) }
+    }
+}
+
+test "every state of the Voice page is sound in every theme" {
+    for theme in [shell.Theme.Graphite, .Paper, .Signal] { check_voice(WIDTH, HEIGHT, [.Do(.SetTheme(theme))]) }
+}
+
+test "every state of the Voice page is sound in the smallest window with large controls" {
+    check_voice(MIN_WIDTH, MIN_HEIGHT, [.Do(.SetDensity(.Comfortable))])
+}
+
+test "the Voice page is sound with the sidebars folded" {
+    check_voice(MIN_WIDTH, MIN_HEIGHT, [.Do(.ToggleSidebar), .Do(.ToggleInspector)])
+}
+
+test "a script of 2000 paragraphs is read to its end, and a frame draws only one part of it" {
+    provide { shell.Fake, shell.FakeVoice, std.sys.Clock.Live, std.sys.SystemStdio } {
+        edit_booth() { mut w => w.file = ["Paragraph $i. Dana darurat itu minimal enam bulan." for i in 1..2001u64] }
+        let d = booth(WIDTH, HEIGHT, true)
+        say(mut d, .Do(.Voice(.Import)))
+        for _ in 0..49u64 { assert hit(mut d, "$VOICE/script/pages/next") }
+        let rows = rows_of(d)
+        assert rows.len() == 40 && rows[39].number == "2000"
+        assert is_shown(d, "$VOICE/script/rows-49/${rows[39].id}/row")
+        report(findings("2000", d))
+        // The clock of a busy machine jumps, so the best of a few counts.
+        let best = 1_000_000_000u64
+        for _ in 0..8u64 {
+            let before = std.sys.Clock.now()
+            show(mut d)
+            best = std.num.min(best, std.sys.Clock.now() - before)
+        }
+        std.sys.Stdio.eprintln("a frame with 2000 paragraphs: ${best / 1000} us")
+        assert best < 50_000_000
+    }
+}
+
+priv fn edit_booth(edit: |mut shell.VoiceWorld| -> ()) needs { shell.FakeVoiceControl } {
+    let w = shell.FakeVoiceControl.voice_world()
+    edit(mut w)
+    shell.FakeVoiceControl.set_voice_world(w)
+}

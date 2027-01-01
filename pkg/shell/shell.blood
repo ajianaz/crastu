@@ -18,6 +18,7 @@ pub struct State {
     pub agents: AgentsState = AgentsState {}
     pub cleanup: CleanupState = CleanupState {}
     pub approvals: ApprovalsState = ApprovalsState {}
+    pub voice: VoiceState = VoiceState {}
     pub clips: ClipsState = ClipsState {}
     pub about: AboutInfo = AboutInfo {}
     pub updates: UpdatesState = UpdatesState {}
@@ -49,6 +50,7 @@ pub enum Msg {
     About { msg: AboutMsg }
     Cleanup { msg: CleanupMsg }
     Approvals { msg: ApprovalsMsg }
+    Voice { msg: VoiceMsg }
     Clips { msg: ClipsMsg }
     /// The answer to the open question.
     Confirm
@@ -74,6 +76,11 @@ pub enum Question {
     DeleteAll
     RemoveKey
     ClearProxies
+    DeleteVoiceProject { id: i64 }
+    DeleteParagraph { id: i64 }
+    JoinParagraphs { paragraph: i64, next: i64 }
+    DeleteTake { id: i64 }
+    DeleteEngine { id: i64 }
 }
 
 /// Reads the settings and what the first screen shows.
@@ -106,14 +113,14 @@ pub fn start() -> State needs { ports.Permissions, Settings, Offline, Models, Ag
 }
 
 /// Whether something lies over the window and holds the focus.
-priv fn is_covered(s: State) -> bool { s.palette is .Some(_) || s.question is .Some(_) }
+priv fn is_covered(s: State) -> bool { s.palette is .Some(_) || s.question is .Some(_) || s.voice_export() is .Some(_) }
 
 /// Applies one message. Returns where the focus has to go, when it has to move.
 pub fn update(
     mut s: State,
     move msg: Msg,
 ) -> Option<Focus> needs { ports.Permissions, Settings, Offline, Models, Agents, History, Desktop } {
-    let was_covered = is_covered(s)
+    let (was_covered, had_palette) = (is_covered(s), s.palette is .Some(_))
     let (sent, from, to) = match move msg {
         .By { from, to, msg: inner } => (inner, Option.Some(from), to)
         other => (other, Option<u64>.None, Option<u64>.None)
@@ -123,6 +130,8 @@ pub fn update(
     if covered && !was_covered { s.opener = from }
     let back = if was_covered && !covered { std.mem.replace(mut s.opener, .None) } else if covered { Option<u64>.None } else { to }
     let focus = std.mem.replace(mut s.focus, .None)
+    // The palette was open over this window.
+    if covered && had_palette && s.palette is .None && s.question is .None && focus is .None { return .Some(.ExportDialog) }
     if focus is .None && back is .Some(id) { return .Some(.Control(id)) }
     focus
 }
@@ -140,10 +149,11 @@ priv fn apply(mut s: State, move msg: Msg) needs { ports.Permissions, Settings, 
         .About { msg: m } => update_about(mut s, m)
         .Cleanup { msg: m } => update_cleanup(mut s, move m)
         .Approvals { msg: m } => update_approvals(mut s, m)
+        .Voice { msg: m } => update_voice(mut s, move m)
         .Clips { msg: m } => update_clips(mut s, move m)
         .Confirm => if std.mem.replace(mut s.question, .None) is .Some(q) { confirm(mut s, q) }
         .Cancel => s.question = .None
-        .WindowClosed => { forget_typed_key(mut s.cleanup); pause(mut s.clips) }
+        .WindowClosed => leave(mut s)
         .DismissToast { id } => dismiss_toast(mut s.toasts, id)
         .Tick { elapsed_ms } => tick(mut s, elapsed_ms)
     }
@@ -182,6 +192,7 @@ priv fn run(mut s: State, command: Command) needs { Settings, Offline, Models, A
         .SetHotkey { key } => { s.shortcut.key = key; save(mut s, HOTKEY_KEY, .Some(hotkey_word(key))) }
         .SetHold { on } => { s.shortcut.hold = on; save(mut s, HOLD_KEY, .Some("$on")) }
         .Clips { action } => do_clip_action(mut s, action)
+        .Voice { action } => do_voice_action(mut s, action)
         .Perform { action } => try { Desktop.perform(action)? } catch {
             e => complain(mut s, "${action.label()} did not work: ${e.message}")
         }
@@ -195,18 +206,29 @@ priv fn go(mut s: State, to: Nav) needs { Offline, Models, Agents, History, Desk
     if !moved { return }
     s.agents.issued = .None
     s.question = .None
-    forget_typed_key(mut s.cleanup)
-    pause(mut s.clips)
+    leave(mut s)
     match to.page {
         .Clip => ()
+        // Whether the built-in voices are there.
+        .Voice => refresh_models(mut s)
         .Dictation => refresh_history(mut s)
         .Settings => match to.settings {
-            .Dictation | .Models => refresh_models(mut s)
+            .Dictation | .VoiceEngines | .Models => refresh_models(mut s)
             .Agents => refresh_agents(mut s)
             .About => s.about = Desktop.about()
             .Appearance | .Clipper | .Shortcuts | .Storage | .Privacy => ()
         }
     }
+}
+
+/// What no page may keep: typed keys, an open window, and sound that goes on.
+priv fn leave(mut s: State) {
+    forget_typed_key(mut s.cleanup)
+    forget_engine_key(mut s.voice)
+    s.voice.export = .None
+    s.voice.list = .None
+    pause_take(mut s.voice)
+    pause(mut s.clips)
 }
 
 /// Stores a setting. When that fails the change stays for this run and a toast says so.
@@ -233,6 +255,11 @@ priv fn confirm(mut s: State, q: Question) needs { Models, Agents, History } {
         .DeleteAll => delete_all(mut s)
         .RemoveKey => remove_key(mut s)
         .ClearProxies => if can_clear(s.clips.storage) { s.clips.clear = true }
+        .DeleteVoiceProject { id } => voice_order(mut s.voice, .DeleteProject(id))
+        .DeleteParagraph { id } => voice_order(mut s.voice, .Delete(id))
+        .JoinParagraphs { paragraph, next } => join(mut s.voice, paragraph, next)
+        .DeleteTake { id } => { if s.voice.playback.take == Option.Some(id) { pause_take(mut s.voice) }; voice_order(mut s.voice, .DeleteTake(id)) }
+        .DeleteEngine { id } => voice_order(mut s.voice, .DeleteEngine(id))
     }
 }
 
@@ -276,6 +303,17 @@ priv fn question_text(s: State, q: Question) -> (str, str, str) {
         .ClearProxies => {
             let size = match s.clips.storage.proxies { .Some(n) => bytes_text(n), .None => "Their space" }
             ("Clear the proxies?", "$size is freed. Your videos are not touched, and proxies are made again when they are needed.", "Clear proxies")
+        }
+        .DeleteVoiceProject { id } => {
+            let name = match s.voice.known.projects.find_index({ p => p.id == id }) { .Some(i) => clean(s.voice.known.projects[i].name, LABEL_MAX), .None => "this project" }
+            ("Delete $name?", "Its script and every take are deleted from this computer. Files you exported stay. This cannot be undone.", "Delete")
+        }
+        .DeleteParagraph { .. } => ("Delete this paragraph?", "Its text and its takes are deleted from this computer. This cannot be undone.", "Delete")
+        .JoinParagraphs { .. } => ("Join the two paragraphs?", "The takes of the second one are deleted from this computer, and those of the first one are of its older text then. This cannot be undone.", "Join")
+        .DeleteTake { .. } => ("Delete this take?", "The sound is deleted from this computer. This cannot be undone.", "Delete")
+        .DeleteEngine { id } => {
+            let name = match s.voice.known.own.find_index({ e => e.id == id }) { .Some(i) => clean(s.voice.known.own[i].facts.name, LABEL_MAX), .None => "this engine" }
+            ("Delete $name?", "Crastu forgets its settings and its key. Takes that it made stay, with their licence. The server or program itself is not touched.", "Delete")
         }
         .RemoveKey => ("Remove the key?", "It is deleted from the system's key store. A server that asks for a key then refuses, and only the rules clean your text.", "Remove")
     }

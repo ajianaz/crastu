@@ -61,6 +61,10 @@ fn arguments(tool: str, file: str, job: str) -> Option<str> {
         "clip_export" => .Some(r#"{"clip":1}"#)
         "asset_import" => .Some("{\"path\":\"$file\"}")
         "transcribe_file" => .Some("{\"path\":\"$file\"}")
+        "voice_list" => .Some("{}")
+        // The server of `every_tool`.
+        "tts_generate" => .Some(r#"{"text":"Halo dunia.","engine":"own-1","voice":"ani"}"#)
+        "voice_take_pick" => .Some(r#"{"take":1}"#)
         _ => .None
     }
 }
@@ -72,7 +76,7 @@ fn parsed(text: str) -> std.json.Value {
 
 /// The app with all its threads. Needs `NoNet` and `NoNames` over the machine. Returns what agents' activity log says was refused, and why the
 /// download and the test of the model failed.
-fn session(dir: str, offline: bool) -> (Vec<str>, str, str) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, tls.Tls, sherpa.Stt, mac_media.MediaSys, mac_vision.SenseSys } {
+fn session(dir: str, offline: bool) -> (Vec<str>, str, str) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, tls.Tls, sherpa.Stt, sherpa.Tts, mac_media.MediaSys, mac_vision.SenseSys } {
     let assert .Ok(catalogue) = try models.Catalogue.builtin()
     let folder: Option<str> = .Some(dir.clone())
     let (settings, readable) = crastu.prefs.load(folder)
@@ -83,6 +87,7 @@ fn session(dir: str, offline: bool) -> (Vec<str>, str, str) needs { std.sys.Host
         crastu.prefs.ShellOffline(false), crastu.downloads.ShellModels(catalogue, folder), crastu.front.Desktop(shell.AboutInfo {}),
         proxy.Proxies.Off, sherpa.SharedEngines, crastu.engines.NotYet,
         crastu.engines.Shared, crastu.engines.Whisper(catalogue, folder), crastu.clip_desk.Shared, clips.Board.Live, crastu.clip_outside.NoFilms, film.Player.Live,
+        sherpa.VoiceModel.Loaded(crastu.voice_desk.model(.None)), crastu.voice_outside.Servers, voiceover.Exports.Live,
     } {
         let line = std.sync.Channel.new<dictation.Job>(0)
         let replies = std.sync.Channel.new<dictation.Reply>(0)
@@ -142,16 +147,19 @@ fn session(dir: str, offline: bool) -> (Vec<str>, str, str) needs { std.sys.Host
 }
 
 /// Calls every tool that the app offers, as its host does. Returns the refusals in the activity log.
-fn every_tool(dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, jobs.Queue, core.NetSwitch, clips.Board, clips.Choices, clips.Films } {
+fn every_tool(dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, jobs.Queue, core.NetSwitch, clips.Board, clips.Choices, clips.Films } {
     let file = std.path.join(dir, "talk.wav")
     let assert .Ok(_) = try std.sys.write_text(file, "not a real sound")
     let assert .Ok(path) = try store.database_file(dir)
     let run: Result<Vec<str>, str> = try {
         provide {
-            sql.sqlite.Open(path, .{}), agents.SqlStore, crastu.agent_host.QueueJobs, crastu.agent_host.Tools, Yes,
+            sql.sqlite.Open(path, .{}), agents.SqlStore, crastu.agent_host.QueueJobs, voiceover.AgentVoice(crastu.voice_desk.place(dir)), crastu.agent_host.Tools, Yes,
             crastu.agent_host.GateRefusals,
         } {
             let host = agents.Host.new()?
+            // A voice of the user's that is on the network, and allowed for agents.
+            let spec: voice.EngineSpec = .Server { base_url: "https://voices.example/v1", model: "kokoro", voices: ["ani"], languages: [] }
+            assert voice.let_agents_use(voice.add_engine(voice.NewEngine { name: "Kokoro", spec, licence: voice.Licence { name: "Apache-2.0" } })?, true)?
             let caller: agents.Caller = .Paired { name: "helper" }
             let job = "0193a7e2-0000-7000-8000-000000000000"
             for t in agents.Toolbox.specs() {
@@ -162,6 +170,7 @@ fn every_tool(dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.R
                 assert args is .Some(_)
                 let answer = try host.call(caller, t.name, parsed(args ?? "{}"))
                 if answer is .Err(e) { assert !e.text().contains("arguments") }
+                if t.name == "tts_generate" { assert answer.is_ok() && !failure_of(voiceover.SPEAK).is_empty() }
                 if t.name == tools.HISTORY_SEARCH {
                     let assert .Ok(found) = answer
                     assert found.encode().contains("zanzibar")
@@ -199,7 +208,7 @@ fn failure_of(kind: str) -> str needs { jobs.Queue, std.sys.Clock } {
 }
 
 test "with Offline on, a session and every tool open no connection, and each refusal has a name and a host" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, sherpa.Stt, mac_media.MediaSys, mac_vision.SenseSys, Tally } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, sherpa.Stt, sherpa.Tts, mac_media.MediaSys, mac_vision.SenseSys, Tally } {
         let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
         defer std.r#test.TempDir.close(move tmp)?
         let (refused, download, trial) = provide { NoNet, NoNames } { session(tmp.path(), true) }
@@ -208,19 +217,20 @@ test "with Offline on, a session and every tool open no connection, and each ref
         assert download.starts_with("Offline: model download ") && download.ends_with(" refused")
         // What the app itself was refused is in the log as the app's, not as the agent's.
         assert refused.contains("crastu: refused: text cleanup from models.example")
+        assert refused.contains("crastu: refused: voiceover from voices.example")
         assert refused.any({ l => l.starts_with("crastu: refused: model download ") && l.contains(" from ") })
         assert !refused.any({ l => l.starts_with("helper") || l.contains("unknown host") })
     }
 }
 
 test "the same session with Offline off does try, so the count above means something" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, sherpa.Stt, mac_media.MediaSys, mac_vision.SenseSys, Tally } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, sherpa.Stt, sherpa.Tts, mac_media.MediaSys, mac_vision.SenseSys, Tally } {
         let tmp = std.r#test.TempDir.with_prefix("crastu-app")?
         defer std.r#test.TempDir.close(move tmp)?
         let (refused, _, _) = provide { NoNet, NoNames } { session(tmp.path(), false) }
         assert refused == []
         let tries = Tries.all()
-        assert tries.contains("lookup models.example") && tries.contains("connect")
-        assert tries.any({ t => t.starts_with("lookup ") && t != "lookup models.example" })
+        assert tries.contains("lookup models.example") && tries.contains("lookup voices.example") && tries.contains("connect")
+        assert tries.any({ t => t.starts_with("lookup ") && t != "lookup models.example" && t != "lookup voices.example" })
     }
 }

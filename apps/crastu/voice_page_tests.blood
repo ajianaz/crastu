@@ -1,0 +1,214 @@
+/// The Voice page over the real parts of the app: from a typed script to the file that the system shows, with a
+/// voice that is made up and, where the model is, with the real one:
+///   blood run models.cli.main -- download native/sherpa/test-voice supertonic-3
+///   blood run models.cli.main -- download native/sherpa/test-voice whisper-small
+///   BLOOD_NO_VERDICT_CACHE=1 blood test apps/crastu --tag model -k "a script" --show-output
+namespace crastu.voice_page_tests
+
+/// One long sentence, which the real model needs a second or more for.
+const LAST: str = "Kalau sudah terbiasa tambahlah sedikit demi sedikit setiap bulan sampai cukup untuk hidup enam bulan tanpa gaji"
+
+const MODELS: str = "native/sherpa/test-voice"
+
+/// A server that hums for as long as the text is.
+layer Hums: provider.SpeechServers {
+    fn speak(_to: provider.Endpoint, want: ports.SpeechWant, go_on: f32 -> bool) -> ports.Speech fails { ports.Failure } {
+        if !go_on(0.0) { fail ports.speech_stopped() }
+        ports.Speech { samples: [(if i % 100 < 50 { 0.05f32 } else { -0.05 }) for i in 0..want.text.len() * 2400], rate: 24000, parts: [] }
+    }
+}
+
+/// Turns of the interface until `ready`.
+fn turn_until(mut s: shell.State, what: str, ready: shell.State -> bool) needs { std.r#test.Asserts, crastu.clip_desk.Page, std.sys.Clock, std.sys.Stdio } {
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < 200_000_000_000 {
+        let _ = crastu.clip_desk.Page.exchange(mut s, 0)
+        if ready(s) {
+            std.sys.Stdio.eprintln("$what: ${(std.sys.Clock.now() - started) / 1_000_000} ms")
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    for p in script(s) { if p.work is .Some(.Failed { reason }) { std.sys.Stdio.eprintln(reason) } }
+    std.r#test.fail_msg("$what: not in time")
+}
+
+fn tell(mut s: shell.State, move m: shell.VoiceMsg) needs { ports.Permissions, shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop, crastu.clip_desk.Page } {
+    let _ = shell.update(mut s, .Voice(move m))
+    let _ = crastu.clip_desk.Page.exchange(mut s, 0)
+}
+
+fn note(text: str) -> shell.Private { shell.Private { text: text.clone() } }
+
+fn script(s: shell.State) -> Vec<shell.VoiceParagraph> { if s.voice.known.open is .Some(x) { x.paragraphs.clone() } else { [] } }
+
+fn add(mut s: shell.State, text: str) needs { ports.Permissions, shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop, std.r#test.Asserts, crastu.clip_desk.Page, std.sys.Clock, std.sys.Stdio } {
+    let n = script(s).len()
+    tell(mut s, .FreshTyped(note(text)))
+    tell(mut s, .Add)
+    turn_until(mut s, "the paragraph is there", { s => script(s).len() == n + 1 })
+}
+
+/// What the user does. Returns the file that the system was asked to show.
+fn use_page(out: str, own: bool, texts: [str]) -> str needs {
+    crastu.clip_desk.Page, ports.Permissions, shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop, ports.Mic, clips.Films,
+    film.Player, ui.desktop.MemoryDesktopCtrl, std.sys.Clock, std.sys.Stdio, std.r#test.Asserts
+} {
+    let s = shell.start()
+    let _ = shell.update(mut s, .Do(.Go(.Voice)))
+    let _ = crastu.clip_desk.Page.exchange(mut s, 0)
+    if own {
+        tell(mut s, .Engines(.Add))
+        for (field, text) in [(shell.EngineField.Name, "Kokoro"), (.Address, "http://localhost:8880/v1"), (.Model, "kokoro"), (.Voices, "ani"), (.Licence, "Apache-2.0")] {
+            tell(mut s, .Engines(.Typed { field, text: note(text) }))
+        }
+        tell(mut s, .Engines(.Save))
+        turn_until(mut s, "the engine is there", { s => s.voice.known.own.len() == 1 })
+    }
+    let _ = shell.update(mut s, .Do(.Voice(.NewProject)))
+    turn_until(mut s, "the project is there", { s => s.voice.known.open is .Some(_) })
+    if own { tell(mut s, .SetVoice { engine: s.voice.known.own[0].key.clone(), voice: "ani" }) } else { tell(mut s, .SetLanguage(.Some("id"))) }
+    for t in texts { add(mut s, t) }
+    assert [p.text.clone() for p in script(s)] == [t.clone() for t in texts]
+    let _ = shell.update(mut s, .Do(.Voice(.GenerateAll)))
+    turn_until(mut s, "the script is spoken", { s => s.voice.known.speaking is .None && script(s).all({ p => p.fit == .Some(shell.Fit.Current) }) })
+
+    // Listening goes through the one player, and the microphone ends it.
+    tell(mut s, .SelectParagraph(script(s)[0].id))
+    let _ = shell.update(mut s, .Do(.Voice(.PlayPause)))
+    turn_until(mut s, "the take plays", { s => s.voice.playback.playing && s.voice.playback.at_ms > 0 })
+    assert s.voice.playback.take == script(s)[0].picked && clips.Films.now() == clips.Playing { elsewhere: true }
+    assert (try ports.Mic.start()).is_ok()
+    assert !film.Player.state().playing
+    ports.Mic.stop()
+    turn_until(mut s, "the page says so", { s => !s.voice.playback.playing })
+    assert !film.Player.state().playing
+
+    ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([out.clone()]))
+    let _ = shell.update(mut s, .Do(.Voice(.Export)))
+    tell(mut s, .Form(.Start))
+    turn_until(mut s, "the voiceover is exported", { s => s.voice.known.export is .Some(e) && e.state is .Done { .. } | .Failed { .. } })
+    let calls = ui.desktop.MemoryDesktopCtrl.open_calls()
+    assert calls.len() == 1 && calls[0].can_choose_directories && !calls[0].can_choose_files
+    tell(mut s, .Form(.Show))
+    turn_until(mut s, "the file is shown", { _ => !ui.desktop.MemoryDesktopCtrl.revealed_files().is_empty() })
+
+    // Crastu is quit while it speaks, with a paragraph that was typed and not added.
+    add(mut s, LAST)
+    let _ = shell.update(mut s, .Do(.Voice(.GenerateAll)))
+    turn_until(mut s, "it speaks again", { s => script(s).any({ p => p.work is .Some(.Speaking) }) || script(s).all({ p => p.fit == .Some(shell.Fit.Current) }) })
+    // Into the sentence.
+    std.sys.Clock.sleep(std.time.millis(300))
+    let _ = crastu.clip_desk.Page.exchange(mut s, 0)
+    // The one that hums is done at once.
+    assert own || script(s).any({ p => p.work is .Some(.Speaking) })
+    tell(mut s, .FreshTyped(note("Kalimat terakhir.")))
+    crastu.clip_desk.Page.leave(mut s)
+    ui.desktop.MemoryDesktopCtrl.revealed_files()[0].clone()
+}
+
+/// The app's threads around `use_page`, in `dir`. Returns the file.
+fn run_page(dir: str, own: bool, texts: [str]) -> str needs {
+    crastu.engines.FileEars, tools.FileSpeech, ingest.Desk, crastu.engines.Ending, crastu.quiet.Floor, sherpa.Stt, sherpa.VoiceModel, provider.SpeechServers, mac_media.MediaSys, mac_vision.SenseSys,
+    tls.Tls, std.sys.Host, std.os.Libc, std.tasks.Tasks, jobs.Queue, ui.WindowHost, std.r#test.Asserts
+} {
+    let made = ""
+    provide {
+        std.Log.Null, crastu.clip_page_tests.Quietly, ui.desktop.Host.Memory, crastu.prefs.Stored(store.Settings.in_memory(), true), core.NetGate(true), store.Secrets.Memory, crastu.keys.Live,
+        http.DnsLookup, crastu.text_model.Known, http.ClientFetch(provider.client_config()), crastu.clip_desk.Shared, proxy.Proxies.Off,
+        clips.Board.Live, studio.Board.Live, voiceover.Exports.Live, film.Player.Live, crastu.clip_outside.AskedLive, shell.Fake,
+    } {
+        let assert .Some(fonts) = crastu.fonts.captions(.Some("apps/crastu/fonts"))
+        let assert .Ok(catalogue) = try models.Catalogue.builtin()
+        let w = shell.FakeControl.world()
+        w.settings.push(shell.Line { label: "app.onboarded", value: "true" })
+        for m in catalogue.all() { if m.id == voice.BUILT_IN { w.catalogue.push(crastu.downloads.info(m)) } }
+        w.installed.push(voice.BUILT_IN.clone())
+        shell.FakeControl.set_world(w)
+        let out = std.path.join(dir, "out")
+        let _ = try std.sys.Fs.make_dir_all(out)
+        provide { media.Ffmpeg(crastu.media_programs.find()), clips.RealFilms(fonts.clone()) } {
+            provide { crastu.clip_outside.NotedFilms, crastu.voice_outside.Takes(true) } {
+                scope {
+                    let voices = fork { crastu.voice_desk.run(.Some(dir.clone())) }
+                    let engines = fork { crastu.engines.run(catalogue, .Some(dir.clone())) }
+                    let player = fork { film.run_player(fonts) }
+                    provide {
+                        crastu.clip_page_tests.Counted, crastu.clip_outside.SeenFilms(true), crastu.clip_outside.Screen, clips.PageClips, clips.PageStorage, studio.PageVoices,
+                        crastu.clip_desk.ClipPage(true), crastu.demo.DemoMic, dictation.WarmMic, crastu.clip_outside.HushingMic,
+                    } { made = use_page(out, own, texts) }
+                    let began = std.sys.Clock.now()
+                    crastu.voice_desk.stop()
+                    crastu.clip_desk.stop()
+                    while !studio.Board.is_stored() { std.sys.Clock.sleep(std.time.millis(1)) }
+                    let stored = (std.sys.Clock.now() - began) / 1_000_000
+                    voices.join_ok()
+                    crastu.engines.stop()
+                    engines.join_ok()
+                    player.join_ok()
+                    std.sys.Stdio.eprintln("quitting while speaking: stored after $stored ms, ended after ${(std.sys.Clock.now() - began) / 1_000_000} ms")
+                }
+            }
+        }
+    }
+    made
+}
+
+/// The script as the next start finds it.
+fn kept(dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let assert .Ok(path) = try store.database_file(dir)
+    let all: Option<Vec<str>> = try {
+        provide { sql.sqlite.Open(path, .{}) } { [p.text.clone() for p in voice.paragraphs(voice.projects()?[0].id)?] }
+    }
+    all ?? []
+}
+
+@tag("ffmpeg") @timeout(ms: 600000)
+test "a typed script is spoken, heard and exported over the page, and quitting loses no words" {
+    provide {
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, sherpa.Stt, sherpa.Tts, mac_media.MediaSys, mac_vision.SenseSys, ui.WindowHost,
+        std.Log.Null, jobs.Queue.Live, crastu.compose.Outer, crastu.engines.Shared, crastu.engines_tests.MadeUp, sherpa.VoiceModel.Loaded(crastu.voice_desk.model(.None)), Hums,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-voice")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let made = run_page(dir, true, ["Halo dunia. Apa kabar?", "Sampai jumpa."])
+        assert made == std.path.join(dir, "out/Voiceover.wav")
+        let sound = audio.decode_wav_mono(std.sys.Fs.read(made)?)?
+        assert sound.sample_rate == 48_000 && sound.samples.len() > 48_000 * 3
+        assert crastu.desk_tests.files_hold(std.path.join(dir, "out"), "Apa kabar?")?
+        // Each goes after the paragraph on screen, which was the first and then the new one.
+        assert kept(dir) == ["Halo dunia. Apa kabar?", LAST, "Kalimat terakhir.", "Sampai jumpa."]
+    }
+}
+
+@tag("model") @timeout(ms: 600000)
+test "a script in Indonesian is spoken by the real model and heard by Whisper in the exported file" {
+    provide {
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, sherpa.Stt, sherpa.Tts, mac_media.MediaSys, mac_vision.SenseSys, ui.WindowHost,
+        std.Log.Null, jobs.Queue.Live, crastu.compose.Outer, crastu.engines.Shared, crastu.engines_tests.MadeUp, Hums,
+        sherpa.VoiceModel.Loaded(sherpa.VoiceConfig { model_dir: "$MODELS/supertonic-3", library_dir: .Some("native/sherpa/vendor/lib") }),
+    } {
+        if !(std.sys.Fs.exists("$MODELS/supertonic-3/vocoder.onnx")? && std.sys.Fs.exists("$MODELS/whisper-small/small-tokens.txt")?) {
+            std.sys.Stdio.eprintln("not run: no test voice")
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("crastu-voice")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        // Where a download would have put it.
+        std.sys.Fs.make_dir_all(std.path.join(dir, crastu.downloads.FOLDER))?
+        std.sys.Fs.symlink(std.sys.Fs.resolve("$MODELS/supertonic-3")?, std.path.join(std.path.join(dir, crastu.downloads.FOLDER), voice.BUILT_IN))?
+        let made = run_page(dir, false, ["Selamat pagi, teman-teman. Hari ini kita belajar menabung.", "Mulailah dengan uang yang kecil."])
+        let sound = audio.decode_wav_mono(std.sys.Fs.read(made)?)?
+        let seconds = sound.samples.len() / 48_000
+        assert sound.sample_rate == 48_000 && seconds >= 4 && seconds <= 15
+        let ear = sherpa.WhisperConfig { library_dir: .Some("native/sherpa/vendor/lib"), ..sherpa.WhisperConfig.for_release("$MODELS/whisper-small", "small") }
+        let low: Vec<f32> = [(sound.samples[i * 3] + sound.samples[i * 3 + 1] + sound.samples[i * 3 + 2]) / 3.0 for i in 0..sound.samples.len() / 3]
+        let heard = provide { sherpa.Between.Always, sherpa.PatientWhisper(ear) } { ports.Transcriber.transcribe(low, ports.SpeechOptions { language: .Some("id") })? }
+        std.sys.Stdio.eprintln("$seconds s, heard: ${heard.text}")
+        let words = std.text.lower(heard.text)
+        for w in ["selamat pagi", "hari ini", "belajar", "uang"] { assert words.contains(w) }
+        assert kept(dir).len() == 4
+    }
+}

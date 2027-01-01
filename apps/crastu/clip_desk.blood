@@ -5,29 +5,38 @@ namespace crastu.clip_desk
 /// The tables of the clips, for `crastu.database`.
 pub fn schemas() -> Vec<store.Schema> { [clipper.clips_schema(), clips.kept_schema()] }
 
-/// Between the interface and the Clip page. Called once per turn of the loop.
+/// Between the interface and the pages with work of their own, Clip and Voice. Called once per turn of the loop.
 pub service Page {
     /// `window` is the handle of the main window, 0 while it is closed. True when it has something new to show.
     fn exchange(mut s: shell.State, window: u64) -> bool;
+    /// Once, when the app ends: what the user did last is on its way then.
+    fn leave(mut s: shell.State);
 }
 
-/// The Clip page is not offered.
+/// Neither page is offered.
 pub layer NoPage: Page {
     fn exchange(mut _s: shell.State, _window: u64) -> bool { false }
+    fn leave(mut _s: shell.State) {}
 }
 
 /// `on` is false without a data folder: then nothing could be kept.
-pub layer ClipPage(on: bool): Page needs { shell.Clips, shell.Storage, crastu.clip_outside.MainWindow, crastu.clip_outside.Errands, ui.desktop.Host } {
+pub layer ClipPage(on: bool): Page needs { shell.Clips, shell.Storage, shell.Voices, crastu.clip_outside.MainWindow, crastu.clip_outside.Errands, ui.desktop.Host } {
     fn exchange(mut s: shell.State, window: u64) -> bool {
         if !on { return false }
         crastu.clip_outside.MainWindow.put(window)
         crastu.clip_outside.do_errands()
-        shell.exchange_clips(mut s)
+        let moved = shell.exchange_clips(mut s)
+        shell.exchange_voice(mut s) || moved
+    }
+    fn leave(mut s: shell.State) {
+        if !on { return }
+        let _ = shell.exchange_clips(mut s)
+        shell.leave_voice(mut s)
     }
 }
 
-/// What the threads share. Provide it once, outside of them.
-pub layer Shared = { crastu.clip_outside.Choices, crastu.clip_outside.ErrandLine, crastu.clip_outside.Dialogs }
+/// What the threads share, those of the Voice page too. Provide it once, outside of them.
+pub layer Shared = { crastu.clip_outside.Choices, crastu.clip_outside.ErrandLine, crastu.clip_outside.Dialogs, crastu.voice_outside.Dialogs }
 
 /// The threads of the clips, until `stop`. A database that does not work is told on the page.
 pub fn run(dir: Option<str>, exports: str) needs {
@@ -78,7 +87,7 @@ fn name_in(path: str) -> Option<str> { if std.path.file_name_view(path) is .Some
 
 /// Before the person is asked: without its tables the tool cannot answer.
 fn check_tables(name: str) needs { sql.Db } fails { agents.ToolError } {
-    let parts: Vec<crastu.database.Part> = if name == "asset_facts" { [.Films] } else if name.starts_with("clip_") || name == "export_check" || name == "asset_import" { [.Films, .Clips] } else { return }
+    let parts: Vec<crastu.database.Part> = if name == "asset_facts" { [.Films] } else if crastu.voice_desk.is_tool(name) { [.Voice] } else if name.starts_with("clip_") || name == "export_check" || name == "asset_import" { [.Films, .Clips] } else { return }
     crastu.database.check(parts) catch {
         store.NewerSchema { part, .. } => fail .Failed { message: newer(part) }
         e => fail .Failed { message: unread(e).message }

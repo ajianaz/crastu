@@ -1,0 +1,279 @@
+/// What was typed gets into the database, also when that does not work for a while, and the page hears of it.
+namespace studio
+
+fn answer_of(number: u64) -> shell.VoiceAnswer needs { shell.Voices, std.sys.Clock, std.r#test.Asserts } {
+    for _ in 0..30_000u64 {
+        if shell.Voices.take_answer() is .Some(a) && a.number == number { return a }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    std.r#test.fail_msg("order $number: no answer in time")
+    shell.VoiceAnswer { number }
+}
+
+@timeout(ms: 60000)
+test "a locked database keeps nobody's words: they wait, in their order, and the page shows them until they are stored" {
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("studio")? }
+    provide { World } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        provide { PageVoices } { scope {
+            let run = fork { live(place) }
+            defer std.tasks.Task.join_ok(move run)
+            defer Board.close()
+            let s = begin(["Satu.", "Dua."])
+            let (project, one, two, seen) = (s.projects[0].id, line(s, 0).id, line(s, 1).id, s.orders_seen)
+            while shell.Voices.take_answer() is .Some(_) { }
+            let trouble: Option<str> = .None
+            provide { sql.sqlite.Open(place.database, .{ busy_ms: 5000 }) } {
+                sql.tx_write(|mut tx: sql.Tx| {
+                    let _ = tx.exec(sql"UPDATE voice_projects SET changed_ms = changed_ms")?
+                    shell.Voices.order(seen + 1, .Edit { paragraph: one, text: note("Satu lagi.") })
+                    shell.Voices.order(seen + 2, .Merge { paragraph: one, next: two })
+                    shell.Voices.order(seen + 3, .Add { project, after: .Some(one), text: note("Tiga.") })
+                    shell.Voices.order(seen + 4, .Add { project, after: .Some(one), behind: .Some(seen + 3), text: note("Empat.") })
+                    trouble = trouble_in_time()
+                    // Nothing claims to have them.
+                    assert shell.Voices.snapshot().orders_seen == seen && shell.Voices.take_answer() is .None
+                })?
+            }
+            assert trouble == .Some(WAITS_BUSY)
+            s = until("all is stored", { s => s.orders_seen >= seen + 4 })
+            assert script(s) == ["Satu lagi. Dua.", "Tiga.", "Empat."]
+            assert answer_of(seen + 4) == shell.VoiceAnswer { number: seen + 4, made: .Some(line(s, 2).id) }
+        } }
+    }
+}
+
+fn trouble_in_time() -> Option<str> needs { shell.Voices, std.sys.Clock } {
+    for _ in 0..20_000u64 {
+        if shell.Voices.take_problem() is .Some(why) { return .Some(why) }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .None
+}
+
+@timeout(ms: 60000)
+test "quitting waits for a locked database, and says so when the last words could not be stored" {
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("studio")? }
+    provide { World, PageVoices } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        let project = 0i64
+        scope {
+            let run = fork { live(place) }
+            defer std.tasks.Task.join_ok(move run)
+            let s = begin(["Satu."])
+            project = s.projects[0].id
+            provide { sql.sqlite.Open(place.database, .{ busy_ms: 5000 }) } {
+                sql.tx_write(|mut tx: sql.Tx| {
+                    let _ = tx.exec(sql"UPDATE voice_projects SET changed_ms = changed_ms")?
+                    shell.Voices.order(s.orders_seen + 1, .Add { project, after: .None, text: note("Yang terakhir.") })
+                    shell.Voices.order(s.orders_seen + 2, .Rename { project, name: note("Nama baru") })
+                    Board.close()
+                    let _ = trouble_in_time()
+                    assert !Board.is_stored()
+                })?
+            }
+        }
+        assert Board.is_stored()
+        provide { sql.sqlite.Open(place.database, .{}) } {
+            assert [p.text.clone() for p in voice.paragraphs(project)?] == ["Satu.", "Yang terakhir."] && voice.projects()?[0].name == "Nama baru"
+        }
+    }
+    provide { World, PageVoices } {
+        shell.Voices.order(1, .Edit { paragraph: 1, text: note("Hilang.") })
+        Board.close()
+        work(voiceover.Place { data: "/dev/null/x", database: "/dev/null/x/crastu.db", models: "", ffmpeg: "" }, 100_000_000)
+        assert !Board.is_stored()
+    }
+}
+
+@timeout(ms: 60000)
+test "what cannot be a paragraph is kept next to the script, and goes with it" {
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("studio")? }
+    provide { World } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        provide { PageVoices } { scope {
+            let run = fork { live(place) }
+            defer std.tasks.Task.join_ok(move run)
+            defer Board.close()
+            let s = begin(["Satu.", "Dua."])
+            let (project, one) = (s.projects[0].id, line(s, 0).id)
+            let long = "kata ".repeat(1200)
+            s = order(.KeepDraft { project, paragraph: .Some(one), text: note(long) })
+            s = order(.KeepDraft { project, paragraph: .None, text: note("***") })
+            // From the database, as after a new start.
+            s = order(.Rename { project, name: note("Lain") })
+            let assert .Some(x) = s.open
+            assert x.drafts == [(one, long)] && x.fresh == "***" && script(s) == ["Satu.", "Dua."]
+            s = order(.Edit { paragraph: one, text: note("Satu lagi.") })
+            s = order(.Add { project, after: .None, text: note("Tiga.") })
+            let assert .Some(x) = s.open
+            assert x.drafts.is_empty() && x.fresh == ""
+            s = order(.KeepDraft { project, paragraph: .Some(one), text: note("?") })
+            s = order(.Delete { paragraph: one })
+            provide { sql.sqlite.Open(place.database, .{ busy_ms: 5000 }) } { assert drafts(project)?.is_empty() }
+            // Refused, and the page is told which one.
+            let number = s.orders_seen + 1
+            s = order(.Edit { paragraph: one, text: note("Masih ada?") })
+            assert answer_of(number).refused is .Some(_)
+            // Only what the user saw behind it is joined.
+            s = order(.Add { project, after: .None, text: note("Empat.") })
+            number = s.orders_seen + 1
+            s = order(.Merge { paragraph: line(s, 0).id, next: line(s, 2).id })
+            assert answer_of(number).refused is .Some(_) && script(s) == ["Dua.", "Tiga.", "Empat."]
+        } }
+    }
+}
+
+@timeout(ms: 60000)
+test "an import is answered by its dialog, and a deleted engine does not come back" {
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("studio")? }
+    provide { World } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        provide { PageVoices } { scope {
+            let run = fork { live(place) }
+            defer std.tasks.Task.join_ok(move run)
+            defer Board.close()
+            let s = begin(["Satu."])
+            shell.Voices.order(s.orders_seen + 1, .Import)
+            assert answer_of(s.orders_seen + 1) == shell.VoiceAnswer { number: s.orders_seen + 1 }
+            s = until("the import is over", { s => !s.choosing })
+            let (id, engine) = (s.own[0].id, s.own[0].id)
+            s = order(.TestEngine { id })
+            s = until("it was tried", { s => s.own[0].trial is .Ok { .. } })
+            // A tenth of a second per byte: how long the sound is, not how long it took.
+            assert s.own[0].trial == .Ok(SAMPLE.len() * 100)
+            s = order(.DeleteEngine { id: engine })
+            // Each look on the way says that it goes.
+            assert s.own.is_empty() || s.own[0].losing == .Some(shell.EngineLoss.All)
+            s = until("it is gone", { s => s.own.is_empty() })
+        } }
+    }
+}
+
+/// A book at work on a project with one paragraph, which was read.
+fn book_with(text: str, place: voiceover.Place) -> Book needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, ports.Failure, store.NewerSchema } {
+    let _ = store.migrate(voice.voice_schema())?
+    let _ = store.migrate(studio_schema())?
+    let b = Book { looked_at: (.Some(voice.add_project("Dana", text, voice.Choice {})?), .None) }
+    read_all(mut b, place)?
+    b.is_stale = false
+    b
+}
+
+fn edit(paragraph: i64, text: str) -> shell.VoiceOrder { .Edit { paragraph, text: note(text) } }
+
+@timeout(ms: 60000)
+test "a change that is stored and not read again is not claimed by the old script" {
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("studio")? }
+    provide { World, PageVoices } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        provide { sql.sqlite.Open(place.database, .{}) } {
+            let b = book_with("Satu.", place)?
+            let id = line(b.read, 0).id
+            keep_draft(b.looked_at.0 ?? 0, id, "***")?
+            read_all(mut b, place)?
+            do_order(mut b, place, 1, edit(id, "Dua."))
+            do_order(mut b, place, 2, .Play { take: 99 })
+            assert b.waiting.is_empty()
+            // The database goes away here.
+            let _ = without_database(mut b)
+            assert shell.Voices.snapshot().orders_seen == 0
+            read_all(mut b, place)?
+            b.is_stale = false
+            b.has_news = true
+            publish(mut b)
+            let s = shell.Voices.snapshot()
+            let assert .Some(x) = s.open
+            assert s.orders_seen == 2 && script(s) == ["Dua."] && x.drafts.is_empty()
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "while typed text waits, nothing is spoken, the rest goes on, and only the last text of a paragraph waits" {
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("studio")? }
+    provide { World, PageVoices } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        provide { sql.sqlite.Open(place.database, .{ busy_ms: BUSY_MS }) } {
+            let b = book_with("Satu.\n\nDua.", place)?
+            let project = b.looked_at.0 ?? 0
+            let (one, two) = (line(b.read, 0).id, line(b.read, 1).id)
+            let locked = std.sync.Atomic.new<u8>(0)
+            let over = std.sync.Atomic.new<u8>(0)
+            scope {
+                let other = fork { lock_until(place.database, locked, over) }
+                defer std.tasks.Task.join_ok(move other)
+                defer over.store(1, .Release)
+                wait_for(locked)
+                let from = std.sys.Clock.now()
+                do_order(mut b, place, 1, edit(one, "S"))
+                // Not the five seconds that other work waits.
+                assert std.sys.Clock.now() - from < 2_500_000_000
+                do_order(mut b, place, 2, edit(one, "Sa"))
+                do_order(mut b, place, 3, .KeepDraft { project, paragraph: .Some(two), text: note("*") })
+                do_order(mut b, place, 4, .KeepDraft { project, paragraph: .Some(two), text: note("**") })
+                do_order(mut b, place, 5, edit(two, "Dua lagi."))
+                do_order(mut b, place, 6, edit(one, "Satu lagi."))
+                assert [w.0 for w in b.waiting] == [2, 5, 6]
+                do_order(mut b, place, 7, .Speak { project, paragraphs: [one], again: false })
+                do_order(mut b, place, 8, .Export { project, file: .Wav, even_loudness: true, srt: false, vtt: false })
+                assert b.talk is .None && b.wants_folder is .None
+                assert b.answers.any({ a => a.number == 7 && a.refused == .Some(BUSY) }) && b.answers.any({ a => a.number == 8 && a.refused == .Some(BUSY) })
+            }
+            store_waiting(mut b, place)
+            assert b.waiting.is_empty() && [p.text.clone() for p in voice.paragraphs(project)?] == ["Satu lagi.", "Dua lagi."]
+            // One answer each, also for those that were replaced.
+            let numbers = [a.number for a in b.answers]
+            numbers.sort()
+            assert numbers == [1, 2, 3, 4, 5, 6, 7, 8]
+            do_order(mut b, place, 9, .Split { paragraph: two, first: note("Dua"), second: note("lagi.") })
+            do_order(mut b, place, 10, .Add { project, after: .Some(two), behind: .Some(9), text: note("Tiga.") })
+            assert [p.text.clone() for p in voice.paragraphs(project)?] == ["Satu lagi.", "Dua", "lagi.", "Tiga."]
+            do_order(mut b, place, 11, .KeepDraft { project, paragraph: .None, text: note("kata ".repeat(30_000)) })
+            do_order(mut b, place, 12, .KeepDraft { project, paragraph: .Some(one), text: note("  ") })
+            assert drafts(project)?.is_empty() && b.answers.any({ a => a.number == 11 && a.refused is .Some(_) })
+        }
+    }
+}
+
+fn wait_for(flag: std.sync.Atomic<u8>) needs { std.sys.Clock } {
+    while flag.load(.Acquire) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+/// Another program that writes until `over`.
+fn lock_until(database: str, locked: std.sync.Atomic<u8>, over: std.sync.Atomic<u8>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.r#test.Asserts } {
+    let went: Option<()> = try {
+        provide { sql.sqlite.Open(database, .{ busy_ms: 5000 }) } {
+            sql.tx_write(|mut tx: sql.Tx| {
+                let _ = tx.exec(sql"UPDATE voice_projects SET changed_ms = changed_ms")?
+                locked.store(1, .Release)
+                wait_for(over)
+            })?
+        }
+    }
+    locked.store(1, .Release)
+    assert went is .Some(_)
+}
+
+test "a database from before the drafts gets their table and keeps the rest" {
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("studio")? }
+    provide { World } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        provide { sql.sqlite.Open(place.database, .{}) } {
+            let _ = store.migrate(voice.voice_schema())?
+            let _ = store.migrate(store.Schema { part: "studio", steps: [studio_schema().steps[0].clone()] })?
+            note_key(7, .Some("https://example.com"))?
+            let _ = store.migrate(studio_schema())?
+            assert keys()?.lookup(7) == .Some("https://example.com")
+            keep_draft(1, NEW_ONE, "halo")?
+            assert drafts(1)? == [(NEW_ONE, "halo")]
+        }
+    }
+}

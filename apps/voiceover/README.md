@@ -1,6 +1,6 @@
 # voiceover
 
-What is behind the Voice page: jobs that speak the paragraphs of a voice project and export the whole. `pkg/voice` has the projects and takes, and this package joins them with the engines, the mixer and the queue. The app does not use it yet.
+What is behind the Voice page: jobs that speak the paragraphs of a voice project and export the whole. `pkg/voice` has the projects and takes, and this package joins them with the engines, the mixer and the queue. `apps/studio` joins it with the page, and `apps/crastu/voice_desk.blood` with the app.
 
 ## What an app provides
 

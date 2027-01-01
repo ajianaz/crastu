@@ -1,0 +1,298 @@
+/// What the worker does for each order of the page, and the answer that the page gets.
+namespace studio
+
+/// A script file larger than this is no script: the longest one has less.
+priv const MOST_BYTES: u64 = 12_000_000
+
+priv fn cannot(message: str) -> ports.Failure { ports.Failure { kind: .Unsupported, message: message.clone() } }
+
+/// Whether an order changes the database.
+priv fn is_change(o: shell.VoiceOrder) -> bool {
+    !(o is .Play { .. } | .Pause | .StopSpeaking | .StopExport | .ShowExport | .Import | .Export { .. } | .TestEngine { .. } | .DeleteEngine { .. } | .ForgetKey { .. } | .Speak { .. })
+}
+
+/// The orders that hold what was typed in a script, or rest on it.
+priv fn is_typed(o: shell.VoiceOrder) -> bool { o is .Add { .. } | .Edit { .. } | .Split { .. } | .Merge { .. } | .KeepDraft { .. } }
+
+/// A change waits when it may not be lost: it was typed, or it is one of the last before the app ends.
+priv fn has_to_be_stored(o: shell.VoiceOrder) -> bool needs { Board } { is_change(o) && (is_typed(o) || Board.is_closed()) }
+
+priv fn done(mut b: Book, number: u64, made: Option<i64>) { b.answers.push(shell.VoiceAnswer { number, made }) }
+
+priv fn refuse(mut b: Book, number: u64, why: str) needs { Board } {
+    Board.say(why)
+    b.answers.push(shell.VoiceAnswer { number, refused: .Some(why.clone()) })
+}
+
+priv fn do_order(mut b: Book, place: voiceover.Place, number: u64, o: shell.VoiceOrder) needs {
+    Board, Listen, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock
+} {
+    b.orders_seen = std.num.max(b.orders_seen, number)
+    if has_to_be_stored(o) {
+        wait(mut b, number, o)
+        if b.waiting.len() == 1 { store_waiting(mut b, place) }
+        return
+    }
+    // What waits comes first, and nothing is spoken or exported in the old words.
+    if (is_change(o) || o is .Speak { .. } | .Export { .. }) && !b.waiting.is_empty() { return refuse(mut b, number, BUSY) }
+    try {
+        let made = carry_out(mut b, place, number, o)?
+        // This one is answered by the dialog.
+        if !(o is .Import) { done(mut b, number, made) }
+    } catch { ports.Failure { message, .. } => refuse(mut b, number, sentence(message)), e => refuse(mut b, number, unkept(e)) }
+}
+
+/// Puts an order behind those that wait. A newer text of the same paragraph takes the place of the last one, so
+/// that a long wait does not keep a copy for every key.
+priv fn wait(mut b: Book, number: u64, o: shell.VoiceOrder) {
+    if !b.waiting.is_empty() && replaces(o, b.waiting[b.waiting.len() - 1].1) {
+        let last = b.waiting.len() - 1
+        let old = b.waiting[last].0
+        let _ = b.waiting.try_remove(last)
+        done(mut b, old, .None)
+    }
+    b.waiting.push((number, o.clone()))
+}
+
+priv fn replaces(new: shell.VoiceOrder, old: shell.VoiceOrder) -> bool {
+    match new {
+        .Edit { paragraph, .. } => old is .Edit { paragraph: p, .. } && p == paragraph || old is .KeepDraft { paragraph: p, .. } && p == .Some(paragraph)
+        .KeepDraft { project, paragraph, .. } => old is .KeepDraft { project: q, paragraph: p, .. } && q == project && p == paragraph
+        _ => false
+    }
+}
+
+/// How long a locked database is waited for. False when that could not be set: then it only takes longer.
+priv fn patience(ms: u64) -> bool needs { sql.Db } {
+    let set = try sql"PRAGMA busy_timeout = ${sql.unsafe_raw("$ms")}".exec()
+    set.is_ok()
+}
+
+/// Stores what waits, until the database does not take one.
+priv fn store_waiting(mut b: Book, place: voiceover.Place) needs { Board, Listen, sql.Db, std.sys.Fs, std.sys.Clock } {
+    if b.waiting.is_empty() { return }
+    let _ = patience(TYPED_BUSY_MS)
+    defer { let _ = patience(BUSY_MS) }
+    while !b.waiting.is_empty() {
+        let (number, o) = (b.waiting[0].0, b.waiting[0].1.clone())
+        try { let made = change(mut b, place, number, o)?; done(mut b, number, made) } catch {
+            ports.Failure { message, .. } => refuse(mut b, number, sentence(message))
+            // It stays the first that waits.
+            e => return tell_waiting(mut b, if e is .Busy { WAITS_BUSY } else { WAITS })
+        }
+        let _ = b.waiting.try_remove(0)
+        b.half = .None
+        b.has_news = true
+    }
+    b.told_waiting = false
+}
+
+priv fn tell_waiting(mut b: Book, text: str) needs { Board } {
+    if !b.told_waiting { Board.say(text) }
+    b.told_waiting = true
+}
+
+priv fn carry_out(mut b: Book, place: voiceover.Place, number: u64, o: shell.VoiceOrder) -> Option<i64> needs {
+    Board, Listen, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock
+} fails { sql.Error, ports.Failure } {
+    match o {
+        .Play { take } => { defer Board.told_player(number); play(place, take)?; return .None }
+        .Pause => { Listen.pause(); Board.told_player(number); return .None }
+        .StopSpeaking => { if b.talk.clone() is .Some(t) { let _ = jobs.Queue.cancel(t.job); b.talk = .Some(Talk { stopping: true, ..t }) }; return .None }
+        .StopExport => { if b.export.clone() is .Some(x) && x.job is .Some(job) { let _ = jobs.Queue.cancel(job); x.state = .Stopping; b.export = .Some(move x) }; return .None }
+        .ShowExport => { if b.export is .Some(x) && x.path is .Some(p) { Board.ask(.Show { path: p.clone() }) }; return .None }
+        .Import => {
+            if b.choosing_script is .Some(other) { done(mut b, other, .None) } else { Board.ask(.Script) }
+            b.choosing_script = .Some(number)
+            return .None
+        }
+        .Export { project, file, even_loudness, srt, vtt } => {
+            if is_exporting(b) { fail cannot("Another export is running") }
+            let sound: voiceover.SoundFile = match file { .Wav => .Wav, .Mp3 => .Mp3, .M4a => .M4a }
+            let waits = b.wants_folder is .Some(_)
+            b.wants_folder = .Some(voiceover.ExportOrder { project, folder: "", sound, srt, vtt, loudness: if even_loudness { .Some(-14.0) } else { .None } })
+            if !waits { Board.ask(.Folder) }
+            return .None
+        }
+        .TestEngine { id } => { b.trials.insert(id, .Running); Board.give(.Try { engine: id }); return .None }
+        .DeleteEngine { id } => { b.losing.insert(id, .All); Board.give(.Remove { engine: id }); return .None }
+        .ForgetKey { id } => { b.losing.insert(id, .Key); Board.give(.ForgetKey { engine: id }); return .None }
+        .Speak { project, paragraphs, again } => { speak(mut b, project, paragraphs, again)?; return .None }
+        _ => ()
+    }
+    change(mut b, place, number, o)?
+}
+
+/// The orders that change the database. Returns the id of what is new.
+priv fn change(mut b: Book, place: voiceover.Place, number: u64, o: shell.VoiceOrder) -> Option<i64> needs { Board, Listen, sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    if o is .KeepDraft { project, paragraph, text } {
+        if text.text.len() > shell.LONGEST_DRAFT { fail cannot("This text is too long to be kept") }
+        keep_draft(project, paragraph ?? NEW_ONE, text.text)?
+        // Reading everything again at every key would be a waste.
+        if paragraph is .Some(id) && b.read.open.clone() is .Some(x) && x.id == project {
+            x.drafts.retain { d => d.0 != id }
+            if text.text != "" { x.drafts.push((id, text.text.clone())) }
+            b.read.open = .Some(move x)
+        }
+        return .None
+    }
+    b.is_stale = true
+    // Also when it fails: a part may be done.
+    if b.unread is .None { b.unread = .Some(number) }
+    match o {
+        .NewProject { name } => return .Some(voice.add_project(name.text, "", voice.last_choice()?)?)
+        .Duplicate { project } => return .Some(duplicate(project)?)
+        .Rename { project, name } => { let _ = voice.rename_project(project, name.text)? }
+        .DeleteProject { project } => {
+            Listen.pause()
+            if b.talk is .Some(t) && t.project == project { fail cannot("Stop speaking before you delete this project") }
+            owe(mut b)?
+            let _ = voice.delete_project(place.data, project)?
+            sweep_drafts()?
+        }
+        .Choose { project, choice } => {
+            b.failed = Map.new()
+            let _ = voice.set_choice(project, choice_kept(choice))?
+        }
+        .Add { project, after, behind, text } => {
+            let spot: Option<i64> = if behind is .Some(n) && b.added.lookup(n) is .Some(id) { .Some(id) } else { after }
+            if b.half is .None { b.half = .Some(voice.add_paragraph(project, text.text, spot)? ?? fail cannot("This project was deleted")) }
+            keep_draft(project, NEW_ONE, "")?
+            if b.half is .Some(id) { b.added.insert(number, id) }
+            return b.half
+        }
+        .Edit { paragraph, text } => {
+            let _ = b.failed.remove(paragraph)
+            if !(voice.edit_paragraph(paragraph, text.text)?) { fail cannot("This paragraph was deleted") }
+            if voice.paragraph(paragraph)? is .Some(p) { keep_draft(p.project, paragraph, "")? }
+        }
+        .SetOwn { paragraph, own } => {
+            let _ = b.failed.remove(paragraph)
+            let _ = voice.set_own(paragraph, own_kept(own))?
+        }
+        .Move { paragraph, to } => { let _ = voice.move_paragraph(paragraph, to)? }
+        .Split { paragraph, first, second } => return split(mut b, place, number, paragraph, first.text, second.text)?
+        .Merge { paragraph, next } => { owe(mut b)?; merge(mut b, place, paragraph, next)? }
+        .Delete { paragraph } => {
+            Listen.pause()
+            owe(mut b)?
+            let _ = voice.delete_paragraph(place.data, paragraph)?
+            sweep_drafts()?
+        }
+        .Pick { take } => if voice.pick(take, .User)? is .OldWords { fail cannot("This take is of older words. Make a new one to use it") }
+        .DeleteTake { take } => {
+            if Listen.now().take == .Some(take) { Listen.pause() }
+            owe(mut b)?
+            let _ = voice.delete_take(place.data, take)?
+        }
+        .SaveEngine { id, engine, key } => {
+            let new = engine_kept(engine)
+            if new.problem() is .Some(why) { fail cannot(why) }
+            let saved = match id { .Some(n) => { let _ = voice.change_engine(n, new)?; n }, .None => voice.add_engine(new)? }
+            let _ = b.trials.remove(saved)
+            if key is .Some(k) { Board.give(.SaveKey { engine: saved, key: k.clone() }) }
+            return .Some(saved)
+        }
+        .LetAgents { id, yes } => { let _ = voice.let_agents_use(id, yes)? }
+        _ => ()
+    }
+    .None
+}
+
+/// Before a deletion, so that a crash right after it is no reason to forget the rest.
+priv fn owe(mut b: Book) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    owe_scrub()?
+    b.scrub_at = .Some(std.sys.Clock.now() + SCRUB_NS)
+}
+
+priv fn play(place: voiceover.Place, take: i64) needs { Listen, sql.Db, std.sys.Fs } fails { sql.Error, ports.Failure } {
+    let .Some(t) = voice.take(take)? else { fail cannot("This take was deleted") }
+    let path = voice.sound_file(place.data, t.sound)
+    if !(std.sys.Fs.exists(path) ?? false) { fail cannot("The recording of this take is missing. Make the take again") }
+    if !Listen.play(take, path, ms_of(t.length)) { fail cannot("The take stays paused while you dictate") }
+}
+
+priv fn speak(mut b: Book, project: i64, paragraphs: Vec<i64>, again: bool) needs { jobs.Queue } fails { ports.Failure } {
+    if b.talk is .Some(_) { fail cannot("Crastu is speaking already. Wait for it, or stop it first") }
+    if paragraphs.is_empty() { return }
+    let places: Map<i64, u64> = Map.new()
+    for i in 0..paragraphs.len() {
+        places.insert(paragraphs[i], i)
+        let _ = b.failed.remove(paragraphs[i])
+    }
+    let job = voiceover.speak(paragraphs, .{}, .User, again)?
+    b.talk = .Some(Talk { job, project, paragraphs: paragraphs.clone(), places })
+}
+
+priv fn start_export(mut b: Book, place: voiceover.Place, order: voiceover.ExportOrder, folder: str) needs { voiceover.Exports, jobs.Queue, std.sys.Fs } {
+    let project = order.project
+    let made: Result<core.Id<core.Job>, ports.Failure> = try voiceover.export(voiceover.ExportOrder { folder: folder.clone(), ..order.clone() }, place)
+    b.export = .Some(match made {
+        .Ok(job) => Export { project, job: .Some(job), state: .Running(0.0) }
+        .Err(f) => Export { project, state: .Failed(f.message.clone()) }
+    })
+}
+
+priv fn import_script(mut b: Book, path: str) -> i64 needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    let info = std.sys.Fs.stat(path) catch { _ => fail cannot("The file cannot be read") }
+    if info.len > MOST_BYTES { fail cannot("This file is too large for a script") }
+    let bytes = std.sys.Fs.read(path) catch { _ => fail cannot("The file cannot be read") }
+    let from: u64 = if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { 3 } else { 0 }
+    let text = std.bytes.to_str(bytes[from..]) catch { _ => fail cannot("This is not a plain text file in UTF-8") }
+    if voice.split_script(text).is_empty() { fail cannot("There is nothing to say in this file") }
+    let id = voice.add_project(name_of(path), text, voice.last_choice()?)?
+    b.is_stale = true
+    id
+}
+
+/// The name of the file without its ending.
+priv fn name_of(path: str) -> str {
+    let Option.Some(file) = std.path.file_name_view(path) else { return "Script" }
+    let stem = if (try file.rfind(".")) is .Ok(at) && at > 0 { file[0..at].trim() } else { file.trim() }
+    if stem == "" { "Script" } else { stem.clone() }
+}
+
+/// The script, the voices and the paragraphs, without the takes.
+priv fn duplicate(project: i64) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    let .Some(p) = voice.project(project)? else { fail cannot("There is no such project") }
+    let all = voice.paragraphs(project)?
+    let copy = voice.add_project("${p.name} copy", "", p.choice)?
+    // Neighbours that are spoken alike go in together.
+    let from: u64 = 0
+    while from < all.len() {
+        let to = from
+        let texts: Vec<str> = []
+        while to < all.len() && all[to].own == all[from].own { texts.push(all[to].text.clone()); to += 1 }
+        let _ = voice.add_paragraphs(copy, texts, all[from].own)?
+        from = to
+    }
+    copy
+}
+
+/// The second half first: when it cannot be a paragraph, nothing is changed.
+priv fn split(mut b: Book, place: voiceover.Place, number: u64, paragraph: i64, first: str, second: str) -> Option<i64> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    let .Some(p) = voice.paragraph(paragraph)? else { fail cannot("This paragraph was deleted") }
+    if b.half is .None { b.half = voice.add_paragraph(p.project, second, .Some(paragraph))? }
+    let .Some(new) = b.half else { fail cannot("This project was deleted") }
+    let _ = voice.set_own(new, p.own)?
+    let _ = voice.edit_paragraph(paragraph, first) catch {
+        ports.Failure { kind, message } => { let _ = voice.delete_paragraph(place.data, new)?; fail ports.Failure { kind, message } }
+        // The rest is done when the database works again.
+        e => fail e
+    }
+    b.added.insert(number, new)
+    .Some(new)
+}
+
+priv fn merge(mut b: Book, place: voiceover.Place, paragraph: i64, next: i64) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    let .Some(p) = voice.paragraph(paragraph)? else { fail cannot("This paragraph was deleted") }
+    let all = voice.paragraphs(p.project)?
+    let at = all.find_index({ x => x.id == paragraph }) ?? return
+    if at + 1 >= all.len() || all[at + 1].id != next { fail cannot("Another paragraph follows now, so nothing was joined") }
+    if b.half is .None {
+        let _ = voice.edit_paragraph(paragraph, "${p.text.trim()} ${all[at + 1].text.trim()}")?
+        b.half = .Some(next)
+    }
+    let _ = voice.delete_paragraph(place.data, next)?
+    sweep_drafts()?
+}

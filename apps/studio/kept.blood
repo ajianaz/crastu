@@ -1,0 +1,168 @@
+/// What is kept next to the projects, what is read for the page, and the words of `voice` in those of the page.
+namespace studio
+
+/// The tables of this package. They stand next to those of `voice` in one database.
+pub fn studio_schema() -> store.Schema {
+    store.Schema { part: "studio", steps: [[
+        // Looking into the Keychain may open a dialog of macOS, so this tells which engines have a key there, and
+        // for which server. Never the key.
+        "CREATE TABLE studio_keys (engine INTEGER PRIMARY KEY, origin TEXT NOT NULL)",
+        // Text was deleted and is still in the free space of the files. `times` counts the deletions.
+        "CREATE TABLE studio_scrub (id INTEGER PRIMARY KEY CHECK (id = 1), times INTEGER NOT NULL)",
+    ], [
+        // What is typed and cannot be a paragraph yet. `paragraph` is 0 for the new one of the project.
+        "CREATE TABLE studio_drafts (project INTEGER NOT NULL, paragraph INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY (project, paragraph))",
+    ]] }
+}
+
+@derive(sql.Row)
+priv struct KeyRow { engine: i64, origin: str }
+
+priv fn keys() -> Map<i64, str> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, str> = Map.new()
+    for r in sql"SELECT engine, origin FROM studio_keys".query_as<KeyRow>()? { out.insert(r.engine, r.origin.clone()) }
+    out
+}
+
+priv fn note_key(engine: i64, origin: Option<str>) needs { sql.Db } fails { sql.Error } {
+    if origin is .Some(o) {
+        let _ = sql"INSERT INTO studio_keys (engine, origin) VALUES ($engine, $o) ON CONFLICT (engine) DO UPDATE SET origin = excluded.origin".exec()?
+    } else { let _ = sql"DELETE FROM studio_keys WHERE engine = $engine".exec()? }
+}
+
+priv const NEW_ONE: i64 = 0
+
+@derive(sql.Row)
+priv struct DraftRow { paragraph: i64, text: str }
+
+priv fn drafts(project: i64) -> Vec<(i64, str)> needs { sql.Db } fails { sql.Error } {
+    [(r.paragraph, r.text.clone()) for r in sql"SELECT paragraph, text FROM studio_drafts WHERE project = $project".query_as<DraftRow>()?]
+}
+
+priv fn keep_draft(project: i64, paragraph: i64, text: str) needs { sql.Db } fails { sql.Error } {
+    let _ = if text.trim() == "" { sql"DELETE FROM studio_drafts WHERE project = $project AND paragraph = $paragraph".exec()? } else {
+        sql"INSERT INTO studio_drafts (project, paragraph, text) VALUES ($project, $paragraph, $text) ON CONFLICT (project, paragraph) DO UPDATE SET text = excluded.text".exec()?
+    }
+}
+
+/// An agent can have deleted what they are for.
+priv fn sweep_drafts() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM studio_drafts WHERE project NOT IN (SELECT id FROM voice_projects) OR (paragraph <> $NEW_ONE AND paragraph NOT IN (SELECT id FROM voice_paragraphs))".exec()?
+}
+
+priv fn owe_scrub() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO studio_scrub (id, times) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET times = times + 1".exec()?
+}
+
+priv fn scrubs_owed() -> Option<i64> needs { sql.Db } fails { sql.Error } { sql"SELECT times FROM studio_scrub".scalar_opt<i64>()? }
+
+/// What was deleted while it ran stays owed.
+priv fn scrub_now() needs { sql.Db } fails { sql.Error } {
+    let .Some(times) = scrubs_owed()? else { return }
+    sweep_drafts()?
+    store.scrub()?
+    let _ = sql"DELETE FROM studio_scrub WHERE times = $times".exec()?
+}
+
+// What the tables of `voice` have for the page, in one question instead of one for each paragraph.
+
+@derive(Copy, sql.Row)
+priv struct CountRow { project: i64, n: i64 }
+
+priv fn paragraph_counts() -> Map<i64, u64> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, u64> = Map.new()
+    for r in sql"SELECT project, count(*) AS n FROM voice_paragraphs GROUP BY project".query_as<CountRow>()? { out.insert(r.project, r.n.to_u64()) }
+    out
+}
+
+@derive(Copy, sql.Row)
+priv struct TakesRow { id: i64, takes: i64, samples: Option<i64> }
+
+/// For each paragraph: how many takes, and the length of the picked one.
+priv fn take_counts(project: i64) -> Map<i64, (u64, u64)> needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, (u64, u64)> = Map.new()
+    for r in sql"SELECT p.id AS id, (SELECT count(*) FROM voice_takes t WHERE t.paragraph = p.id) AS takes,
+            (SELECT s.samples FROM voice_takes h JOIN voice_sounds s ON s.name = h.sound WHERE h.id = p.picked) AS samples
+        FROM voice_paragraphs p WHERE p.project = $project".query_as<TakesRow>()? {
+        out.insert(r.id, (r.takes.to_u64(), ms_of((r.samples ?? 0).to_u64())))
+    }
+    out
+}
+
+priv fn ms_of(samples: u64) -> u64 { samples * 1000 / voice.RATE.to_u64() }
+
+/// Another one when a job or an agent changed the projects, over connections of their own.
+@derive(Copy, Eq, sql.Row)
+priv struct State { changed: i64, last_take: i64, projects: i64 }
+
+priv fn state_now() -> State needs { sql.Db } fails { sql.Error } {
+    sql"SELECT (SELECT coalesce(max(changed_ms), 0) FROM voice_projects) AS changed, (SELECT coalesce(max(id), 0) FROM voice_takes) AS last_take,
+        (SELECT count(*) FROM voice_projects) AS projects".query_one<State>()?
+}
+
+// The words of the page.
+
+priv fn quality_seen(q: voice.Quality) -> shell.VoiceQuality { match q { .Draft => .Draft, .Balanced => .Balanced, .Best => .Best } }
+priv fn quality_kept(q: shell.VoiceQuality) -> voice.Quality { match q { .Draft => .Draft, .Balanced => .Balanced, .Best => .Best } }
+
+priv fn choice_seen(c: voice.Choice) -> shell.VoiceChoice {
+    shell.VoiceChoice { engine: c.engine.clone(), voice: c.voice.clone(), language: c.language.clone(), speed: c.speed, quality: quality_seen(c.quality) }
+}
+
+priv fn choice_kept(c: shell.VoiceChoice) -> voice.Choice {
+    voice.Choice { engine: c.engine.clone(), voice: c.voice.clone(), language: c.language.clone(), speed: c.speed, quality: quality_kept(c.quality) }
+}
+
+priv fn own_seen(o: voice.Own) -> shell.OwnVoice {
+    shell.OwnVoice { engine: o.engine.clone(), voice: o.voice.clone(), language: o.language.clone(), speed: o.speed }
+}
+
+priv fn own_kept(o: shell.OwnVoice) -> voice.Own {
+    voice.Own { engine: o.engine.clone(), voice: o.voice.clone(), language: o.language.clone(), speed: o.speed }
+}
+
+priv fn licence_seen(l: voice.Licence) -> shell.VoiceLicence {
+    shell.VoiceLicence {
+        name: l.name.clone(), url: l.url.clone(), note: l.note.clone(),
+        terms: match l.commercial { .Unknown => .Unknown, .Allowed => .Allowed, .Conditional => .Conditional, .Denied => .Denied },
+    }
+}
+
+priv fn licence_kept(l: shell.VoiceLicence) -> voice.Licence {
+    voice.Licence {
+        name: l.name.clone(), url: l.url.clone(), note: l.note.clone(),
+        commercial: match l.terms { .Unknown => .Unknown, .Allowed => .Allowed, .Conditional => .Conditional, .Denied => .Denied },
+    }
+}
+
+priv fn engine_seen(o: voice.Offer) -> shell.VoiceEngine {
+    shell.VoiceEngine { id: o.engine.clone(), name: o.name.clone(), features: o.features.clone(), licence: licence_seen(o.licence) }
+}
+
+priv fn facts_seen(e: voice.OwnEngine) -> shell.EngineFacts {
+    let licence = licence_seen(e.licence)
+    match e.spec {
+        .Server { base_url, model, voices, languages } => shell.EngineFacts {
+            name: e.name.clone(), licence, voices: voices.clone(), languages: languages.clone(), spec: .Server { address: base_url.clone(), model: model.clone() },
+        }
+        .Command { spec } => shell.EngineFacts {
+            name: e.name.clone(), licence, voices: spec.voices.clone(), languages: spec.languages.clone(),
+            spec: .Program { path: spec.program.clone(), args: spec.args.clone(), writes_file: spec.sound is .File },
+        }
+    }
+}
+
+priv fn engine_kept(f: shell.EngineFacts) -> voice.NewEngine {
+    let spec: voice.EngineSpec = match f.spec {
+        .Server { address, model } => .Server { base_url: address.clone(), model: model.clone(), voices: f.voices.clone(), languages: f.languages.clone() }
+        .Program { path, args, writes_file } => .Command { spec: voice.CommandSpec {
+            program: path.clone(), args: args.clone(), sound: if writes_file { .File } else { .Stdout }, voices: f.voices.clone(), languages: f.languages.clone(),
+        } }
+    }
+    voice.NewEngine { name: f.name.clone(), licence: licence_kept(f.licence), spec }
+}
+
+/// The server that a key of `e` is for.
+priv fn origin_of(e: voice.OwnEngine) -> Option<str> {
+    match e.spec { .Server { base_url, .. } => shell.server_origin(base_url), .Command { .. } => .None }
+}

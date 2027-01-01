@@ -1,0 +1,299 @@
+/// What the user types on the Voice page is never lost: it is in the script, or it waits in its field.
+namespace shell
+
+priv fn editor_of(s: State) -> ParagraphEditor {
+    let assert .Some(p) = s.voice_page().script
+    let assert .Some((_, e)) = p.editor
+    e
+}
+
+priv fn fresh_of(s: State) -> TextField {
+    let assert .Some(p) = s.voice_page().script
+    p.fresh
+}
+
+priv fn pick(mut s: State, at: u64) needs { Booth } {
+    let assert .Some(p) = s.voice_page().script
+    tell_voice(mut s, .SelectParagraph(p.rows[at].id))
+}
+
+test "a text that says nothing yet waits in its field, and is not taken for a paragraph" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        for start in ["\"", "(", "—", "🙂", "***"] {
+            tell_voice(mut s, .Typed(private(start)))
+            assert editor_of(s).field.text == start && editor_of(s).problem is .Some
+            tell_voice(mut s, .FreshTyped(private(start)))
+            tell_voice(mut s, .Add)
+            assert fresh_of(s).text == start && fresh_of(s).error is .Some && texts(s).len() == 2
+        }
+        tell_voice(mut s, .Typed(private("\"Halo\"")))
+        assert texts(s)[0] == "\"Halo\"" && editor_of(s).problem is .None
+    }
+}
+
+test "a text that is too long is there again after another paragraph, another project and a new start" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        let long = "kata ".repeat(1200)
+        let first = s.voice.project
+        tell_voice(mut s, .Typed(private(long)))
+        tell_voice(mut s, .FreshTyped(private("$long baru")))
+        pick(mut s, 1)
+        pick(mut s, 0)
+        assert editor_of(s).field.text == long && editor_of(s).problem is .Some
+        say(mut s, .Do(.Voice(.NewProject)))
+        assert fresh_of(s).text == ""
+        let assert .Some(id) = first
+        tell_voice(mut s, .SelectProject(id))
+        assert fresh_of(s).text == "$long baru"
+        pick(mut s, 0)
+        assert editor_of(s).field.text == long
+        leave_voice(mut s)
+        let later = start()
+        say(mut later, .Do(.Go(.Voice)))
+        tell_voice(mut later, .SelectProject(id))
+        assert fresh_of(later).text == "$long baru"
+        pick(mut later, 0)
+        assert editor_of(later).field.text == long && texts(later).len() == 2
+    }
+}
+
+test "a full script keeps what was typed for it" {
+    provide { Fake, FakeVoice } {
+        edit_voice() { mut w => w.file = ["Paragraph $i." for i in 1..2001u64] }
+        let s = with_script()
+        let first = s.voice.project
+        tell_voice(mut s, .FreshTyped(private("One more.")))
+        tell_voice(mut s, .Add)
+        assert fresh_of(s).text == "One more."
+        say(mut s, .Do(.Voice(.NewProject)))
+        let assert .Some(id) = first
+        tell_voice(mut s, .SelectProject(id))
+        assert fresh_of(s).text == "One more."
+    }
+}
+
+test "after joining, the field has both paragraphs at once" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        edit_voice() { mut w => w.is_slow = true }
+        press(mut s, named(editor_of(s).buttons, "Join with next"))
+        assert editor_of(s).field.text == "The first paragraph of the file. The second one. It has two sentences." && texts(s).len() == 1
+    }
+}
+
+test "joining asks before the takes of the second paragraph go" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        say(mut s, .Do(.Voice(.GenerateAll)))
+        work_on(mut s, 3)
+        press(mut s, named(editor_of(s).buttons, "Join with next"))
+        assert s.dialog() is .Some && texts(s).len() == 2
+        say(mut s, .Confirm)
+        assert texts(s).len() == 1
+    }
+}
+
+test "two paragraphs that are added quickly keep their order" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        for text in ["A.", "B.", "C."] {
+            let _ = update(mut s, .Voice(.FreshTyped(private(text))))
+            let _ = update(mut s, .Voice(.Add))
+        }
+        settle(mut s)
+        assert texts(s) == ["The first paragraph of the file.", "A.", "B.", "C.", "The second one. It has two sentences."]
+        assert editor_of(s).whole == "C."
+    }
+}
+
+test "a paragraph in an engine of its own gets a language that the engine speaks" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        connect_server(mut s)
+        edit_voice() { mut w => w.known.engines[1].features.languages = ["en", "de"] }
+        settle(mut s)
+        say(mut s, inspector_of(s).scope.msgs[1].clone())
+        tell_voice(mut s, .SetVoice { engine: s.voice.known.engines[1].id.clone(), voice: "bella" })
+        let assert .Some(x) = s.voice.known.open
+        assert x.choice.language == Option<str>.Some("id") && x.paragraphs[0].own.language == Option<str>.Some("en")
+        // Back in a voice that speaks the language of the project, it follows the project.
+        tell_voice(mut s, .SetVoice { engine: BUILT_IN_ENGINE, voice: "F1" })
+        let assert .Some(x) = s.voice.known.open
+        assert x.paragraphs[0].own.language is .None
+    }
+}
+
+test "the export window belongs to the Voice page, and gives the focus back" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        assert update(mut s, .By { from: 7, msg: .Do(.Voice(.Export)) }) == Option<Focus>.Some(.ExportDialog)
+        assert update(mut s, .Voice(.Form(.Close))) == Option<Focus>.Some(.Control(7))
+        say(mut s, .Do(.Voice(.Export)))
+        say(mut s, .Do(.Go(.Dictation)))
+        assert s.voice_export() is .None
+        say(mut s, .Do(.Go(.Voice)))
+        assert s.voice_export() is .None
+    }
+}
+
+test "a long paragraph is not deleted without asking" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        tell_voice(mut s, .Typed(private("Kalimat yang panjang. ".repeat(20))))
+        tell_voice(mut s, .AskDeleteParagraph)
+        assert s.dialog() is .Some && texts(s).len() == 2
+    }
+}
+
+test "what the app refuses is in its field again" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        edit_voice() { mut w => w.refuses = .Some("It did not work.") }
+        tell_voice(mut s, .Typed(private("Other words.")))
+        assert editor_of(s).field.text == "Other words." && editor_of(s).problem is .Some && only_toast(s) == "It did not work."
+        tell_voice(mut s, .FreshTyped(private("New.")))
+        tell_voice(mut s, .Add)
+        assert fresh_of(s).text == "New." && texts(s).len() == 2
+        edit_voice() { mut w => w.refuses = .None }
+        tell_voice(mut s, .Add)
+        assert fresh_of(s).text == "" && texts(s).contains("New.")
+        // Or back to what the script has.
+        pick(mut s, 0)
+        press(mut s, named(editor_of(s).buttons, "Undo"))
+        assert editor_of(s).field.text == "The first paragraph of the file." && editor_of(s).problem is .None
+    }
+}
+
+test "half of a paragraph is not lost when the split is refused and the field was used since" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        pick(mut s, 1)
+        edit_voice() { mut w => w.is_slow = true }
+        tell_voice(mut s, .SplitAfter(0))
+        assert editor_of(s).field.text == "The second one."
+        edit_voice() { mut w => w.refuses = .Some("No."); w.is_slow = false }
+        edit_voice() { mut w => w.refuses = .None; w.is_slow = false }
+        tell_voice(mut s, .Typed(private("The second one!")))
+        settle(mut s)
+        assert editor_of(s).field.text == "The second one! It has two sentences."
+    }
+}
+
+test "what an agent makes later does not take the screen" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        let here = s.voice.project
+        let assert .Some(project) = here
+        edit_voice() { mut w => w.cancels = true }
+        say(mut s, .Do(.Voice(.Import)))
+        tell_voice(mut s, .FreshTyped(private("Half a")))
+        // As an agent would, next to the page.
+        edit_voice() { mut w => w.next += 1; let id = w.next; w.known.projects = [VoiceProject { id, name: "Agent", paragraphs: 0 }, w.known.projects[0].clone()]; w.scripts.push(OpenVoice { id, choice: VoiceChoice {} }) }
+        settle(mut s)
+        assert s.voice.project == here && fresh_of(s).text == "Half a" && s.voice_page().projects.len() == 2
+        edit_voice() { mut w => w.refuses = .Some("No.") }
+        tell_voice(mut s, .Add)
+        edit_voice() { mut w => w.refuses = .None; w.next += 1; let id = w.next; for x in mut w.scripts { if x.id == project { x.paragraphs.push(VoiceParagraph { id, text: "Agent." }) } } }
+        settle(mut s)
+        assert editor_of(s).field.text == "The first paragraph of the file." && texts(s).len() == 3
+    }
+}
+
+test "an engine form stays until the engine is saved" {
+    provide { Fake, FakeVoice } {
+        let s = open_booth()
+        edit_voice() { mut w => w.refuses = .Some("The database is busy.") }
+        connect_server(mut s)
+        assert form_shown(s).inputs[0].text.text == "Kokoro" && form_shown(s).save.enabled
+        edit_voice() { mut w => w.refuses = .None; w.is_slow = true }
+        press(mut s, form_shown(s).save)
+        assert form_shown(s).save.label == "Saving" && !form_shown(s).save.enabled
+        fill(mut s, .Note, "Mine")
+        edit_voice() { mut w => w.is_slow = false }
+        settle(mut s)
+        // What was typed meanwhile is for the engine that is there now.
+        assert form_shown(s).title == "Change the engine" && form_shown(s).licence[2].text.text == "Mine"
+        press(mut s, form_shown(s).save)
+        assert engines_shown(s).form is .None && engines_shown(s).cards.len() == 1
+        edit_voice() { mut w => w.is_slow = true }
+        press(mut s, named(engines_shown(s).cards[0].buttons, "Delete"))
+        say(mut s, .Confirm)
+        assert !named(engines_shown(s).cards[0].buttons, "Deleting").enabled
+    }
+}
+
+test "a script that is too long for one export says so while it is written" {
+    provide { Fake, FakeVoice } {
+        edit_voice() { mut w => w.file = ["Kalimat ini cukup panjang. ".repeat(20) for _ in 0..30u64] }
+        let s = with_script()
+        let assert .Some(p) = s.voice_page().script
+        assert p.warning is .None
+        edit_voice() { mut w => w.file = ["Kalimat ini cukup panjang. ".repeat(20) for _ in 0..90u64] }
+        say(mut s, .Do(.Voice(.Import)))
+        let assert .Some(p) = s.voice_page().script
+        assert p.warning is .Some(why) && why.contains("half an hour")
+    }
+}
+
+test "the palette over the export window leaves the focus in that window" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        let _ = update(mut s, .By { from: 7, msg: .Do(.Voice(.Export)) })
+        let _ = update(mut s, .Palette(.Open))
+        assert update(mut s, .Palette(.Close)) == Option<Focus>.Some(.ExportDialog)
+        assert update(mut s, .Voice(.Form(.Close))) == Option<Focus>.Some(.Control(7))
+    }
+}
+
+test "a paragraph that is added right after a split comes behind both halves" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        pick(mut s, 1)
+        let _ = update(mut s, .Voice(.SplitAfter(0)))
+        let _ = update(mut s, .Voice(.FreshTyped(private("Last."))))
+        let _ = update(mut s, .Voice(.Add))
+        settle(mut s)
+        assert texts(s) == ["The first paragraph of the file.", "The second one.", "It has two sentences.", "Last."]
+    }
+}
+
+test "words are not there twice when a join is refused and the field was used since" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        let second = "The second one. It has two sentences."
+        // While one is on its way, nobody knows what stands behind.
+        edit_voice() { mut w => w.is_slow = true }
+        tell_voice(mut s, .FreshTyped(private("New.")))
+        tell_voice(mut s, .Add)
+        assert !named(editor_of(s).buttons, "Join with next").enabled
+        edit_voice() { mut w => w.is_slow = false }
+        settle(mut s)
+        pick(mut s, 1)
+        edit_voice() { mut w => w.is_slow = true }
+        press(mut s, named(editor_of(s).buttons, "Join with next"))
+        tell_voice(mut s, .Typed(private("Newer. $second")))
+        // An agent put one in between.
+        edit_voice() { mut w => w.next += 1; let id = w.next; put_at(mut w.scripts[0].paragraphs, 2, VoiceParagraph { id, text: "Agent." }); w.is_slow = false }
+        settle(mut s)
+        assert texts(s) == ["The first paragraph of the file.", "Newer.", "Agent.", second]
+    }
+}
+
+test "blank text is no draft, and one that is far too long says that it is not kept" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        tell_voice(mut s, .Typed(private("***")))
+        tell_voice(mut s, .Typed(private("  ")))
+        assert FakeVoiceControl.voice_world().scripts[0].drafts.is_empty()
+        tell_voice(mut s, .Typed(private("***")))
+        let count = voice_orders().len()
+        let book = "kata ".repeat(30_000)
+        tell_voice(mut s, .Typed(private(book)))
+        let assert .Some(why) = editor_of(s).problem
+        assert editor_of(s).field.text == book && why.contains("Import") && voice_orders().len() == count
+        tell_voice(mut s, .FreshTyped(private(book)))
+        assert fresh_of(s).error is .Some(why) && why.contains("Import") && voice_orders().len() == count
+    }
+}

@@ -1,0 +1,169 @@
+/// From the database and the jobs to what the page shows.
+namespace studio
+
+/// Bars in the picture of a take.
+priv const BARS: u64 = 72
+/// So many takes keep their bars in memory.
+priv const MOST_LEVELS: u64 = 200
+
+/// The jobs that speak for the page.
+priv struct Talk {
+    job: core.Id<core.Job>
+    project: i64
+    paragraphs: Vec<i64>
+    /// The place of each in `paragraphs`.
+    places: Map<i64, u64>
+    done: u64 = 0
+    part: f32 = 0.0
+    stopping: bool = false
+}
+
+priv struct Export {
+    project: i64
+    job: Option<core.Id<core.Job>> = .None
+    state: shell.VoiceExportState
+    /// The first file, to show it.
+    path: Option<str> = .None
+}
+
+/// What the worker knows. Only its thread has it.
+priv struct Book {
+    orders_seen: u64 = 0
+    /// What the database had when it was last read.
+    read: shell.VoiceSnapshot = shell.VoiceSnapshot {}
+    /// The name of the sound of each take in `read.open.takes`.
+    sounds: Vec<str> = []
+    looked_at: (Option<i64>, Option<i64>)
+    state: State = State { changed: 0, last_take: 0, projects: 0 }
+    /// The database has to be read again.
+    is_stale: bool = true
+    /// The page has to hear of something.
+    has_news: bool = true
+    /// The number of the order that waits for the dialog.
+    choosing_script: Option<u64> = .None
+    /// Orders for the database that it did not take yet. What was typed is in them, so they are tried until it
+    /// does, in their order.
+    waiting: Vec<(u64, shell.VoiceOrder)> = []
+    /// The first part of `waiting[0]` is done, and this is what it made.
+    half: Option<i64> = .None
+    /// The user was told that they wait.
+    told_waiting: bool = false
+    answers: Vec<shell.VoiceAnswer> = []
+    /// The first order whose change is stored and not in `read`.
+    unread: Option<u64> = .None
+    /// What `.Add` and `.Split` made, by the number of the order.
+    added: Map<u64, i64> = Map.new()
+    /// Engines that are being deleted, or only their key.
+    losing: Map<i64, shell.EngineLoss> = Map.new()
+    /// The export that waits for a folder.
+    wants_folder: Option<voiceover.ExportOrder> = .None
+    talk: Option<Talk> = .None
+    export: Option<Export> = .None
+    /// Why paragraphs could not be spoken, until they are tried again or changed.
+    failed: Map<i64, str> = Map.new()
+    trials: Map<i64, shell.EngineTest> = Map.new()
+    levels: Map<str, Vec<f32>> = Map.new()
+    player_failed: Option<str> = .None
+    scrub_at: Option<u64> = .None
+}
+
+/// Reads the projects, the engines, and the script and takes on screen.
+priv fn read_all(mut b: Book, place: voiceover.Place)
+    needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let counts = paragraph_counts()?
+    let now = shell.VoiceSnapshot {
+        projects: [shell.VoiceProject { id: p.id, name: p.name.clone(), paragraphs: counts.lookup(p.id) ?? 0 } for p in voice.projects()?]
+        engines: [engine_seen(o) for o in voiceover.offers(place, .User)?]
+    }
+    let saved = keys()?
+    for e in voice.own_engines()? {
+        let has_key = origin_of(e) is .Some(o) && saved.lookup(e.id) == .Some(o.clone())
+        now.own.push(shell.UserEngine { id: e.id, key: e.key(), facts: facts_seen(e), for_agents: e.for_agents, has_key })
+    }
+    now.no_mp3 = if media.can_save_sound(place.ffmpeg, .Mp3) { .None } else { .Some("MP3 needs FFmpeg on this computer. WAV always works.") }
+    now.no_m4a = if media.can_save_sound(place.ffmpeg, .M4a) { .None } else { .Some("M4A needs macOS or FFmpeg. WAV always works.") }
+    b.sounds = []
+    let (project, paragraph) = b.looked_at
+    if project is .Some(id) && voice.project(id)? is .Some(p) { now.open = .Some(read_script(mut b, p, paragraph)?) }
+    b.read = move now
+    b.unread = .None
+    b.has_news = true
+}
+
+priv fn read_script(mut b: Book, p: voice.Project, on_screen: Option<i64>) -> shell.OpenVoice needs { sql.Db } fails { sql.Error } {
+    let counts = take_counts(p.id)?
+    let out = shell.OpenVoice { id: p.id, choice: choice_seen(p.choice) }
+    for (paragraph, text) in drafts(p.id)? { if paragraph == NEW_ONE { out.fresh = text.clone() } else { out.drafts.push((paragraph, text.clone())) } }
+    for x in voice.paragraphs(p.id)? {
+        let (takes, ms) = counts.lookup(x.id) ?? (0, 0)
+        out.paragraphs.push(shell.VoiceParagraph { id: x.id, text: x.text.clone(), own: own_seen(x.own), takes, ms, picked: x.picked, fit: fit_of(x.heard) })
+        if on_screen != .Some(x.id) { continue }
+        out.paragraph = on_screen
+        let now = x.own.over(p.choice)
+        for t in voice.takes(x.id)? {
+            b.sounds.push(t.sound.clone())
+            out.takes.push(shell.VoiceTake {
+                id: t.id, choice: choice_seen(t.choice), engine_name: t.engine_name.clone(), licence: licence_seen(t.licence), ms: ms_of(t.length),
+                by_agent: t.made_by == .Agent, fit: if t.text != x.text { .OldWords } else if t.choice == now { .Current } else { .OtherVoice },
+            })
+        }
+    }
+    out
+}
+
+priv fn fit_of(h: voice.Heard) -> Option<shell.Fit> {
+    match h { .Nothing => .None, .Current => .Some(.Current), .OtherVoice => .Some(.OtherVoice), .OldWords => .Some(.OldWords) }
+}
+
+/// What was read, with what goes on now.
+priv fn seen_now(b: Book) -> shell.VoiceSnapshot {
+    let now = b.read.clone()
+    // The page shows what it ordered until that is stored and read.
+    now.orders_seen = b.orders_seen
+    for missing in [b.unread, if b.waiting.is_empty() { .None } else { .Some(b.waiting[0].0) }] {
+        if missing is .Some(number) { now.orders_seen = std.num.min(now.orders_seen, number - 1) }
+    }
+    now.choosing = b.choosing_script is .Some(_) || b.wants_folder is .Some(_)
+    for e in mut now.own { if b.trials.lookup(e.id) is .Some(t) { e.trial = move t }; e.losing = b.losing.lookup(e.id) }
+    if b.export is .Some(x) { now.export = .Some(shell.VoiceExport { project: x.project, state: x.state.clone() }) }
+    if b.talk is .Some(t) { now.speaking = .Some(shell.Speaking { project: t.project, done: t.done, total: t.paragraphs.len(), part: t.part, stopping: t.stopping }) }
+    let .Some(x) = now.open.clone() else { return now }
+    for p in mut x.paragraphs {
+        if b.failed.lookup(p.id) is .Some(reason) { p.work = .Some(.Failed(reason)) }
+        if b.talk is .Some(t) && t.places.lookup(p.id) is .Some(at) && at >= t.done { p.work = .Some(if at == t.done { .Speaking } else { .Waiting }) }
+    }
+    for i in 0..x.takes.len() { x.takes[i].levels = b.levels.lookup(b.sounds[i]) ?? [] }
+    now.open = .Some(move x)
+    now
+}
+
+/// Reads the sound of one take on screen that has no bars yet.
+priv fn next_levels(mut b: Book, place: voiceover.Place) needs { std.sys.Fs } {
+    for sound in b.sounds {
+        if b.levels.contains(sound) { continue }
+        if b.levels.len() >= MOST_LEVELS { b.levels = Map.new() }
+        // One that cannot be read says so when it is played.
+        let name = sound.clone()
+        let samples: Vec<f32> = (try voice.read_sound(place.data, name)).ok() ?? []
+        b.levels.insert(name, bars_of(samples))
+        b.has_news = true
+        return
+    }
+}
+
+/// How loud it is from start to end, the loudest at 1.
+priv fn bars_of(samples: [f32]) -> Vec<f32> {
+    if samples.is_empty() { return [] }
+    let out: Vec<f32> = []
+    let top: f32 = 0.0
+    for i in 0..BARS {
+        let (from, to) = (samples.len() * i / BARS, samples.len() * (i + 1) / BARS)
+        let sum: f32 = 0.0
+        for at in from..to { sum += samples[at] * samples[at] }
+        let level = if to > from { std.f32.sqrt(sum / (to - from).to_f32()) } else { 0.0 }
+        top = std.f32.max(top, level)
+        out.push(level)
+    }
+    if top > 0.0 { for x in mut out { x = x / top } }
+    out
+}

@@ -1,0 +1,100 @@
+/// What takes long or may open a dialog of macOS: keys, the test of a voice engine, and cleaning the database.
+namespace studio
+
+/// What a test says, by language.
+priv const SAMPLE: str = "This is a short test of the voice."
+priv const SAMPLE_ID: str = "Ini uji singkat untuk suara ini."
+
+/// Does what the worker gave, until the worker has ended, on a thread and a connection of its own.
+pub fn do_deeds(place: voiceover.Place) needs {
+    Board, provider.SpeechServers, ports.Secrets, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log
+} {
+    while true {
+        let .Some(d) = Board.next_deed(500) else { if Board.has_ended() { break } else { continue } }
+        // Of the last ones only the keys count: the cleaning stays owed, and nobody waits for a test.
+        if Board.is_closed() && d is .Scrub | .Try { .. } { continue }
+        try {
+            provide { sql.sqlite.Open(place.database, .{ busy_ms: BUSY_MS }) } { do_deed(d, place)? }
+        } catch {
+            ports.Failure { message, .. } => if d is .Try { engine } { Board.tell(.Tried { engine, result: .Failed(sentence(message)) }) } else { Board.say(sentence(message)) }
+            e => match d {
+                // It is still owed.
+                .Scrub => std.Log.log(.Info, "voice", "deleted text stays in the database file for now", [.Str("why", if e is sql.Error.Busy { "it is busy" } else { "a statement failed" })])
+                .Try { engine } => Board.tell(.Tried { engine, result: .Failed(NO_DATABASE) })
+                _ => Board.say(NO_DATABASE)
+            }
+        }
+        // Also when it failed: then the engine is still there.
+        Board.tell(match d { .ForgetKey { engine } | .Remove { engine } => .Lost { engine }, _ => .Done })
+    }
+}
+
+priv fn do_deed(d: Deed, place: voiceover.Place) needs {
+    Board, provider.SpeechServers, ports.Secrets, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random
+} fails { sql.Error, ports.Failure } {
+    match d {
+        .Scrub => scrub_now()?
+        .SaveKey { engine, key } => {
+            let .Some(e) = voice.own_engine(engine)? else { return }
+            voiceover.save_key(e, key)?
+            note_key(engine, origin_of(e))?
+        }
+        .ForgetKey { engine } => {
+            let .Some(e) = voice.own_engine(engine)? else { return }
+            ports.Secrets.delete(e.secret_name()) catch { f => if !(f.kind is .Unsupported) { fail f } }
+            note_key(engine, .None)?
+        }
+        .Remove { engine } => {
+            let .Some(e) = voice.own_engine(engine)? else { return }
+            let _ = voiceover.remove_engine(e)?
+            note_key(engine, .None)?
+            owe_scrub()?
+        }
+        .Try { engine } => {
+            let .Some(e) = voice.own_engine(engine)? else { fail cannot("This voice engine is not there any more") }
+            let ms = provide { UntilClosed } { try_engine(e, place)? }
+            Board.tell(.Tried { engine, result: .Ok(ms) })
+        }
+    }
+}
+
+/// A test ends with the app.
+priv layer UntilClosed: ports.SpeechPace needs { Board } { fn go_on(_done: f32) -> bool { !Board.is_closed() } }
+
+/// Has it say a sentence, and keeps nothing. Returns how long the sound is, in milliseconds.
+priv fn try_engine(e: voice.OwnEngine, place: voiceover.Place) -> u64 needs {
+    provider.SpeechServers, ports.Secrets, ports.SpeechPace, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random
+} fails { ports.Failure } {
+    let (voices, languages) = match e.spec { .Server { voices, languages, .. } => (voices.clone(), languages.clone()), .Command { spec } => (spec.voices.clone(), spec.languages.clone()) }
+    let language: Option<str> = if languages.is_empty() { .None } else { .Some(languages[0].clone()) }
+    let want = ports.SpeechWant {
+        text: if language is .Some(l) && l.starts_with("id") { SAMPLE_ID.clone() } else { SAMPLE.clone() }
+        voice: if voices.is_empty() { "" } else { voices[0].clone() }
+        language
+    }
+    let speech = match e.spec {
+        .Server { base_url, model, .. } => {
+            let to = provider.Endpoint { base_url: base_url.clone(), model: model.clone(), key: saved_key(e, base_url)?, purpose: "voiceover", timeout_ms: provider.SPEECH_TIMEOUT_MS }
+            provider.SpeechServers.speak(to, want) { part => ports.SpeechPace.go_on(part) }?
+        }
+        .Command { spec } => {
+            let folder = voice.sound_folder(place.data)
+            if !(std.sys.Fs.exists(folder) ?? false) { std.sys.Fs.create_dir_mode(folder, 0o700) catch { _ => fail cannot("The folder of the recordings cannot be made") } }
+            provide { voice.CommandVoice(spec.clone(), folder) } { ports.Synthesizer.synthesize(want)? }
+        }
+    }
+    if speech.samples.is_empty() || speech.rate == 0 { fail cannot("It answered without any sound") }
+    speech.samples.len() * 1000 / speech.rate.to_u64()
+}
+
+/// As `voiceover.save_key` wrote it: the server and then its key. A key of another server is not sent.
+priv fn saved_key(e: voice.OwnEngine, address: str) -> provider.Key needs { ports.Secrets } fails { ports.Failure } {
+    let entry = ports.Secrets.get(e.secret_name()) catch { f => {
+        if f.kind is .Unsupported { return provider.Key.new("") }
+        fail f
+    } }
+    let .Some(text) = entry else { return provider.Key.new("") }
+    let at = text.find("\n") ?? return provider.Key.new("")
+    if shell.server_origin(address) != .Some(text[0..at].clone()) { fail cannot("The saved key is for another server. Enter the key of this one") }
+    provider.Key.new(text[at + 1..text.len()].clone())
+}

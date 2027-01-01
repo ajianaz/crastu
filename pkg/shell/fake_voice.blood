@@ -1,0 +1,299 @@
+/// `Voices` in memory, for tests and for the demo. `FakeVoiceControl.step_voice` lets the work go on for a
+/// moment.
+namespace shell
+
+@derive(Eq)
+pub struct VoiceWorld {
+    /// What is known, without what belongs to the paragraph on screen.
+    pub known: VoiceSnapshot = VoiceSnapshot {}
+    /// The scripts, each with the id of its project.
+    pub scripts: Vec<OpenVoice> = []
+    /// The takes of each paragraph. `takes` in a script is not used here.
+    pub takes: Vec<(i64, Vec<VoiceTake>)> = []
+    /// The next id of anything.
+    pub next: i64 = 1000
+    /// What the file of `Import` holds.
+    pub file: Vec<str> = ["The first paragraph of the file.", "The second one. It has two sentences."]
+    pub playback: TakePlayback = TakePlayback {}
+    pub complaints: Vec<str> = []
+    /// Orders are kept in `held` and not seen.
+    pub is_slow: bool = false
+    pub held: Vec<(u64, VoiceOrder)> = []
+    /// Why the next orders are not done.
+    pub refuses: Option<str> = .None
+    /// The user closes the file dialog of `Import` without choosing.
+    pub cancels: bool = false
+    priv answers: Vec<VoiceAnswer> = []
+    /// Every order, as text.
+    pub orders: Vec<str> = []
+    /// Why speaking fails.
+    pub broken: Option<str> = .None
+    pub looks_at: (Option<i64>, Option<i64>)
+    priv queue: Vec<i64> = []
+    priv wants: Option<VoiceFile> = .None
+    /// The paragraphs that orders added.
+    priv added: Map<u64, i64> = Map.new()
+}
+
+pub fn VoiceWorld.new() -> VoiceWorld {
+    let voices: Vec<ports.Voice> = []
+    for i in 1..6u64 { voices.push(ports.Voice { id: "F$i", name: "Female $i", kind: .Female }) }
+    for i in 1..6u64 { voices.push(ports.Voice { id: "M$i", name: "Male $i", kind: .Male }) }
+    let features = ports.VoiceFeatures { voices, languages: ["id", "en", "ko"], slowest: 0.7, fastest: 1.5, varies: true, grades: true }
+    let note = "Commercial use is allowed under conditions. Recordings made with this voice model have to be disclosed as machine generated. It must not be used to imitate a person without consent."
+    let licence = VoiceLicence { name: "OpenRAIL-M", url: "https://example.com/licence", terms: .Conditional, note }
+    VoiceWorld {
+        known: VoiceSnapshot { engines: [VoiceEngine { id: BUILT_IN_ENGINE, name: "Supertonic 3", features, licence }], no_mp3: .Some("MP3 needs FFmpeg on this computer. WAV always works.") }
+        looks_at: (.None, .None)
+    }
+}
+
+pub service FakeVoiceControl {
+    fn voice_world() -> VoiceWorld;
+    fn set_voice_world(w: VoiceWorld);
+    /// What runs gets `part` further. A paragraph, like an export, takes 1.
+    fn step_voice(part: f32);
+}
+
+priv struct KeptVoice { world: VoiceWorld, revision: u64 }
+
+pub layer FakeVoice: Voices, FakeVoiceControl {
+    let state: std.sync.Shared<std.sync.Mutex<KeptVoice>> = std.sync.Shared.new_mutex(KeptVoice { world: VoiceWorld.new(), revision: 1 })
+
+    fn voice_world() -> VoiceWorld { state.with_mutex { mut k => k.world.clone() } }
+    fn set_voice_world(w: VoiceWorld) {
+        state.with_mutex { mut k =>
+            k.world = w.clone()
+            if !w.is_slow { for (number, o) in std.mem.take(mut k.world.held) { answer_order(mut k.world, number, o) } }
+            k.revision += 1
+        }
+    }
+    fn step_voice(part: f32) { state.with_mutex { mut k => step_voices(mut k.world, part); k.revision += 1 } }
+
+    fn revision() -> u64 { state.with_mutex { mut k => k.revision } }
+    fn snapshot() -> VoiceSnapshot { state.with_mutex { mut k => seen_from(k.world) } }
+    fn playback() -> TakePlayback { state.with_mutex { mut k => k.world.playback } }
+    fn looks_at(project: Option<i64>, paragraph: Option<i64>) { state.with_mutex { mut k => k.world.looks_at = (project, paragraph); k.revision += 1 } }
+    fn order(number: u64, o: VoiceOrder) {
+        state.with_mutex { mut k =>
+            k.world.orders.push("$o")
+            if k.world.is_slow { k.world.held.push((number, o.clone())) } else { answer_order(mut k.world, number, o) }
+            k.revision += 1
+        }
+    }
+    fn take_answer() -> Option<VoiceAnswer> { state.with_mutex { mut k => k.world.answers.try_remove(0) } }
+    fn take_problem() -> Option<str> { state.with_mutex { mut k => k.world.complaints.try_remove(0) } }
+}
+
+/// As in the app: only the one that the user saw behind it is joined.
+priv fn join_problem(w: VoiceWorld, o: VoiceOrder) -> Option<str> {
+    let VoiceOrder.Merge { paragraph, next } = o else { return .None }
+    for x in w.scripts { for i in 1..x.paragraphs.len() { if x.paragraphs[i - 1].id == paragraph && x.paragraphs[i].id == next { return .None } } }
+    .Some("Another paragraph follows now, so nothing was joined.")
+}
+
+priv fn answer_order(mut w: VoiceWorld, number: u64, o: VoiceOrder) {
+    let before = w.next
+    w.known.orders_seen = number
+    let problem = if w.refuses is .Some(_) { w.refuses.clone() } else { join_problem(w, o) }
+    if problem is .Some(why) {
+        w.complaints.push(why.clone())
+        w.answers.push(VoiceAnswer { number, refused: .Some(why) })
+        return
+    }
+    take_voice_order(mut w, number, o)
+    // The first new id is the project, the paragraph or the engine.
+    let makes = o is .SaveEngine { .. } | .NewProject { .. } | .Import | .Duplicate { .. } | .Add { .. } | .Split { .. }
+    if o is .Add { .. } | .Split { .. } { w.added.insert(number, before + 1) }
+    w.answers.push(VoiceAnswer { number, made: if makes && w.next > before { .Some(before + 1) } else { .None } })
+}
+
+priv fn seen_from(w: VoiceWorld) -> VoiceSnapshot {
+    let k = w.known.clone()
+    k.projects = [VoiceProject { id: p.id, name: p.name.clone(), paragraphs: match w.scripts.find_index({ x => x.id == p.id }) { .Some(i) => w.scripts[i].paragraphs.len(), .None => 0 } } for p in w.known.projects]
+    let (project, paragraph) = w.looks_at
+    k.open = .None
+    for x in w.scripts { if project == Option.Some(x.id) { k.open = .Some(shown_script(w, x, paragraph)) } }
+    k
+}
+
+priv fn takes_in(w: VoiceWorld, paragraph: i64) -> Vec<VoiceTake> {
+    for (id, list) in w.takes { if id == paragraph { return list.clone() } }
+    []
+}
+
+priv fn shown_script(w: VoiceWorld, x: OpenVoice, paragraph: Option<i64>) -> OpenVoice {
+    let out = x.clone()
+    for p in mut out.paragraphs {
+        let (takes, now) = (takes_in(w, p.id), p.own.over(x.choice))
+        p.takes = takes.len()
+        p.fit = .None
+        p.ms = 0
+        for t in takes { if p.picked == Option.Some(t.id) { p.ms = t.ms; p.fit = .Some(fit_now(t, now)) } }
+        if paragraph == Option.Some(p.id) {
+            out.paragraph = paragraph
+            out.takes = [VoiceTake { fit: fit_now(t, now), ..t.clone() } for t in takes]
+        }
+    }
+    out
+}
+
+priv fn fit_now(t: VoiceTake, now: VoiceChoice) -> Fit { if t.fit == Fit.OldWords { .OldWords } else if t.choice == now { .Current } else { .OtherVoice } }
+
+priv fn new_id(mut w: VoiceWorld) -> i64 { w.next += 1; w.next }
+
+priv fn make_project(mut w: VoiceWorld, name: str, choice: VoiceChoice, texts: Vec<str>) {
+    let id = new_id(mut w)
+    let paragraphs: Vec<VoiceParagraph> = []
+    for t in texts { let n = new_id(mut w); paragraphs.push(VoiceParagraph { id: n, text: t.clone() }) }
+    let all: Vec<VoiceProject> = [VoiceProject { id, name: name.clone(), paragraphs: 0 }]
+    for p in w.known.projects { all.push(p.clone()) }
+    w.known.projects = move all
+    w.scripts.push(OpenVoice { id, choice: choice.clone(), paragraphs })
+}
+
+priv fn take_voice_order(mut w: VoiceWorld, number: u64, o: VoiceOrder) {
+    match o {
+        .NewProject { name } => make_project(mut w, name.text, VoiceChoice {}, [])
+        .Import => if !w.cancels { let texts = w.file.clone(); make_project(mut w, "script", VoiceChoice {}, texts) }
+        .Duplicate { project } => if w.scripts.find_index({ x => x.id == project }) is .Some(i) {
+            let (choice, texts) = (w.scripts[i].choice.clone(), [p.text.clone() for p in w.scripts[i].paragraphs])
+            make_project(mut w, "Copy", choice, texts)
+        }
+        .Play { take } => w.playback = TakePlayback { take: .Some(take), playing: true, at_ms: if w.playback.take == Option.Some(take) { w.playback.at_ms } else { 0 } }
+        .Pause => w.playback.playing = false
+        .Speak { paragraphs, .. } => { w.queue = paragraphs.clone(); w.known.speaking = .Some(Speaking { project: 0, done: 0, total: paragraphs.len(), part: 0.0 }); on_scripts(mut w) { mut k => apply_voice_order(mut k, o) } }
+        .StopSpeaking => { w.queue = []; w.known.speaking = .None; for x in mut w.scripts { for p in mut x.paragraphs { if p.work is .Some(.Waiting) | .Some(.Speaking) { p.work = .None } } } }
+        .Export { project, file, .. } => { w.known.export = .Some(VoiceExport { project, state: .Running(0.0) }); w.wants = .Some(file) }
+        .StopExport => if w.known.export.clone() is .Some(e) { w.known.export = .Some(VoiceExport { project: e.project, state: .Cancelled }) }
+        .SaveEngine { id, engine, key } => save_engine(mut w, id, engine, key is .Some)
+        .DeleteEngine { id } => { w.known.own.retain { e => e.id != id }; w.known.engines.retain { e => e.id != "own-$id" } }
+        .ForgetKey { id } => for e in mut w.known.own { if e.id == id { e.has_key = false } }
+        .DeleteTake { take } => {
+            for entry in mut w.takes { entry.1.retain { t => t.id != take } }
+            on_scripts(mut w) { mut k => apply_voice_order(mut k, o) }
+        }
+        .Pick { take } => for entry in w.takes.clone() {
+            if entry.1.any({ t => t.id == take }) { for x in mut w.scripts { for p in mut x.paragraphs { if p.id == entry.0 { p.picked = .Some(take) } } } }
+        }
+        .Edit { paragraph, text } => {
+            for x in w.scripts.clone() { for p in x.paragraphs { if p.id == paragraph && p.text != text.text { age_takes(mut w, paragraph) } } }
+            on_scripts(mut w) { mut k => apply_voice_order(mut k, o) }
+            for x in mut w.scripts { x.drafts.retain { d => d.0 != paragraph } }
+        }
+        .KeepDraft { project, paragraph, text } => for x in mut w.scripts {
+            if x.id != project { continue }
+            if paragraph is .Some(id) { x.drafts.retain { d => d.0 != id }; if text.text != "" { x.drafts.push((id, text.text.clone())) } } else { x.fresh = text.text.clone() }
+        }
+        .DeleteProject { project } => { w.scripts.retain { x => x.id != project }; w.known.projects.retain { p => p.id != project } }
+        .Add { project, after, behind, text } => { let id = new_id(mut w); let after = if behind is .Some(n) && w.added.lookup(n) is .Some(other) { Option.Some(other) } else { after }; for x in mut w.scripts { if x.id == project { x.fresh = ""; put_behind(mut x, after, VoiceParagraph { id, text: text.text.clone() }) } } }
+        .Split { paragraph, first, second } => {
+            let id = new_id(mut w)
+            age_takes(mut w, paragraph)
+            for i in 0..w.scripts.len() { let x = w.scripts[i].clone(); cut_in_two(mut x, paragraph, first.text, VoiceParagraph { id, text: second.text.clone() }); w.scripts[i] = move x }
+        }
+        .Merge { paragraph, .. } => {
+            age_takes(mut w, paragraph)
+            for i in 0..w.scripts.len() { let x = w.scripts[i].clone(); join_next(mut x, paragraph); w.scripts[i] = move x }
+        }
+        _ => on_scripts(mut w) { mut k => apply_voice_order(mut k, o) }
+    }
+}
+
+/// Applies `edit` to what is known, once for each script.
+priv fn on_scripts(mut w: VoiceWorld, edit: |mut VoiceSnapshot| -> ()) {
+    for i in 0..w.scripts.len() {
+        w.known.open = .Some(w.scripts[i].clone())
+        edit(mut w.known)
+        if w.known.open.clone() is .Some(x) { w.scripts[i] = move x }
+    }
+    if w.scripts.is_empty() { edit(mut w.known) }
+    w.known.open = .None
+}
+
+priv fn put_behind(mut x: OpenVoice, after: Option<i64>, move p: VoiceParagraph) {
+    let at = match x.paragraphs.find_index({ q => after == Option.Some(q.id) }) { .Some(i) => i + 1, .None => x.paragraphs.len() }
+    put_at(mut x.paragraphs, at, move p)
+}
+
+priv fn cut_in_two(mut x: OpenVoice, paragraph: i64, first: str, move second: VoiceParagraph) {
+    let .Some(at) = x.paragraphs.find_index({ p => p.id == paragraph }) else { return }
+    x.paragraphs[at].text = first.clone()
+    put_behind(mut x, .Some(paragraph), move second)
+}
+
+priv fn join_next(mut x: OpenVoice, paragraph: i64) {
+    let .Some(at) = x.paragraphs.find_index({ p => p.id == paragraph }) else { return }
+    if x.paragraphs.try_remove(at + 1) is .Some(next) { x.paragraphs[at].text = "${x.paragraphs[at].text} ${next.text}" }
+}
+
+priv fn age_takes(mut w: VoiceWorld, paragraph: i64) {
+    for entry in mut w.takes { if entry.0 == paragraph { for t in mut entry.1 { t.fit = .OldWords } } }
+}
+
+priv fn save_engine(mut w: VoiceWorld, id: Option<i64>, facts: EngineFacts, key: bool) {
+    let old: Option<u64> = match id { .Some(n) => w.known.own.find_index({ e => e.id == n }), .None => .None }
+    let n = match id { .Some(n) => n, .None => new_id(mut w) }
+    let had = match old { .Some(i) => w.known.own[i].has_key, .None => false }
+    let e = UserEngine { id: n, key: "own-$n", facts: facts.clone(), for_agents: false, has_key: key || had }
+    let voices = [ports.Voice { id: v.clone(), name: v.clone() } for v in facts.voices]
+    let shown = VoiceEngine { id: e.key.clone(), name: facts.name.clone(), licence: facts.licence.clone(), features: ports.VoiceFeatures { voices, languages: facts.languages.clone(), slowest: 0.5, fastest: 2.0 } }
+    w.known.engines.retain { x => x.id != shown.id }
+    w.known.engines.push(move shown)
+    match old { .Some(i) => w.known.own[i] = move e, .None => w.known.own.push(move e) }
+}
+
+/// A step of 1 plays three seconds.
+priv fn step_voices(mut w: VoiceWorld, part: f32) {
+    if w.playback.playing {
+        w.playback.at_ms += (part * 3000.0).to_u64()
+        for (_, list) in w.takes { for t in list { if w.playback.take == Option.Some(t.id) && w.playback.at_ms >= t.ms { w.playback.playing = false; w.playback.at_ms = 0 } } }
+    }
+    for e in mut w.known.own { if e.trial is .Running { e.trial = match w.broken { .Some(why) => .Failed(why.clone()), .None => .Ok(1400) } } }
+    if w.known.export.clone() is .Some(e) && e.state is .Running { part: at } {
+        let kind = match w.wants { .Some(.Mp3) => "mp3", .Some(.M4a) => "m4a", _ => "wav" }
+        w.known.export = .Some(VoiceExport { project: e.project, state: if at + part < 1.0 { .Running(at + part) } else {
+            .Done { files: ["Voiceover.$kind", "Voiceover.srt"], licences: [(w.known.engines[0].name.clone(), w.known.engines[0].licence.clone())] }
+        } })
+    }
+    let .Some(now) = w.known.speaking.clone() else { return }
+    if w.queue.is_empty() { w.known.speaking = .None; return }
+    let here = w.queue[0]
+    now.part += part / std.num.max(now.total, 1).to_f32()
+    let enough = now.part * now.total.to_f32() + 0.001 >= (now.done + 1).to_f32()
+    if enough {
+        now.done += 1
+        let _ = w.queue.try_remove(0)
+        finish_take(mut w, here)
+    } else { set_work(mut w, here, .Some(.Speaking)) }
+    w.known.speaking = if w.queue.is_empty() { .None } else { .Some(move now) }
+}
+
+priv fn set_work(mut w: VoiceWorld, paragraph: i64, work: Option<ParagraphWork>) {
+    for x in mut w.scripts { for p in mut x.paragraphs { if p.id == paragraph { p.work = work.clone() } } }
+}
+
+priv fn finish_take(mut w: VoiceWorld, paragraph: i64) {
+    if w.broken.clone() is .Some(reason) { set_work(mut w, paragraph, .Some(.Failed(reason))); return }
+    set_work(mut w, paragraph, .None)
+    let id = new_id(mut w)
+    let facts = (w.known.engines[0].name.clone(), w.known.engines[0].licence.clone())
+    let made: Option<VoiceTake> = .None
+    let before = takes_in(w, paragraph)
+    for x in mut w.scripts {
+        for p in mut x.paragraphs {
+            if p.id != paragraph { continue }
+            made = .Some(VoiceTake {
+                id, choice: p.own.over(x.choice), engine_name: facts.0.clone(), licence: facts.1.clone(), ms: p.text.len() * 70
+                levels: [0.15 + ((i * 37 + id.to_u64()) % 17).to_f32() / 20.0 for i in 0..60u64]
+            })
+            let now = p.own.over(x.choice)
+            let picked = p.picked
+            // The one that is heard stays, as long as it fits.
+            if !before.any({ t => picked == Option.Some(t.id) && fit_now(t, now) == Fit.Current }) { p.picked = .Some(id) }
+        }
+    }
+    let .Some(t) = made else { return }
+    for entry in mut w.takes { if entry.0 == paragraph { entry.1.push(move t); return } }
+    w.takes.push((paragraph, [move t]))
+}

@@ -1,0 +1,121 @@
+/// What an order changes in what is known, before the app has answered. The page shows it at once; a
+/// snapshot that has seen the order takes its place.
+namespace shell
+
+/// Sends an order and shows what it does.
+priv fn voice_order(mut s: VoiceState, move o: VoiceOrder) {
+    match o {
+        .Play { take } => {
+            let at: u64 = if s.playback.take == Option.Some(take) { s.playback.at_ms } else { 0 }
+            s.playback = TakePlayback { take: .Some(take), playing: true, at_ms: at }
+        }
+        .Pause => s.playback.playing = false
+        _ => apply_voice_order(mut s.known, o)
+    }
+    s.last_order += 1
+    s.orders.push((s.last_order, move o))
+}
+
+/// Another paragraph or page comes on screen, or a dictation begins.
+priv fn pause_take(mut s: VoiceState) { if s.playback.playing { voice_order(mut s, .Pause) } }
+
+/// What needs an id from the store (`NewProject`, `Import`, `Duplicate`, `Add`, the second half of `Split`) is
+/// left to the snapshot.
+priv fn apply_voice_order(mut k: VoiceSnapshot, o: VoiceOrder) {
+    match o {
+        .Rename { project, name } => for p in mut k.projects { if p.id == project { p.name = name.text.clone() } }
+        .DeleteProject { project } => {
+            k.projects.retain { p => p.id != project }
+            if k.open is .Some(x) && x.id == project { k.open = .None }
+        }
+        .Choose { project, choice } => if k.open.clone() is .Some(x) && x.id == project {
+            for p in mut x.paragraphs { if p.own.over(choice) != p.own.over(x.choice) { outdate(mut p, .OtherVoice) } }
+            x.choice = choice.clone()
+            refit(mut x)
+            k.open = .Some(move x)
+        }
+        .Edit { paragraph, text } => on_paragraph(mut k, paragraph) { mut p =>
+            if p.text != text.text { p.text = text.text.clone(); outdate(mut p, .OldWords) }
+        }
+        .Split { paragraph, first, .. } => on_paragraph(mut k, paragraph) { mut p => p.text = first.text.clone(); outdate(mut p, .OldWords) }
+        .Merge { paragraph, next } => if k.open.clone() is .Some(x) && x.paragraphs.find_index({ p => p.id == next }) is .Some(i) {
+            if x.paragraphs.try_remove(i) is .Some(gone) {
+                for p in mut x.paragraphs { if p.id == paragraph { p.text = "${p.text.trim()} ${gone.text.trim()}"; outdate(mut p, .OldWords) } }
+            }
+            refit(mut x)
+            k.open = .Some(move x)
+        }
+        .SetOwn { paragraph, own } => on_paragraph(mut k, paragraph) { mut p =>
+            if p.own != own { p.own = own.clone(); outdate(mut p, .OtherVoice) }
+        }
+        .Move { paragraph, to } => if k.open.clone() is .Some(x) && x.paragraphs.find_index({ p => p.id == paragraph }) is .Some(from) {
+            if x.paragraphs.try_remove(from) is .Some(p) { put_at(mut x.paragraphs, to, move p) }
+            k.open = .Some(move x)
+        }
+        .Delete { paragraph } => if k.open.clone() is .Some(x) {
+            x.paragraphs.retain { p => p.id != paragraph }
+            if x.paragraph == Option.Some(paragraph) { x.paragraph = .None; x.takes = [] }
+            k.open = .Some(move x)
+        }
+        .Speak { project, paragraphs, .. } => {
+            let wanted: Map<i64, bool> = Map.new()
+            for id in paragraphs { wanted.insert(id, true) }
+            if k.open.clone() is .Some(x) && x.id == project {
+                for p in mut x.paragraphs { if wanted.contains(p.id) { p.work = .Some(.Waiting) } }
+                k.open = .Some(move x)
+            }
+            k.speaking = .Some(Speaking { project, done: 0, total: paragraphs.len(), part: 0.0 })
+        }
+        .StopSpeaking => if k.speaking is .Some(x) { k.speaking = .Some(Speaking { stopping: true, ..x }) }
+        .Pick { take } => if k.open.clone() is .Some(x) && x.paragraph is .Some(id) && x.takes.find_index({ t => t.id == take }) is .Some(i) {
+            let (fit, ms) = (x.takes[i].fit, x.takes[i].ms)
+            for p in mut x.paragraphs { if p.id == id { p.picked = .Some(take); p.fit = .Some(fit); p.ms = ms } }
+            k.open = .Some(move x)
+        }
+        .DeleteTake { take } => if k.open.clone() is .Some(x) {
+            x.takes.retain { t => t.id != take }
+            for p in mut x.paragraphs { if p.picked == Option.Some(take) { p.picked = .None; p.fit = .None; p.ms = 0 } }
+            k.open = .Some(move x)
+        }
+        .Import => k.choosing = true
+        .Export { .. } => k.choosing = true
+        .StopExport => if k.export.clone() is .Some(x) { x.state = .Stopping; k.export = .Some(move x) }
+        .DeleteEngine { id } => for e in mut k.own { if e.id == id { e.losing = .Some(.All) } }
+        .ForgetKey { id } => for e in mut k.own { if e.id == id { e.losing = .Some(.Key) } }
+        .LetAgents { id, yes } => for e in mut k.own { if e.id == id { e.for_agents = yes } }
+        .TestEngine { id } => for e in mut k.own { if e.id == id { e.trial = .Running } }
+        .NewProject { .. } | .Duplicate { .. } | .Add { .. } | .KeepDraft { .. } | .Play { .. } | .Pause | .ShowExport | .SaveEngine { .. } => ()
+    }
+}
+
+/// The picked take does not fit any more. Words weigh more than a voice.
+priv fn outdate(mut p: VoiceParagraph, why: Fit) {
+    p.fit = match p.fit { .None => .None, .Some(.OldWords) => .Some(.OldWords), .Some(_) => .Some(why) }
+}
+
+priv fn on_paragraph(mut k: VoiceSnapshot, id: i64, edit: |mut VoiceParagraph| -> ()) {
+    let .Some(x) = k.open.clone() else { return }
+    for p in mut x.paragraphs { if p.id == id { edit(mut p) } }
+    refit(mut x)
+    k.open = .Some(move x)
+}
+
+/// The takes on screen against how their paragraph is to be spoken now. Old words the app finds itself.
+priv fn refit(mut x: OpenVoice) {
+    let .Some(id) = x.paragraph else { return }
+    let .Some(i) = x.paragraphs.find_index({ p => p.id == id }) else { return }
+    let now = x.paragraphs[i].own.over(x.choice)
+    let words = x.paragraphs[i].fit == Option.Some(Fit.OldWords)
+    for t in mut x.takes {
+        if t.fit == Fit.OldWords { continue }
+        t.fit = if words && x.paragraphs[i].picked == Option.Some(t.id) { .OldWords } else if t.choice == now { .Current } else { .OtherVoice }
+        if x.paragraphs[i].picked == Option.Some(t.id) { x.paragraphs[i].fit = .Some(t.fit) }
+    }
+}
+
+/// At the place `at`, or at the end.
+priv fn put_at(mut list: Vec<VoiceParagraph>, at: u64, move p: VoiceParagraph) {
+    list.push(move p)
+    let i = list.len() - 1
+    while i > at { list.swap(i, i - 1); i -= 1 }
+}
