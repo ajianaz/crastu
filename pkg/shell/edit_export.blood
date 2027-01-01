@@ -1,0 +1,125 @@
+/// The export of the open project: what to make, how it goes, and what the check found.
+namespace shell
+
+@derive(Eq)
+pub struct RateList { pub label: str, pub options: Vec<str>, pub selected: u64, pub open: bool, pub at: u64, pub enabled: bool }
+
+@derive(Eq)
+pub struct EditExportPart {
+    pub title: str
+    pub about: str
+    pub shape: Choices
+    pub quality: Choices
+    pub rates: RateList
+    /// Of the last export or the one that runs.
+    pub check: Option<CheckPart>
+    pub part: Option<f32>
+    pub close: Button
+    pub start: Button
+}
+
+priv const QUALITIES: [ExportQuality; 2] = [.P1080, .P2160]
+
+/// Begins with what was exported last, or with the shape of the project.
+priv fn export_form(s: State) -> ExportForm {
+    let .Some(p) = s.editor.known.open else { return ExportForm { format: .Tall } }
+    if p.export is .Some(x) {
+        let rate: u64 = 0
+        for i in 0..EXPORT_RATES.len() { if x.preset.fps == Option.Some(EXPORT_RATES[i]) { rate = i + 1 } }
+        return ExportForm { format: x.preset.format, quality: x.preset.quality, rate }
+    }
+    let format: ClipFormat = if p.width > p.height { .Wide } else if p.width == p.height { .Square } else { .Tall }
+    ExportForm { format, quality: if std.num.min(p.width, p.height) >= 2160 { .P2160 } else { .P1080 } }
+}
+
+priv fn preset_of(f: ExportForm) -> ExportPreset {
+    ExportPreset { format: f.format, quality: f.quality, fps: if f.rate == 0 { .None } else { .Some(EXPORT_RATES[f.rate - 1]) } }
+}
+
+/// The form with one thing changed.
+priv fn change_form(mut s: State, edit: |mut ExportForm| -> ()) {
+    if s.edit.export is .Some(now) { let f = now; edit(mut f); s.edit.export = .Some(f) }
+}
+
+priv fn update_export(mut s: State, msg: EditMsg) -> bool {
+    match msg {
+        .CloseExport => s.edit.export = .None
+        .SetExportShape { format } => change_form(mut s) { mut f => f.format = format }
+        .SetQuality { quality } => change_form(mut s) { mut f => f.quality = quality }
+        .OpenRates { on } => change_form(mut s) { mut f => f.rates_open = on; f.rate_at = f.rate }
+        .MarkRate { index } => change_form(mut s) { mut f => f.rate_at = index }
+        .PickRate { index } => change_form(mut s) { mut f => f.rates_open = false; if index <= EXPORT_RATES.len() { f.rate = index } }
+        .StartExport { anyway } => {
+            let .Some(p) = s.editor.known.open else { return true }
+            if p.length_us == 0 || p.export is .Some(x) && is_running(x) { return true }
+            // What was stopped is made as it was asked for then, whatever the form says now.
+            let preset: Option<ExportPreset> = if anyway { match p.export { .Some(x) => .Some(x.preset), .None => .None } } else { match s.edit.export { .Some(f) => .Some(preset_of(f)), .None => .None } }
+            if preset is .Some(x) { s.editor.ask(.ExportProject { preset: x, anyway }) }
+        }
+        .ShowExport => s.editor.ask(.ShowExport)
+        _ => return false
+    }
+    true
+}
+
+/// Present while the dialog is open.
+pub fn State.edit_export(s: State) -> Option<EditExportPart> {
+    let .Some(f) = s.edit.export else { return .None }
+    let .Some(p) = s.editor.known.open else { return .None }
+    let runs = p.export is .Some(x) && is_running(x)
+    let (w, h) = preset_of(f).size()
+    let rates = [rate_text(x) for x in EXPORT_RATES]
+    rates.insert(0, "As the project, ${rate_text((p.fps_num, p.fps_den))}") ?? ()
+    .Some(EditExportPart {
+        title: "Export ${p.name}"
+        about: "$w by $h pixels, ${clock(p.length_us / 1000)}. The file goes into the exports folder."
+        shape: Choices {
+            title: "Format", about: "", labels: [x.label() for x in FORMATS], selected: position(FORMATS, f.format), enabled: !runs
+            msgs: [Msg.Edit(.SetExportShape(x)) for x in FORMATS]
+        }
+        quality: Choices {
+            title: "Size", about: "", labels: ["1080p", "4K"], selected: position(QUALITIES, f.quality), enabled: !runs
+            msgs: [Msg.Edit(.SetQuality(x)) for x in QUALITIES]
+        }
+        rates: RateList { label: "Frames a second", options: rates, selected: f.rate, open: f.rates_open, at: f.rate_at, enabled: !runs }
+        check: match p.export { .Some(x) => .Some(export_part(x, runs, s.editor.is_waiting())), .None => .None }
+        part: match p.export { .Some(x) => match x.state { .Running { part } => .Some(part), .Waiting => .Some(0.0), .Checking => .Some(1.0), _ => .None }, .None => .None }
+        close: button(.Secondary, "Close", .Edit(.CloseExport))
+        start: if runs { edit_button(s, .Secondary, .CancelExport) } else {
+            Button { enabled: p.length_us > 0 && !s.editor.is_waiting(), ..button(.Primary, if p.export is .None { "Export" } else { "Export again" }, .Edit(.StartExport(false))) }
+        }
+    })
+}
+
+/// `29.97`.
+priv fn rate_text(fps: (u32, u32)) -> str {
+    let (num, den) = fps
+    let n = (num.to_u64() * 100 + den.to_u64() / 2) / std.num.max(den, 1).to_u64()
+    if n % 100 == 0 { "${n / 100}" } else { "${n / 100}.${two(n % 100)}" }
+}
+
+priv fn export_part(x: ProjectExport, runs: bool, waits: bool) -> CheckPart {
+    let buttons: Vec<Button> = []
+    let old = if x.old { " The project was changed since." } else { "" }
+    let (status, tone) = match x.state {
+        .Waiting => ("It waits for its turn.", Tone.Neutral)
+        .Running { part } => ("Exporting, ${share(part)}. You can close this and go on working.", Tone.Neutral)
+        .Checking => ("The finished file is being checked.", Tone.Neutral)
+        .Failed { reason } => ("The export failed: ${clean(reason, DETAIL_MAX)}", Tone.Danger)
+        .Cancelled => ("The export was cancelled.", Tone.Warn)
+        .Stopped => {
+            buttons.push(Button { enabled: !waits, ..button(.Danger, "Export anyway", .Edit(.StartExport(true))) })
+            ("Not exported: a P0 problem breaks it.$old", Tone.Danger)
+        }
+        .Done { file } => {
+            buttons.push(button(.Secondary, "Show the file", .Edit(.ShowExport)))
+            let name = clean(file, DETAIL_MAX)
+            let broken = x.findings.any({ p => p.severity is .P0 })
+            if broken { ("Exported as $name because you said so, with a P0 problem.$old", Tone.Warn) }
+            else if x.findings.is_empty() { ("Exported as $name. The check found nothing.$old", Tone.Accent) }
+            else { ("Exported as $name.$old", Tone.Accent) }
+        }
+    }
+    let (w, h) = x.preset.size()
+    CheckPart { title: if runs { "Exporting" } else { "Last export, ${x.preset.format.label()}, $w by $h" }, status, tone, problems: [problem_line(p) for p in x.findings], buttons }
+}

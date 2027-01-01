@@ -1,0 +1,342 @@
+/// The timeline of the Edit page: which part of it is on screen, what the mouse and the keys do there, and
+/// the values that a view draws.
+namespace shell
+
+/// Left of the first moment and right of the last one, so that the edges of the items can be held.
+pub const LANE_PAD: f32 = 4.0
+/// How near to an edge the mouse holds the edge and not the item, in points.
+pub const EDGE_REACH: f32 = 6.0
+/// Narrower items are held as a whole, with an edge as far outside as inside.
+priv const EDGE_ROOM: f32 = 24.0
+/// Blocks narrower than this are drawn together with their neighbours.
+priv const BLOCK_MIN: f64 = 3.0
+/// From one number of the ruler to the next, in points.
+priv const TICK_ROOM: f64 = 80.0
+priv const TICKS_US: [u64; 17] = [
+    100_000, 200_000, 500_000, 1_000_000, 2_000_000, 5_000_000, 10_000_000, 15_000_000, 30_000_000
+    60_000_000, 120_000_000, 300_000_000, 600_000_000, 900_000_000, 1_800_000_000, 3_600_000_000, 7_200_000_000
+]
+
+@derive(Eq, Show)
+pub struct Tick { pub x: f32, pub label: str }
+
+/// An item, or several that are too narrow to be told apart.
+@derive(Eq)
+pub struct Block {
+    pub id: u64
+    pub label: str
+    /// From the left edge of the lane. It can begin before it and end after it.
+    pub x: f32
+    pub w: f32
+    pub selected: bool
+    /// Its file is not there.
+    pub missing: bool
+}
+
+@derive(Eq)
+pub struct TrackLine {
+    pub id: u64
+    pub label: str
+    pub name: str
+    pub kind: TrackSort
+    pub selected: bool
+    pub pick: Msg
+    pub blocks: Vec<Block>
+}
+
+/// A button with an icon that stays pressed.
+@derive(Eq)
+pub struct ToolButton { pub icon: str, pub on: bool, pub button: Button }
+
+@derive(Eq)
+pub struct TimelinePart {
+    pub tools: Vec<ToolButton>
+    /// `Saved`, in the colour of `saved_tone`.
+    pub saved: str
+    pub saved_tone: Tone
+    pub zoom: u32
+    /// Points for a second.
+    pub scale: f64
+    pub left_us: u64
+    pub width: f32
+    pub frame_us: u64
+    pub length_us: u64
+    pub at_us: u64
+    pub ticks: Vec<Tick>
+    pub tracks: Vec<TrackLine>
+    /// From the left edge of the lanes, `.None` while it is not in view.
+    pub playhead: Option<f32>
+    /// The mouse holds something.
+    pub is_held: bool
+    /// For a screen reader: the selected item and where it is.
+    pub says: str
+    /// What to do without items.
+    pub empty: Option<str>
+}
+
+/// Points for a second now.
+priv fn scale_now(s: State, width: f32) -> f64 {
+    if s.edit.held is .Some(h) { return h.scale }
+    s.editor.scale(width - LANE_PAD * 2.0)
+}
+
+priv fn room_us(scale: f64, width: f32) -> u64 { std.num.max((std.f64.max((width - LANE_PAD * 2.0).to_f64(), 1.0) / scale * 1.0e6).to_u64(), 1) }
+
+/// Where the visible part begins.
+priv fn left_now(s: State, width: f32) -> u64 {
+    let .Some(p) = s.editor.known.open else { return 0 }
+    let room = room_us(scale_now(s, width), width)
+    // With some room behind the last item, unless everything fits.
+    let most = if p.length_us <= room + 1000 { 0 } else { p.length_us - room * 4 / 5 }
+    let left = std.num.min(s.edit.left_us, most)
+    let at = s.editor.playback.at_us
+    if s.edit.held is .Some(_) || !s.edit.follows || (at >= left && at <= left + room) { return left }
+    // A page further, or back.
+    if at > left { left + (at - left) / room * room } else { left.saturating_sub((left - at + room - 1) / room * room) }
+}
+
+priv fn zoom_to(mut s: State, zoom: u32, width: f32) {
+    let (left, at) = (left_now(s, width), s.editor.playback.at_us)
+    let before = scale_now(s, width)
+    let middle = left + room_us(before, width) / 2
+    // What is looked at stays where it is: the playhead when it is in view, otherwise the middle.
+    let fixed = if at >= left && at <= left + room_us(before, width) { at } else { middle }
+    s.editor.zoom = std.num.min(zoom, 100)
+    let ahead = ((fixed - left).to_f64() * before / scale_now(s, width)).to_u64()
+    s.edit.left_us = fixed.saturating_sub(ahead)
+    s.edit.follows = false
+}
+
+/// The mouse went down.
+priv fn hold(mut s: State, spot: Spot) {
+    s.edit.left_us = spot.left_us
+    s.edit.follows = false
+    let scale = scale_now(s, spot.width)
+    let found: Option<EditorItem> = match spot.item { .Some(id) => item_at(s.editor, id), .None => .None }
+    let .Some(i) = found else {
+        // The ruler only moves the playhead.
+        if spot.track is .Some(_) { s.editor.selected = .None; s.edit.track = spot.track }
+        s.edit.held = .Some(Held { what: .Playhead, from_us: spot.at_us, scale })
+        seek(mut s.editor, spot.at_us)
+        return
+    }
+    s.editor.selected = .Some(i.id)
+    s.edit.track = spot.track
+    if s.editor.tool is .Split {
+        s.editor.ask(.Split { item: i.id, at_us: spot.at_us })
+        return
+    }
+    s.editor.grab()
+    let what: HeldWhat = match spot.edge { .Some(edge) => .Edge { item: i.id, edge }, .None => .Item { item: i.id, ahead_us: spot.at_us.saturating_sub(i.start_us) } }
+    s.edit.held = .Some(Held { what, from_us: spot.at_us, scale })
+}
+
+priv fn drag(mut s: State, spot: Spot) {
+    let .Some(h) = s.edit.held else { return }
+    let far = (spot.at_us.to_f64() - h.from_us.to_f64()).abs() * h.scale / 1.0e6 >= DRAG_START
+    let moved = h.moved || far || spot.track is .Some(t) && track_of(s.editor) is .Some(now) && t != now
+    if !moved { return }
+    s.edit.held = .Some(Held { moved: true, ..h })
+    keep_in_view(mut s, spot, h.scale)
+    match h.what {
+        .Playhead => seek(mut s.editor, spot.at_us)
+        .Item { item, ahead_us } => s.editor.drag_item(item, spot.at_us.saturating_sub(ahead_us), spot.track, spot.width - LANE_PAD * 2.0)
+        .Edge { item, edge } => s.editor.drag_edge(item, edge, spot.at_us, spot.width - LANE_PAD * 2.0)
+    }
+}
+
+/// Outside of the visible part, that one comes along.
+priv fn keep_in_view(mut s: State, spot: Spot, scale: f64) {
+    let room = room_us(scale, spot.width)
+    let end = spot.left_us + room
+    if spot.at_us > end { s.edit.left_us = spot.left_us + std.num.min(spot.at_us - end, room / 10) }
+    if spot.at_us < spot.left_us { s.edit.left_us = spot.left_us - std.num.min(spot.left_us - spot.at_us, room / 10) }
+}
+
+priv fn track_of(e: EditorState) -> Option<u64> { match e.selection() { .Some((t, _)) => .Some(t.id), .None => .None } }
+
+priv fn item_at(e: EditorState, id: u64) -> Option<EditorItem> {
+    let .Some(p) = e.known.open else { return .None }
+    for t in p.tracks { for i in t.items { if i.id == id { return .Some(i.clone()) } } }
+    .None
+}
+
+/// Selects another item. Without one, the first step takes the one under the playhead.
+priv fn pick(mut s: State, step: PickStep) {
+    let .Some(p) = s.editor.known.open.clone() else { return }
+    let at = s.editor.playback.at_us
+    let found: Option<u64> = match s.editor.selection() {
+        .None => {
+            let first: Option<u64> = .None
+            for t in p.tracks { if first is .None && nearest(t, at) is .Some(i) { first = .Some(i) } }
+            first
+        }
+        .Some((t, i)) => {
+            let .Some(row) = p.tracks.find_index({ x => x.id == t.id }) else { return }
+            let .Some(place) = t.items.find_index({ x => x.id == i.id }) else { return }
+            match step {
+                .Before => if place > 0 { .Some(t.items[place - 1].id) } else { .None }
+                .After => if place + 1 < t.items.len() { .Some(t.items[place + 1].id) } else { .None }
+                .Above => next_row(p, i.start_us, [row - 1 - n for n in 0..row])
+                .Below => next_row(p, i.start_us, [n for n in row + 1..p.tracks.len()])
+            }
+        }
+    }
+    let .Some(id) = found else { return }
+    s.editor.selected = .Some(id)
+    s.edit.track = track_of(s.editor)
+}
+
+priv fn next_row(p: OpenProject, at: u64, rows: Vec<u64>) -> Option<u64> {
+    for r in rows { if nearest(p.tracks[r], at) is .Some(id) { return .Some(id) } }
+    .None
+}
+
+/// The item at a time, or the one nearest to it.
+priv fn nearest(t: EditorTrack, at: u64) -> Option<u64> {
+    let best: Option<(u64, u64)> = .None
+    for i in t.items {
+        let end = i.start_us + i.length_us
+        let away = if at < i.start_us { i.start_us - at } else if at >= end { at - end + 1 } else { 0 }
+        if best is .Some((least, _)) && least <= away { continue }
+        best = .Some((away, i.id))
+    }
+    match best { .Some((_, id)) => .Some(id), .None => .None }
+}
+
+priv fn nudge(mut s: State, by_us: i64) {
+    let .Some((_, i)) = s.editor.selection() else { return }
+    let goes_on = s.edit.going_on is .Some(g) && g.item == i.id && g.what is .Place
+    if !goes_on { s.editor.grab() }
+    let from = match s.edit.going_on { .Some(g) if goes_on && s.editor.is_waiting() => g.to_us, _ => i.start_us }
+    let to = std.num.max(from.to_i64() + by_us, 0).to_u64()
+    s.edit.going_on = .Some(GoingOn { item: i.id, what: .Place, to_us: to })
+    put_item(mut s.editor, i.id, to, .None)
+}
+
+priv fn tool_buttons(s: State) -> Vec<ToolButton> {
+    let now = s.editor.tool
+    let out = [
+        ToolButton { icon: icon.clone(), on: now == tool, button: button(.Ghost, label, .Edit(.SetTool(tool))) }
+        for (tool, icon, label) in [
+            (EditorTool.Select, "select", "Select and move (V)")
+            (.Split, "cut", "Split with a click (C)")
+            (.Ripple, "ripple", "Ripple: what follows moves along (R)")
+        ]
+    ]
+    out.push(ToolButton { icon: "magnet", on: s.editor.snapping, button: button(.Ghost, "Snap to edges and to the playhead (N)", .Edit(.SetSnapping(!s.editor.snapping))) })
+    for (action, icon) in [(EditAction.Undo, "undo"), (.Redo, "redo")] { out.push(ToolButton { icon: icon.clone(), on: false, button: edit_button(s, .Ghost, action) }) }
+    out
+}
+
+/// The timeline, when its lanes are `width` points wide.
+pub fn State.timeline(s: State, width: f32) -> Option<TimelinePart> {
+    let .Some(p) = s.editor.known.open else { return .None }
+    let scale = scale_now(s, width)
+    let left = left_now(s, width)
+    let at = place_of(s.editor.playback.at_us, left, scale)
+    let (saved, saved_tone) = match p.saving {
+        .Saved => ("Saved", Tone.Neutral)
+        .Soon => ("Saving", Tone.Neutral)
+        .Failed { .. } => ("Not saved", Tone.Danger)
+    }
+    .Some(TimelinePart {
+        tools: tool_buttons(s)
+        saved, saved_tone, scale, width, left_us: left
+        zoom: s.editor.zoom
+        frame_us: frame_us(p), length_us: p.length_us, at_us: s.editor.playback.at_us
+        ticks: ticks(scale, left, width)
+        tracks: [
+            TrackLine {
+                id: t.id, label: t.label.clone(), name: clean(t.name, LABEL_MAX), kind: t.kind
+                selected: s.edit.track == Option.Some(t.id)
+                pick: .Edit(.PickTrack(t.id))
+                blocks: blocks(t, s.editor.selected, left, scale, width)
+            } for t in p.tracks
+        ]
+        playhead: if at >= 0.0 && at <= width.to_f64() { .Some(at.to_f32()) } else { .None }
+        is_held: s.edit.held is .Some(_)
+        says: selection_says(s, p)
+        empty: if p.tracks.any({ t => !t.items.is_empty() }) { .None } else if p.media.is_empty() { .Some("Import a video or sound to begin.") } else { .Some("Add something from the list of media on the left.") }
+    })
+}
+
+/// Where a time is, in points from the left edge of the lanes.
+priv fn place_of(us: u64, left: u64, scale: f64) -> f64 { (us.to_f64() - left.to_f64()) * scale / 1.0e6 + LANE_PAD.to_f64() }
+
+priv fn selection_says(s: State, p: OpenProject) -> str {
+    let .Some((t, i)) = s.editor.selection() else { return "Nothing is selected. Playhead at ${timecode(s.editor.playback.at_us, p.fps_num, p.fps_den)}" }
+    "${i.label}, track ${t.label}, from ${timecode(i.start_us, p.fps_num, p.fps_den)} to ${timecode(i.start_us + i.length_us, p.fps_num, p.fps_den)}"
+}
+
+priv fn ticks(scale: f64, left: u64, width: f32) -> Vec<Tick> {
+    let step = TICKS_US[TICKS_US.len() - 1]
+    for n in 0..TICKS_US.len() {
+        let t = TICKS_US[TICKS_US.len() - 1 - n]
+        if t.to_f64() * scale / 1.0e6 >= TICK_ROOM { step = t }
+    }
+    let out: Vec<Tick> = []
+    let us = (left + step - 1) / step * step
+    loop {
+        let x = place_of(us, left, scale)
+        // A number that would be cut off at the end is left out.
+        if x + TICK_ROOM * 0.5 > width.to_f64() { break }
+        out.push(Tick { x: x.to_f32(), label: if step < 1_000_000 { "${clock(us / 1000)}.${us / 100_000 % 10}" } else { clock(us / 1000) } })
+        us += step
+    }
+    out
+}
+
+/// The items in view. Narrow ones next to each other become one block, so that a long project does not draw
+/// hundreds of them in the space of one.
+priv fn blocks(t: EditorTrack, selected: Option<u64>, left: u64, scale: f64, width: f32) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let end = left + (width.to_f64() / scale * 1.0e6).to_u64()
+    for i in t.items {
+        if i.start_us + i.length_us < left.saturating_sub((LANE_PAD.to_f64() / scale * 1.0e6).to_u64()) || i.start_us > end { continue }
+        let x = place_of(i.start_us, left, scale)
+        let w = i.length_us.to_f64() * scale / 1.0e6
+        let on = selected == Option.Some(i.id)
+        if w < BLOCK_MIN && !on && !out.is_empty() {
+            let last = out.len() - 1
+            if !out[last].selected && out[last].label.is_empty() && x - (out[last].x + out[last].w).to_f64() < 1.0 && out[last].w < 16.0 {
+                out[last].w = (x + w).to_f32() - out[last].x
+                continue
+            }
+        }
+        out.push(Block {
+            id: i.id, x: x.to_f32(), w: std.f64.max(w, 1.0).to_f32(), selected: on
+            label: if w < BLOCK_MIN { "" } else { block_label(i) }
+            missing: i.content is .Media { missing: true, .. }
+        })
+    }
+    out
+}
+
+/// With the volume, when it is another one than that of the file.
+priv fn block_label(i: EditorItem) -> str {
+    match i.content {
+        .Media { volume, .. } if volume != 100 => "${i.label}, ${volume_text(volume)}"
+        _ => i.label.clone()
+    }
+}
+
+/// What is at a point of the lanes: `row` counts the tracks from the top, `.None` is the ruler.
+pub fn TimelinePart.spot(p: TimelinePart, x: f32, row: Option<u64>) -> Spot {
+    let us = (x - LANE_PAD).to_f64() / p.scale * 1.0e6 + p.left_us.to_f64()
+    let spot = Spot { at_us: std.f64.max(us, 0.0).round().to_u64(), width: p.width, left_us: p.left_us }
+    let .Some(r) = row else { return spot }
+    if r >= p.tracks.len() { return spot }
+    spot.track = .Some(p.tracks[r].id)
+    for b in p.tracks[r].blocks {
+        // A block shorter than the smallest one that can be hit is made a little wider.
+        let over = if b.w < BLOCK_MIN.to_f32() { BLOCK_MIN.to_f32() } else { 0.0 }
+        if x < b.x - over || x > b.x + b.w + over { continue }
+        spot.item = .Some(b.id)
+        if b.w >= EDGE_ROOM || b.selected {
+            let reach = std.num.min(EDGE_REACH, b.w / 3.0)
+            if x <= b.x + reach { spot.edge = .Some(.Start) } else if x >= b.x + b.w - reach { spot.edge = .Some(.End) }
+        }
+    }
+    spot
+}

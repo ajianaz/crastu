@@ -2,7 +2,7 @@
 namespace shell
 
 @derive(Copy, Eq, Show)
-pub enum Page { Dictation, Clip, Settings }
+pub enum Page { Dictation, Clip, Edit, Settings }
 
 @derive(Copy, Eq, Show)
 pub enum SettingsPage { Appearance, Dictation, Clipper, Models, Agents, Shortcuts, Storage, Privacy, About }
@@ -16,18 +16,25 @@ pub struct Nav {
     pub inspector_open: bool = true
 }
 
-priv const PAGES: [Page; 3] = [.Dictation, .Clip, .Settings]
+priv const PAGES: [Page; 4] = [.Dictation, .Clip, .Edit, .Settings]
 priv const SETTINGS_PAGES: [SettingsPage; 9] = [.Appearance, .Dictation, .Clipper, .Models, .Agents, .Shortcuts, .Storage, .Privacy, .About]
 
-/// The pages that this app can fill. The Clipper needs `exchange_clips`.
-priv fn pages(clips: bool) -> Vec<Page> { [p for p in PAGES if clips || p != Page.Clip] }
+/// The parts that this app can fill. Each one has its own `exchange_*`.
+@derive(Copy, Eq, Show)
+priv struct Parts { clips: bool = false, editor: bool = false }
 
-priv fn settings_pages(clips: bool) -> Vec<SettingsPage> {
-    [p for p in SETTINGS_PAGES if clips || !(p is .Clipper | .Storage)]
+priv fn parts(s: State) -> Parts { Parts { clips: s.clips.connected, editor: s.editor.connected } }
+
+priv fn pages(has: Parts) -> Vec<Page> {
+    [p for p in PAGES if match p { .Clip => has.clips, .Edit => has.editor, .Dictation | .Settings => true }]
+}
+
+priv fn settings_pages(has: Parts) -> Vec<SettingsPage> {
+    [p for p in SETTINGS_PAGES if match p { .Clipper | .Storage => has.clips, _ => true }]
 }
 
 pub fn Page.title(p: Page) -> str {
-    match p { .Dictation => "Dictation", .Clip => "Clip", .Settings => "Settings" }
+    match p { .Dictation => "Dictation", .Clip => "Clip", .Edit => "Edit", .Settings => "Settings" }
 }
 
 pub fn SettingsPage.title(p: SettingsPage) -> str {
@@ -55,17 +62,17 @@ pub struct NavItem { pub label: str, pub icon: str = "", pub selected: bool, pub
 pub fn State.rail(s: State) -> Vec<NavItem> {
     [
         NavItem {
-            label: match p { .Dictation => "Dictate", .Clip => "Clip", .Settings => "Settings" }
-            icon: match p { .Dictation => "mic", .Clip => "cut", .Settings => "settings" }
+            label: match p { .Dictation => "Dictate", .Clip => "Clip", .Edit => "Edit", .Settings => "Settings" }
+            icon: match p { .Dictation => "mic", .Clip => "cut", .Edit => "film", .Settings => "settings" }
             selected: s.nav.page == p
             msg: .Do(.Go(p))
-        } for p in pages(s.clips.connected)
+        } for p in pages(parts(s))
     ]
 }
 
 /// The left sidebar of Settings.
 pub fn State.settings_sidebar(s: State) -> Vec<NavItem> {
-    [NavItem { label: p.title(), selected: s.nav.settings == p, msg: .Do(.OpenSettings(p)) } for p in settings_pages(s.clips.connected)]
+    [NavItem { label: p.title(), selected: s.nav.settings == p, msg: .Do(.OpenSettings(p)) } for p in settings_pages(parts(s))]
 }
 
 @derive(Eq, Show)
@@ -78,6 +85,8 @@ pub struct Header {
     pub agents: Button
     /// Settings has nothing to inspect.
     pub inspector: Option<Button>
+    /// What the page is there for, in the accent.
+    pub main: Option<Button>
 }
 
 pub fn State.header(s: State) -> Header {
@@ -88,6 +97,7 @@ pub fn State.header(s: State) -> Header {
         breadcrumb: match s.nav.page {
             .Dictation => ["Dictation"]
             .Clip => ["Clip"]
+            .Edit => match s.editor.known.open { .Some(p) => ["Edit", "${clean(p.name, 40)}, ${shape_text(p.width, p.height)}"], .None => ["Edit"] }
             .Settings => ["Settings", s.nav.settings.title()]
         }
         sidebar: button(.Ghost, if s.nav.sidebar_open { "Hide sidebar" } else { "Show sidebar" }, .Do(.ToggleSidebar))
@@ -96,7 +106,9 @@ pub fn State.header(s: State) -> Header {
         agents: button(.Secondary, count, .Do(.OpenSettings(.Agents)))
         inspector: match s.nav.page {
             .Dictation | .Clip => .Some(button(.Ghost, if s.nav.inspector_open { "Hide inspector" } else { "Show inspector" }, .Do(.ToggleInspector)))
-            .Settings => .None
+            .Edit if s.editor.known.open is .Some(_) => .Some(button(.Ghost, if s.nav.inspector_open { "Hide inspector" } else { "Show inspector" }, .Do(.ToggleInspector)))
+            .Edit | .Settings => .None
         }
+        main: if s.nav.page == Page.Edit && s.editor.known.open is .Some(_) { .Some(edit_button(s, .Primary, .Export)) } else { .None }
     }
 }

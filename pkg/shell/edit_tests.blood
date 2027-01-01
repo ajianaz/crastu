@@ -1,0 +1,341 @@
+/// The Edit page over the fake service: the list, the library, the timeline and the inspector.
+namespace shell
+
+priv layer Cutting = { Fake, FakeClips, FakeEditor }
+
+priv const LANES: f32 = 968.0
+
+priv fn film_item(id: u64, media: str, start_s: u64, length_s: u64, framing: Option<ItemFraming>) -> EditorItem {
+    EditorItem {
+        id, label: media.clone(), start_us: start_s * 1_000_000, length_us: length_s * 1_000_000
+        content: .Media { media: media.clone(), from_us: 0, speed: 100, volume: 100, fade_in_us: 0, fade_out_us: 0, framing, missing: false }
+    }
+}
+
+priv fn cut_world() -> EditorWorld {
+    EditorWorld { known: EditorSnapshot {
+        orders_seen: 0
+        projects: [
+            ProjectEntry { id: "p", name: "Six months of savings", width: 1080, height: 1920, length_us: 48_000_000, changed_ms: 5 }
+            ProjectEntry { id: "q", name: "From later", width: 1920, height: 1080, length_us: 0, changed_ms: 4, problem: .Some("A newer Crastu saved it.") }
+        ]
+        trash: [ProjectEntry { id: "old", name: "Old one", width: 1080, height: 1080, length_us: 1_000_000, changed_ms: 1 }]
+        open: .Some(OpenProject {
+            id: "p", name: "Six months of savings", width: 1080, height: 1920, fps_num: 30, fps_den: 1, length_us: 48_000_000, words: 1
+            tracks: [
+                EditorTrack { id: 1, label: "V2", name: "B-roll", kind: .Video, items: [film_item(11, "city", 10, 13, .Some(.Whole))] }
+                EditorTrack { id: 2, label: "V1", name: "Main", kind: .Video, items: [film_item(12, "cam", 0, 14, .Some(.OneFace)), film_item(13, "cam", 14, 26, .Some(.OneFace)), film_item(14, "cam", 40, 8, .Some(.OneFace))] }
+                EditorTrack { id: 3, label: "A1", name: "Music", kind: .Music, items: [film_item(15, "song", 0, 48, .None)] }
+            ]
+            media: [
+                MediaEntry { id: "cam", name: "cam.mp4", state: .Ready, length_us: 60_000_000, size: .Some((1920, 1080)), sound_rate: .Some(48_000), used: true }
+                MediaEntry { id: "song", name: "song.wav", state: .Ready, length_us: 90_000_000, sound_rate: .Some(44_100) }
+                MediaEntry { id: "lost", name: "lost.mp4", state: .Missing, length_us: 5_000_000, size: .Some((3840, 2160)), used: true }
+            ]
+        })
+    }, words: [SaidWord { source: 1, word: n, at_us: n * 500_000, length_us: 400_000, text: "word$n", is_corrected: false } for n in 0..90u64] }
+}
+
+/// The app on the Edit page.
+priv fn cutter(w: EditorWorld) -> State needs { Cutting } {
+    FakeEditorControl.set_editor_world(w)
+    let s = start()
+    let _ = exchange_clips(mut s)
+    let _ = exchange_edit(mut s)
+    tell(mut s, .Do(.Go(.Edit)))
+    s
+}
+
+priv fn tell(mut s: State, msg: Msg) needs { Cutting } { let _ = update(mut s, msg.clone()); let _ = exchange_edit(mut s) }
+
+priv fn edit(mut s: State, msg: EditMsg) needs { Cutting } { tell(mut s, .Edit(msg.clone())) }
+
+priv fn did() -> Vec<str> needs { FakeEditorControl } { FakeEditorControl.editor_world().orders.clone() }
+
+priv fn last_order() -> str needs { FakeEditorControl } { let all = did(); if all.is_empty() { "" } else { all[all.len() - 1].clone() } }
+
+priv fn at_row(s: State, second: f64, row: u64) -> Spot {
+    let t = s.timeline(LANES) ?? TimelinePart { tools: [], saved: "", saved_tone: .Neutral, zoom: 0, scale: 1.0, left_us: 0, width: LANES, frame_us: 1, length_us: 0, at_us: 0, ticks: [], tracks: [], playhead: .None, is_held: false, says: "", empty: .None }
+    t.spot(((second * 1.0e6 - t.left_us.to_f64()) * t.scale / 1.0e6).to_f32() + LANE_PAD, .Some(row))
+}
+
+test "the page is offered once the editor answers, and its header exports" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = start()
+        assert !s.rail().any({ r => r.label == "Edit" })
+        FakeEditorControl.set_editor_world(cut_world())
+        let _ = exchange_clips(mut s)
+        let _ = exchange_edit(mut s)
+        assert [r.label.clone() for r in s.rail()] == ["Dictate", "Clip", "Edit", "Settings"]
+        assert s.header().main is .None
+        tell(mut s, .Do(.Go(.Edit)))
+        assert s.header().breadcrumb == ["Edit", "Six months of savings, 9:16"] && s.header().main is .Some(b) && b.label == "Export" && b.enabled
+        tell(mut s, .Edit(.Act(.Projects)))
+        assert s.header().breadcrumb == ["Edit"] && s.header().main is .None && s.header().inspector is .None && s.projects_page() is .Some(_)
+    }
+}
+
+test "a project is made, renamed, copied, deleted, restored and deleted for good after a question" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let w = cut_world()
+        w.known.open = .None
+        let s = cutter(w)
+        assert update(mut s, .Edit(.Act(.NewProject))) == .Some(.ProjectName)
+        edit(mut s, .NameTyped(Private { text: "  My film " }))
+        edit(mut s, .SetShape(.Wide))
+        edit(mut s, .SaveForm)
+        assert s.editor.known.open is .Some(p) && p.name == "My film" && p.width == 1920
+        edit(mut s, .Act(.Projects))
+        let .Some(page) = s.projects_page() else { assert false; return }
+        assert [r.name.clone() for r in page.rows] == ["My film", "Six months of savings", "From later"]
+        // One that a newer app saved is there and says why it does not open.
+        assert page.rows[2].open is .None && page.rows[2].problem == .Some("A newer Crastu saved it.")
+        edit(mut s, .StartRename("p"))
+        assert s.projects_page() is .Some(page) && page.rows[1].form is .Some(f) && f.name.text == "Six months of savings" && f.shape is .None && page.form is .None
+        edit(mut s, .NameTyped(Private { text: "" }))
+        assert s.projects_page() is .Some(page) && page.rows[1].form is .Some(f) && !f.save.enabled
+        edit(mut s, .NameTyped(Private { text: "Savings" }))
+        edit(mut s, .SaveForm)
+        edit(mut s, .Duplicate("p"))
+        edit(mut s, .Delete("p"))
+        assert [p.name.clone() for p in s.editor.known.projects] == ["Savings copy", "My film", "From later"] && s.editor.known.trash.len() == 2
+        edit(mut s, .Restore("p"))
+        assert s.editor.known.projects[0].name == "Savings"
+        edit(mut s, .AskDeleteForever("old"))
+        assert s.editor.known.trash.len() == 1 && s.dialog() is .Some(d) && d.title == "Delete Old one for good?"
+        tell(mut s, .Cancel)
+        assert s.editor.known.trash.len() == 1
+        edit(mut s, .AskDeleteForever("old"))
+        tell(mut s, .Confirm)
+        assert s.editor.known.trash.is_empty() && !std.text.join(did(), " ").contains("My film")
+    }
+}
+
+test "another Crastu with the projects leaves nothing to press" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let w = cut_world()
+        w.known.open = .None
+        w.known.elsewhere = true
+        let s = cutter(w)
+        let .Some(page) = s.projects_page() else { assert false; return }
+        assert page.notices.len() == 1 && !page.create.enabled && page.rows.all({ r => r.open is .None && r.buttons.all({ b => !b.enabled }) })
+        edit(mut s, .Act(.NewProject))
+        assert did().is_empty()
+    }
+}
+
+test "the library imports, adds to the chosen track when it fits, and finds a missing file" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let w = cut_world()
+        w.files = [MediaEntry { id: "new", name: "new.mp4", state: .Reading { part: 0.4 }, length_us: 0 }]
+        let s = cutter(w)
+        let .Some(page) = s.editor_page() else { assert false; return }
+        let rows = page.library.media
+        assert rows[0].detail == "01:00  1080p" && rows[1].detail == "01:30  44.1 kHz" && rows[2].tone == Tone.Warn
+        assert rows[0].forget is .None && rows[1].forget is .Some(_) && rows[2].find is .Some(_) && !rows[2].add.enabled
+        edit(mut s, .Act(.Import))
+        assert s.editor_page() is .Some(page) && page.library.media[3].detail == "Being read, 40%" && !page.library.media[3].add.enabled
+        edit(mut s, .FindMedia("lost"))
+        assert s.editor_page() is .Some(page) && page.library.media[2].find is .None
+        edit(mut s, .PickTrack(3))
+        edit(mut s, .AddMedia("song"))
+        assert last_order() == "${EditorOrder.AddMedia { media: "song", track: .Some(3), at_us: .None, ripple: .Off }}"
+        // Sound does not go on a track for pictures: the service finds a place for it.
+        edit(mut s, .PickTrack(2))
+        edit(mut s, .AddMedia("song"))
+        assert last_order() == "${EditorOrder.AddMedia { media: "song", track: .None, at_us: .None, ripple: .Off }}"
+    }
+}
+
+test "the mouse selects, drags with the frozen scale, trims and splits" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = cutter(cut_world())
+        assert s.timeline(LANES) is .Some(t) && (t.scale - 20.0).abs() < 0.01 && t.tracks[1].blocks.len() == 3
+        edit(mut s, .Down(at_row(s, 20.0, 1)))
+        assert s.editor.selected == .Some(13) && s.edit.track == .Some(2)
+        // A hair is no drag.
+        edit(mut s, .Drag(at_row(s, 20.1, 1)))
+        assert !last_order().contains("Move")
+        assert s.timeline(LANES) is .Some(t) && t.is_held
+        edit(mut s, .Drag(at_row(s, 45.0, 1)))
+        assert s.editor.selection() is .Some((_, i)) && i.start_us / 100_000 == 390
+        // The project is longer now and the scale is not.
+        assert s.timeline(LANES) is .Some(t) && (t.scale - 20.0).abs() < 0.01
+        edit(mut s, .Up)
+        assert s.timeline(LANES) is .Some(t) && t.scale < 19.0 && !t.is_held
+        edit(mut s, .Act(.Undo))
+        assert s.editor.selection() is .Some((_, i)) && i.start_us == 14_000_000
+        // The right edge, and only that.
+        let edge = at_row(s, 39.9, 1)
+        assert edge.edge == .Some(.End) && at_row(s, 30.0, 1).edge is .None
+        edit(mut s, .Down(edge))
+        edit(mut s, .Drag(at_row(s, 30.0, 1)))
+        edit(mut s, .Up)
+        assert s.editor.selection() is .Some((_, i)) && i.length_us / 100_000 == 160 && last_order().contains("Trim")
+        edit(mut s, .SetTool(.Split))
+        edit(mut s, .Down(at_row(s, 5.0, 1)))
+        assert s.timeline(LANES) is .Some(t) && t.tracks[1].blocks.len() == 4 && !t.is_held
+        // Nothing is there: the playhead goes, and what was selected is not any more.
+        edit(mut s, .Down(at_row(s, 35.0, 0)))
+        assert s.editor.playback.at_us / 100_000 == 350 && s.editor.selected is .None && s.edit.track == .Some(1)
+    }
+}
+
+test "the keys go from item to item, nudge as one step and put things at the playhead" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = cutter(cut_world())
+        edit(mut s, .Seek(15_000_000))
+        edit(mut s, .Pick(.After))
+        // Without a selection the first step takes what is under the playhead, from the top.
+        assert s.editor.selected == .Some(11)
+        edit(mut s, .Pick(.Below))
+        assert s.editor.selected == .Some(12)
+        edit(mut s, .Pick(.After))
+        edit(mut s, .Pick(.After))
+        edit(mut s, .Pick(.After))
+        assert s.editor.selected == .Some(14)
+        edit(mut s, .Pick(.Before))
+        assert s.editor.selected == .Some(13)
+        for _ in 0..3u64 { edit(mut s, .Nudge(100_000)) }
+        assert s.editor.selection() is .Some((_, i)) && i.start_us == 14_300_000
+        edit(mut s, .Act(.Undo))
+        assert s.editor.selection() is .Some((_, i)) && i.start_us == 14_000_000
+        edit(mut s, .Act(.StartHere))
+        assert s.editor.selection() is .Some((_, i)) && i.start_us == 15_000_000 && i.length_us == 25_000_000
+        edit(mut s, .Seek(20_000_000))
+        edit(mut s, .Act(.EndHere))
+        assert s.editor.selection() is .Some((_, i)) && i.length_us == 5_000_000
+        edit(mut s, .Act(.TrackUp))
+        assert last_order().contains("Move") && last_order().contains("1")
+        // There is no track for pictures below the lowest one.
+        assert !can_edit(s, .TrackDown)
+        edit(mut s, .Act(.Remove))
+        assert s.editor.selected is .None && !can_edit(s, .Remove)
+    }
+}
+
+test "keys that repeat faster than the service answers count on" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = cutter(cut_world())
+        s.editor.selected = .Some(13)
+        let w = FakeEditorControl.editor_world()
+        w.is_slow = true
+        FakeEditorControl.set_editor_world(w)
+        for _ in 0..3u64 { edit(mut s, .Nudge(100_000)) }
+        assert last_order().contains("14300000")
+    }
+}
+
+test "the visible part follows the playhead, and stays where it was scrolled" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = cutter(cut_world())
+        edit(mut s, .Zoom { zoom: 100, width: LANES })
+        // 960 points are 2.4 s now.
+        assert s.timeline(LANES) is .Some(t) && t.left_us == 0 && (t.scale - 400.0).abs() < 0.1 && t.playhead is .Some(_)
+        edit(mut s, .Seek(25_000_000))
+        assert s.timeline(LANES) is .Some(t) && t.left_us == 24_000_000 && t.playhead is .Some(_)
+        edit(mut s, .Scroll(5_000_000))
+        assert s.timeline(LANES) is .Some(t) && t.left_us == 5_000_000 && t.playhead is .None
+        edit(mut s, .Act(.PlayPause))
+        assert s.timeline(LANES) is .Some(t) && t.playhead is .Some(_)
+        // Not past the end.
+        edit(mut s, .Scroll(900_000_000))
+        assert s.timeline(LANES) is .Some(t) && t.left_us < 48_000_000 && !t.tracks[1].blocks.is_empty()
+        // The playhead stays under the eye when the zoom changes.
+        edit(mut s, .Seek(25_000_000))
+        let x = match s.timeline(LANES) { .Some(t) => t.playhead ?? 0.0, .None => 0.0 }
+        edit(mut s, .Zoom { zoom: 80, width: LANES })
+        assert s.timeline(LANES) is .Some(t) && ((t.playhead ?? -99.0) - x).abs() < 1.5
+    }
+}
+
+test "the inspector changes the selected item, each slider as one step" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = cutter(cut_world())
+        assert s.editor_page() is .Some(p) && p.inspector.title == "Six months of savings" && p.inspector.detail == "00:48.00, 9:16, 30 fps"
+        s.editor.selected = .Some(13)
+        let .Some(page) = s.editor_page() else { assert false; return }
+        assert page.inspector.detail == "00:14.00 – 00:40.00, track V1" && page.inspector.framing is .Some(c) && c.selected == 0
+        edit(mut s, .Slide { kind: .Volume, value: -30.0, starts: true })
+        edit(mut s, .Slide { kind: .Volume, value: -60.0, starts: false })
+        assert s.editor.selection() is .Some((_, i)) && i.content is .Media { volume: 50, .. }
+        edit(mut s, .Act(.Undo))
+        assert s.editor.selection() is .Some((_, i)) && i.content is .Media { volume: 100, .. }
+        edit(mut s, .Slide { kind: .Volume, value: QUIETEST, starts: true })
+        assert s.editor.selection() is .Some((_, i)) && i.content is .Media { volume: 0, .. }
+        edit(mut s, .SetFraming(.ByHand { x: 5000, y: 5000, scale: 100 }))
+        edit(mut s, .Slide { kind: .Across, value: 20.0, starts: true })
+        edit(mut s, .Slide { kind: .Size, value: 150.0, starts: true })
+        assert s.editor.selection() is .Some((_, i)) && i.content is .Media { framing: .Some(.ByHand { x: 2000, y: 5000, scale: 150 }), .. }
+        edit(mut s, .Slide { kind: .FadeIn, value: 12.0, starts: true })
+        assert s.editor_page() is .Some(p) && p.inspector.groups[2].slides[0].shown == "1.2 s" && p.inspector.groups[0].slides[0].shown == "150%"
+    }
+}
+
+test "leaving the page or the window pauses, and coming back loads the project again" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = cutter(cut_world())
+        edit(mut s, .Act(.PlayPause))
+        assert s.editor.playback.playing
+        tell(mut s, .Do(.Go(.Clip)))
+        assert !s.editor.playback.playing && last_order() == "${EditorOrder.Pause}"
+        tell(mut s, .Do(.Go(.Edit)))
+        assert last_order().contains("Open")
+        edit(mut s, .Act(.PlayPause))
+        tell(mut s, .WindowClosed)
+        assert !s.editor.playback.playing
+    }
+}
+
+test "words are corrected where the cursor is, also when they moved" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let s = cutter(cut_world())
+        edit(mut s, .PointAt(70))
+        assert s.editor.playback.at_us == 35_000_000
+        let .Some(said) = said_part(s) else { assert false; return }
+        assert said.words.len() == 30 && said.words[10].is_cursor && said.earlier.enabled && !said.later.enabled && !said.save.enabled
+        edit(mut s, .WordTyped(Private { text: "Secret" }))
+        edit(mut s, .SaveWord)
+        assert last_order().contains("Correct") && last_order().contains("70") && !last_order().contains("Secret")
+        // The first ten were cut out.
+        let w = FakeEditorControl.editor_world()
+        w.words = [x.clone() for x in w.words if x.word >= 10]
+        let n = 2u64
+        if std.mem.take(mut w.known.open) is .Some(p) { p.words = n; w.known.open = .Some(p) }
+        FakeEditorControl.set_editor_world(w)
+        let _ = exchange_edit(mut s)
+        assert word_cursor(s) == .Some(60)
+        edit(mut s, .StepWord(true))
+        assert word_cursor(s) == .Some(61)
+    }
+}
+
+test "a clip becomes a project, and a problem is a toast" {
+    provide { Fake, FakeClips, FakeEditor } {
+        let w = cut_world()
+        w.known.open = .None
+        let clips = FakeClipsControl.clips_world()
+        clips.known.sources = [Source { id: "a", name: "a.mp4", duration_ms: 60_000, clips: [Clip { id: "one", title: "One", start_ms: 0, end_ms: 20_000, score: .Some(90), reason: "", rubric: "v1" }], finding: .Done }]
+        FakeClipsControl.set_clips_world(clips)
+        let s = cutter(w)
+        tell(mut s, .Do(.Go(.Clip)))
+        let _ = update(mut s, .Clips(.SelectClip("one")))
+        let _ = update(mut s, .Clips(.SetFormat(.Wide)))
+        assert s.clips_page().inspector is .Some(i) && i.edit is .Some(b) && b.enabled
+        edit(mut s, .FromClip)
+        assert s.nav.page == Page.Edit && s.editor.known.open is .Some(p) && p.name == "Clip one" && p.width == 1920
+        let w = FakeEditorControl.editor_world()
+        w.complaints = ["The disk is full."]
+        FakeEditorControl.set_editor_world(w)
+        let _ = exchange_edit(mut s)
+        assert toast_texts(s) == ["The disk is full."]
+    }
+}
+
+test "hundreds of items in the space of a few are drawn as a few" {
+    let items = [EditorItem { id: n, label: "x", start_us: n * 1_000_000, length_us: 1_000_000, content: .Captions { look: .Bold } } for n in 0..3000u64]
+    let drawn = blocks(EditorTrack { id: 1, label: "C1", name: "Captions", kind: .Captions, items }, .Some(1500), 0, 0.3, 900.0)
+    assert drawn.len() < 100 && drawn.any({ b => b.selected && b.id == 1500 })
+    // No gap opens between them.
+    for i in 1..drawn.len() { assert (drawn[i].x - drawn[i - 1].x - drawn[i - 1].w).abs() < 1.1 }
+}

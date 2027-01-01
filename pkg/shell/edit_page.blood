@@ -1,0 +1,368 @@
+/// What the Edit page shows: the list of projects, or the open one with its library. `edit_timeline.blood`
+/// has the tracks, `edit_inspector.blood` the right sidebar and `edit_export.blood` the export.
+namespace shell
+
+@derive(Eq)
+pub struct ProjectRow {
+    pub id: str
+    pub name: str
+    pub detail: str
+    pub problem: Option<str>
+    /// Opens it, `.None` in the trash.
+    pub open: Option<Msg>
+    pub buttons: Vec<Button>
+    /// Another name is being typed.
+    pub form: Option<ProjectFormPart>
+}
+
+@derive(Eq)
+pub struct ProjectFormPart { pub title: str, pub name: TextField, pub shape: Option<Choices>, pub save: Button, pub cancel: Button }
+
+@derive(Eq)
+pub struct ProjectsPage {
+    pub title: str
+    pub about: str
+    pub create: Button
+    pub form: Option<ProjectFormPart>
+    pub notices: Vec<Notice>
+    pub rows: Vec<ProjectRow>
+    pub start: Option<Start>
+    pub trash_title: str
+    pub trash_about: str
+    pub trash: Vec<ProjectRow>
+}
+
+@derive(Eq)
+pub struct MediaRow {
+    pub id: str
+    /// Shortened, for the eye. The buttons and `label` have all of it.
+    pub name: str
+    pub label: str
+    pub detail: str
+    pub tone: Tone
+    pub has_picture: bool
+    pub part: Option<f32>
+    pub add: Button
+    /// Takes it out of the list.
+    pub forget: Option<Button>
+    /// Its file is gone.
+    pub find: Option<Button>
+}
+
+/// A part of what is said, as one control.
+@derive(Eq)
+pub struct SaidPart {
+    pub words: Vec<WordBit>
+    pub label: str
+    pub hint: str
+    pub earlier: Button
+    pub later: Button
+    pub word: TextField
+    pub save: Button
+    pub heard: Button
+    pub about: str
+}
+
+@derive(Eq)
+pub struct LibraryPart {
+    pub back: Button
+    pub name: str
+    pub rename: Button
+    pub form: Option<ProjectFormPart>
+    pub tabs: Choices
+    /// The list of the tab Media.
+    pub media: Vec<MediaRow>
+    pub no_media: Option<str>
+    pub import: Button
+    /// The tab Captions.
+    pub look: Choices
+    pub add_captions: Button
+    pub said: Option<SaidPart>
+    pub no_words: Option<str>
+}
+
+@derive(Eq)
+pub struct ViewerPart {
+    /// Width by height.
+    pub shape: (f32, f32)
+    /// The `raw` of a `ui.ImageId`, or 0 for none.
+    pub picture: u32
+    /// Lines around the part that no app covers with its buttons.
+    pub safe_area: bool
+    pub before: Button
+    pub play: Button
+    pub after: Button
+    pub playing: bool
+    pub time: str
+    pub length: str
+    pub notice: Option<Notice>
+    pub no_preview: Option<str>
+}
+
+@derive(Eq)
+pub struct EditorPage { pub library: LibraryPart, pub viewer: ViewerPart, pub inspector: EditInspector }
+
+/// The list, while no project is open.
+pub fn State.projects_page(s: State) -> Option<ProjectsPage> {
+    let k = s.editor.known
+    if k.open is .Some(_) { return .None }
+    let create = edit_button(s, .Primary, .NewProject)
+    .Some(ProjectsPage {
+        title: "Projects"
+        about: if k.projects.is_empty() { "Cut videos, add sound and captions, and export the result." } else { "The one that was changed last is first." }
+        form: match s.edit.form { .Some(f) if f.id is .None => .Some(form_part(f)), _ => .None }
+        notices: if k.elsewhere { [Notice { tone: .Warn, title: "Another Crastu has the projects.", text: "They can be changed in one window at a time. Close the other Crastu on this computer to go on here." }] } else { [] }
+        rows: [project_row(s, p) for p in k.projects]
+        start: if k.projects.is_empty() && !k.elsewhere && s.edit.form is .None {
+            .Some(Start { title: "No project yet", text: "Begin with an empty one, or open a clip of the Clip page as a project.", action: .Some(create.clone()) })
+        } else { .None }
+        create
+        trash_title: "Trash"
+        trash_about: "Projects stay here until you delete them for good. Your videos are never deleted."
+        trash: [
+            ProjectRow {
+                id: p.id.clone(), name: p.name.clone(), detail: project_detail(p), problem: .None, open: .None, form: .None
+                buttons: [
+                    project_button(k, .Secondary, "Restore", .Restore(p.id.clone()))
+                    project_button(k, .QuietDanger, "Delete for good", .AskDeleteForever(p.id.clone()))
+                ]
+            } for p in k.trash
+        ]
+    })
+}
+
+priv fn project_button(k: EditorSnapshot, kind: ButtonKind, label: str, move msg: EditMsg) -> Button {
+    Button { label: label.clone(), kind, enabled: !k.elsewhere, msg: .Edit(move msg) }
+}
+
+priv fn project_detail(p: ProjectEntry) -> str { "${shape_text(p.width, p.height)}, ${clock(p.length_us / 1000)}" }
+
+priv fn project_row(s: State, p: ProjectEntry) -> ProjectRow {
+    let k = s.editor.known
+    ProjectRow {
+        id: p.id.clone(), name: p.name.clone(), detail: project_detail(p)
+        problem: match p.problem { .Some(why) => .Some(clean(why, DETAIL_MAX)), .None => .None }
+        open: if p.problem is .None && !k.elsewhere { .Some(.Edit(.Open(p.id.clone()))) } else { .None }
+        form: match s.edit.form { .Some(f) if f.id == Option.Some(p.id.clone()) => .Some(form_part(f)), _ => .None }
+        buttons: [
+            project_button(k, .Ghost, "Rename", .StartRename(p.id.clone()))
+            project_button(k, .Ghost, "Duplicate", .Duplicate(p.id.clone()))
+            project_button(k, .QuietDanger, "Delete", .Delete(p.id.clone()))
+        ]
+    }
+}
+
+priv fn form_part(f: ProjectForm) -> ProjectFormPart {
+    let is_new = f.id is .None
+    ProjectFormPart {
+        title: if is_new { "New project" } else { "Rename" }
+        name: TextField { label: "Name of the project", placeholder: if is_new { "New project" } else { "Name" }, text: f.name.clone() }
+        shape: if is_new { .Some(Choices {
+            title: "Format", about: "", labels: [x.label() for x in FORMATS], selected: position(FORMATS, f.format), msgs: [Msg.Edit(.SetShape(x)) for x in FORMATS]
+        }) } else { .None }
+        save: Button { enabled: is_new || !f.name.trim().is_empty(), ..button(.Primary, if is_new { "Create" } else { "Save" }, .Edit(.SaveForm)) }
+        cancel: button(.Secondary, "Cancel", .Edit(.CloseForm))
+    }
+}
+
+/// The open project.
+pub fn State.editor_page(s: State) -> Option<EditorPage> {
+    let .Some(p) = s.editor.known.open else { return .None }
+    .Some(EditorPage { library: library_part(s, p), viewer: viewer_part(s, p), inspector: edit_inspector(s, p) })
+}
+
+/// The button for an action, enabled when it does something.
+priv fn edit_button(s: State, kind: ButtonKind, action: EditAction) -> Button {
+    Button { label: edit_label(s, action), kind, enabled: can_edit(s, action), msg: .Edit(.Act(action)) }
+}
+
+priv fn edit_label(s: State, action: EditAction) -> str {
+    match action {
+        .NewProject => "New project"
+        .Projects => "All projects"
+        .Import => "Import media"
+        .AddCaptions => "Add captions"
+        .Undo => "Undo"
+        .Redo => "Redo"
+        .PlayPause => if s.editor.playback.playing { "Pause" } else { "Play" }
+        .Split => "Split at the playhead"
+        .Remove => "Delete"
+        .RemoveAndClose => "Delete and close the gap"
+        .StartHere => "Start at the playhead"
+        .EndHere => "End at the playhead"
+        .MoveHere => "Move to the playhead"
+        .TrackUp => "A track up"
+        .TrackDown => "A track down"
+        .Export => match s.editor.known.open {
+            .Some(p) => match p.export { .Some(x) => match x.state { .Running { part } => "Exporting ${share(part)}", .Waiting | .Checking => "Exporting", _ => "Export" }, .None => "Export" }
+            .None => "Export"
+        }
+        .CancelExport => "Cancel export"
+    }
+}
+
+/// For the palette, where the page may not be in view.
+priv fn edit_palette_label(s: State, action: EditAction) -> str {
+    match action {
+        .PlayPause => if s.editor.playback.playing { "Pause the project" } else { "Play the project" }
+        .Remove => "Delete the selected item"
+        .StartHere => "Start the item at the playhead"
+        .EndHere => "End the item at the playhead"
+        .MoveHere => "Move the item to the playhead"
+        .TrackUp => "Move the item a track up"
+        .TrackDown => "Move the item a track down"
+        .Export => "Export the project"
+        .Undo => "Undo the last edit"
+        .Redo => "Redo the last edit"
+        other => edit_label(s, other)
+    }
+}
+
+priv fn library_part(s: State, p: OpenProject) -> LibraryPart {
+    let words = s.editor.words
+    LibraryPart {
+        back: Button { label: "All projects", ..edit_button(s, .Ghost, .Projects) }
+        name: p.name.clone()
+        rename: button(.Ghost, "Rename", .Edit(.StartRename(p.id.clone())))
+        form: match s.edit.form { .Some(f) if f.id == Option.Some(p.id.clone()) => .Some(form_part(f)), _ => .None }
+        tabs: Choices {
+            title: "Library", about: "", labels: ["Media", "Captions"], selected: if s.edit.tab is .Media { 0 } else { 1 }
+            msgs: [Msg.Edit(.ShowTab(.Media)), .Edit(.ShowTab(.Captions))]
+        }
+        media: [media_row(s, m) for m in p.media]
+        no_media: if p.media.is_empty() { .Some("Videos and sound that you import appear here. The files stay where they are.") } else { .None }
+        import: edit_button(s, .Secondary, .Import)
+        look: Choices {
+            title: "Look of new captions", about: "", labels: [x.label() for x in EDIT_LOOKS], selected: position(EDIT_LOOKS, s.edit.look)
+            msgs: [Msg.Edit(.SetLook(x)) for x in EDIT_LOOKS]
+        }
+        add_captions: edit_button(s, .Secondary, .AddCaptions)
+        said: said_part(s)
+        no_words: if words.is_empty() { .Some("No words yet. They come from the sound of what is on the tracks, once it has been read.") } else { .None }
+    }
+}
+
+/// A caption without a look would be nothing.
+priv const EDIT_LOOKS: [CaptionLook; 3] = [.Bold, .Highlight, .Karaoke]
+
+priv fn media_row(s: State, m: MediaEntry) -> MediaRow {
+    let has_picture = m.size is .Some(_)
+    let what = match (m.size, m.sound_rate) {
+        (.Some((w, h)), _) => { let p = std.num.min(w, h); if p == 2160 { "4K" } else { "${p}p" } }
+        (.None, .Some(rate)) => if rate % 1000 == 0 { "${rate / 1000} kHz" } else { "${rate / 1000}.${rate / 100 % 10} kHz" }
+        _ => ""
+    }
+    let facts = if what.is_empty() { clock(m.length_us / 1000) } else { "${clock(m.length_us / 1000)}  $what" }
+    let (detail, tone, part) = match m.state {
+        .Reading { part } => ("Being read, ${share(part)}", Tone.Accent, Option.Some(part))
+        .Ready => (facts.clone(), Tone.Neutral, Option<f32>.None)
+        .Failed { reason } => (clean(reason, DETAIL_MAX), Tone.Danger, Option<f32>.None)
+        .Missing => ("The file is not where it was.", Tone.Warn, Option<f32>.None)
+    }
+    let usable = m.length_us > 0 && !(m.state is .Failed { .. } | .Missing)
+    MediaRow {
+        id: m.id.clone(), name: short_name(m.name), label: "${m.name}, $detail", detail, tone, has_picture, part
+        add: Button { enabled: usable, ..button(.Ghost, "Add ${m.name} to the timeline", .Edit(.AddMedia(m.id.clone()))) }
+        forget: if m.used { .None } else { .Some(button(.Ghost, "Take ${m.name} out of the list", .Edit(.ForgetMedia(m.id.clone())))) }
+        find: if m.state is .Missing { .Some(Button { enabled: !s.editor.known.choosing, ..button(.Secondary, "Find the file", .Edit(.FindMedia(m.id.clone()))) }) } else { .None }
+    }
+}
+
+priv fn viewer_part(s: State, p: OpenProject) -> ViewerPart {
+    let now = s.editor.playback
+    ViewerPart {
+        shape: (p.width.to_f32(), p.height.to_f32())
+        picture: now.picture
+        safe_area: p.height > p.width
+        before: Button { enabled: p.length_us > 0, ..button(.Ghost, "One frame back", .Edit(.Step(-1))) }
+        play: Button { kind: .Secondary, ..edit_button(s, .Secondary, .PlayPause) }
+        after: Button { enabled: p.length_us > 0, ..button(.Ghost, "One frame on", .Edit(.Step(1))) }
+        playing: now.playing
+        time: timecode(now.at_us, p.fps_num, p.fps_den)
+        length: timecode(p.length_us, p.fps_num, p.fps_den)
+        notice: match p.saving {
+            .Failed { reason } => .Some(Notice { tone: .Danger, title: "The last changes are not saved.", text: "${clean(reason, DETAIL_MAX)} Crastu tries again by itself. Do not quit before it says Saved." })
+            _ => .None
+        }
+        no_preview: match p.no_preview { .Some(why) => .Some(clean(why, DETAIL_MAX)), .None => .None }
+    }
+}
+
+// What is said
+
+/// So many words are shown at a time.
+priv const SAID_PAGE: u64 = 60
+
+/// Where the cursor is among the words: where it was put, or at the playhead.
+priv fn word_cursor(s: State) -> Option<u64> {
+    let all = s.editor.words
+    if all.is_empty() { return .None }
+    if s.edit.cursor is .Some(c) {
+        if c.index < all.len() && all[c.index].source == c.source && all[c.index].word == c.word { return .Some(c.index) }
+        // An edit moved it: the same word, nearest to where it was.
+        let best: Option<u64> = .None
+        for i in 0..all.len() {
+            if all[i].source != c.source || all[i].word != c.word { continue }
+            if best is .Some(b) && apart(b, c.index) <= apart(i, c.index) { continue }
+            best = .Some(i)
+        }
+        if best is .Some(_) { return best }
+    }
+    let at = s.editor.playback.at_us
+    .Some(all.find_index({ w => w.at_us + w.length_us > at }) ?? all.len() - 1)
+}
+
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// Puts the cursor on a word, and the playhead where it is said.
+priv fn point_at(mut s: State, index: u64) {
+    if index >= s.editor.words.len() { return }
+    let (source, word, at) = (s.editor.words[index].source, s.editor.words[index].word, s.editor.words[index].at_us)
+    s.edit.cursor = .Some(SaidPlace { index, source, word })
+    s.edit.typed_word = .None
+    s.edit.follows = true
+    seek(mut s.editor, at)
+}
+
+priv fn save_said(mut s: State, heard: bool) {
+    let .Some(at) = word_cursor(s) else { return }
+    let (source, word, before) = (s.editor.words[at].source, s.editor.words[at].word, s.editor.words[at].text.clone())
+    let typed = std.mem.take(mut s.edit.typed_word) ?? before.clone()
+    let text = clean(typed.trim(), WORD_MAX)
+    s.edit.cursor = .Some(SaidPlace { index: at, source, word })
+    if heard { s.editor.ask(.Correct { source, word, text: .None }); return }
+    if text != before { s.editor.ask(.Correct { source, word, text: .Some(Private { text }) }) }
+}
+
+priv fn said_part(s: State) -> Option<SaidPart> {
+    let .Some(at) = word_cursor(s) else { return .None }
+    let all = s.editor.words
+    let first = at / SAID_PAGE * SAID_PAGE
+    let end = std.num.min(first + SAID_PAGE, all.len())
+    let now = s.editor.playback.at_us
+    let bits: Vec<WordBit> = []
+    for i in first..end {
+        let w = all[i]
+        bits.push(WordBit {
+            number: i
+            // One that is hidden still has to be found.
+            text: if w.text.is_empty() { "–" } else { clean(w.text, WORD_MAX) }
+            inside: !w.text.is_empty(), is_cursor: i == at, is_corrected: w.is_corrected
+            is_now: s.editor.playback.playing && now >= w.at_us && now < w.at_us + w.length_us
+        })
+    }
+    let word = all[at]
+    let shown = clean(word.text, WORD_MAX)
+    let typed = s.edit.typed_word ?? shown.clone()
+    .Some(SaidPart {
+        words: bits
+        label: "What is said. ${if shown.is_empty() { "A hidden word" } else { shown.clone() }}, at ${clock(word.at_us / 1000)}"
+        hint: "Click a word, or move with the left and right arrow keys."
+        earlier: Button { enabled: first > 0, ..button(.Ghost, "Earlier", .Edit(.PointAt(first.saturating_sub(1)))) }
+        later: Button { enabled: end < all.len(), ..button(.Ghost, "Later", .Edit(.PointAt(end))) }
+        word: TextField { label: "This word in the captions", placeholder: "Hidden", text: typed.clone() }
+        save: Button { enabled: typed.trim() != shown, ..button(.Secondary, "Save word", .Edit(.SaveWord)) }
+        heard: Button { enabled: word.is_corrected, ..button(.Ghost, "As heard", .Edit(.HeardWord)) }
+        about: "Only the captions change, not the sound. An empty word is not shown."
+    })
+}
