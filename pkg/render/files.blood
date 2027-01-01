@@ -11,6 +11,13 @@ pub shareable service Assets {
     fn path(asset: str) -> str fails { ports.Failure };
 }
 
+/// Gets videos ready that `Frames` is asked for soon. It may take as long as a jump, and `Frames` goes on
+/// meanwhile, so call it from another task.
+pub shareable service Ahead {
+    /// Opens `asset` at `time`, unless a reader is there already. A failure is left for `Frames.load` to find.
+    fn warm(asset: str, time: f64);
+}
+
 /// Reading on is cheaper than a jump up to this far.
 priv const READ_ON_US: u64 = 2_000_000
 
@@ -25,13 +32,35 @@ priv const MAX_READERS: u64 = 8
 
 /// Videos come at most `width` pixels wide, and with at most `max_fps` frames a second, which is quicker on screen; 0 is
 /// their own size and rate, for a file.
-pub layer FileFrames(limit: u64, width: u32, max_fps: u32): Frames needs { ports.Media, Assets, std.sys.Fs } {
+pub layer FileFrames(limit: u64, width: u32, max_fps: u32): Frames, Ahead needs { ports.Media, Assets, std.sys.Fs } {
     let shelf: std.sync.Mutex<Shelf> = new_shelf(limit, width, max_fps)
     defer clear_shelf(move shelf)
 
     fn load(kind: AssetKind, asset: str, time: f64, mut out: Picture) fails { ports.Failure } {
         shelf.with { mut s =>
             if kind is .Image { load_image(mut s, asset, mut out)? } else { load_video(mut s, asset, time, mut out)? }
+        }
+    }
+    fn warm(asset: str, time: f64) {
+        let t = micros(time)
+        let (known, there) = shelf.with { mut s =>
+            let clock: Option<Clock> = if s.clocks.find_index({ c => c.asset == asset }) is .Some(i) { .Some(s.clocks[i].clone()) } else { .None }
+            (clock, s.readers.any({ r => r.asset == asset && r.from_us <= t && (r.ended || t <= r.next.at_us) }))
+        }
+        if there { return }
+        // Not under the lock: this is what takes long.
+        let is_new = known is .None
+        let opened = try {
+            let clock = match known { .Some(c) => c, .None => read_clock(asset, Assets.path(asset)?, width)? }
+            Option.Some((clock.clone(), open_reader(asset, clock, t, max_fps)?))
+        } catch { ports.Failure { .. } => .None }
+        let Option.Some((clock, reader)) = opened else { return }
+        let box: Vec<Reader> = [reader]
+        shelf.with { mut s =>
+            if is_new && !s.clocks.any({ c => c.asset == asset }) { s.clocks.push(clock.clone()) }
+            for r in mut box { r.used = s.turn }
+            s.readers.append_move(std.mem.take(mut box))
+            tidy(mut s)
         }
     }
 }
@@ -96,8 +125,10 @@ priv struct Reader {
     used: u64
 }
 
+priv fn micros(time: f64) -> u64 { std.f64.round(std.f64.max(finite(time), 0.0) * 1.0e6).to_u64() }
+
 priv fn load_video(mut s: Shelf, asset: str, time: f64, mut out: Picture) needs { ports.Media, Assets } fails { ports.Failure } {
-    let t = std.f64.round(std.f64.max(finite(time), 0.0) * 1.0e6).to_u64()
+    let t = micros(time)
     s.turn += 1
     let clock = match (s.clocks.find_index { c => c.asset == asset }) {
         .Some(i) => i,

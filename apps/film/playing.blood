@@ -169,6 +169,20 @@ priv const SCRUB: u64 = 64 << 20
 /// Draws from the file of `first` until another one is wished for. False: it dropped too many frames,
 /// and fewer may do better.
 priv fn show_file(first: Programme, max_fps: u32, fonts: render.Fonts) -> bool
+    needs { Booth, render.Frames, render.Ahead, std.sys.Clock, std.Log, std.tasks.Tasks } {
+    let places: std.sync.Channel<Place> = std.sync.Channel.new<Place>(16)
+    let kept_up = true
+    scope {
+        let helper = fork { while (try places.recv()) is .Ok(p) { render.Ahead.warm(p.asset, p.time) } }
+        kept_up = draw_from(first, max_fps, fonts, places)
+        places.close()
+        std.tasks.Task.join_ok(move helper)
+    }
+    std.sync.Channel.release(move places)
+    kept_up
+}
+
+priv fn draw_from(first: Programme, max_fps: u32, fonts: render.Fonts, places: std.sync.Channel<Place>) -> bool
     needs { Booth, render.Frames, std.sys.Clock, std.Log, std.tasks.Tasks } {
     let preview = render.Preview.new(SCRUB)
     let files = first.files()
@@ -180,6 +194,8 @@ priv fn show_file(first: Programme, max_fps: u32, fonts: render.Fonts) -> bool
     let clock = PictureClock {}
     let pace = Pace {}
     let poor = false
+    // What the helper was told since the last jump.
+    let told: Vec<Place> = []
     defer tell(mut pace)
     loop {
         let w = Booth.picture_wish(seen)
@@ -202,6 +218,10 @@ priv fn show_file(first: Programme, max_fps: u32, fonts: render.Fonts) -> bool
         // A microsecond more, because the time of a frame is cut to whole ones.
         let t = (at_us + 1).to_f64() / 1.0e6
         let frame = comp.frame_at(t)
+        if leapt || !w.playing { told.clear() }
+        if w.playing {
+            for p in coming(whole, t) { if !told.contains(p) { told.push(p.clone()); let _ = places.try_send(p.clone()) } }
+        }
         if drawn != .Some(frame) && comp.frames() > 0 {
             let begin = std.sys.Clock.now()
             let before = drawn
@@ -219,6 +239,37 @@ priv fn show_file(first: Programme, max_fps: u32, fonts: render.Fonts) -> bool
         if !w.playing { tell(mut pace) }
         if !Booth.picture_wait(if w.playing { LOOK } else { REST }) { return true }
     }
+}
+
+/// Where a video is soon to be read.
+@derive(Eq)
+struct Place { asset: str, time: f64 }
+
+/// A video is opened this long before its part begins. Seconds.
+priv const LEAD: f64 = 3.0
+
+/// What begins to show within `LEAD` after `t`, at a cut or when something that covered it ends: a reader
+/// needs a moment to open, and the picture would stand still for as long. What goes on over the cut needs
+/// none.
+fn coming(comp: render.Composition, t: f64) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for l in comp.layers {
+        for edge in [l.start, l.start + l.duration] {
+            if edge <= t || edge > t + LEAD { continue }
+            // The first frame from there on, and the one before it.
+            let n = comp.frame_at(edge)
+            if comp.frame_time(n) < edge { n += 1 }
+            if n == 0 { continue }
+            let (now, step) = (comp.frame_time(n), comp.frame_time(n) - comp.frame_time(n - 1))
+            let before = render.videos_at(comp, comp.frame_time(n - 1))
+            for (asset, time) in render.videos_at(comp, now) {
+                let goes_on = before.any({ b => b.0 == asset && time >= b.1 && time - b.1 < step * 4.0 + 0.1 })
+                let p = Place { asset: asset.clone(), time }
+                if !goes_on && !out.contains(p) { out.push(p) }
+            }
+        }
+    }
+    out
 }
 
 /// The film with at most `max_fps` frames a second, 0 for all.
