@@ -1,0 +1,53 @@
+/// How long the user waits: from the end of the recording until the text goes into the app.
+///
+/// For a pasted text that is the moment the insertion begins. The app then has it within a tenth of a
+/// second, and the rest of the insertion only waits to put the clipboard back. A typed text counts to
+/// its last key.
+namespace dictation
+
+/// One text that landed, for the log: numbers only.
+@derive(Copy, Eq, Show)
+pub struct Landed { pub wait_ms: u32, pub length_ms: u64 }
+
+/// A recording whose text has not landed yet.
+@derive(Copy)
+struct Ending { id: u64, at_ms: u64, length_ms: u64 }
+
+struct Waits {
+    /// When the key that ends the recording came up, while that is being handled.
+    up_ms: Option<u64> = .None
+    open: Vec<Ending> = []
+    landed: Vec<(u64, u32)> = []
+    told: Vec<Landed> = []
+}
+
+/// More recordings than that are never on their way.
+const ENDINGS_MAX: u64 = 8
+
+/// The recording is over: at the key up, or now when it ended by itself.
+fn Waits.ended(mut w: Waits, id: u64, now_ms: u64, length_ms: u64) {
+    w.open.push(Ending { id, at_ms: w.up_ms ?? now_ms, length_ms })
+    if w.open.len() > ENDINGS_MAX { let _ = w.open.try_remove(0) }
+}
+
+/// The first try to insert a text is over. What is pasted again later is not part of any wait.
+fn Waits.tried(mut w: Waits, id: u64, began_ms: u64, result: Result<ports.InsertReport, ports.Failure>) {
+    let .Some(i) = w.open.find_index({ e => e.id == id }) else { return }
+    let .Some(e) = w.open.try_remove(i) else { return }
+    let .Ok(report) = result else { return }
+    let typed: u64 = if report.how is .Type { report.took_ms.to_u64() } else { 0 }
+    let wait_ms = std.num.min(since(began_ms + typed, e.at_ms), 0xFFFF_FFFFu64).to_u32()
+    w.landed.push((id, wait_ms))
+    w.told.push(Landed { wait_ms, length_ms: e.length_ms })
+}
+
+/// The news with the waits that are known.
+fn Waits.told_with(mut w: Waits, move news: Vec<News>) -> Vec<News> {
+    for n in mut news {
+        if n is .Placed { id, how, .. } && w.landed.find_index({ l => l.0 == id }) is .Some(i) {
+            n = .Placed { id, how, wait_ms: .Some(w.landed[i].1) }
+        }
+    }
+    w.landed.clear()
+    news
+}

@@ -53,6 +53,7 @@ pub struct Driver {
     /// What the key's clock said when the driver's clock was 0.
     priv key_clock_ms: Option<u64>
     priv ended: Vec<Ended>
+    priv waits: Waits
     /// When a tapped recording ended by itself.
     priv ended_alone_ms: Option<u64>
     priv paste_asked: bool
@@ -103,6 +104,7 @@ pub fn Driver.new(key: ports.HotkeyKey, limits: Limits = Limits {}) -> Driver {
         heard_ms: .None
         key_clock_ms: .None
         ended: []
+        waits: Waits {}
         ended_alone_ms: .None
         paste_asked: false
         undo_asked: false
@@ -142,7 +144,10 @@ pub fn Driver.paste_last_into(mut d: Driver, target: ports.FocusTarget) {
 pub fn Driver.last_text(d: Driver) -> Option<str> { d.machine.last_text() }
 
 /// Texts and where they went since the last call, for the history.
-pub fn Driver.take_news(mut d: Driver) -> Vec<News> { d.machine.take_news() }
+pub fn Driver.take_news(mut d: Driver) -> Vec<News> { d.waits.told_with(d.machine.take_news()) }
+
+/// Texts that landed since the last call, for the log.
+pub fn Driver.take_landed(mut d: Driver) -> Vec<Landed> { std.mem.take(mut d.waits.told) }
 
 /// Recordings that are over since the last call, for the log.
 pub fn Driver.take_ended(mut d: Driver) -> Vec<Ended> { std.mem.take(mut d.ended) }
@@ -266,7 +271,11 @@ priv fn Driver.take_keys(mut d: Driver, now_ms: u64, before: Option<ports.FocusT
                     d.handle(now_ms, .Down { at_ms, target: move now }, mut jobs)
                 }
             }
-            .Up { at_ms } => d.handle(now_ms, .Up { at_ms }, mut jobs)
+            .Up { at_ms } => {
+                d.waits.up_ms = .Some(d.time_of(now_ms, at_ms))
+                d.handle(now_ms, .Up { at_ms }, mut jobs)
+                d.waits.up_ms = .None
+            }
             .Cancelled { at_ms } => d.handle(now_ms, .Cancelled { at_ms }, mut jobs)
         }
     }
@@ -394,6 +403,7 @@ priv fn Driver.carry_out(mut d: Driver, now_ms: u64, move command: Command, mut 
         }
         .StopMic { id } => {
             let count = d.close_clip(id)
+            d.waits.ended(id, now_ms, length_ms(count))
             .Some(.Captured { id, samples: count })
         }
         .KeepMic { id } => {
@@ -415,6 +425,7 @@ priv fn Driver.carry_out(mut d: Driver, now_ms: u64, move command: Command, mut 
             // Without a focused app there is nothing to compare with; the target stands in.
             d.focus_before = .Some(ports.Inserter.focused() ?? target.clone())
             let result: Result<ports.InsertReport, ports.Failure> = try ports.Inserter.insert(text, target)
+            d.waits.tried(id, now_ms, result)
             .Some(.Inserted { id, result: move result })
         }
     }
