@@ -101,7 +101,7 @@ Only one app runs per data folder (`single.blood`, `app.lock`). A second start a
 2. `pkg/dictation/driver.blood` collects samples, mono at 16 kHz. `machine.blood` holds the rules, without I/O.
 3. Key up: the recording goes to the speech thread and through Whisper (`native/sherpa`). There is no partial text.
 4. `Cleaner` applies the rules of `pkg/cleanup`, with a style for the app in front (the user's choice, else `Style.for_app`) and the user's vocabulary. If the user has set up a language model and allows it in this app, it is asked with a limit of 2 s. On any failure the rules' text is used.
-5. The text goes to the history first and is then inserted: paste with the clipboard restored, or typing (`native/mac_input`).
+5. The text goes to the history first and is then inserted: paste with the clipboard restored, or typing (`native/mac_input`). The time from the key up until then is kept with the entry (`pkg/dictation/wait.blood`), shown in History and written to the log as `wait_ms`.
 
 A text that could not be inserted is kept for another try. A recording that gave no text stays in memory for a limited time, so that it can be transcribed again.
 
@@ -185,7 +185,7 @@ Faces, text in pictures and named sounds come from macOS only. Elsewhere sounds 
 
 ## Known limits
 
-- **Nobody has used it on a Mac yet.** Every automatic test passes on macOS 15; [MAC-TEST.md](MAC-TEST.md) lists what a person must check. Latency and preview speed are not measured there.
+- **Nobody has used it on a Mac yet.** Every automatic test passes on macOS 15; [MAC-TEST.md](MAC-TEST.md) lists what a person must check. Latency and preview speed are not measured there yet; History shows the latency of each dictation.
 - The app is signed ad hoc and not notarised. macOS blocks the first start and may ask for permissions again after each build.
 - Apple Silicon and macOS 15 or later only.
 - Dictation stands still while the file dialog is open.
