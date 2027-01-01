@@ -10,7 +10,7 @@ A desktop app for macOS, written in [Blood](https://github.com/anomalyco/blood) 
 - **Auto-clipper**: find good moments in a long video and export them as short clips with captions.
 - **Agents**: an MCP server, so that an AI agent can use parts of Crastu within limits the user sets.
 
-It also builds and runs on Linux x64, mainly for tests. There the macOS shims are stubs that answer "unsupported". Voice and the timeline editor are not in the app.
+It also builds and runs on Linux x64, mainly for tests. There the macOS shims are stubs that answer "unsupported". Voice is not built. Of the timeline editor only the core exists (`pkg/timeline`, joined with picture and sound in `apps/film/project.blood`); the app does not use it yet.
 
 A Blood `service` is an interface, a `layer` is one implementation, and `provide { Layer } { .. }` makes it available to the code inside. Parts ask for services with `needs`. Tests provide fakes.
 
@@ -37,6 +37,7 @@ pkg/ports              contracts
 | `pkg/ingest`, `pkg/proxy`, `pkg/clipper` | Facts about a video; smaller copies for the preview; suggestions and decisions |
 | `pkg/media`, `pkg/media_base` | `ports.Media` over an FFmpeg program; rules shared with `native/mac_media` |
 | `pkg/render`, `pkg/mix`, `pkg/check` | Picture, sound, and the check of a clip |
+| `pkg/timeline` | The core of the editor: project, edits, undo, project file |
 | `pkg/agents`, `pkg/tools` | MCP, pairing, policy, activity log; two of the tools |
 | `native/mac_input` | Hotkey, insertion, permissions |
 | `native/mac_audio` | Microphone (`ports.Mic`) and sound output (`mix.Speaker`) |

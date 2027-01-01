@@ -24,7 +24,8 @@ Not released. Crastu moved from Rust and GPUI to Blood, a young language that is
 | Main window, menu bar item, settings, model downloads | Built, not tried by hand |
 | Agents: MCP server, permissions, approval window | Built, not tried by hand |
 | Auto-clipper: reading a video, suggestions, preview, captions, export, check | Built, tried by hand on Linux only |
-| Voice, editor | Not started |
+| Editor | Only its core: projects, edits, undo and the project file (`pkg/timeline`). No pages yet |
+| Voice | Not started |
 
 Finding faces, reading text in pictures and naming sounds use what macOS has built in (Vision and SoundAnalysis). There are no portable models for them, because the app is for the Mac.
 

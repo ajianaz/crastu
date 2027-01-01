@@ -34,7 +34,7 @@ Progress lives in the GitHub [milestones](https://github.com/ajianaz/crastu/mile
 | [P1 Dictation](#p1-dictation-macos--v01) | Hold a key, talk, text lands in any app | v0.1 | Partly | Hands-on test, latency, signed release, update check |
 | [P2 Voice](#p2-voice--v02) | Script to voiceover with presets and user engines | v0.2 | Not started, paused | Everything |
 | [P3 Auto-clipper](#p3-auto-clipper--v03) | Long video to short captioned clips | v0.3 | Partly | Hands-on test, moving crop, clips as timeline projects |
-| [P4 Editor](#p4-editor--v04) | Timeline editing, render and export | v0.4 | Parts only | Timeline, editor pages, tools |
+| [P4 Editor](#p4-editor--v04) | Timeline editing, render and export | v0.4 | Parts only | Editor pages, autosave, tools |
 | [P5 Windows](#p5-windows--v05) | Everything above on Windows | v0.5 | Not started, paused | Everything |
 | [v1.0](#v10) | Stable formats and tools, audited, documented | v1.0 | Not started | |
 | [Later](#later) | Dub, meetings, plugins, Linux, mobile, sync, cloning | | Ideas | |
@@ -138,7 +138,7 @@ The spikes of this phase are in `docs/spikes/`: ONNX Runtime, video in the UI, m
 | Preview | Plays the clip as it will be exported, 30 frames a second or more | `apps/film` | #40 | Built, closed. Speed on a Mac is not measured ([PREVIEW.md](PREVIEW.md)) |
 | Export | 9:16, 1:1 and 16:9, loudness at −14 LUFS, a check of every frame and sample | `apps/film`, `pkg/check` | #29 | Built, closed |
 | Clip page | Suggestions with reasons, preview, accept or reject, cut by words, batch export | `apps/clips`, `pkg/shell`, `pkg/views` | | Built |
-| Timeline projects | Each clip saved as an editable project | | | Not started |
+| Timeline projects | Each clip saved as an editable project | `pkg/timeline`, `apps/film` | | Core built: a clip becomes a project with the same picture and sound. The app does not save one yet |
 | MCP | `asset_facts`, `clip_suggest`, `clip_list`, `clip_accept`, `clip_reject`, `clip_move`, `export_check` | `pkg/ingest`, `pkg/clipper`, `pkg/check` | | Built. `clip_export` and `asset_import`: not started |
 
 **Exit criteria** (1 and 2 are covered by tests and the run on Linux, but not yet with a 60-minute video on a Mac; 3 is not started)
@@ -153,7 +153,7 @@ The spikes of this phase are in `docs/spikes/`: ONNX Runtime, video in the UI, m
 
 | Area | Scope | Packages | State |
 |---|---|---|---|
-| Timeline | Tracks for video, voice, music and captions; trim, split, move, ripple, snapping; undo and redo; autosave | | Not built |
+| Timeline | Tracks for video, voice, music and captions; trim, split, move, ripple, snapping; undo and redo; autosave | `pkg/timeline` | Core built, without an interface: edits, diff, undo, the project file. No autosave. The join with the renderer refuses speeds other than 100% and a crop by hand |
 | Render | A composition and a time in, a picture out; frame cache; the same function for preview and export | `pkg/render` | Parts only: used by the clipper |
 | Sound | Clips, fades, music ducking under voice, limiter, loudness | `pkg/mix` | Parts only: used by the clipper |
 | Export | Presets per platform, in the background, with progress and cancel | `apps/film`, `pkg/jobs` | Parts only: for clips |
