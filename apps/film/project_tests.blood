@@ -1,0 +1,135 @@
+/// A project made from a clip is the clip.
+namespace film
+
+/// Cuts, two people, a black bar and a sound rate that is not a whole number.
+priv fn busy(num: u32, den: u32) -> ports.Facts {
+    let f = facts()
+    f.info = info(1920, 1080, num, den)
+    f.cuts_us = [12_345_678, 15_000_000, 15_010_000, 19_999_000]
+    f.faces = [face(0.0, 14.0, 0.2), face(11.0, 30.0, 0.7), face(12.0, 18.0, 0.4)]
+    f.picture = .Some(ports.Area { x: 0.1, y: 0.0, width: 0.8, height: 1.0 })
+    f
+}
+
+priv fn as_order(p: timeline.Project, facts: ports.Facts) -> Option<FilmOrder> {
+    let .Some((_, item)) = p.item(3) else { return .None }
+    let .Media { from_us, framing, .. } = item.content else { return .None }
+    let captions: Captions = if p.item(5) is .Some((_, c)) && c.content is .Captions { look } {
+        match look { .Bold => .Bold, .Highlight => .Highlight, .Karaoke => .Karaoke }
+    } else { .Off }
+    .Some(FilmOrder {
+        source: p.sources[0].path.clone(), facts: facts.clone(), start_us: from_us, end_us: from_us + item.length_us,
+        corrections: [Correction { word: c.word, text: c.text.clone() } for c in p.sources[0].corrections],
+        format: format_of(p.width, p.height) ?? .Tall, captions,
+        layout: match framing { .TwoFaces => .TwoFaces, .Whole => .Whole, _ => .OneFace },
+    })
+}
+
+priv fn gap_us(a: u64, b: u64) -> u64 { std.num.max(a, b) - std.num.min(a, b) }
+
+/// Picture, sound and what the project keeps of the order.
+priv fn is_the_clip(order: FilmOrder) -> bool fails { ports.Failure, timeline.OpenError } {
+    // Through a file, as it is when it opens again.
+    let p = timeline.Project.from_json(project_of(order)?.to_json())?
+    let known = [order.facts.clone()]
+    let back = as_order(p, order.facts) ?? return false
+    let end_us = std.num.min(order.end_us, order.facts.info.duration_us)
+    // Less than a frame of 24 a second, and what rounding adds.
+    let near_enough = gap_us(back.start_us, order.start_us) < 45_000 && gap_us(back.end_us, end_us) < 45_000 && stretch_of(back) == stretch_of(order)
+    near_enough && back == FilmOrder { start_us: back.start_us, end_us: back.end_us, ..order.clone() }
+        && composition_of_project(p, known)? == composition_of(order)
+        && heard_in(p, known)? == heard(order, stretch_of(order), order.source)
+}
+
+test "a project from a clip has the picture, the sound and the choices of the clip" {
+    for format in [Format.Tall, .Square, .Wide] {
+        for captions in [Captions.Bold, .Highlight, .Karaoke, .Off] {
+            for layout in [Layout.OneFace, .TwoFaces, .Whole] {
+                let o = FilmOrder {
+                    format, captions, layout, start_us: 10_100_000, end_us: 19_950_000,
+                    corrections: [Correction { word: 21, text: "di mana" }, Correction { word: 22, text: "" }, Correction { word: 90, text: "elsewhere" }],
+                    ..order(busy(30000, 1001))
+                }
+                assert is_the_clip(o)?
+            }
+        }
+    }
+}
+
+test "it is the clip at any start, end and frame rate" {
+    let rates = [(24000u32, 1001u32), (24, 1), (25, 1), (30000, 1001), (30, 1), (60000, 1001), (120, 1), (29833, 1000), (0, 0)]
+    for (num, den) in rates {
+        let f = busy(num, den)
+        for (start, end) in [
+            (0u64, 60_000_000u64), (0, 90_000_000), (10_010_000, 10_070_000), (10_033_333, 10_050_000), (59_990_000, 60_000_000),
+            (7_777_777, 41_234_567), (1, 1_000_001),
+        ] { assert is_the_clip(FilmOrder { start_us: start, end_us: end, layout: .TwoFaces, ..order(f) })? }
+    }
+}
+
+test "a clip without sound, without picture or with nothing in it" {
+    let f = facts()
+    f.info = ports.MediaInfo { audio: .None, ..f.info.clone() }
+    assert is_the_clip(order(f))?
+    let g = facts()
+    g.info = ports.MediaInfo { video: .None, ..g.info.clone() }
+    assert is_the_clip(order(g))?
+    assert (try project_of(FilmOrder { start_us: 5_000_000, end_us: 4_000_000, ..order(facts()) })).is_err()
+}
+
+test "the mixer of the project gives the samples of the clip" {
+    let f = busy(30000, 1001)
+    let o = FilmOrder { start_us: 10_100_000, end_us: 11_100_000, ..order(f) }
+    provide { mix.fakes.World.Live([mix.fakes.File { path: "talk.mp4", channels: 2, sound: .Tone { hz: 440.0, level: 0.3, frames: 60 * 48000 } }]) } {
+        let of_clip = mixer_of(o, stretch_of(o), o.source)?
+        let of_project = mixer_of_project(project_of(o)?, [f])?
+        let a: Vec<f32> = Vec.filled(2 * 50_000, 0.0)
+        let b = a.clone()
+        of_clip.pull(mut a)?
+        of_project.pull(mut b)?
+        assert a == b && a.any({ x => x > 0.01 })
+        of_clip.close()
+        of_project.close()
+    }
+}
+
+test "after a cut, picture, sound and captions stay together" {
+    let f = facts()
+    let known = [f.clone()]
+    let p = project_of(FilmOrder { layout: .Whole, ..order(f) })?
+    // Seconds 2 to 5 of the film go; second 5 was second 15 of the source, where "w30" is said.
+    let cut = timeline.apply(p, [
+        .Split { item: 3, at_us: 2_000_000 }, .Trim { item: 6, edge: .Start, to_us: 5_000_000, ripple: .Track },
+    ])?.project
+    let c = composition_of_project(cut, known)?
+    c.validate()?
+    assert c.frames() == 7 * 30
+    let all = videos(c)
+    assert all.len() == 2 && near(all[1].start, 2.0) && near(all[1].end, 7.0)
+    assert c.layers[3].kind is .Video { source_start, .. } && near(source_start, 15.0 + 0.5 / 30.0)
+    let words = spoken(c)
+    assert words.map { w => w.text.clone() } == ["w20", "w21", "w22", "w23", "w30", "w31", "w32", "w33", "w34", "w35", "w36", "w37", "w38", "w39"]
+    assert near(words[4].start, 2.0)
+    let h = heard_in(cut, known)?
+    assert h.sources.len() == 1 && h.timeline.clips.len() == 2
+    assert h.timeline.clips[1].start == 2 * 48000 && h.timeline.clips[1].source_offset == 15 * 48000 && h.timeline.clips[1].length == 5 * 48000
+}
+
+test "music plays below, and what cannot be drawn or found is refused" {
+    let f = facts()
+    let known = [f.clone()]
+    let p = project_of(order(f))?
+    let more = timeline.apply(p, [.AddTrack { kind: .Music }, .Add { track: 6, start_us: 1000, length_us: 1_000_000, content: .Media { source: 1, from_us: 0, volume: 50 } }])?.project
+    let h = heard_in(more, known)?
+    assert h.timeline.clips[1].track == .Music && h.timeline.clips[1].gain == 0.5 && h.timeline.clips[1].start == 48
+    // Captions are for what is said.
+    assert spoken(composition_of_project(more, known)?) == spoken(composition_of_project(p, known)?)
+
+    assert (try composition_of_project(p, [])).is_err() && (try mixer_of_project(p, [])).is_err()
+    let edits: Vec<timeline.Edit> = [
+        .Set { item: 3, speed: .Some(200) }, .Set { item: 3, framing: .Some(.Crop { x: 0, y: 0, width: 5000, height: 5000 }) },
+    ]
+    for e in edits { assert (try composition_of_project(timeline.apply(p, [e.clone()])?.project, known)).is_err() }
+    let odd = timeline.Project { width: 1000, ..p.clone() }
+    assert (try composition_of_project(odd, known)).is_err()
+}

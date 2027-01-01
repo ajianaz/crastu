@@ -1,0 +1,189 @@
+/// A clip as a project of the timeline editor, and a project as what the renderer and the mixer take.
+///
+/// A project made from a clip gives the same picture and sound as the clip. What the renderer or the
+/// mixer cannot do yet is refused and never shown differently: another speed, a crop by hand, a frame of
+/// another size than a `Format`, and films of different frame rates.
+namespace film
+
+/// In a project the clip begins and ends on frames of its source: `start_us` and `end_us` become the
+/// edges of the frames it shows, which are less than a frame away. Everything else is kept as it is.
+/// Right for sources of up to 500 frames a second.
+pub fn project_of(order: FilmOrder) -> timeline.Project fails { ports.Failure } {
+    let s = stretch_of(order)
+    if s.count == 0 { fail cannot("There is nothing in this clip") }
+    let (width, height) = order.format.size()
+    let (from_us, end_us) = (s.beat.time_us(s.first), s.beat.time_us(s.first + s.count))
+    // The last frame can last longer than the file says it is.
+    let whole = stretch_of(FilmOrder { start_us: 0, end_us: order.facts.info.duration_us, ..order.clone() })
+    let source_us = std.num.max(order.facts.info.duration_us, s.beat.time_us(whole.count))
+    let length_us = end_us - from_us
+    let framing: timeline.Framing = match order.layout { .OneFace => .OneFace, .TwoFaces => .TwoFaces, .Whole => .Whole }
+
+    // The ids count from 1 in the order in which things are added.
+    let edits: Vec<timeline.Edit> = [
+        .AddSource { fingerprint: order.facts.fingerprint.clone(), path: order.source.clone(), length_us: source_us },
+        .AddTrack { kind: .Video },
+        .Add {
+            track: 2, start_us: 0, length_us,
+            content: .Media { source: 1, from_us, fade_in_us: in_us(FADE_IN), fade_out_us: in_us(FADE_OUT), framing },
+        },
+        .AddTrack { kind: .Captions },
+    ]
+    let look: Option<timeline.CaptionLook> = match order.captions { .Bold => .Some(.Bold), .Highlight => .Some(.Highlight), .Karaoke => .Some(.Karaoke), .Off => .None }
+    if look is .Some(l) { edits.push(.Add { track: 4, start_us: 0, length_us, content: .Captions { look: l } }) }
+    // The last one for a word counts.
+    let corrections: Vec<timeline.Correction> = []
+    for c in order.corrections {
+        corrections.retain { x => x.word != c.word }
+        corrections.push(timeline.Correction { word: c.word, text: c.text.clone() })
+    }
+    corrections.sort_by_key { c => c.word }
+    try {
+        let p = timeline.apply(timeline.Project.new(s.beat.num.to_u32(), s.beat.den.to_u32(), width, height)?, edits)?.project
+        p.sources[0].corrections = corrections
+        p.check()?
+        p
+    } catch {
+        timeline.Refused { reason } => fail cannot("This clip cannot become a project: $reason")
+        timeline.EditError { reason, .. } => fail cannot("This clip cannot become a project: $reason")
+    }
+}
+
+/// The picture of `p`. `known` has the facts of its sources, in any order.
+pub fn composition_of_project(p: timeline.Project, known: [ports.Facts]) -> render.Composition fails { ports.Failure } {
+    let orders = orders_of(p, known)?
+    let beat = Beat { num: p.fps_num.to_u64(), den: p.fps_den.to_u64() }
+    let comp = render.Composition {
+        version: render.COMPOSITION_VERSION, width: p.width, height: p.height, fps: p.fps_num, fps_den: p.fps_den,
+        duration: beat.seconds(p.frame_at(p.length_us())), layers: [],
+    }
+    for track in p.tracks {
+        if track.kind != .Video { continue }
+        for item in track.items {
+            let .Media { source, from_us, speed, framing, .. } = item.content else { continue }
+            let k = place_in(orders, source)?
+            if speed != 100 { fail cannot("Another speed than 100 percent cannot be shown yet") }
+            if beat_of(orders[k].order.facts) != beat { fail cannot("Films of different frame rates cannot be joined yet") }
+            orders[k].order.layout = match framing {
+                .OneFace => .OneFace, .TwoFaces => .TwoFaces, .Whole => .Whole,
+                .Crop { .. } => fail cannot("A crop by hand cannot be shown yet"),
+            }
+            let (s, start) = stretch_in(p, beat, item.start_us, item.length_us, from_us)
+            for layer in drawn(orders[k].order, s).layers { comp.layers.push(render.Layer { start: start + layer.start, ..layer.clone() }) }
+        }
+    }
+    for track in p.tracks {
+        for item in track.items {
+            let .Captions { look } = item.content else { continue }
+            let from = beat.seconds(p.frame_at(item.start_us))
+            let to = std.f64.min(beat.seconds(p.frame_at(item.end_us())), comp.duration)
+            let words = words_between(p, orders, beat, from, to)?
+            if words.is_empty() { continue }
+            let captions: Captions = match look { .Bold => .Bold, .Highlight => .Highlight, .Karaoke => .Karaoke }
+            comp.layers.push(render.Layer.new(from, to - from, .Caption { words, style: caption_style(captions, p.width, p.height) }))
+        }
+    }
+    comp
+}
+
+/// The words heard in `p` that begin between two of its times, in seconds.
+priv fn words_between(p: timeline.Project, orders: [Known], beat: Beat, from: f64, to: f64) -> Vec<render.WordTiming>
+    fails { ports.Failure } {
+    let out: Vec<render.WordTiming> = []
+    for x in p.sounds() {
+        if !x.is_voice { continue }
+        let (s, start) = stretch_in(p, beat, x.start_us, x.length_us, x.from_us)
+        for w in caption_words(orders[place_in(orders, x.source)?].order, s) {
+            let at = start + w.start
+            if at >= from && at < to { out.push(render.WordTiming.new(w.text, at, std.f64.min(start + w.end, to))) }
+        }
+    }
+    out.sort_by({ (a: render.WordTiming, b: render.WordTiming) -> Ordering => if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal } })
+    out
+}
+
+/// The sound of `p`, from the original files. It has to be closed like any mixer.
+pub fn mixer_of_project(p: timeline.Project, known: [ports.Facts]) -> mix.Mixer fails { ports.Failure } {
+    mixer(heard_in(p, known)?)?
+}
+
+priv fn heard_in(p: timeline.Project, known: [ports.Facts]) -> Heard fails { ports.Failure } {
+    let orders = orders_of(p, known)?
+    let beat = Beat { num: p.fps_num.to_u64(), den: p.fps_den.to_u64() }
+    let clips: Vec<mix.Clip> = []
+    let sources: Vec<mix.Source> = []
+    let places: Map<u64, u64> = Map.new()
+    for x in p.sounds() {
+        if x.speed != 100 { fail cannot("Another speed than 100 percent cannot be heard yet") }
+        if !places.contains(x.source) {
+            let k = place_in(orders, x.source)?
+            places.insert(x.source, sources.len())
+            sources.push(mix_source(orders[k].order, orders[k].order.source))
+        }
+        let with_picture = if p.item(x.item) is .Some((t, _)) { p.tracks[t].kind == .Video } else { false }
+        // The sound of a picture keeps to its frames, so that the two stay together.
+        let (start, end, source_offset) = if with_picture {
+            let (s, _) = stretch_in(p, beat, x.start_us, x.length_us, x.from_us)
+            let first = p.frame_at(x.start_us)
+            (sample_of(beat.seconds(first)), sample_of(beat.seconds(first + s.count)), std.f64.round(s.start() * RATE.to_f64()).to_u64())
+        } else {
+            (in_samples(x.start_us), in_samples(x.start_us + x.length_us), in_samples(x.from_us))
+        }
+        clips.push(mix.Clip {
+            track: if x.is_voice { .Voice } else { .Music }, source: places.get(x.source) ?? 0, start, length: end - start, source_offset,
+            gain: x.volume.to_f32() / 100.0, fade_in: in_samples(x.fade_in_us), fade_out: in_samples(x.fade_out_us),
+        })
+    }
+    Heard { timeline: mix.Timeline { clips }, sources }
+}
+
+/// What a source is and how it is shown.
+priv struct Known { source: u64, order: FilmOrder }
+
+priv fn place_in(orders: [Known], source: u64) -> u64 fails { ports.Failure } {
+    for i in 0..orders.len() { if orders[i].source == source { return i } }
+    fail cannot("A file of this project is missing")
+}
+
+/// An order for each source whose facts are there, without captions; `composition_of_project` says
+/// which part of it to show and how.
+priv fn orders_of(p: timeline.Project, known: [ports.Facts]) -> Vec<Known> fails { ports.Failure } {
+    let .Some(format) = format_of(p.width, p.height) else { fail cannot("A frame of this size cannot be drawn yet") }
+    let out: Vec<Known> = []
+    for s in p.sources {
+        for facts in known {
+            if facts.fingerprint != s.fingerprint { continue }
+            out.push(Known { source: s.id, order: FilmOrder {
+                source: s.path.clone(), facts: facts.clone(), start_us: 0, end_us: 0, format, captions: .Off,
+                corrections: [Correction { word: c.word, text: c.text.clone() } for c in s.corrections],
+            } })
+            break
+        }
+    }
+    out
+}
+
+priv fn format_of(width: u32, height: u32) -> Option<Format> {
+    for f in [Format.Tall, .Square, .Wide] { if f.size() == (width, height) { return .Some(f) } }
+    .None
+}
+
+/// The frames of a source behind a part of the timeline, and where that begins there, in seconds.
+priv fn stretch_in(p: timeline.Project, beat: Beat, start_us: u64, length_us: u64, from_us: u64) -> (Stretch, f64) {
+    let first = p.frame_at(start_us)
+    let count = p.frame_at(start_us + length_us) - first
+    (Stretch { beat, first: frame_at(beat, from_us + ROUNDED_US), count }, beat.seconds(first))
+}
+
+/// When a frame begins, in whole microseconds.
+priv fn Beat.time_us(b: Beat, frame: u64) -> u64 { (frame * 1_000_000 * b.den + b.num / 2) / b.num }
+
+priv fn Beat.seconds(b: Beat, frame: u64) -> f64 { frame.to_f64() * b.den.to_f64() / b.num.to_f64() }
+
+priv fn sample_of(seconds: f64) -> u64 { (seconds * RATE.to_f64()).to_u64() }
+
+priv fn in_samples(us: u64) -> u64 { (us * RATE.to_u64() + 500_000) / 1_000_000 }
+
+priv fn in_us(samples: u64) -> u64 { samples * 1_000_000 / RATE.to_u64() }
+
+priv fn cannot(message: str) -> ports.Failure { ports.Failure { kind: .Unsupported, message: message.clone() } }

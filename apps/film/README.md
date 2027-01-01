@@ -1,6 +1,6 @@
 # film
 
-A clip as ordered in, a playing picture or a finished file out. It joins `render`, `mix` and `check`, which do not know each other. The programs that use it are elsewhere.
+A clip as ordered in, a playing picture or a finished file out. It joins `render`, `mix`, `timeline` and `check`, which do not know each other. The programs that use it are elsewhere.
 
 ```blood
 let order = film.FilmOrder { source, proxy, facts, start_us, end_us, corrections, format, captions, layout }
@@ -28,6 +28,7 @@ film.still(order, fonts, at_us, 270, 480)?
 | `order`, `panes`, `caption` | From an order to a `render.Composition`: frames on the beat of the source, one still crop for each shot, captions with corrections |
 | `sound` | The sound of the clip, at the loudness of social media |
 | `make`, `files`, `watched`, `subject` | The file, its name, and the export check, which sees every frame and sample that is written |
+| `project` | A clip as a project of the timeline (`project_of`), and the picture and sound of a project. Not yet: another speed, a crop by hand, a frame of another size, films of different frame rates |
 | `player`, `playing`, `clock` | The player: what it is asked, its two tasks, and the clock for the picture |
 
 What the preview promises and how to measure it: [docs/PREVIEW.md](../../docs/PREVIEW.md).
