@@ -38,12 +38,16 @@ test "a text is in the history with what was heard and how it landed, also after
         provide { crastu.desk.Live } {
             with_desk(dir) {
                 crastu.desk.Desk.tell(spoken(1, "hello world"))
+                crastu.desk.Desk.tell(.Placed { id: 1, how: .Type, wait_ms: .Some(840) })
+                // Pasted once more, hours later.
                 crastu.desk.Desk.tell(.Placed { id: 1, how: .Type })
                 let found = entries_when(all()) { e => e.len() == 1 && e[0].how is .Some(_) }
                 assert found.len() == 1
                 assert found[0].text == "hello world" && found[0].raw == "um hello world" && found[0].app == "Notes"
                 assert found[0].seconds == 3 && found[0].how == .Some(.Type) && found[0].language == .Some("en")
+                assert found[0].wait_ms == .Some(840)
                 assert crastu.desk.Desk.changed().history
+                assert crastu.desk.Desk.apps() == [shell.SeenApp { id: "com.apple.Notes", name: "Notes" }]
                 crastu.desk.Desk.wipe(true)
                 assert crastu.desk.Desk.wipe_status() == .Running
                 assert entries_when(all()) { e => e.is_empty() }.is_empty()
@@ -67,6 +71,23 @@ test "a text is in the history with what was heard and how it landed, also after
     }
 }
 
+test "the apps of the history come once, the last one first, and those without an id not at all" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, jobs.Queue.Live, crastu.desk.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-desk")?
+        defer std.r#test.TempDir.close(move tmp)?
+        with_desk(tmp.path().clone()) {
+            let used: [str; 4] = ["com.a", "com.b", "", "com.a"]
+            for i in 0..used.len() {
+                let app = used[i]
+                let target = ports.FocusTarget { pid: 1, bundle_id: app.clone(), name: "$app $i" }
+                crastu.desk.Desk.tell(.Spoken { id: i + 1, text: "t", raw: "t", target, language: .None, duration_ms: 1 })
+            }
+            assert entries_when(all()) { e => e.len() == 4 }.len() == 4
+            assert crastu.desk.Desk.apps() == [shell.SeenApp { id: "com.a", name: "com.a 3" }, shell.SeenApp { id: "com.b", name: "com.b 1" }]
+        }
+    }
+}
+
 test "without a database the texts wait in a file, and are stored when it works again" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, jobs.Queue.Live } {
         let tmp = std.r#test.TempDir.with_prefix("crastu-desk")?
@@ -79,7 +100,7 @@ test "without a database the texts wait in a file, and are stored when it works 
             with_desk(dir) {
                 crastu.desk.Desk.tell(spoken(1, "one"))
                 crastu.desk.Desk.tell(spoken(2, "two"))
-                crastu.desk.Desk.tell(.Placed { id: 2, how: .Paste })
+                crastu.desk.Desk.tell(.Placed { id: 2, how: .Paste, wait_ms: .Some(700) })
                 assert (try crastu.desk.Desk.carry_out(.Pair { name: "helper" })) is .Err(_)
                 assert (try crastu.desk.Desk.entries(all())) is .Err(_)
             }
@@ -90,6 +111,7 @@ test "without a database the texts wait in a file, and are stored when it works 
             with_desk(dir) {
                 let found = entries_when(all()) { e => e.len() == 2 }
                 assert found.len() == 2 && found[0].text == "two" && found[0].how == .Some(.Paste) && found[1].how is .None
+                assert found[0].wait_ms == .Some(700) && found[1].wait_ms is .None
             }
         }
         assert !std.sys.Fs.exists(side)?
@@ -216,6 +238,32 @@ test "words that cannot be cleaned out are said to be left, whatever the reason"
             let _ = store.migrate(crastu.history.details_schema())?
             crastu.desk_work.scrub()
             assert crastu.desk.Desk.wipe_status() is .Idle
+        }
+    }
+}
+
+test "a database and a side file from before the wait was noted go on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, jobs.Queue.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-desk")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.path().clone()
+        provide { sql.sqlite.Open(std.path.join(dir, store.DATABASE_FILE), .{}) } {
+            let _ = store.migrate(store.history_schema())?
+            let old = crastu.history.details_schema()
+            let _ = old.steps.try_remove(2)
+            let _ = store.migrate(old)?
+            let row = store.history_add(store.NewDictation { text: "old", app_id: .None, app_name: .None, language: .None, duration_ms: 1_000 })?
+            let _ = sql"INSERT INTO dictation_details (id, raw, how) VALUES ($row, 'um old', 'paste')".exec()?
+        }
+        let side = r#"[{"id":4,"text":"waits","raw":"waits","app_id":"a","app_name":"A","language":null,"duration_ms":1000,"key":"k1","how":"type"}]"#
+        std.sys.Fs.write(std.path.join(dir, crastu.history.WAITING_FILE), std.bytes.of_str(side))?
+        provide { crastu.desk.Live } {
+            with_desk(dir) {
+                let found = entries_when(all()) { e => e.len() == 2 }
+                assert found.len() == 2 && found[0].text == "waits" && found[1].raw == "um old"
+                assert found[0].how == .Some(.Type) && found[1].how == .Some(.Paste)
+                assert found[0].wait_ms is .None && found[1].wait_ms is .None
+            }
         }
     }
 }

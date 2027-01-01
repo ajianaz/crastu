@@ -1,0 +1,92 @@
+/// Semantic versions, as far as comparing two releases needs them (semver.org, 2.0.0, item 11).
+namespace update
+
+/// Longer than any real one. The text is shown, so it has an end.
+priv const LONGEST: u64 = 64
+
+@derive(Eq, Show)
+pub struct Version {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    /// The parts of `-beta.2`. Empty for a release.
+    pub pre: Vec<str> = []
+}
+
+/// Reads `1.2.3`, `v1.2.3-beta.2` or `1.2.3+build`. `.None` for anything else.
+pub fn read_version(text: str) -> Option<Version> {
+    if text.len() > LONGEST { return .None }
+    let bare = if text.starts_with("v") { text[1..text.len()].clone() } else { text.clone() }
+    let (rest, build) = halves(bare, "+")
+    if build is .Some(b) { if !are_parts(b, false) { return .None } }
+    let (core, pre) = halves(rest, "-")
+    if pre is .Some(p) { if !are_parts(p, true) { return .None } }
+    let numbers: Vec<u64> = []
+    for part in core.split(".") { numbers.push(number(part) ?? return .None) }
+    if numbers.len() != 3 { return .None }
+    let parts: Vec<str> = if pre is .Some(p) { [x.clone() for x in p.split(".")] } else { [] }
+    .Some(Version { major: numbers[0], minor: numbers[1], patch: numbers[2], pre: move parts })
+}
+
+priv fn halves(text: str, mark: str) -> (str, Option<str>) {
+    match try text.find(mark) {
+        .Ok(i) => (text[0..i].clone(), .Some(text[i + 1..text.len()].clone()))
+        .Err(_) => (text.clone(), .None)
+    }
+}
+
+/// A number without a sign and without zeros before it.
+priv fn number(text: str) -> Option<u64> {
+    if text.is_empty() || !is_numeric(text) || (text.len() > 1 && text.starts_with("0")) { return .None }
+    (try std.num.parse_u64(text)).ok()
+}
+
+priv fn is_numeric(text: str) -> bool {
+    for c in text.chars() { if c < '0' || c > '9' { return false } }
+    true
+}
+
+priv fn is_part(text: str) -> bool {
+    for c in text.chars() {
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-') { return false }
+    }
+    !text.is_empty()
+}
+
+/// Letters, digits and hyphens between dots. In a pre-release a number has no zeros before it.
+priv fn are_parts(text: str, strict: bool) -> bool {
+    for part in text.split(".") {
+        if !is_part(part) { return false }
+        if strict && is_numeric(part) && number(part) is .None { return false }
+    }
+    true
+}
+
+/// `1.2.3-beta.2`, without the build.
+pub fn Version.text(v: Version) -> str {
+    let core = "${v.major}.${v.minor}.${v.patch}"
+    if v.pre.is_empty() { core } else { "$core-${std.text.join(v.pre, ".")}" }
+}
+
+/// Whether `a` came after `b`.
+pub fn Version.is_newer_than(a: Version, b: Version) -> bool {
+    if a.major != b.major { return a.major > b.major }
+    if a.minor != b.minor { return a.minor > b.minor }
+    if a.patch != b.patch { return a.patch > b.patch }
+    // A release comes after its own pre-releases.
+    if a.pre.is_empty() || b.pre.is_empty() { return a.pre.is_empty() && !b.pre.is_empty() }
+    for i in 0..std.num.min(a.pre.len(), b.pre.len()) {
+        if a.pre[i] != b.pre[i] { return part_after(a.pre[i], b.pre[i]) }
+    }
+    a.pre.len() > b.pre.len()
+}
+
+/// Numbers by value and before words, words by their letters.
+priv fn part_after(a: str, b: str) -> bool {
+    match (is_numeric(a), is_numeric(b)) {
+        (true, true) => if a.len() != b.len() { a.len() > b.len() } else { a > b }
+        (true, false) => false
+        (false, true) => true
+        (false, false) => a > b
+    }
+}

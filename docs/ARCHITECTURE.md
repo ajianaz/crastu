@@ -34,6 +34,7 @@ pkg/ports              contracts
 | `pkg/store`, `pkg/jobs`, `pkg/logs` | Data folder, settings, schema and history; the job queue; the log folder of each run |
 | `pkg/dictation`, `pkg/cleanup`, `pkg/provider` | The dictation state machine; cleanup rules; the user's own language model over HTTP |
 | `pkg/models` | The model catalogue and the verified download |
+| `pkg/update` | Asks GitHub which release is the newest |
 | `pkg/ingest`, `pkg/proxy`, `pkg/clipper` | Facts about a video; smaller copies for the preview; suggestions and decisions |
 | `pkg/media`, `pkg/media_base` | `ports.Media` over an FFmpeg program; rules shared with `native/mac_media` |
 | `pkg/render`, `pkg/mix`, `pkg/check` | Picture, sound, and the check of a clip |
@@ -56,7 +57,7 @@ C and Objective-C live in `native/` only. `apps/crastu/main.blood` provides the 
 - one of the features `dictation`, `voice`, `clipper`, `timeline`, `ingest`, `proxy`, `mix` depends on another. The one exception is `clipper` on `timeline`;
 - a colour literal is in `apps` or `pkg/views`, or a font face or size is in `apps/crastu` or `pkg/views`, outside tests;
 - GPUI is named in the Blood code;
-- code outside `pkg/models`, `pkg/models/cli`, `pkg/provider` and `apps/crastu` can reach the network, a file there that does so never names `NetGate`, or C or Objective-C connects at all (`scripts/ci/network-rule.sh`).
+- code outside `pkg/models`, `pkg/models/cli`, `pkg/provider`, `pkg/update` and `apps/crastu` can reach the network, a file there that does so never names `NetGate`, or C or Objective-C connects at all (`scripts/ci/network-rule.sh`).
 
 These are text checks. They do not look at `caps` or dependencies of the apps, at features outside that list (`check`, `render`, `tools`, ...), at licences, or at whether C stays in `native/`. Review covers those.
 
@@ -74,6 +75,7 @@ The interface's thread runs `apps/crastu/app.blood`. Each round polls the hotkey
 | engines | Job slots (3 CPU, 1 GPU, 1 for copies), 2 readers of films with a connection each, 1 for speech in files | `engines.blood` |
 | addresses | Looks up the cleanup server's address when a recording starts | `text_model.blood` |
 | keys, trials | The Keychain; the "test" button of the cleanup model | `keys.blood`, `trials.blood` |
+| updates | The check for a newer version, when asked or once a day | `updates.blood` |
 | host | Answers agents, one task per connection | `host_switch.blood`, `agent_host.blood` |
 | player | Two tasks: sound, whose clock leads, and picture | `apps/film/playing.blood` |
 | journal | Writes the log folder (started in `main.blood`) | `journal.blood` |
@@ -95,11 +97,11 @@ Only one app runs per data folder (`single.blood`, `app.lock`). A second start a
 
 ### A dictation
 
-1. Key down: `Inserter.focused` notes the app in front and the microphone opens. Without an installed model it refuses (`GuardedMic`, `speech.blood`).
+1. Key down: `Inserter.focused` notes the app in front and the microphone opens. Without an installed model it refuses (`GuardedMic`, `speech.blood`). With "Keep the microphone ready" on (off by default) it is open already, and the recording begins with the 400 ms before the key and everything since, which are kept in memory only (`pkg/dictation/warm.blood`).
 2. `pkg/dictation/driver.blood` collects samples, mono at 16 kHz. `machine.blood` holds the rules, without I/O.
 3. Key up: the recording goes to the speech thread and through Whisper (`native/sherpa`). There is no partial text.
-4. `Cleaner` applies the rules of `pkg/cleanup`, with a style for the app in front and the user's vocabulary. If the user has set up a language model, it is asked with a limit of 2 s. On any failure the rules' text is used.
-5. The text goes to the history first and is then inserted: paste with the clipboard restored, or typing (`native/mac_input`).
+4. `Cleaner` applies the rules of `pkg/cleanup`, with a style for the app in front (the user's choice, else `Style.for_app`) and the user's dictionary (`dictation.vocabulary`). If the user has set up a language model and allows it in this app, it is asked with a limit of 2 s. On any failure the rules' text is used.
+5. The text goes to the history first and is then inserted: paste with the clipboard restored, or typing (`native/mac_input`). The time from the key up until then is kept with the entry (`pkg/dictation/wait.blood`), shown in History and written to the log as `wait_ms`.
 
 A text that could not be inserted is kept for another try. A recording that gave no text stays in memory for a limited time, so that it can be transcribed again.
 
@@ -155,10 +157,11 @@ Crastu creates the database for the user only (0600). The recorded sound of a di
 
 ## Network and Offline
 
-There is no telemetry, and no update check yet. The app opens connections for two things:
+There is no telemetry. The app opens connections for three things:
 
 - **Model downloads**, when the user asks (`pkg/models`): https only, also after redirects.
 - **The user's language model**, if one is set up (`pkg/provider`, `apps/crastu/text_model.blood`): for cleanup, for scoring clips and for the test in Settings. This includes looking up its address. Plain http is allowed only to this computer.
+- **The check for updates** (`pkg/update`, `apps/crastu/updates.blood`): one request to GitHub's releases when the user presses the button, or once a day when they turned that on (off by default). It carries nothing about the user, the version or the computer. The answer is a version number; nothing is downloaded, and the button opens a fixed page.
 
 Each request first asks `ports.NetGate`. With Offline on, the gate (`pkg/core/net.blood`) refuses, naming the purpose and the host only. Offline comes from `CRASTU_OFFLINE`, which locks the switch, else from the settings. Settings that cannot be read count as Offline. Turning it on cancels running downloads. A cleanup already on its way may finish.
 
@@ -182,7 +185,7 @@ Faces, text in pictures and named sounds come from macOS only. Elsewhere sounds 
 
 ## Known limits
 
-- **Nobody has used it on a Mac yet.** Every automatic test passes on macOS 15; [MAC-TEST.md](MAC-TEST.md) lists what a person must check. Latency and preview speed are not measured there.
+- **Nobody has used it on a Mac yet.** Every automatic test passes on macOS 15; [MAC-TEST.md](MAC-TEST.md) lists what a person must check. Latency and preview speed are not measured there yet; History shows the latency of each dictation.
 - The app is signed ad hoc and not notarised. macOS blocks the first start and may ask for permissions again after each build.
 - Apple Silicon and macOS 15 or later only.
 - Dictation stands still while the file dialog is open.

@@ -6,7 +6,7 @@
 #   network-rule.sh [ROOT]      checks a tree, the repository by default
 #   network-rule.sh --self-test checks that planted cases are caught
 set -u
-gated="pkg/models pkg/models/cli pkg/provider apps/crastu"
+gated="pkg/models pkg/models/cli pkg/provider pkg/update apps/crastu"
 # Only names the layers for others to provide.
 layers_only="pkg/models/online.blood"
 

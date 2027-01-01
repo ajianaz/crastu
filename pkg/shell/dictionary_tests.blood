@@ -1,0 +1,129 @@
+namespace shell
+
+priv fn open_words() -> State needs { Ready } {
+    let s = open_window()
+    send(mut s, .Do(.OpenSettings(.Dictation)))
+    let _ = exchange(mut s, 0)
+    s
+}
+
+priv fn book(s: State) -> DictionaryPart {
+    let assert .Some(p) = s.dictation_settings().cleanup
+    p.dictionary
+}
+
+priv fn rows(s: State) -> Vec<str> { [r.word.clone() for r in book(s).rows] }
+
+/// Types a word and presses Enter.
+priv fn write(mut s: State, word: str) needs { Ready } {
+    send(mut s, .Cleanup(.WordTyped(word.clone())))
+    send(mut s, book(s).buttons[0].msg.clone())
+}
+
+test "words are added, changed and removed, stored as a list and read again" {
+    provide { Fake } {
+        let s = open_words()
+        assert rows(s).is_empty() && !book(s).buttons[0].enabled && book(s).field.error is .None
+        write(mut s, "  Uteke ")
+        write(mut s, "git\tHub   Actions")
+        assert rows(s) == ["git Hub Actions", "Uteke"] && book(s).field.text == ""
+        assert stored(WORDS_KEY) == .Some(r#"["Uteke","git Hub Actions"]"#)
+        // Changed in its place, and only once it is saved.
+        send(mut s, book(s).rows[0].edit.msg.clone())
+        assert book(s).field.text == "git Hub Actions" && book(s).field.label.contains("git Hub Actions")
+        send(mut s, .Cleanup(.WordTyped("GitHub Actions")))
+        assert start().cleanup.words.words == ["Uteke", "git Hub Actions"]
+        send(mut s, book(s).buttons[0].msg.clone())
+        assert start().cleanup.words.words == ["Uteke", "GitHub Actions"] && book(s).field.text == ""
+        send(mut s, book(s).rows[1].remove.msg.clone())
+        assert rows(s) == ["GitHub Actions"]
+        send(mut s, book(s).rows[0].remove.msg.clone())
+        assert stored(WORDS_KEY) is .None && !book(s).empty.is_empty()
+    }
+}
+
+test "a word that is there already, says nothing or is too long is refused with the reason" {
+    provide { Fake } {
+        let s = open_words()
+        write(mut s, "Uteke")
+        for (typed, why) in [("uteke", "already"), ("?!", "letters"), (std.text.repeat("x", 61), "60")] {
+            write(mut s, typed)
+            assert book(s).field.error is .Some(e) && e.contains(why)
+            assert rows(s) == ["Uteke"] && !book(s).buttons[0].enabled
+        }
+        // Another case of the same word is a change, not a repetition.
+        send(mut s, book(s).rows[0].edit.msg.clone())
+        write(mut s, "UTEKE")
+        assert rows(s) == ["UTEKE"]
+        // Words of other scripts are words.
+        write(mut s, "ꦲꦏ꧀ꦱꦫ")
+        assert rows(s).len() == 2
+        send(mut s, book(s).rows[0].edit.msg.clone())
+        send(mut s, book(s).buttons[1].msg.clone())
+        assert book(s).field.text == "" && book(s).buttons.len() == 1
+    }
+}
+
+test "the dictionary has room for so many words, and a full one can still be changed" {
+    provide { Fake } {
+        let many = [std.json.encode("word$i") for i in 0..WORDS_MAX]
+        change() { mut w => w.settings.push(line(WORDS_KEY, "[${std.text.join(many, ",")}]")) }
+        let s = open_words()
+        write(mut s, "one more")
+        assert book(s).field.error is .Some(e) && e.contains("full") && rows(s).len() == WORDS_MAX
+        send(mut s, .Cleanup(.EditWord("word7")))
+        write(mut s, "Word Seven")
+        assert rows(s).contains("Word Seven") && rows(s).len() == WORDS_MAX
+    }
+}
+
+test "a word that cannot be saved stays in the field and not in the list" {
+    provide { Fake } {
+        let s = open_words()
+        change() { mut w => w.broken = ["put"] }
+        write(mut s, "Uteke")
+        assert rows(s).is_empty() && book(s).field.text == "Uteke" && only_toast(s).contains("nothing changed")
+    }
+}
+
+test "what a person wrote into the file is read word by word, and the rest stays there" {
+    assert read_words(r#"["Uteke"," ","uteke",7,"Crastu"]"#).words == ["Uteke", "Crastu"]
+    assert read_words("null") == WordList {} && read_words(r#"["a\nb"]"#).words == ["a b"]
+    provide { Fake } {
+        change() { mut w => w.settings.push(line(WORDS_KEY, r#"["Uteke",{"say":"krastu"}]"#)) }
+        let s = open_words()
+        write(mut s, "Crastu")
+        assert stored(WORDS_KEY) == .Some(r#"["Uteke","Crastu",{"say":"krastu"}]"#)
+    }
+}
+
+test "without the cleanup the page says that the dictionary does nothing" {
+    provide { Fake } {
+        let s = open_words()
+        assert book(s).note is .None
+        send(mut s, .Cleanup(.SetRules(false)))
+        assert book(s).note is .Some(_)
+    }
+}
+
+test "a word is added next to the dictation where it came out wrong" {
+    provide { Fake } {
+        change() { mut w => w.history = [entry("1", 1, 9, "Slack", "ask you take"), entry("2", 1, 8, "Slack", "x")] }
+        let s = open_window()
+        send(mut s, .History(.Select("1")))
+        let assert .Some(i) = s.dictation_page().inspector
+        assert i.actions[1].label == "Add to dictionary" && i.word is .None
+        assert update(mut s, i.actions[1].msg.clone()) == .Some(.EntryWord)
+        send(mut s, .History(.WordTyped("Uteke")))
+        let assert .Some(open) = s.dictation_page().inspector
+        let assert .Some(w) = open.word
+        assert w.field.text == "Uteke" && w.buttons[0].enabled
+        // It belongs to this entry only.
+        send(mut s, .History(.Select("2")))
+        assert s.dictation_page().inspector is .Some(other) && other.word is .None
+        send(mut s, .History(.Select("1")))
+        assert update(mut s, w.buttons[0].msg.clone()) == .Some(.AddWord)
+        assert start().cleanup.words.words == ["Uteke"] && only_toast(s).contains("Uteke")
+        assert s.dictation_page().inspector is .Some(after) && after.word is .None
+    }
+}

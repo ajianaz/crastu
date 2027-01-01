@@ -20,11 +20,15 @@ pub struct HistoryEntry {
     pub language: Option<str>
     /// `.None` when the text could not be inserted.
     pub how: Option<ports.InsertMethod>
+    /// From the end of the recording until the text went into the app. `.None` when that is not known.
+    pub wait_ms: Option<u32> = .None
 }
 
 @derive(Eq)
 pub struct HistoryState {
     pub entries: Vec<HistoryEntry> = []
+    /// The apps in the whole history, the last one first.
+    pub apps: Vec<SeenApp> = []
     pub today: Option<std.time.Date> = .None
     pub search: str = ""
     /// Only this app. `.None` shows all.
@@ -39,6 +43,8 @@ pub struct HistoryState {
     pub spare_seconds: Option<u32> = .None
     /// The run on its way is a deletion, not another try to clear the files.
     priv wiping: bool = false
+    /// The entry with the open field for a word, and what is typed there.
+    priv draft: Option<(str, WordDraft)> = .None
 }
 
 /// Send `Refresh` when a dictation has been stored.
@@ -49,6 +55,11 @@ pub enum HistoryMsg {
     ShowRaw { on: bool }
     Select { id: str }
     Copy { id: str }
+    /// Opens the field for a word of the dictionary.
+    AskWord { id: str }
+    WordTyped { text: str }
+    SaveWord
+    CancelWord
     AskDelete { id: str }
     AskDeleteAll
     /// Another try to get deleted words out of the files.
@@ -82,6 +93,8 @@ pub struct Inspector {
     pub cleaned: str
     pub raw_title: str
     pub raw: str
+    /// The open field for a word of the dictionary.
+    pub word: Option<WordPart>
     pub actions: Vec<Button>
 }
 
@@ -99,6 +112,8 @@ pub struct DictationPage {
     /// `.None` while there is nothing to delete.
     pub delete_all: Option<Button>
     pub notice: Option<Notice>
+    /// A newer Crastu is out.
+    pub update: Option<Notice>
     /// The last recording has no text, and can still get one.
     pub spare: Option<Notice>
     /// Deleted words may still be in the files.
@@ -146,6 +161,7 @@ pub fn State.dictation_page(s: State) -> DictationPage {
                 action: .Some(button(.Secondary, "Try now", .History(.ScrubWords)))
             })
         } else { .None }
+        update: update_notice(s)
         notice: match h.unread {
             .Some(why) => .Some(Notice {
                 tone: .Danger
@@ -160,7 +176,7 @@ pub fn State.dictation_page(s: State) -> DictationPage {
                 .Some(Empty { title: "No dictations yet", text: "${try_it(s.shortcut)} Your text appears here." })
             } else { .Some(Empty { title: "No dictation matches", text: "Try other words, or show all apps." }) }
         days
-        inspector: history_inspector(h)
+        inspector: history_inspector(s)
         inspector_empty: "Nothing is selected."
     }
 }
@@ -241,7 +257,8 @@ priv fn history_apps(h: HistoryState) -> Vec<NavItem> {
 }
 
 /// The selected entry, unless the filter or the search hides it.
-priv fn history_inspector(h: HistoryState) -> Option<Inspector> {
+priv fn history_inspector(s: State) -> Option<Inspector> {
+    let h = s.history
     let .Some(id) = h.selected else { return .None }
     let .Some(i) = h.entries.find_index({ e => e.id == id }) else { return .None }
     let e = h.entries[i]
@@ -249,6 +266,7 @@ priv fn history_inspector(h: HistoryState) -> Option<Inspector> {
     let detail = length_text(e.seconds)
     if e.language is .Some(code) { detail = "${language_name(code)}, $detail" }
     detail.push(match e.how { .Some(.Paste) => ", pasted", .Some(.Type) => ", typed", .None => ", not inserted" })
+    if e.how is .Some(_) && e.wait_ms is .Some(ms) { detail.push(" ${wait_text(ms)} after you stopped") }
     .Some(Inspector {
         id: id.clone()
         title: "${e.app}, ${clock_text(e.at)}"
@@ -257,11 +275,19 @@ priv fn history_inspector(h: HistoryState) -> Option<Inspector> {
         raw_title: "Raw transcript"
         cleaned: e.text.clone()
         raw: e.raw.clone()
+        word: word_part(s, id)
         actions: [
             button(.Secondary, "Copy", .History(.Copy(id.clone())))
+            button(.Secondary, "Add to dictionary", .History(.AskWord(id.clone())))
             button(.QuietDanger, "Delete entry", .History(.AskDelete(id.clone())))
         ]
     })
+}
+
+/// Tenths of a second, rounded up: a wait never looks shorter than it was.
+priv fn wait_text(ms: u32) -> str {
+    let tenths = (ms.to_u64() + 99) / 100
+    "${tenths / 10}.${tenths % 10} s"
 }
 
 priv fn day_label(at: std.time.DateTime, today: Option<std.time.Date>) -> str {
@@ -285,7 +311,7 @@ priv fn language_name(code: str) -> str {
     match code { "id" => "Indonesian", "en" => "English", "ms" => "Malay", "jv" => "Javanese", "su" => "Sundanese", _ => code.clone() }
 }
 
-priv fn update_history(mut s: State, move msg: HistoryMsg) needs { History, Desktop } {
+priv fn update_history(mut s: State, move msg: HistoryMsg) needs { Settings, History, Desktop } {
     match move msg {
         .SearchTyped { text } => { s.history.search = move text; refresh_history(mut s) }
         .FilterApp { app } => s.history.app = move app
@@ -295,6 +321,10 @@ priv fn update_history(mut s: State, move msg: HistoryMsg) needs { History, Desk
             let text = s.history.version(s.history.entries[i])
             copy_text(mut s, text, "Copied.")
         }
+        .AskWord { id } => ask_word(mut s, move id)
+        .WordTyped { text } => if s.history.draft is .Some((id, d)) { s.history.draft = .Some((id.clone(), WordDraft { typed: move text, ..d.clone() })) }
+        .SaveWord => save_entry_word(mut s)
+        .CancelWord => close_entry_word(mut s)
         .AskDelete { id } => if s.history.entries.any({ e => e.id == id }) { ask(mut s, .DeleteEntry(move id)) }
         .AskDeleteAll => if s.history.has_any() && !(s.history.wipe is .Running) { ask(mut s, .DeleteAll) }
         .ScrubWords => if s.history.wipe is .WordsLeft { s.history.wipe = .Running; s.wishes.push(.ScrubWords) }
@@ -305,6 +335,7 @@ priv fn update_history(mut s: State, move msg: HistoryMsg) needs { History, Desk
 /// A failure keeps the list.
 priv fn refresh_history(mut s: State) needs { History } {
     s.history.today = .Some(History.today())
+    s.history.apps = History.apps()
     try {
         s.history.entries = History.find(s.history.search.trim(), HISTORY_LIMIT)?
         s.history.unread = .None
@@ -336,6 +367,7 @@ priv fn follow_wipe(mut s: State, move now: WipeStatus) {
         match now {
             .Idle | .WordsLeft => {
                 s.history.entries = []
+                s.history.apps = []
                 s.history.selected = .None
                 if now is .Idle { succeed(mut s, "All dictations were deleted.") }
             }

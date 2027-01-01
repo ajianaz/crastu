@@ -1,0 +1,107 @@
+/// Settings, About: whether there is a newer Crastu. It shows the version and opens the page of the
+/// releases; it never downloads or installs anything.
+namespace shell
+
+/// Asks for the newest release, on another thread.
+pub service Updates {
+    /// Starts to ask now. Every check ends with an outcome.
+    fn check_updates();
+    /// Called in every `exchange`. With `daily` the app asks by itself when the last answer is a day old.
+    fn consider_updates(daily: bool);
+    /// The outcome of a check, once.
+    fn take_update() -> Option<UpdateResult>;
+}
+
+@derive(Eq, Show)
+pub struct UpdateResult {
+    /// False for a check that the app made by itself.
+    pub asked: bool
+    pub outcome: UpdateOutcome
+}
+
+@derive(Eq, Show)
+pub enum UpdateOutcome {
+    Newest
+    Newer { version: str }
+    NoRelease
+    Failed { reason: str }
+}
+
+priv const DAILY_KEY: str = "updates.daily"
+
+/// The page that the button opens. Nothing from an answer is opened.
+pub const RELEASES_PAGE: str = "https://github.com/ajianaz/crastu/releases/latest"
+
+pub struct UpdatesState {
+    pub daily: bool = false
+    pub checking: bool = false
+    /// The last outcome of this run.
+    pub last: Option<UpdateOutcome> = .None
+    /// The app found a newer version by itself, so the first page says it too.
+    priv found_alone: bool = false
+}
+
+priv fn load_updates() -> UpdatesState needs { Settings } {
+    UpdatesState { daily: Settings.get(DAILY_KEY) == Option.Some("true") }
+}
+
+@derive(Eq, Show)
+pub struct UpdatesPart {
+    pub title: str
+    pub check: Button
+    /// `.None` while there is nothing newer.
+    pub open: Option<Button>
+    pub result: Option<(Tone, str)>
+    pub about: str
+    pub daily: Switch
+}
+
+priv fn open_releases() -> Button { button(.Secondary, "Open the release page", .About(.OpenReleases)) }
+
+priv fn updates_part(s: State) -> UpdatesPart {
+    let u = s.updates
+    let newer: Option<str> = if u.last is .Some(.Newer { version }) { .Some(version.clone()) } else { .None }
+    UpdatesPart {
+        title: "Updates"
+        check: Button { label: if u.checking { "Checking" } else { "Check for updates" }, kind: .Secondary, enabled: !u.checking && !s.offline, msg: .About(.CheckUpdates) }
+        open: if newer is .Some(_) { .Some(open_releases()) } else { .None }
+        result: if s.offline && newer is .None { .Some((Tone.Neutral, "Offline is on, so Crastu does not ask.")) }
+            else if u.checking { .Some((Tone.Neutral, "Asking GitHub")) }
+            else { match u.last {
+                .None => .None
+                .Some(.Newest) => .Some((Tone.Accent, "This is the newest version."))
+                .Some(.NoRelease) => .Some((Tone.Neutral, "No version has been released yet."))
+                .Some(.Newer { version }) => .Some((Tone.Accent, "Crastu ${clean(version, 64)} is out. This is ${s.about.version}."))
+                .Some(.Failed { reason }) => .Some((Tone.Danger, "Could not check: ${clean(reason, VALUE_MAX)}"))
+            } }
+        about: "Asks GitHub which release is the newest. The request carries nothing about you or this computer; GitHub sees your network address, as every website does. Crastu does not download or install updates."
+        daily: Switch { label: "Check once a day", on: u.daily, enabled: true, msg: .About(.SetDaily(!u.daily)) }
+    }
+}
+
+/// What the first page says after a check that nobody asked for.
+priv fn update_notice(s: State) -> Option<Notice> {
+    if !s.updates.found_alone { return .None }
+    let .Some(.Newer { version }) = s.updates.last else { return .None }
+    .Some(Notice {
+        tone: .Accent
+        title: "Crastu ${clean(version, 64)} is out."
+        text: "You have ${s.about.version}. Download the new version from its page when it suits you."
+        action: .Some(open_releases())
+    })
+}
+
+/// Passes on the news of `Updates`. True when a page has something new.
+priv fn follow_updates(mut s: State) -> bool needs { Updates } {
+    Updates.consider_updates(s.updates.daily)
+    let moved = false
+    while Updates.take_update() is .Some(r) {
+        moved = true
+        if r.asked { s.updates.checking = false }
+        // A check by itself that failed is tried again, and nobody waits for it.
+        else if r.outcome is .Failed { .. } { continue }
+        s.updates.found_alone = !r.asked
+        s.updates.last = .Some(r.outcome.clone())
+    }
+    moved
+}

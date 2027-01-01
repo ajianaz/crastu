@@ -1,0 +1,129 @@
+/// When the app asks by itself, and what an answer means. What is sent is tested in `pkg/update`.
+namespace crastu.updates_tests
+
+const DAY: i64 = 86_400
+
+fn pass(seconds: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.seconds(seconds)) }
+
+/// Answers the check that runs, as the thread would.
+fn answer(outcome: shell.UpdateOutcome) -> Option<shell.UpdateResult> needs { crastu.updates.Checks, shell.Updates } {
+    let assert .Some(run) = crastu.updates.Checks.next()
+    crastu.updates.Checks.finish(run, outcome)
+    shell.Updates.take_update()
+}
+
+test "the app asks by itself once a day at most, only when told to, and never while Offline is on" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, crastu.prefs.Stored(store.Settings.in_memory(), true), core.NetGate(false), crastu.updates.Live, crastu.updates.ShellUpdates } {
+        pass(1_000 * DAY)
+        shell.Updates.consider_updates(false)
+        assert crastu.updates.Checks.is_free()
+        core.NetSwitch.set_offline(true)
+        shell.Updates.consider_updates(true)
+        assert crastu.updates.Checks.is_free()
+        core.NetSwitch.set_offline(false)
+        shell.Updates.consider_updates(true)
+        assert !crastu.updates.Checks.is_free()
+        assert answer(.Newest) == .Some(shell.UpdateResult { asked: false, outcome: .Newest })
+        pass(DAY - 60)
+        shell.Updates.consider_updates(true)
+        assert crastu.updates.Checks.is_free()
+        // Asked by the user, it also counts for the day.
+        shell.Updates.check_updates()
+        assert answer(.NoRelease) is .Some(r) && r.asked
+        pass(120)
+        shell.Updates.consider_updates(true)
+        assert crastu.updates.Checks.is_free()
+        pass(DAY)
+        shell.Updates.consider_updates(true)
+        assert !crastu.updates.Checks.is_free()
+    } }
+}
+
+test "a failed check by itself is tried again after an hour, and the user can ask at once" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, crastu.prefs.Stored(store.Settings.in_memory(), true), core.NetGate(false), crastu.updates.Live, crastu.updates.ShellUpdates } {
+        shell.Updates.consider_updates(true)
+        assert answer(.Failed { reason: "no network" }) is .Some(_)
+        pass(3_000)
+        shell.Updates.consider_updates(true)
+        assert !crastu.updates.Checks.is_free() && crastu.updates.Checks.take() is .None
+        shell.Updates.check_updates()
+        assert answer(.Newest) is .Some(r) && r.asked
+    } }
+}
+
+test "a check that hangs ends by itself, and its late answer counts for nothing" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, crastu.updates.Live } {
+        crastu.updates.Checks.start(true)
+        // A second click does not start another.
+        crastu.updates.Checks.start(true)
+        let run = crastu.updates.Checks.next()
+        assert run == .Some(1) && crastu.updates.Checks.take() is .None
+        pass(20)
+        assert crastu.updates.Checks.take() is .Some(r) && r.outcome is .Failed { .. }
+        crastu.updates.Checks.finish(1, .Newest)
+        assert crastu.updates.Checks.take() is .None
+    } }
+}
+
+/// Settings on a full disk.
+layer Full: crastu.prefs.Prefs {
+    fn readable() -> bool { true }
+    fn value(_key: str) -> Option<std.json.Value> { .None }
+    fn put(_key: str, _value: Option<std.json.Value>) fails { ports.Failure } { fail ports.Failure { kind: .Internal, message: "the disk is full" } }
+}
+
+test "an answer that cannot be saved still counts for the day" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, Full, core.NetGate(false), crastu.updates.Live, crastu.updates.ShellUpdates } {
+        for outcome in [shell.UpdateOutcome.Newest, .NoRelease, .Newer { version: "9.0.0" }] {
+            shell.Updates.consider_updates(true)
+            assert answer(outcome) is .Some(_)
+            for _ in 0..50u64 {
+                shell.Updates.consider_updates(true)
+                assert crastu.updates.Checks.is_free()
+                pass(60)
+            }
+            pass(DAY)
+        }
+    } }
+}
+
+test "a check that nobody waits for is not sent" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, crastu.updates.Live } {
+        // The thread was busy with something that hung.
+        crastu.updates.Checks.start(true)
+        pass(20)
+        assert crastu.updates.Checks.take() is .Some(_)
+        crastu.updates.Checks.start(true)
+        assert crastu.updates.Checks.next() == .Some(2)
+        pass(20)
+        crastu.updates.Checks.start(true)
+        crastu.updates.Checks.close()
+        assert crastu.updates.Checks.next() is .None
+    } }
+}
+
+test "a click while the app asks by itself gets that answer" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, crastu.updates.Live } {
+        crastu.updates.Checks.start(false)
+        crastu.updates.Checks.start(true)
+        crastu.updates.Checks.finish(crastu.updates.Checks.next() ?? 0, .Newest)
+        assert crastu.updates.Checks.take() == .Some(shell.UpdateResult { asked: true, outcome: .Newest })
+    } }
+}
+
+test "the thread goes through the gate and passes its refusal on" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()), core.NetGate(true), crastu.updates.Live } {
+        crastu.updates.Checks.start(true)
+        crastu.updates.Checks.close()
+        crastu.updates.serve("0.1.0")
+        assert crastu.updates.Checks.take() is .Some(r) && r.outcome is .Failed { reason } && reason.contains("Offline")
+    }
+}
+
+test "the newest release is compared with this version" {
+    let found: fn(str) -> Result<Option<update.Version>, ports.Failure> = { text => .Ok(update.read_version(text)) }
+    assert crastu.updates.judge(found("0.2.0"), crastu.start.VERSION) is .Newer { version } && version == "0.2.0"
+    assert crastu.updates.judge(found(crastu.start.VERSION), crastu.start.VERSION) == .Newest
+    assert crastu.updates.judge(found("0.1.0"), "0.2.0-beta.1") == .Newest
+    assert crastu.updates.judge(.Ok(.None), "0.1.0") == .NoRelease
+}

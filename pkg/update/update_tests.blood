@@ -1,0 +1,123 @@
+/// The check against a server on this machine that gives one canned answer. No request leaves it.
+namespace update
+
+priv layer Gate.Open: ports.NetGate {
+    fn check(_what: str, _url: str) fails { ports.Failure } {}
+}
+
+priv layer Gate.Closed: ports.NetGate {
+    fn check(what: str, url: str) fails { ports.Failure } {
+        assert what == PURPOSE && url == ADDRESS
+        fail ports.Failure { kind: .Offline, message: "Offline is on" }
+    }
+}
+
+/// The lines a request may have.
+priv const KNOWN: [str; 7] = ["get /latest http/1.1", "host", "user-agent", "accept", "accept-encoding", "connection", "content-length"]
+
+priv fn here() -> http.ClientFetchConfig { http.ClientFetchConfig { allow_http: true, allow_private_ips: true } }
+
+priv struct Seen { answer: Result<Option<Version>, ports.Failure>, request: str }
+
+/// Asks a server that answers with `reply` as it is. An empty one closes the connection.
+priv fn asked(reply: str) -> Seen needs { std.sys.Host, std.tasks.Tasks, tls.Tls } {
+    provide { http.DnsLookup, Gate.Open, http.ClientFetch(here()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 }) catch { _ => { assert false; return Seen { answer: .Ok(.None), request: "" } } }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) catch { _ => { assert false; return Seen { answer: .Ok(.None), request: "" } } }
+        let request = ""
+        let answer: Result<Option<Version>, ports.Failure> = .Ok(.None)
+        scope {
+            let server = fork { serve(listener, reply) ?? "" }
+            answer = try ask("http://127.0.0.1:$port/latest")
+            request = server.join_ok()
+        }
+        Seen { answer: move answer, request: move request }
+    }
+}
+
+priv fn serve(listener: std.os.Fd, reply: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let got = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(got.view_of()).contains("\r\n\r\n") {
+        if std.sys.Net.recv(peer, mut got)? == 0 { break }
+    }
+    if !reply.is_empty() { std.sys.Net.send(peer, reply)? }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+priv fn page(status: str, body: str) -> str { "HTTP/1.1 $status\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
+
+priv fn version(text: str) -> Version {
+    let assert .Some(v) = read_version(text)
+    v
+}
+
+test "the newest release is read, and the request says nothing about the user" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
+        let seen = asked(page("200 OK", r#"{"url":"https://x","tag_name":"v0.2.0","draft":false,"assets":[{"name":"Crastu.dmg"}],"body":"Notes"}"#))
+        assert seen.answer == .Ok(.Some(version("0.2.0")))
+        let lines = [std.text.lower(l) for l in seen.request.trim().split("\r\n")]
+        assert lines[0] == "get /latest http/1.1" && lines.contains("user-agent: crastu")
+        for l in lines {
+            let name = (l.split(":"))[0]
+            assert KNOWN.any { k => k == name }
+        }
+    }
+}
+
+test "no release, a limit, an error, a redirect and broken answers are told apart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
+        assert asked(page("404 Not Found", "{}")).answer == .Ok(.None)
+        for status in ["403 Forbidden", "429 Too Many Requests"] {
+            assert asked(page(status, "{}")).answer is .Err(f) && f.message.contains("in an hour")
+        }
+        assert asked(page("500 Oops", "")).answer is .Err(f) && f.message.contains("500")
+        assert asked("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n").answer is .Err(f) && f.message.contains("302")
+        for body in ["", "<html>", "[]", "{}", r#"{"tag_name":7}"#, r#"{"tag_name":"newest"}"#, r#"{"tag_name":"v9.9.9 <b>"}"#] {
+            assert asked(page("200 OK", body)).answer == .Err(unreadable())
+        }
+        assert asked("").answer is .Err(_)
+        assert asked("HTTP/1.1 200 OK\r\nContent-Length: 2000000\r\n\r\n").answer is .Err(_)
+    }
+}
+
+test "an endless answer is not read to its end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
+        let long = "x".repeat(MAX_ANSWER_BYTES + 1)
+        assert asked(page("200 OK", "{\"tag_name\":\"v1.0.0\",\"body\":\"$long\"}")).answer is .Err(_)
+    }
+}
+
+test "with Offline on nothing is sent" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Gate.Closed } {
+        assert (try latest()) is .Err(f) && f.kind == ports.FailureKind.Offline && f.message == "Offline is on"
+    }
+}
+
+test "nobody there is said in words without the address" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, Gate.Open, http.ClientFetch(here()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        let found = try std.sys.Net.local_port(listener)
+        std.sys.Net.close_quiet(move listener)
+        let port = found?
+        assert (try ask("http://127.0.0.1:$port/latest")) is .Err(f) && f.message == "Could not reach GitHub" && f.kind == ports.FailureKind.Offline
+    }
+}
+
+test "versions are in the order of semver.org" {
+    let order = ["0.1.0-0", "0.1.0-alpha", "0.1.0-alpha.1", "0.1.0-alpha.beta", "0.1.0-beta", "0.1.0-beta.2", "0.1.0-beta.11", "0.1.0-rc.1", "v0.1.0", "0.1.1", "0.2.0", "0.10.0-rc.1", "0.10.0", "1.0.0", "10.0.0"]
+    for i in 0..order.len() {
+        for j in 0..order.len() { assert version(order[i]).is_newer_than(version(order[j])) == (i > j) }
+    }
+    assert !version("1.0.0+b").is_newer_than(version("1.0.0+a")) && !version("1.0.0+a").is_newer_than(version("1.0.0+b"))
+    assert version("v1.2.3-beta.2+5").text() == "1.2.3-beta.2"
+}
+
+test "what is not a version is refused" {
+    for text in ["", "v", "1", "1.2", "1.2.3.4", "01.2.3", "1.2.x", "1.2.-3", " 1.2.3", "1.2.3-", "1.2.3-a..b", "1.2.3-01", "1.2.3+", "1.2.3-ü", "99999999999999999999.0.0", "vv1.2.3"] {
+        assert read_version(text) is .None
+    }
+    assert read_version("1.2.3-${"a".repeat(80)}") is .None
+}

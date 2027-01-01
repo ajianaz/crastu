@@ -20,6 +20,7 @@ priv const LANGUAGE_KEY: str = "dictation.language"
 /// choose among a few. More of them would not fit in one row.
 priv const LANGUAGES: [str; 5] = ["id", "en", "ms", "jv", "su"]
 priv const RULES_KEY: str = "cleanup.rules"
+priv const KEEP_MIC_KEY: str = "dictation.keep_microphone"
 /// The kind of server. Present only while the model is on.
 priv const PROVIDER_KEY: str = "cleanup.provider"
 /// The same, also while it is off.
@@ -47,6 +48,11 @@ pub struct CleanupState {
     /// The language of every dictation. Empty: detected.
     pub language: str = ""
     pub rules: bool = true
+    /// The microphone stays open between dictations, so that the first word is whole. Off unless the user says so.
+    pub keep_mic: bool = false
+    /// What the user chose for single apps.
+    pub apps: AppRules = AppRules {}
+    pub words: WordList = WordList {}
     pub model_on: bool = false
     pub kind: ServerKind = .OpenAi
     /// As stored.
@@ -56,6 +62,7 @@ pub struct CleanupState {
     /// What is typed in the fields.
     priv typed_url: str = ""
     priv typed_model: str = ""
+    priv draft: WordDraft = WordDraft {}
     priv typed_key: Secret = Secret { token: "" }
     /// The field for a new key is open while one is saved.
     priv replacing: bool = false
@@ -70,6 +77,16 @@ pub enum CleanupMsg {
     /// Empty goes back to detecting it.
     ChooseLanguage { code: str }
     SetRules { on: bool }
+    SetAppRule { rule: AppRule }
+    ForgetUnreadApps
+    WordTyped { text: str }
+    /// Puts a word of the dictionary into the field.
+    EditWord { word: str }
+    /// Stores what is in the field.
+    SaveWord
+    CancelWord
+    RemoveWord { word: str }
+    SetKeepMic { on: bool }
     SetModel { on: bool }
     SetKind { kind: ServerKind }
     UrlTyped { text: str }
@@ -87,6 +104,9 @@ priv fn load_cleanup() -> CleanupState needs { Settings } {
     let c = CleanupState { speech_model: text_setting(SPEECH_KEY) ?? DEFAULT_SPEECH }
     c.language = text_setting(LANGUAGE_KEY) ?? ""
     c.rules = Settings.get(RULES_KEY) != Option.Some("false")
+    c.keep_mic = Settings.get(KEEP_MIC_KEY) == Option.Some("true")
+    c.apps = read_app_rules(Settings.get(APPS_KEY) ?? "[]")
+    c.words = read_words(Settings.get(WORDS_KEY) ?? "[]")
     for k in SERVER_KINDS {
         if text_setting(FORMAT_KEY) == Option.Some(kind_word(k)) { c.kind = k }
     }
@@ -172,6 +192,14 @@ priv fn update_cleanup(mut s: State, move msg: CleanupMsg) needs { Settings } {
             if !on && !model_off(mut s) { return }
             if put(mut s, RULES_KEY, .Some("$on")) { s.cleanup.rules = on }
         }
+        .SetKeepMic { on } => if put(mut s, KEEP_MIC_KEY, .Some("$on")) { s.cleanup.keep_mic = on }
+        .SetAppRule { rule } => set_app_rule(mut s, move rule)
+        .ForgetUnreadApps => forget_unread_apps(mut s)
+        .WordTyped { text } => s.cleanup.draft.typed = move text
+        .EditWord { word } => edit_word(mut s, move word)
+        .SaveWord => save_word(mut s)
+        .CancelWord => { s.cleanup.draft = WordDraft {}; s.focus = .Some(.Word) }
+        .RemoveWord { word } => remove_word(mut s, word)
         .SetModel { on } => if on { model_on(mut s) } else { let _ = model_off(mut s) }
         .SetKind { kind } => {
             if kind == s.cleanup.kind { return }

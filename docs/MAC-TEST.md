@@ -19,7 +19,7 @@ With every new build macOS may ask for the permissions and the Keychain again, f
 5. Do the same in Safari, VS Code and Terminal.
 6. The microphone indicator of macOS goes away after each dictation.
 7. In a password field nothing is typed, and Crastu says why.
-8. A dictation of about ten seconds: how long until the text appears?
+8. A dictation of about ten seconds: how long until the text appears? Choose the text in History: under the name of the app it says "pasted 0.8 s after you stopped". Note it for five dictations, and which Mac it is. The goal is under 1.0 s with Whisper Small on an M1. The log has the same as `wait_ms`, next to the length of the recording.
 9. The pill never takes the focus from the app you type in.
 10. Change the key and the mode (hold or tap) in Settings, and dictate again.
 11. Connect or remove AirPods, also in the middle of a dictation.
@@ -32,6 +32,39 @@ With every new build macOS may ask for the permissions and the Keychain again, f
 18. Settings, Dictation: choose Indonesian and say three short sentences, then the same with Detect.
 19. Choose the keyboard layouts Dvorak and "Dvorak - QWERTY ⌘" in turn, and dictate into Notes with each. The text is pasted, and no other command of Notes runs.
 20. The log has a line "a recording ended" for each dictation. Note `first_sample_ms` of the first one after the start and of three later ones, with the built-in microphone and with AirPods.
+
+## Style for each app
+
+1. Dictate into Notes, Slack or another chat, and Terminal. Settings, Dictation lists them at the end of the page, the last one first.
+2. Set Notes to Chat and dictate one sentence: no full stop at its end. Set it back to Automatic.
+3. With a language model on, switch it off for one app and dictate there. The text comes faster, and the server's own log shows no request.
+4. Restart Crastu: the choices are still there.
+
+## Dictionary
+
+1. Dictate a sentence with a name that comes out with the wrong capitals, such as "github". Choose it in History, press Add to dictionary, type the name as it should be, and press Enter.
+2. Dictate the sentence again: the name is spelled your way.
+3. Settings, Dictation, at the end of the page: change the word, dictate, remove it, dictate.
+
+## Keep the microphone ready
+
+Settings, Dictation. It is off at first; the microphone indicator of macOS must be off between dictations until you turn it on.
+
+1. Turn it on. The indicator stays on. Dictate five times and start to speak at the same moment as you press: the first word is complete. Compare with the switch off.
+2. `first_sample_ms` in the log is now close to 0.
+3. Do step 1 with AirPods. Is the first word complete, and how much worse does music sound?
+4. Connect and remove AirPods while nothing is recorded, then dictate. The first dictation after the change works, or the pill says why not. Press the key within a second after connecting them, too: the start of the sentence may be missing, and the rest is there.
+5. Let the Mac sleep for a minute, wake it, and dictate at once.
+6. Leave the Mac alone for longer than its time to sleep. Does it go to sleep? `pmset -g assertions` in Terminal shows what holds it awake.
+7. Play a clip, and dictate while it plays. The text has no word of the clip, also not at its beginning.
+8. Turn the switch off while you hold the key and speak. The dictation ends normally, and the indicator goes off after it.
+9. Look at Crastu in Activity Monitor with the switch on and nothing recorded, and note its CPU.
+
+## Check for updates
+
+1. Settings, About: Check for updates. Before the first release it says that there is none; with one, which version is the newest. The button to the release page opens your browser.
+2. Turn off Wi-Fi and press it again: it says why it failed, within 15 seconds. Dictation goes on meanwhile.
+3. Turn on Offline: the check is refused, and Settings, Privacy lists it.
 
 ## macOS 27.3 and later
 

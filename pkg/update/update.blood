@@ -1,0 +1,58 @@
+/// Which release of Crastu is the newest, from GitHub's releases.
+///
+/// One request without anything about the user: no version, no system, no identifier. It asks
+/// `ports.NetGate` first, downloads nothing else, and its answer is a version number only.
+namespace update
+
+/// The newest release that is neither a draft nor a pre-release.
+pub const ADDRESS: str = "https://api.github.com/repos/ajianaz/crastu/releases/latest"
+/// What the request says it is for, to the gate.
+pub const PURPOSE: str = "update check"
+
+priv const HOST: str = "GitHub"
+priv const LIMIT_MS: u64 = 10_000
+/// An answer with long release notes has some 100 kB.
+priv const MAX_ANSWER_BYTES: u64 = 1_048_576
+
+/// The part of the answer that counts.
+@derive(std.Json)
+priv struct Release { tag_name: str }
+
+/// The version of the newest release, or `.None` while there is none.
+pub fn latest() -> Option<Version> needs { http.Client, ports.NetGate } fails { ports.Failure } { ask(ADDRESS)? }
+
+priv fn ask(url: str) -> Option<Version> needs { http.Client, ports.NetGate } fails { ports.Failure } {
+    ports.NetGate.check(PURPOSE, url)?
+    let request = http.ClientRequest.get(url)
+    request.headers.set("User-Agent", "crastu") ?? ()
+    request.headers.set("Accept", "application/vnd.github+json") ?? ()
+    let ready = request
+        .with_timeout(http.ClientTimeout { connect_ms: LIMIT_MS, headers_ms: LIMIT_MS, idle_ms: LIMIT_MS, total_ms: LIMIT_MS })
+        .with_max_response_bytes(MAX_ANSWER_BYTES)
+    let response = http.Client.execute(ready) catch { e => fail describe(e) }
+    match response.status {
+        200 => ()
+        404 => return .None
+        403 | 429 => fail trouble(.Model, "$HOST does not answer more questions from this network for now. Try again in an hour")
+        // Also a redirect: the address is the repository's own, so it is not followed elsewhere.
+        other => fail trouble(.Model, "$HOST answered with an error ($other)")
+    }
+    let body = response.text() catch { _ => fail unreadable() }
+    let release = std.json.decode<Release>(body) catch { _ => fail unreadable() }
+    .Some(read_version(release.tag_name) ?? fail unreadable())
+}
+
+priv fn trouble(kind: ports.FailureKind, move message: str) -> ports.Failure { ports.Failure { kind, message } }
+
+priv fn unreadable() -> ports.Failure { trouble(.Model, "$HOST sent an answer that Crastu cannot read") }
+
+priv fn describe(e: http.ClientError) -> ports.Failure {
+    let .Request { kind, .. } = e else { return unreadable() }
+    match kind {
+        .Timeout { .. } => trouble(.Timeout, "$HOST did not answer in time")
+        .Dns { .. } | .Connect { .. } => trouble(.Offline, "Could not reach $HOST")
+        .Tls { .. } => trouble(.Model, "No secure connection to $HOST")
+        .Cancelled => trouble(.Internal, "The request to $HOST was cancelled")
+        _ => trouble(.Model, "The request to $HOST failed")
+    }
+}

@@ -71,12 +71,12 @@ fn serve(listener: std.os.Fd) needs { std.sys.Net, Web } {
 /// What the interface has.
 layer Outside = {
     crastu.speech.Cleaner, crastu.prefs.ShellSettings, crastu.agents_desk.ShellAgents, crastu.history.ShellHistory, crastu.history.ShellWipe,
-    crastu.trials.ShellCleanup, crastu.host_switch.ShellHost, crastu.approvals.ShellApprovals, crastu.clip_desk.NoPage, crastu.quiet.Live,
+    crastu.trials.ShellCleanup, crastu.updates.ShellUpdates, crastu.host_switch.ShellHost, crastu.approvals.ShellApprovals, crastu.clip_desk.NoPage, crastu.quiet.Live,
 }
 layer Base = {
     std.Log.Null, crastu.composed_tests.Paper, crastu.composed_tests.LogBook, jobs.Queue.Live, crastu.journal.Live, store.Secrets.Memory,
-    crastu.keys.Live, crastu.trials.Live, crastu.approvals.Live, crastu.desk.Live, crastu.speech.Ready, crastu.front.Live,
-    ports.MenuBar.Fake, dictation.fakes.Fakes, crastu.composed_tests.Granted, crastu.composed_tests.FakeClipboard,
+    crastu.keys.Live, crastu.trials.Live, crastu.updates.Live, crastu.approvals.Live, crastu.desk.Live, crastu.speech.Ready, crastu.front.Live,
+    ports.MenuBar.Fake, dictation.fakes.Fakes, dictation.WarmMic, crastu.composed_tests.Granted, crastu.composed_tests.FakeClipboard,
 }
 
 @derive(Copy, Eq)
@@ -101,7 +101,7 @@ fn run(dir: str, port: u16, scenario: Scenario) -> str needs {
         let line = std.sync.Channel.new<dictation.Job>(0)
         let replies = std.sync.Channel.new<dictation.Reply>(0)
         let starts = std.sync.Channel.new<u64>(0)
-        let script = [crastu.composed_tests.heard("um, send the zanzibar report") for _ in 0..8]
+        let script = [crastu.composed_tests.heard("um, send the zanzibar report") for _ in 0..13]
         scope {
             let desk = fork { crastu.desk_tests.work(folder) }
             let speech = fork { crastu.composed_tests.listen(line, replies, script) }
@@ -141,14 +141,22 @@ fn run(dir: str, port: u16, scenario: Scenario) -> str needs {
 fn page(move msg: shell.CleanupMsg) -> crastu.state.Msg { .Shell { msg: .Cleanup { msg: move msg } } }
 
 fn model(mut r: crastu.composed_tests.Rig, port: u16, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>) needs {
-    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, crastu.desk.Desk, crastu.front.Front, std.sys.Clock,
+    ports.Hotkey, ports.Mic, dictation.Standby, ports.Inserter, ports.Permissions, ports.MenuBar, crastu.desk.Desk, crastu.front.Front, std.sys.Clock,
     shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
-    shell.Cleanup, shell.AgentHost, shell.Approvals, shell.Wipe, crastu.clip_desk.Page, crastu.quiet.Floor,
+    shell.Cleanup, shell.AgentHost, shell.Approvals, shell.Wipe, shell.Updates, crastu.clip_desk.Page, crastu.quiet.Floor,
     dictation.fakes.Control, crastu.prefs.Prefs, crastu.keys.Keys, crastu.text_model.Addresses, http.Client, ports.NetGate,
     crastu.composed_tests.Logged, Web
 } {
     // Off: only the rules.
     assert says(mut r, line, replies, starts, 1) != MODELS && Web.requests().is_empty()
+
+    // The next dictation knows a word of the dictionary, and one that is gone is forgotten.
+    let _ = r.app.update(page(.WordTyped { text: "ZanziBar" }))
+    let _ = r.app.update(page(.SaveWord))
+    assert crastu.prefs.Prefs.value(shell.WORDS_KEY) is .Some(.List { .. })
+    assert says(mut r, line, replies, starts, 2).contains("the ZanziBar report")
+    let _ = r.app.update(page(.RemoveWord { word: "ZanziBar" }))
+    assert !says(mut r, line, replies, starts, 3).contains("ZanziBar")
 
     // A server without a key.
     let _ = r.app.update(page(.UrlTyped { text: "http://127.0.0.1:$port/v1" }))
@@ -157,7 +165,7 @@ fn model(mut r: crastu.composed_tests.Rig, port: u16, line: std.sync.Channel<dic
     assert r.until(line, replies, starts) { a => a.shell.cleanup.key.state == .Absent }
     let _ = r.app.update(page(.SetModel { on: true }))
     assert r.app.shell.cleanup.model_on
-    assert says(mut r, line, replies, starts, 2) == MODELS
+    assert says(mut r, line, replies, starts, 4) == MODELS
     assert Web.requests().len() == 1 && !std.text.lower(Web.requests()[0]).contains("authorization")
 
     // A wrong key, which the test says and the dictation survives.
@@ -165,7 +173,7 @@ fn model(mut r: crastu.composed_tests.Rig, port: u16, line: std.sync.Channel<dic
     let _ = r.app.update(page(.SaveKey))
     assert r.until(line, replies, starts) { a => a.shell.cleanup.key.state == .Saved }
     assert tried(mut r, line, replies, starts) is .Failed { reason } && reason.contains("401")
-    assert says(mut r, line, replies, starts, 3) != MODELS
+    assert says(mut r, line, replies, starts, 5) != MODELS
     assert crastu.composed_tests.Logged.text().contains("Permission")
 
     // The right one.
@@ -174,7 +182,7 @@ fn model(mut r: crastu.composed_tests.Rig, port: u16, line: std.sync.Channel<dic
     r.round(line, replies, starts)
     assert r.until(line, replies, starts) { a => a.shell.cleanup.key.state == .Saved }
     assert tried(mut r, line, replies, starts) is .Edited { .. }
-    assert says(mut r, line, replies, starts, 4) == MODELS
+    assert says(mut r, line, replies, starts, 6) == MODELS
 
     // Clips are scored there too.
     let asked = Web.requests().len()
@@ -182,26 +190,41 @@ fn model(mut r: crastu.composed_tests.Rig, port: u16, line: std.sync.Channel<dic
 
     // A slow server: the rules, after the time a dictation can wait.
     Web.set_mood(.Silent)
-    assert says(mut r, line, replies, starts, 5) != MODELS
+    assert says(mut r, line, replies, starts, 7) != MODELS
     assert crastu.composed_tests.Logged.text().contains("Timeout")
     Web.set_mood(.Answers)
 
     // Offline: nothing is sent.
     let before = Web.requests().len()
     let _ = r.app.update(.Shell { msg: .Do { command: .SetOffline { on: true } } })
-    assert says(mut r, line, replies, starts, 6) != MODELS && Web.requests().len() == before
+    assert says(mut r, line, replies, starts, 8) != MODELS && Web.requests().len() == before
     let _ = r.app.update(.Shell { msg: .Do { command: .SetOffline { on: false } } })
+
+    // Notes is for commands, and then only the model is off there. Neither sends anything.
+    assert r.app.shell.front == .Some(shell.SeenApp { id: "com.example.notes", name: "Notes" })
+    let _ = r.app.update(page(.SetAppRule { rule: shell.AppRule { id: "com.example.notes", name: "Notes", style: .Some(.Terminal) } }))
+    assert says(mut r, line, replies, starts, 9) == "send the zanzibar report" && Web.requests().len() == before
+    assert crastu.prefs.Prefs.value(shell.APPS_KEY) is .Some(.List { .. })
+    let _ = r.app.update(page(.SetAppRule { rule: shell.AppRule { id: "com.example.notes", name: "Notes", model: false } }))
+    assert says(mut r, line, replies, starts, 10).starts_with("Send the zanzibar") && Web.requests().len() == before
+    let _ = r.app.update(page(.SetAppRule { rule: shell.AppRule { id: "com.example.notes", name: "Notes" } }))
+    assert crastu.prefs.Prefs.value(shell.APPS_KEY) is .None
+
+    // A choice that cannot be read may have said no for this app.
+    crastu.prefs.Prefs.put(shell.APPS_KEY, .Some(.Str { value: "com.example.notes" })) ?? ()
+    assert says(mut r, line, replies, starts, 11).starts_with("Send the zanzibar") && Web.requests().len() == before
+    crastu.prefs.Prefs.put(shell.APPS_KEY, .None) ?? ()
 
     // Another address, behind the page's back: nothing goes there, and the test says why.
     crastu.prefs.Prefs.put(crastu.prefs.CLEANUP_URL_KEY, .Some(.Str { value: "http://localhost:$port/v1" })) ?? ()
-    assert says(mut r, line, replies, starts, 7) != MODELS && Web.requests().len() == before
+    assert says(mut r, line, replies, starts, 12) != MODELS && Web.requests().len() == before
     assert tried(mut r, line, replies, starts) is .Failed { reason } && reason.contains("another server")
     assert crastu.composed_tests.Logged.text().contains("another server")
 
     // And without the rules no model either.
     let sent = Web.requests().len()
     let _ = r.app.update(page(.SetRules { on: false }))
-    assert says(mut r, line, replies, starts, 8) == "um, send the zanzibar report" && Web.requests().len() == sent
+    assert says(mut r, line, replies, starts, 13) == "um, send the zanzibar report" && Web.requests().len() == sent
     // Nor for clips, though the server and its key are there.
     crastu.prefs.Prefs.put(crastu.prefs.CLEANUP_URL_KEY, .Some(.Str { value: "http://127.0.0.1:$port/v1" })) ?? ()
     assert (try crastu.text_model.score("Score these.", "a transcript")).is_err() && Web.requests().len() == sent
@@ -210,9 +233,9 @@ fn model(mut r: crastu.composed_tests.Rig, port: u16, line: std.sync.Channel<dic
 
 /// Dictates once and returns the text that landed, the `count`th.
 fn says(mut r: crastu.composed_tests.Rig, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>, count: u64) -> str needs {
-    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, crastu.desk.Desk, crastu.front.Front, std.sys.Clock,
+    ports.Hotkey, ports.Mic, dictation.Standby, ports.Inserter, ports.Permissions, ports.MenuBar, crastu.desk.Desk, crastu.front.Front, std.sys.Clock,
     shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
-    shell.Cleanup, shell.AgentHost, shell.Approvals, shell.Wipe, crastu.clip_desk.Page, crastu.quiet.Floor, dictation.fakes.Control
+    shell.Cleanup, shell.AgentHost, shell.Approvals, shell.Wipe, shell.Updates, crastu.clip_desk.Page, crastu.quiet.Floor, dictation.fakes.Control
 } {
     r.speak(line, replies, starts)
     assert r.until(line, replies, starts) { _a => dictation.fakes.Control.inserted().len() == count }
@@ -221,9 +244,9 @@ fn says(mut r: crastu.composed_tests.Rig, line: std.sync.Channel<dictation.Job>,
 
 /// Presses Test and returns the outcome that the page gets.
 fn tried(mut r: crastu.composed_tests.Rig, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>) -> shell.TestOutcome needs {
-    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, crastu.desk.Desk, crastu.front.Front, std.sys.Clock,
+    ports.Hotkey, ports.Mic, dictation.Standby, ports.Inserter, ports.Permissions, ports.MenuBar, crastu.desk.Desk, crastu.front.Front, std.sys.Clock,
     shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
-    shell.Cleanup, shell.AgentHost, shell.Approvals, shell.Wipe, crastu.clip_desk.Page, crastu.quiet.Floor
+    shell.Cleanup, shell.AgentHost, shell.Approvals, shell.Wipe, shell.Updates, crastu.clip_desk.Page, crastu.quiet.Floor
 } {
     shell.Cleanup.test_cleanup(77, shell.TEST_TEXT)
     for _ in 0..2_000 {
@@ -244,9 +267,9 @@ fn call_tool(socket: str) -> str needs { std.sys.Unix, std.sys.Net } {
 }
 
 fn approvals(mut r: crastu.composed_tests.Rig, socket: str, line: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>, starts: std.sync.Channel<u64>) needs {
-    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, crastu.desk.Desk, crastu.front.Front, std.sys.Clock,
+    ports.Hotkey, ports.Mic, dictation.Standby, ports.Inserter, ports.Permissions, ports.MenuBar, crastu.desk.Desk, crastu.front.Front, std.sys.Clock,
     shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
-    shell.Cleanup, shell.AgentHost, shell.Approvals, shell.Wipe, crastu.clip_desk.Page, crastu.quiet.Floor,
+    shell.Cleanup, shell.AgentHost, shell.Approvals, shell.Wipe, shell.Updates, crastu.clip_desk.Page, crastu.quiet.Floor,
     std.sys.Fs, std.sys.Unix, std.sys.Net, std.tasks.Tasks, crastu.approvals.Board
 } {
     r.round(line, replies, starts)

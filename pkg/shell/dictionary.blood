@@ -1,0 +1,215 @@
+/// The dictionary: names and terms in the user's own spelling. Settings, Dictation lists and changes it,
+/// and a word can be added next to a dictation in which it came out wrong.
+namespace shell
+
+/// The setting: a list of strings. `cleanup` writes them this way.
+pub const WORDS_KEY: str = "dictation.vocabulary"
+
+/// Each dictation is compared with every word, and a language model is told all of them.
+pub const WORDS_MAX: u64 = 200
+priv const WORD_LENGTH: u64 = 60
+
+/// What `WORDS_KEY` holds.
+@derive(Eq)
+pub struct WordList {
+    pub words: Vec<str> = []
+    /// What a person wrote there that is no word, as JSON. It goes back to the file unchanged.
+    priv unread: Vec<str> = []
+}
+
+/// A word that is being typed.
+@derive(Eq)
+priv struct WordDraft {
+    typed: str = ""
+    /// The word it replaces. `.None` for a new one.
+    was: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct WordRow { pub word: str, pub edit: Button, pub remove: Button }
+
+@derive(Eq)
+pub struct DictionaryPart {
+    pub title: str
+    pub about: str
+    /// Why the list does nothing now.
+    pub note: Option<str>
+    pub field: TextField
+    /// The first one is also pressed by Enter.
+    pub buttons: Vec<Button>
+    /// By the alphabet.
+    pub rows: Vec<WordRow>
+    pub empty: str
+}
+
+/// The field for a word in the inspector of a dictation.
+@derive(Eq)
+pub struct WordPart { pub field: TextField, pub buttons: Vec<Button> }
+
+/// The items of a list in the settings. Anything else that is there counts as one item, so that it is not
+/// taken for an empty list.
+priv fn list_items(text: str) -> Vec<std.json.Value> {
+    match try std.json.Value.parse(text) {
+        .Ok(.Null) => []
+        .Ok(all) => if all.is_array() { [all.at(i) ?? std.json.Value.Null for i in 0..all.len()] } else { [all] }
+        .Err(_) => [.Str { value: text.clone() }]
+    }
+}
+
+/// The text of a list with these items, or `.None` for an empty one.
+priv fn list_text(items: Vec<str>) -> Option<str> {
+    if items.len() == 0 { .None } else { .Some("[${std.text.join(items, ",")}]") }
+}
+
+/// The words in the text of `WORDS_KEY`. Blank ones and repetitions are left out.
+pub fn read_words(text: str) -> WordList {
+    let list = WordList {}
+    for item in list_items(text) {
+        match item.as_str() {
+            .Some(word) => if !word.trim().is_empty() && !knows_word(list.words, word) { list.words.push(one_line(word)) }
+            .None => list.unread.push(item.encode())
+        }
+    }
+    list
+}
+
+priv fn same_word(a: str, b: str) -> bool { std.text.lower(a.trim()) == std.text.lower(b.trim()) }
+
+priv fn knows_word(words: [str], word: str) -> bool { words.any({ w => same_word(w, word) }) }
+
+/// Single spaces between the parts, and nothing that cannot be seen.
+priv fn one_line(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c in text.chars() {
+        if c == ' ' || c == 0x09 || c == 0x0A || c == 0x0D || c == 0xA0 { gap = !out.is_empty(); continue }
+        if is_hidden(c) { continue }
+        if gap { out.push(" ") }
+        gap = false
+        out.push_char(c)
+    }
+    out
+}
+
+priv fn says_something(text: str) -> bool {
+    for c in text.chars() {
+        if c > 0x7F || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { return true }
+    }
+    false
+}
+
+/// The word as it is stored, or why it cannot be.
+priv fn check_word(list: WordList, d: WordDraft) -> Result<str, str> {
+    let word = one_line(d.typed)
+    let count: u64 = 0
+    for _ in word.chars() { count += 1 }
+    if count > WORD_LENGTH { return .Err("Use at most $WORD_LENGTH characters.") }
+    if !says_something(word) { return .Err("Type a word with letters or digits.") }
+    let others = list.words.clone()
+    if d.was is .Some(old) { others.retain { w => w != old } }
+    if others.find_index({ w => same_word(w, word) }) is .Some(i) { return .Err("\"${others[i]}\" is in the dictionary already.") }
+    if others.len() >= WORDS_MAX { return .Err("The dictionary is full with $WORDS_MAX words. Remove one first.") }
+    .Ok(word)
+}
+
+priv fn draft_field(list: WordList, d: WordDraft, label: str) -> TextField {
+    let error: Option<str> = if d.typed.trim().is_empty() { .None } else { check_word(list, d).err() }
+    TextField { label: label.clone(), placeholder: "In your spelling, such as Uteke", text: d.typed.clone(), error }
+}
+
+priv fn dictionary_part(s: State) -> DictionaryPart {
+    let list = s.cleanup.words
+    let d = s.cleanup.draft
+    let sorted = list.words.clone()
+    sorted.sort_by_key { w => std.text.lower(w) }
+    let can_save = check_word(list, d).is_ok()
+    let buttons: Vec<Button> = []
+    if d.was is .Some(_) {
+        buttons.push(Button { label: "Save", kind: .Primary, enabled: can_save, msg: .Cleanup(.SaveWord) })
+        buttons.push(button(.Secondary, "Cancel", .Cleanup(.CancelWord)))
+    } else { buttons.push(Button { label: "Add", kind: .Primary, enabled: can_save, msg: .Cleanup(.SaveWord) }) }
+    DictionaryPart {
+        title: "Dictionary"
+        about: "Names and terms in your spelling. Crastu writes them this way from your next dictation on, also when a long one is one letter off. It does not teach the speech model to hear them. With the language model on, the list goes to your server with each dictation."
+        note: if s.cleanup.rules { .None } else { .Some("The cleanup above is off, so the dictionary is not used.") }
+        field: draft_field(list, d, if d.was is .Some(old) { "Change \"$old\"" } else { "New word or name" })
+        buttons: move buttons
+        rows: [WordRow {
+            word: w.clone()
+            edit: button(.Ghost, "Edit", .Cleanup(.EditWord(w.clone())))
+            remove: button(.QuietDanger, "Remove", .Cleanup(.RemoveWord(w.clone())))
+        } for w in sorted]
+        empty: "The dictionary is empty."
+    }
+}
+
+/// The field for a word under the entry `id`, while it is open.
+priv fn word_part(s: State, id: str) -> Option<WordPart> {
+    let .Some((at, d)) = s.history.draft else { return .None }
+    if at != id { return .None }
+    .Some(WordPart {
+        field: draft_field(s.cleanup.words, d, "Word or name for the dictionary")
+        buttons: [
+            Button { label: "Add", kind: .Primary, enabled: check_word(s.cleanup.words, d).is_ok(), msg: .History(.SaveWord) }
+            button(.Secondary, "Cancel", .History(.CancelWord))
+        ]
+    })
+}
+
+priv fn store_words(mut s: State, move words: Vec<str>) -> bool needs { Settings } {
+    let items = [std.json.encode(w) for w in words]
+    for raw in s.cleanup.words.unread { items.push(raw.clone()) }
+    if !put(mut s, WORDS_KEY, list_text(items)) { return false }
+    s.cleanup.words.words = move words
+    true
+}
+
+/// The stored word, or `.None` when nothing was stored.
+priv fn store_draft(mut s: State, d: WordDraft) -> Option<str> needs { Settings } {
+    let .Ok(word) = check_word(s.cleanup.words, d) else { return .None }
+    let words = s.cleanup.words.words.clone()
+    let at: Option<u64> = if d.was is .Some(old) { words.find_index({ w => w == old }) } else { .None }
+    if at is .Some(i) { words[i] = word.clone() } else { words.push(word.clone()) }
+    if store_words(mut s, move words) { .Some(word) } else { .None }
+}
+
+priv fn save_word(mut s: State) needs { Settings } {
+    let d = s.cleanup.draft.clone()
+    if store_draft(mut s, d) is .Some(_) {
+        s.cleanup.draft = WordDraft {}
+        s.focus = .Some(.Word)
+    }
+}
+
+priv fn edit_word(mut s: State, move word: str) {
+    if !s.cleanup.words.words.contains(word) { return }
+    s.cleanup.draft = WordDraft { typed: word.clone(), was: .Some(word) }
+    s.focus = .Some(.Word)
+}
+
+priv fn remove_word(mut s: State, word: str) needs { Settings } {
+    let words = s.cleanup.words.words.clone()
+    words.retain { w => w != word }
+    if !store_words(mut s, move words) { return }
+    if s.cleanup.draft.was == Option.Some(word.clone()) { s.cleanup.draft = WordDraft {} }
+    s.focus = .Some(.Word)
+}
+
+/// Opens the field next to an entry.
+priv fn ask_word(mut s: State, move id: str) {
+    if !s.history.entries.any({ e => e.id == id }) { return }
+    s.history.draft = .Some((move id, WordDraft {}))
+    s.focus = .Some(.EntryWord)
+}
+
+priv fn save_entry_word(mut s: State) needs { Settings } {
+    let .Some((_, d)) = s.history.draft.clone() else { return }
+    let .Some(word) = store_draft(mut s, d) else { return }
+    close_entry_word(mut s)
+    succeed(mut s, "\"$word\" is in the dictionary, from your next dictation on.")
+}
+
+priv fn close_entry_word(mut s: State) {
+    s.history.draft = .None
+    s.focus = .Some(.AddWord)
+}

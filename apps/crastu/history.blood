@@ -19,6 +19,8 @@ pub struct Entry {
     pub key: Option<str> = .None
     /// `paste` or `type`, once it landed.
     pub how: Option<str> = .None
+    /// From the end of the recording until the text landed. `.None` from an old side file too.
+    pub wait_ms: Option<u32> = .None
 }
 
 /// Texts that are not in the database yet, and the rows of the last ones that are.
@@ -54,6 +56,8 @@ pub fn details_schema() -> store.Schema {
     ], [
         "ALTER TABLE dictation_details ADD COLUMN key TEXT",
         "CREATE UNIQUE INDEX dictation_details_key ON dictation_details (key)",
+    ], [
+        "ALTER TABLE dictation_details ADD COLUMN wait_ms INTEGER",
     ]] }
 }
 
@@ -110,22 +114,30 @@ pub fn Book.hear(mut b: Book, news: dictation.News) needs { std.sys.Clock, std.s
 
 /// Writes how a text landed, into the entry that waits or into its row. The text itself is safe
 /// already, so a failure here is no loss.
-pub fn Book.placed(mut b: Book, id: u64, how: ports.InsertMethod) needs { sql.Db } fails { sql.Error } {
+pub fn Book.placed(mut b: Book, id: u64, how: ports.InsertMethod, wait_ms: Option<u32>) needs { sql.Db } fails { sql.Error } {
     let word = how_word(how)
     for e in mut b.waiting {
-        if e.id == id { e.how = .Some(word.clone()) }
+        if e.id == id { e.land(word, wait_ms) }
     }
     for (spoken, row) in b.rows {
-        if spoken == id { let _ = sql"UPDATE dictation_details SET how = $word WHERE id = $row".exec()? }
+        if spoken == id {
+            // A text that is pasted again keeps its first wait.
+            let _ = sql"UPDATE dictation_details SET how = $word, wait_ms = coalesce(wait_ms, ${stored_wait(wait_ms)}) WHERE id = $row".exec()?
+        }
     }
 }
 
 /// Without a database: only what waits can be changed.
-pub fn Book.placed_waiting(mut b: Book, id: u64, how: ports.InsertMethod) {
-    for e in mut b.waiting {
-        if e.id == id { e.how = .Some(how_word(how)) }
-    }
+pub fn Book.placed_waiting(mut b: Book, id: u64, how: ports.InsertMethod, wait_ms: Option<u32>) {
+    for e in mut b.waiting { if e.id == id { e.land(how_word(how), wait_ms) } }
 }
+
+priv fn Entry.land(mut e: Entry, word: str, wait_ms: Option<u32>) {
+    e.how = .Some(word.clone())
+    if e.wait_ms is .None { e.wait_ms = wait_ms }
+}
+
+priv fn stored_wait(ms: Option<u32>) -> Option<i64> { match ms { .Some(n) => .Some(n.to_i64()), .None => .None } }
 
 /// Stores what waits, oldest first. Each text leaves the list only when it is in the database.
 /// Returns how many were stored.
@@ -152,7 +164,7 @@ pub fn Book.store_all(mut b: Book, dir: str) -> u64
 /// and ended before it could remove the side file.
 priv fn store_one(e: Entry) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     if e.key is .Some(key) {
-        let known = sql"SELECT id, '' AS raw, NULL AS how FROM dictation_details WHERE key = $key".query_opt<Detail>()?
+        let known = sql"SELECT id, '' AS raw, NULL AS how, NULL AS wait_ms FROM dictation_details WHERE key = $key".query_opt<Detail>()?
         if known is .Some(d) { return d.id }
     }
     sql.tx_write(|mut tx: sql.Tx| -> i64 {
@@ -164,7 +176,7 @@ priv fn store_one(e: Entry) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.E
                 language: e.language.clone()
                 duration_ms: e.duration_ms
             })?
-            let _ = sql"INSERT INTO dictation_details (id, raw, how, key) VALUES ($row, ${e.raw}, ${e.how}, ${e.key})".exec()?
+            let _ = sql"INSERT INTO dictation_details (id, raw, how, key, wait_ms) VALUES ($row, ${e.raw}, ${e.how}, ${e.key}, ${stored_wait(e.wait_ms)})".exec()?
             row
         }
     })?
@@ -211,7 +223,7 @@ pub fn delete(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
         .Ok(found) => found
         .Err(e) => {
             // `Busy` comes from the deletion, which then did not happen, or from the scrub after it.
-            if sql"SELECT id, '' AS raw, NULL AS how FROM dictations WHERE id = $id".query_opt<Detail>()? is .Some(_) { fail e }
+            if sql"SELECT id, '' AS raw, NULL AS how, NULL AS wait_ms FROM dictations WHERE id = $id".query_opt<Detail>()? is .Some(_) { fail e }
             true
         }
     }
@@ -220,13 +232,13 @@ pub fn delete(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
 /// Gets the words of deleted entries out of the files, if that is still to be done. `Busy` while
 /// another program reads the database: try again later.
 pub fn scrub_owed() needs { sql.Db } fails { sql.Error } {
-    if sql"SELECT id, '' AS raw, NULL AS how FROM scrub_owed".query_opt<Detail>()? is .None { return }
+    if sql"SELECT id, '' AS raw, NULL AS how, NULL AS wait_ms FROM scrub_owed".query_opt<Detail>()? is .None { return }
     store.scrub()?
     let _ = sql"DELETE FROM scrub_owed".exec()?
 }
 
 @derive(sql.Row)
-priv struct Detail { id: i64, raw: str, how: Option<str> }
+priv struct Detail { id: i64, raw: str, how: Option<str>, wait_ms: Option<i64> }
 
 pub fn read(want: crastu.desk.Want) -> Vec<shell.HistoryEntry> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let rows = store.history_list(store.HistoryFilter { search: want.text.clone(), limit: std.num.min(want.limit, 10_000).to_u32() })?
@@ -234,7 +246,7 @@ pub fn read(want: crastu.desk.Want) -> Vec<shell.HistoryEntry> needs { sql.Db, s
     let newest = rows[0].id
     let oldest = rows[rows.len() - 1].id
     let details: Map<i64, Detail> = Map.new()
-    let found = sql"SELECT id, raw, how FROM dictation_details WHERE id BETWEEN $oldest AND $newest".query_as<Detail>()?
+    let found = sql"SELECT id, raw, how, wait_ms FROM dictation_details WHERE id BETWEEN $oldest AND $newest".query_as<Detail>()?
     for d in move found { details.insert(d.id, move d) }
     let out: Vec<shell.HistoryEntry> = []
     for d in rows {
@@ -248,9 +260,22 @@ pub fn read(want: crastu.desk.Want) -> Vec<shell.HistoryEntry> needs { sql.Db, s
             seconds: (d.duration_ms + 500) / 1_000
             language: d.language.clone()
             how: if detail is .Some(x) { method(x.how) } else { .None }
+            wait_ms: if detail is .Some(x) && x.wait_ms is .Some(ms) { .Some(std.num.clamp(ms, 0, 0xFFFF_FFFF).to_u32()) } else { .None }
         })
     }
     out
+}
+
+@derive(sql.Row)
+priv struct AppRow { app_id: str, app_name: Option<str> }
+
+/// The apps that text went to, the last one first, each with the name it had last.
+pub fn apps() -> Vec<shell.SeenApp> needs { sql.Db } fails { sql.Error } {
+    let limit = shell.APPS_LISTED.to_i64()
+    // With `max` SQLite takes the other columns from the row that has it.
+    let rows = sql"SELECT app_id, app_name FROM (SELECT app_id, app_name, max(id) AS last FROM dictations
+        WHERE app_id IS NOT NULL GROUP BY app_id) ORDER BY last DESC LIMIT $limit".query_as<AppRow>()?
+    [shell.SeenApp { id: r.app_id.clone(), name: r.app_name.clone() ?? r.app_id.clone() } for r in rows]
 }
 
 /// UTC when the system does not know its time zone.
@@ -276,6 +301,7 @@ pub layer ShellHistory: shell.History needs { crastu.desk.Desk, std.sys.Clock } 
         let row = std.num.parse_i64(id) catch { _ => fail ports.Failure { kind: .Internal, message: "there is no such entry" } }
         let _ = crastu.desk.Desk.carry_out(.Delete { id: row })?
     }
+    fn apps() -> Vec<shell.SeenApp> { crastu.desk.Desk.apps() }
     fn today() -> std.time.Date { local(std.sys.Clock.wall().ns / 1_000_000).date }
 }
 

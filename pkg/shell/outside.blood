@@ -1,5 +1,5 @@
 /// The services that answer later: the cleanup by a language model, the agent host, the requests that
-/// need a yes and the deletion of the whole history. `update` never calls them. It notes what the user asked for, and `exchange`
+/// need a yes, the deletion of the whole history and the check for updates. `update` never calls them. It notes what the user asked for, and `exchange`
 /// passes that on and reads the news.
 ///
 /// The app calls `exchange` once per turn of its loop, also while the main window is closed. Until
@@ -129,11 +129,12 @@ priv enum Wish {
     Answer { id: u64, allow: bool }
     DeleteAll
     ScrubWords
+    CheckUpdates
 }
 
 /// Passes on what the user asked for and reads the news. True when a window has something new to
 /// show. `elapsed_ms` is the time since the last call.
-pub fn exchange(mut s: State, elapsed_ms: u32) -> bool needs { Cleanup, AgentHost, Approvals, Wipe } {
+pub fn exchange(mut s: State, elapsed_ms: u32) -> bool needs { Cleanup, AgentHost, Approvals, Wipe, Updates } {
     let moved = !s.connected
     s.connected = true
     for wish in std.mem.take(mut s.wishes) {
@@ -145,6 +146,7 @@ pub fn exchange(mut s: State, elapsed_ms: u32) -> bool needs { Cleanup, AgentHos
             .Answer { id, allow } => Approvals.answer(id, allow)
             .DeleteAll => Wipe.delete_all()
             .ScrubWords => Wipe.scrub_words()
+            .CheckUpdates => Updates.check_updates()
         }
     }
     let key = Cleanup.key_status()
@@ -156,6 +158,7 @@ pub fn exchange(mut s: State, elapsed_ms: u32) -> bool needs { Cleanup, AgentHos
     if kept != s.history.kept { s.history.kept = kept; moved = true }
     let wipe = Wipe.wipe_status()
     if wipe != s.history.wipe { follow_wipe(mut s, move wipe); moved = true }
+    if follow_updates(mut s) { moved = true }
     if follow_requests(mut s.approvals, elapsed_ms) { moved = true }
     moved
 }

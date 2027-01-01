@@ -1,0 +1,117 @@
+namespace dictation
+
+priv fn press(event: ports.HotkeyEvent) needs { dictation.fakes.Control } { let _ = dictation.fakes.Control.apply(.Key { event }) }
+
+/// Holds the key from 1,000 to 3,000 while it speaks. The round that sees the key up comes late.
+priv fn dictate(mut d: Driver) -> Vec<Job> needs { ports.Hotkey, ports.Mic, Standby, ports.Inserter, dictation.fakes.Control } {
+    press(.Down { at_ms: 51_000 })
+    let _ = d.turn(1_010, [])
+    let _ = dictation.fakes.Control.apply(.Hear { samples: 32_000, level: 0.3 })
+    press(.Up { at_ms: 53_000 })
+    d.turn(3_200, [])
+}
+
+priv fn said(job: Job, text: str) -> Reply { .Transcribed { id: job.id, result: .Ok(dictation.fakes.transcript(text)) } }
+
+/// The key's clock is 50 s ahead of the driver's.
+priv fn ready() -> Driver {
+    let d = Driver.new(.RightOption)
+    d.set_key_clock(50_000)
+    d
+}
+
+priv fn waits(news: Vec<News>) -> Vec<Option<u32>> { [match n { .Placed { wait_ms, .. } => wait_ms, _ => .None } for n in news if n is .Placed { .. }] }
+
+test "the wait runs from the key up to the insertion, and pasting again has none" {
+    provide { dictation.fakes.Fakes, dictation.fakes.NoStandby } {
+        let d = ready()
+        let jobs = dictate(mut d)
+        let _ = d.turn(3_900, [said(jobs[0], "hello")])
+        let _ = d.turn(3_950, [])
+        assert dictation.fakes.Control.inserted().len() == 1
+        let found = waits(d.take_news())
+        assert found.len() == 1 && found[0] is .Some(ms) && ms >= 900 && ms <= 950
+        assert d.take_landed() == [Landed { wait_ms: found[0] ?? 0, length_ms: 2_000 }] && d.take_landed().is_empty()
+        d.paste_last()
+        let _ = d.turn(60_000, [])
+        let _ = d.turn(60_050, [])
+        assert dictation.fakes.Control.inserted().len() == 2
+        assert waits(d.take_news()) == [Option<u32>.None] && d.take_landed().is_empty()
+    }
+}
+
+test "a text that did not land the first time has no wait later" {
+    provide { dictation.fakes.Fakes, dictation.fakes.NoStandby } {
+        let d = ready()
+        let jobs = dictate(mut d)
+        let _ = dictation.fakes.Control.apply(.BreakInsert { reason: .Some(ports.Failure { kind: .Internal, message: "no" }) })
+        let _ = d.turn(3_900, [said(jobs[0], "hello")])
+        let _ = d.turn(3_950, [])
+        let _ = dictation.fakes.Control.apply(.BreakInsert { reason: .None })
+        d.paste_last()
+        let _ = d.turn(60_000, [])
+        let _ = d.turn(60_050, [])
+        assert dictation.fakes.Control.inserted().len() == 1
+        assert waits(d.take_news()) == [Option<u32>.None]
+    }
+}
+
+test "a recording that is brought back later was not waited for since its end" {
+    provide { dictation.fakes.Fakes, dictation.fakes.NoStandby } {
+        let d = ready()
+        press(.Down { at_ms: 51_000 })
+        let _ = d.turn(1_010, [])
+        let _ = dictation.fakes.Control.apply(.Hear { samples: 48_000, level: 0.3 })
+        press(.Cancelled { at_ms: 54_000 })
+        let _ = d.turn(4_010, [])
+        assert d.offers_undo()
+        d.undo()
+        let again = d.turn(8_000, [])
+        assert again.len() == 1
+        let _ = d.turn(8_500, [said(again[0], "hello")])
+        let _ = d.turn(8_550, [])
+        assert dictation.fakes.Control.inserted().len() == 1 && waits(d.take_news()) == [Option<u32>.None]
+    }
+}
+
+test "a text that came from transcribing again has no wait" {
+    provide { dictation.fakes.Fakes, dictation.fakes.NoStandby } {
+        for result in [Result<ports.Transcript, ports.Failure>.Ok(dictation.fakes.transcript("")), .Err(ports.Failure { kind: .Model, message: "broke" })] {
+            let d = ready()
+            let jobs = dictate(mut d)
+            let _ = d.turn(3_900, [.Transcribed { id: jobs[0].id, result: result.clone() }])
+            d.transcribe_again()
+            let again = d.turn(50_000, [])
+            assert again.len() == 1 && again[0].id == jobs[0].id
+            let _ = d.turn(50_500, [said(again[0], "hello")])
+            let before = dictation.fakes.Control.inserted().len()
+            d.paste_last()
+            let _ = d.turn(60_000, [])
+            let _ = d.turn(60_050, [])
+            assert dictation.fakes.Control.inserted().len() == before + 1
+            assert waits(d.take_news()) == [Option<u32>.None] && d.take_landed().is_empty()
+        }
+    }
+}
+
+test "a text that came after its time was up has no wait" {
+    provide { dictation.fakes.Fakes, dictation.fakes.NoStandby } {
+        let d = ready()
+        let jobs = dictate(mut d)
+        let _ = d.turn(200_000, [])
+        let _ = d.turn(210_000, [said(jobs[0], "hello")])
+        d.paste_last()
+        let _ = d.turn(220_000, [])
+        let _ = d.turn(220_050, [])
+        assert dictation.fakes.Control.inserted().len() == 1 && waits(d.take_news()) == [Option<u32>.None]
+    }
+}
+
+test "typing counts to its end, and the time the clipboard takes does not count" {
+    let w = Waits {}
+    w.ended(1, 100, 10_000)
+    w.ended(2, 200, 10_000)
+    w.tried(1, 600, .Ok(ports.InsertReport { how: .Paste, clipboard_restored: true, took_ms: 300 }))
+    w.tried(2, 900, .Ok(ports.InsertReport { how: .Type, clipboard_restored: true, took_ms: 300 }))
+    assert w.told == [Landed { wait_ms: 500, length_ms: 10_000 }, Landed { wait_ms: 1_000, length_ms: 10_000 }]
+}

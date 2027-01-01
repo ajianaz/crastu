@@ -67,9 +67,9 @@ pub fn App.round(
     starts: std.sync.Channel<u64>,
     host: u64,
 ) -> bool needs {
-    ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar,
+    ports.Hotkey, ports.Mic, dictation.Standby, ports.Inserter, ports.Permissions, ports.MenuBar,
     shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
-    shell.Cleanup, shell.AgentHost, shell.Approvals, shell.Wipe, crastu.clip_desk.Page, crastu.quiet.Floor,
+    shell.Cleanup, shell.AgentHost, shell.Approvals, shell.Wipe, shell.Updates, crastu.clip_desk.Page, crastu.quiet.Floor,
     crastu.desk.Desk, crastu.front.Front
 } {
     while ports.MenuBar.poll() is .Some(event) { let _ = a.update(chosen(event)) }
@@ -85,6 +85,7 @@ pub fn App.round(
     }
     if a.shell.history.is_deleting_all() { a.driver.forget_spare() }
     let _ = a.driver.set_key(a.shell.shortcut.key, a.shell.shortcut.hold)
+    dictation.Standby.tend(now_ms, a.shell.cleanup.keep_mic)
     a.driver.turn_with(now_ms, jobs, replies)
     let recording = a.driver.is_recording()
     if recording && !a.was_recording { let _ = starts.try_send(1) }
@@ -116,6 +117,8 @@ pub fn App.round(
     } else { a.ticked_ms = now_ms }
 
     a.look_at_front()
+    let front: Option<shell.SeenApp> = if a.other is .Some(f) && !f.bundle_id.is_empty() { .Some(shell.SeenApp { id: f.bundle_id.clone(), name: f.name.clone() }) } else { .None }
+    if a.shell.show_front(front) { moved = true }
     ports.MenuBar.set(ports.MenuState {
         has_last: a.driver.last_text() is .Some(_)
         key: crastu.pill.key_name(a.shell.shortcut.key)
@@ -146,8 +149,9 @@ fn chosen(event: ports.MenuEvent) -> Msg {
 /// The way out: no key, no microphone, no insertion any more, but the texts of finished recordings
 /// still go to the history. Call it until it is true: then nothing is left to wait for.
 pub fn App.put_away(mut a: App, now_ms: u64, jobs: std.sync.Channel<dictation.Job>, replies: std.sync.Channel<dictation.Reply>) -> bool
-    needs { ports.Hotkey, ports.Mic, ports.Inserter, crastu.desk.Desk } {
+    needs { ports.Hotkey, ports.Mic, dictation.Standby, ports.Inserter, crastu.desk.Desk } {
     a.driver.stop()
+    dictation.Standby.tend(now_ms, false)
     a.driver.turn_with(now_ms, jobs, replies)
     for news in a.driver.take_news() { crastu.desk.Desk.tell(news) }
     a.driver.pending() == 0

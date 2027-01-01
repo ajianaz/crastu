@@ -8,6 +8,7 @@
 /// - addresses: looks up the host of the user's cleanup model when a recording starts
 /// - keys: the key of that model in the system's store
 /// - trials: the test of that model
+/// - updates: asks which release is the newest, when the user wants that
 /// - agents: answers `crastu mcp` while the setting is on
 ///
 /// `start.blood` adds the log and its thread.
@@ -153,10 +154,10 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
     let status: u8 = 0
     let agents_on = crastu.prefs.lets_agents_in(place.settings, place.readable)
     provide {
-        crastu.keys.Live, crastu.desk.Live, crastu.speech.Ready, crastu.trials.Live, crastu.host_switch.Live(agents_on),
+        crastu.keys.Live, crastu.desk.Live, crastu.speech.Ready, crastu.trials.Live, crastu.updates.Live, crastu.host_switch.Live(agents_on),
         http.DnsLookup, crastu.text_model.Known, http.ClientFetch(provider.client_config()),
         crastu.engines.Shared,
-        crastu.clip_desk.Shared, crastu.clip_outside.HushingMic,
+        crastu.clip_desk.Shared, dictation.WarmMic, crastu.clip_outside.HushingMic,
     } {
         scope {
             let speech = fork {
@@ -168,6 +169,7 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
             let addresses = fork { crastu.text_model.keep_warm(starts) }
             let keys = fork { crastu.keys.run() }
             let trials = fork { crastu.trials.run() }
+            let updates = fork { crastu.updates.run(place.about.version) }
             let host = fork { crastu.host_switch.run(place.dir, place.socket, place.about.version) }
 
             provide {
@@ -175,7 +177,7 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
                 crastu.prefs.ShellSettings, crastu.prefs.ShellOffline(place.locked),
                 crastu.downloads.ShellModels(catalogue, folder), crastu.agents_desk.ShellAgents,
                 crastu.history.ShellHistory, crastu.history.ShellWipe, crastu.front.Desktop(place.about),
-                crastu.trials.ShellCleanup, crastu.host_switch.ShellHost, crastu.approvals.ShellApprovals,
+                crastu.trials.ShellCleanup, crastu.updates.ShellUpdates, crastu.host_switch.ShellHost, crastu.approvals.ShellApprovals,
                 crastu.clip_outside.SeenFilms(can_draw), crastu.clip_outside.WindowCanvas, crastu.clip_outside.Screen, clips.PageClips, clips.PageStorage, crastu.clip_desk.ClipPage(place.dir is .Some(_)),
             } {
                 status = crastu.app.run(o, line, replies, starts, place.fonts)
@@ -192,6 +194,7 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
             crastu.approvals.Board.close()
             crastu.host_switch.Switch.close()
             crastu.trials.Trials.close()
+            crastu.updates.Checks.close()
             crastu.keys.Keys.close()
             crastu.desk.Desk.close()
             let saved = crastu.app.wind_down(desk, DESK_GRACE_MS)
@@ -201,7 +204,7 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
                 crastu.app.wind_down(keys, crastu.app.QUIT_GRACE_MS),
                 crastu.app.wind_down(speech, crastu.app.QUIT_GRACE_MS), crastu.app.wind_down(engines, crastu.app.QUIT_GRACE_MS),
                 crastu.app.wind_down(addresses, crastu.app.QUIT_GRACE_MS), crastu.app.wind_down(host, crastu.app.QUIT_GRACE_MS),
-                crastu.app.wind_down(trials, crastu.app.QUIT_GRACE_MS),
+                crastu.app.wind_down(trials, crastu.app.QUIT_GRACE_MS), crastu.app.wind_down(updates, crastu.app.QUIT_GRACE_MS),
             ] { ended = ended && ok }
             if !ended {
                 let _ = crastu.journal.Journal.close_and_wait(crastu.app.QUIT_GRACE_MS)
@@ -215,6 +218,7 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
             std.tasks.Task.join_ok(move host)
             std.tasks.Task.join_ok(move keys)
             std.tasks.Task.join_ok(move trials)
+            std.tasks.Task.join_ok(move updates)
         }
     }
     std.sync.Channel.release(move line)
