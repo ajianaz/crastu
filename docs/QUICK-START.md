@@ -38,15 +38,28 @@ Good to know:
 - For each app you dictated into, Settings, Dictation has a style (prose, chat, terminal, or automatic) and whether the language model may edit there.
 - If the start of your first word is missing, try "Keep the microphone ready" there. It keeps the microphone open all the time, and the page says what that costs.
 
+## Your first voiceover
+
+1. Choose Voice at the left. The first time, press Download: the built-in voices are 402 MB, and the page shows their conditions.
+2. Press New project and type a paragraph, or press Import script for a plain text file. An empty line begins a new paragraph.
+3. Choose a voice, the language and the speed at the right, for the whole project or for one paragraph.
+4. Press Generate all. Listen to a take with its play button. Generate take makes another reading, and the one you pick is used.
+5. Press Export, and choose WAV, MP3 or M4A, and captions if you want them.
+
+Speech from the built-in voices may be used commercially, under conditions. One of them is that you say that it was made by a machine. The page and the export show the conditions.
+
+Settings, Voice engines adds a server with OpenAI's speech API, or a program on your computer. **The text goes to that server.** A program runs with all of your rights, so add only what you trust.
+
 ## Offline
 
 After the model is downloaded, dictation needs no network. Crastu connects to the internet only for:
 
 - model downloads that you start,
 - the language model, if you set one up,
+- a voice server, if you added one,
 - the check for a newer version, when you press the button in Settings, About, or once a day if you turn that on.
 
-Settings, Privacy has a switch Offline that stops all three, and a list of what it refused.
+Settings, Privacy has a switch Offline that stops all of them, and a list of what it refused.
 
 ## A language model for cleaner text (optional)
 

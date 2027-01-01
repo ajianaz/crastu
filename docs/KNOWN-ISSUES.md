@@ -37,6 +37,15 @@ What does not work yet, or works differently than you may expect. [ARCHITECTURE.
 - The crop of a shot stands still. It does not follow a moving face.
 - HDR videos above 30 frames a second play at 30 in the preview until their smaller copy is made. Exports have every frame.
 
+## Voice
+
+- The time until a take is there depends on the computer and is not measured on a Mac yet.
+- A sentence that is being spoken is finished before a stop or a dictation takes effect on the voice model.
+- Offline also stops a voice server on your own computer.
+- MP3 needs FFmpeg. M4A needs macOS or FFmpeg.
+- A paragraph has at most 5,000 bytes and a project at most 2,000 paragraphs.
+- Import reads plain text only, in UTF-8.
+
 ## Agents
 
 - `crastu host`, without the app's window, refuses everything that needs your yes.
