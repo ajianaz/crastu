@@ -16,6 +16,8 @@ priv struct Props {
     full: bool = false
     /// Writes of project files.
     writes: u64 = 0
+    /// Questions whether a file has a content.
+    looks: u64 = 0
 }
 
 priv shareable service Stage {
@@ -27,6 +29,8 @@ priv enum Change {
     File { path: str, content: str }
     Words { words: Vec<ports.Word> }
     Load { order: Option<film.ProjectOrder> }
+    /// The Clip page loads one of five seconds.
+    Clip
     Playing { on: bool }
     At { us: u64 }
     Made { order: film.ProjectOrder }
@@ -36,6 +40,7 @@ priv enum Change {
     Shown { path: str }
     Full { on: bool }
     Wrote
+    Looked
 }
 
 priv fn new_props() -> std.sync.Mutex<Props> { std.sync.Mutex.new(Props {}) }
@@ -51,11 +56,18 @@ priv layer StageLive: Stage {
                 .Load { order } => {
                     let same = if order is .Some(o) { p.player.project == .Some(o.id.clone()) } else { false }
                     let (playing, at) = if same { (p.player.playing, p.player.position_us) } else { (false, 0u64) }
-                    p.player = film.PlayerState { clip: p.player.clip + 1, playing, position_us: at, project: if order is .Some(o) { .Some(o.id.clone()) } else { .None } }
+                    let duration_us = if order is .Some(o) { o.project.length_us() } else { 0 }
+                    p.player = film.PlayerState { clip: p.player.clip + 1, playing, position_us: std.num.min(at, duration_us), duration_us, project: if order is .Some(o) { .Some(o.id.clone()) } else { .None } }
                     if order is .Some(o) { p.loaded.push(o.clone()) }
                 }
-                .Playing { on } => p.player.playing = on
-                .At { us } => p.player.position_us = us
+                .Clip => p.player = film.PlayerState { clip: p.player.clip + 1, duration_us: 5_000_000 }
+                // As the real one: nothing without a film, and from the beginning at the end.
+                .Playing { on } => {
+                    if on && p.player.duration_us == 0 { return }
+                    if on && p.player.position_us >= p.player.duration_us { p.player.position_us = 0 }
+                    p.player.playing = on
+                }
+                .At { us } => p.player.position_us = std.num.min(us, p.player.duration_us)
                 .Made { order } => p.made.push(order.clone())
                 .HoldMaking { on } => p.hold_making = on
                 .Finding { on } => p.finding = on
@@ -63,6 +75,7 @@ priv layer StageLive: Stage {
                 .Shown { path } => p.shown.push(path.clone())
                 .Full { on } => p.full = on
                 .Wrote => p.writes += 1
+                .Looked => p.looks += 1
             }
         }
     }
@@ -101,7 +114,8 @@ priv layer FakeLibrary: Library needs { Stage, std.sys.Fs } {
         for path in p.filed.keys() { if p.filed.lookup(path) == .Some(fingerprint.clone()) { return .Some(facts_of(fingerprint, p.words)) } }
         .None
     }
-    fn has_content(path: str, fingerprint: str) -> bool fails { ports.Failure } { content_at(path) == .Some(fingerprint.clone()) }
+    fn has_content(path: str, fingerprint: str) -> bool fails { ports.Failure } { Stage.change(.Looked); content_at(path) == .Some(fingerprint.clone()) }
+    fn pin(path: str, fingerprint: str) -> Option<ingest.Pinned> fails { ports.Failure } { if content_at(path) == .Some(fingerprint.clone()) { .Some(ingest.pin_now(path)?) } else { .None } }
     fn clip(clip: str, format: shell.ClipFormat, captions: shell.CaptionLook) -> clips.ClipFilm fails { ports.Failure } {
         if clip != "c1" { fail trouble("This clip is not there any more.") }
         let p = Stage.props()
@@ -141,7 +155,7 @@ priv layer FakePlayer: film.Player needs { Stage } {
 }
 
 priv layer FakeMakes: Makes needs { Stage, jobs.Queue, std.sys.Fs, std.sys.Clock } {
-    fn make(order: film.ProjectOrder, folder: str, name: str, anyway: bool, job: core.Id<core.Job>) -> clips.Made fails { ports.Failure } {
+    fn make(order: film.ProjectOrder, _files: Vec<ingest.Pinned>, folder: str, name: str, anyway: bool, job: core.Id<core.Job>) -> clips.Made fails { ports.Failure } {
         Stage.change(.Made { order: order.clone() })
         while Stage.props().hold_making { if !clips.report(job, .Rendering { part: 0.5 }) { return .Cancelled }; std.sys.Clock.sleep(std.time.millis(2)) }
         let findings: Vec<shell.Problem> = if Stage.props().finding { [shell.Problem { severity: .P0, at_ms: .None, text: "It ends in a word.", fix: "Move the end." }] } else { [] }

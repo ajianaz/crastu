@@ -21,7 +21,7 @@ priv const CHANGED: str = "There is no such project, or it was changed since. Re
 
 // The worker's side
 
-priv fn serve_agent(mut b: Book, place: Place, id: std.Uuid) needs { Board, std.sys.Fs, std.sys.Clock } {
+priv fn serve_agent(mut b: Book, place: Place, id: std.Uuid) needs { Board, Library, std.sys.Fs, std.sys.Clock } {
     let .Some(wish) = Board.take_wish(id) else { return }
     if Board.is_closed() { return Board.put_answer(id, .Refused { message: "Crastu is closing" }) }
     try {
@@ -36,6 +36,8 @@ priv fn serve_agent(mut b: Book, place: Place, id: std.Uuid) needs { Board, std.
             .Apply { proposal } => {
                 let h = hold_as(mut b, place, proposal.project, proposal.version)?
                 let (edits, _) = tried(b, h, proposal.edits)?
+                // Its undo is the user's.
+                b.held[h].for_user = true
                 if apply(mut b.held[h], edits)? { has_changed(mut b, h) }
                 Board.put_answer(id, .Done { value: std.json.encode(version_of(b.held[h].editor.project())) })
             }
@@ -64,7 +66,7 @@ priv fn serve_agent(mut b: Book, place: Place, id: std.Uuid) needs { Board, std.
 priv fn hold_known(mut b: Book, place: Place, project: str) -> u64 needs { std.sys.Fs } fails { ports.Failure } {
     let .Ok(at) = try b.entry(project) else { fail trouble(CHANGED) }
     if b.entries[at].about.deleted_ms is .Some(_) { fail trouble(CHANGED) }
-    hold(mut b, place.projects, project)?
+    hold(mut b, place.projects, project, false)?
 }
 
 priv fn hold_as(mut b: Book, place: Place, project: str, version: str) -> u64 needs { std.sys.Fs } fails { ports.Failure } {
@@ -78,20 +80,25 @@ priv fn tried(b: Book, h: u64, edits: str) -> (Vec<timeline.Edit>, Vec<str>) fai
     let all = std.json.decode<Vec<timeline.Edit>>(edits) catch { _ => fail trouble("The edits cannot be read") }
     for e in mut all {
         let .AddSource { fingerprint, .. } = e.clone() else { continue }
-        let Option.Some(k) = b.films.get_view(fingerprint) else { fail trouble("An edit names a file that is not in `media` of this project") }
+        if !may_use(b, h, fingerprint) { fail trouble(NOT_MEDIA) }
+        let Option.Some(k) = b.films.get_view(fingerprint) else { fail trouble(NOT_MEDIA) }
         let Option.Some(f) = k.facts else { fail trouble("A file has not been read yet. Try again in a moment") }
-        if !may_use(b, h, fingerprint) { fail trouble("An edit names a file that is not in `media` of this project") }
         e = .AddSource { fingerprint, path: k.path.clone(), length_us: f.info.duration_us }
     }
     let p = b.held[h].editor.project()
     let after = timeline.apply(p, all) catch { timeline.EditError { edit, reason } => fail trouble(match edit { .Some(n) => "Edit $n is refused: $reason", .None => "The edits are refused: $reason" }) }
+    // A source stays in the project after the user took its file out of the list, and an item can name it.
+    for s in after.project.sources { if is_used(after.project, s.fingerprint) && !may_use(b, h, s.fingerprint) { fail trouble(NOT_MEDIA) } }
     let changes = in_words(p, after.project)
     (move all, changes)
 }
 
+priv const NOT_MEDIA: str = "An edit names a file that is not in `media` of this project"
+
+/// What the page lists: the files that the user brought in and did not forget, and those that are used.
 priv fn may_use(b: Book, h: u64, fingerprint: str) -> bool {
     let id = b.held[h].id.clone()
-    b.held[h].places.contains(fingerprint) || b.entries.any({ e => e.id == id && e.about.media.any({ m => m.fingerprint == fingerprint }) })
+    is_used(b.held[h].editor.project(), fingerprint) || b.entries.any({ e => e.id == id && e.about.media.any({ m => m.fingerprint == fingerprint }) })
 }
 
 priv fn preset_from(w: ExportWish) -> shell.ExportPreset {
