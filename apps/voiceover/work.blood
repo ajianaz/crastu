@@ -6,9 +6,10 @@ pub const SPEAK: str = "voice-speak"
 pub const EXPORT: str = "voice-export"
 
 /// Runs the jobs of this package and passes the others on. Provide it over the worker of the app. Each job
-/// opens the database for itself.
+/// opens the database for itself. `sherpa.Between` lets the built-in voice wait while the user dictates; the
+/// app has it for its other jobs.
 pub layer VoiceJobs(place: Place): jobs.Worker needs {
-    jobs.Worker, jobs.Queue, sherpa.VoiceModel, provider.SpeechServers, ports.Secrets, ports.Media, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random
+    Exports, jobs.Worker, jobs.Queue, sherpa.VoiceModel, sherpa.Between, provider.SpeechServers, ports.Secrets, ports.Media, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random
 } {
     fn run(job: jobs.Job) -> str fails { ports.Failure } {
         if job.kind == SPEAK { run_speak(place, job)? } else if job.kind == EXPORT { run_export(place, job)? } else { jobs.Worker.run(job)? }
@@ -22,9 +23,17 @@ priv struct SpeakOrder { paragraphs: Vec<i64>, own: voice.Own, by_agent: bool, a
 @derive(Copy, Eq, Show, std.Json)
 pub struct Spoken { pub paragraph: i64, pub take: i64, pub ms: u64 }
 
-/// The result of a job of kind `SPEAK`, as JSON.
+/// A paragraph that could not be spoken, and why.
 @derive(Eq, Show, std.Json)
-pub struct SpeakResult { pub takes: Vec<Spoken> }
+pub struct Unspoken { pub paragraph: i64, pub message: str }
+
+/// The result of a job of kind `SPEAK`, as JSON. The job itself fails only when there is no take at all.
+@derive(Eq, Show, std.Json)
+pub struct SpeakResult { pub takes: Vec<Spoken>, pub failed: Vec<Unspoken> = [] }
+
+/// After so many paragraphs in a row without an answer in time, the others are not tried: each would take
+/// minutes too.
+priv const MOST_IN_A_ROW: u64 = 3
 
 /// Starts a job that makes a take of each paragraph, in the voice of the paragraph, or with what `own` changes
 /// in it. Without `again`, a paragraph that has its take already keeps it.
@@ -49,21 +58,39 @@ priv fn order_in<T: std.Json>(job: jobs.Job) -> T fails { ports.Failure } {
 }
 
 priv fn run_speak(place: Place, job: jobs.Job) -> str needs {
-    jobs.Queue, sherpa.VoiceModel, provider.SpeechServers, ports.Secrets, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random
+    jobs.Queue, sherpa.VoiceModel, sherpa.Between, provider.SpeechServers, ports.Secrets, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random
 } fails { ports.Failure } {
     let order = order_in<SpeakOrder>(job)?
     try {
         provide { sql.sqlite.Open(place.database, .{}) } {
             let result = SpeakResult { takes: [] }
+            let in_a_row: u64 = 0
+            let first: Option<ports.Failure> = .None
             for i in 0..order.paragraphs.len() {
                 // One that was deleted meanwhile is left out.
                 let .Some(p) = voice.paragraph(order.paragraphs[i])? else { continue }
                 let by: voice.Maker = if order.by_agent { .Agent } else { .User }
+                if in_a_row >= MOST_IN_A_ROW {
+                    result.failed.push(Unspoken { paragraph: p.id, message: result.failed[result.failed.len() - 1].message.clone() })
+                    continue
+                }
                 let choice = order.own.over(voice.choice_for(p)?)
-                let engine = engine_named(choice.engine, by)?
-                let id = provide { JobPace(job.id, i, order.paragraphs.len()) } { render_with(engine, place, p, choice, by, order.again)? }
+                let tried: Result<i64, ports.Failure> = try {
+                    .Ok(provide { JobPace(job.id, i, order.paragraphs.len()) } { render_with(engine_named(choice.engine, by)?, place, p, choice, by, order.again)? })
+                } catch { ports.Failure { kind, message } => .Err(ports.Failure { kind, message }), e => fail e }
+                if tried is .Err(f) {
+                    // This one is no reason to leave out the others, unless the job is to stop.
+                    if jobs.Queue.is_cancelled(job.id) || f == ports.speech_stopped() { fail ports.Failure { kind: f.kind, message: f.message.clone() } }
+                    in_a_row = if f.kind == .Timeout { in_a_row + 1 } else { 0 }
+                    result.failed.push(Unspoken { paragraph: p.id, message: f.message.clone() })
+                    if first is .None { first = .Some(ports.Failure { kind: f.kind, message: f.message.clone() }) }
+                    continue
+                }
+                let .Ok(id) = tried else { continue }
+                in_a_row = 0
                 if voice.take(id)? is .Some(t) { result.takes.push(Spoken { paragraph: p.id, take: id, ms: t.length * 1000 / voice.RATE.to_u64() }) }
             }
+            if result.takes.is_empty() && first is .Some(f) { fail f }
             std.json.encode(result)
         }
     } catch { ports.Failure { kind, message } => fail ports.Failure { kind, message }, e => fail database_trouble(e) }

@@ -19,6 +19,8 @@ layer ToneServer(asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>): provider.Spe
         asked.with_mutex { mut list => list.push("${to.base_url} ${to.model} ${want.voice} ${want.text}") }
         if want.text.contains("berhenti") { while go_on(0.5) { } }
         if !go_on(0.0) { fail ports.speech_stopped() }
+        if want.text.contains("rusak") { fail ports.Failure { kind: .Model, message: "The server sent only silence" } }
+        if want.text.contains("mati") { fail ports.Failure { kind: .Timeout, message: "The server did not answer" } }
         let n = want.text.len() * 2400
         ports.Speech { samples: [(if i % 48 < 24 { 0.05f32 } else { -0.05 }) for i in 0..n], rate: 24000, parts: [] }
     }
@@ -54,7 +56,7 @@ fn result_of(j: jobs.Job) -> str { match j.status { .Done { result } => result.c
 
 /// What the jobs need besides the place.
 layer World = {
-    std.sys.Host, std.tasks.PoolTasks, store.Secrets.Memory, NoVoiceModel, jobs.Queue.Live, NoWorker,
+    std.sys.Host, std.tasks.PoolTasks, store.Secrets.Memory, NoVoiceModel, sherpa.Between.Always, jobs.Queue.Live, NoWorker, Exports.Live,
 }
 
 @timeout(ms: 60000)
@@ -89,7 +91,10 @@ test "a script is spoken by a server, exported with captions, and every file has
                 let out = std.path.join(tmp.path(), "out")
                 std.sys.Fs.make_dir_all(out)?
                 let order = ExportOrder { project: id, folder: out.clone(), vtt: true }
-                let done = std.json.decode<ExportResult>(result_of(ended(export(order, place)?)?))?
+                let job = ended(export(order, place)?)?
+                // The queue keeps its jobs when the project is gone, so they say nothing of it.
+                assert !job.input.contains("Dana") && !job.input.contains(out) && result_of(job) == r#"{"state":"done"}"#
+                let done = exported(job.id) ?? fail std.NotFound {}
                 let names = [f[out.len() + 1..f.len()].clone() for f in done.files]
                 assert names == ["Dana darurat.wav", "Dana darurat.srt", "Dana darurat.vtt"]
                 // -26 dB was spoken, and -14 LUFS comes out.
@@ -98,7 +103,7 @@ test "a script is spoken by a server, exported with captions, and every file has
                 let sound = audio.decode_wav_mono(std.sys.Fs.read(done.files[0])?)?
                 assert sound.sample_rate == 48000 && sound.samples.len() * 1000 / 48000 == done.ms
                 assert std.sys.Fs.read_text(done.files[1])?.contains("Apa kabar?")
-                let again = std.json.decode<ExportResult>(result_of(ended(export(order, place)?)?))?
+                let again = exported(ended(export(order, place)?)?.id) ?? fail std.NotFound {}
                 assert again.files[0].ends_with("Dana darurat 2.wav") && again.files[1].ends_with("Dana darurat 2.srt")
                 // Nothing of the work is left.
                 assert std.sys.Fs.list(out)?.len() == 6
@@ -112,6 +117,54 @@ test "a script is spoken by a server, exported with captions, and every file has
                 assert result_of(ended(jobs.Queue.submit("other", .Cpu, "")?)?) == "passed on"
             }
         }
+    }
+}
+
+@timeout(ms: 60000)
+test "a paragraph that cannot be spoken does not stop the others, and a server that is gone is not asked for each" {
+    let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer { let _ = std.sync.Shared.release_mutex(move asked) }
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("voiceover")? }
+    provide { World, media.Ffmpeg(media.Programs { ffmpeg: "/nowhere", ffprobe: "/nowhere" }), ToneServer(asked) } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        provide { VoiceJobs(place), sql.sqlite.Open(place.database, .{}) } {
+            let _ = store.migrate(voice.voice_schema())?
+            let engine = voice.add_engine(server())?
+            let choice = voice.Choice { engine: "own-$engine", voice: "ani" }
+            let some = [p.id for p in voice.paragraphs(voice.add_project("Satu", "Halo.\n\nIni rusak.\n\nLagi.", choice)?)?]
+            let none = [p.id for p in voice.paragraphs(voice.add_project("Dua", "mati 1\n\nmati 2\n\nmati 3\n\nmati 4\n\nmati 5", choice)?)?]
+            scope {
+                let work = fork { jobs.run_jobs(.{}) }
+                defer std.tasks.Task.join_ok(move work)
+                defer jobs.Queue.close()
+                let result = std.json.decode<SpeakResult>(result_of(ended(speak(some, .{}, .User, false)?)?))?
+                assert [t.paragraph for t in result.takes] == [some[0], some[2]]
+                assert result.failed == [Unspoken { paragraph: some[1], message: "The server sent only silence" }]
+                assert asked.with_mutex { mut list => std.mem.take(mut list).len() } == 3
+                assert result_of(ended(speak(none, .{}, .User, false)?)?) == "failed: The server did not answer"
+                assert asked.with_mutex { mut list => std.mem.take(mut list).len() } == 3
+                let both = std.json.decode<SpeakResult>(result_of(ended(speak([some[0], none[0], none[1], none[2], none[3]], .{}, .User, true)?)?))?
+                assert both.takes.len() == 1 && [f.paragraph for f in both.failed] == [none[0], none[1], none[2], none[3]]
+            }
+        }
+    }
+}
+
+layer Waits: sherpa.Between { fn go_on() -> bool { false } }
+
+test "the built-in voice asks whether it may go on, between two pieces" {
+    provide { ports.SpeechPace.Always } {
+        provide { Waits, GivingWay } { assert !ports.SpeechPace.go_on(0.0) }
+        provide { sherpa.Between.Always, GivingWay } { assert ports.SpeechPace.go_on(0.0) }
+    }
+}
+
+test "the name of a file has room in every file system" {
+    assert file_stem("Dana: darurat?") == "Dana darurat" && file_stem("..") == "Voiceover"
+    for letter in ["a", "é", "語", "😀"] {
+        let stem = file_stem(letter.repeat(300))
+        assert stem.len() <= 240 && stem.len() > 236 && letter.repeat(300).starts_with(stem)
     }
 }
 
@@ -176,7 +229,19 @@ test "agents speak and pick, but not with an engine that they may not use" {
                 for bad in [voice.Wanted { voice: .Some("x") }, voice.Wanted { speed: .Some(0.1) }, voice.Wanted { engine: .Some("own-99"), voice: .Some("ani") }] {
                     assert (try voice.VoiceDesk.generate(.New { text: "Empat.", project: .Some(id) }, bad)) is .Err
                 }
-                assert voice.paragraphs(id)?.len() == 3
+                // Nothing to say makes no project either.
+                assert (try voice.VoiceDesk.generate(.New { text: "***", project: .None }, .{})) is .Err
+                assert voice.paragraphs(id)?.len() == 3 && voice.projects()?.len() == 2
+                // The user's speed is for another engine. This one has a single speed.
+                let program = voice.add_engine(voice.NewEngine { spec: .Command { spec: voice.CommandSpec { program: "/bin/false", args: [] } }, ..server() })?
+                assert voice.let_agents_use(program, true)? && voice.set_choice(id, voice.Choice { speed: 1.05, ..mine.clone() })?
+                let with_it = voice.Wanted { engine: .Some("own-$program"), voice: .Some("") }
+                for words in [voice.Words.New { text: "Lima.", project: .Some(id) }, voice.Words.New { text: "Enam.", project: .None }, voice.Words.Again { paragraph: begun.paragraphs[0] }] {
+                    let job = voice.VoiceDesk.generate(words, with_it)?
+                    assert result_of(ended(core.Id<core.Job> { uuid: job.job })?).contains("ended with an error")
+                }
+                assert voice.choice_for(voice.paragraphs(id)?[3])?.speed == 1.0
+                assert (try voice.VoiceDesk.generate(.New { text: "Empat.", project: .Some(id) }, voice.Wanted { speed: .Some(1.05), ..with_it.clone() })) is .Err
             }
         }
     }

@@ -24,29 +24,41 @@ priv fn begin(place: Place, words: voice.Words, how: voice.Wanted) -> voice.Begu
     match words {
         .Again { paragraph } => {
             let p = voice.paragraph(paragraph)? ?? fail cannot("There is no such paragraph")
-            check_choice(place, own.over(voice.choice_for(p)?))?
-            let job = speak([paragraph], own, .Agent, true)?
+            let now = voice.choice_for(p)?
+            let fitting = fit_speed(place, own, now)?
+            check_choice(place, fitting.over(now))?
+            let job = speak([paragraph], fitting, .Agent, true)?
             voice.Begun { job: job.uuid, project: p.project, paragraphs: [paragraph] }
         }
         .New { text, project: .Some(id) } => {
             let to = voice.project(id)? ?? fail cannot("There is no such project")
-            check_choice(place, own.over(to.choice))?
-            let ids: Vec<i64> = []
-            for t in voice.split_script(text) {
-                let added = voice.add_paragraph(id, t)? ?? fail cannot("There is no such project")
-                let _ = voice.set_own(added, own)?
-                ids.push(added)
-            }
+            let fitting = fit_speed(place, own, to.choice)?
+            check_choice(place, fitting.over(to.choice))?
+            let ids = voice.add_paragraphs(id, voice.split_script(text), fitting)? ?? fail cannot("There is no such project")
+            if ids.is_empty() { fail cannot("There is nothing to say in this text") }
             voice.Begun { job: speak(ids, .{}, .Agent, false)?.uuid, project: id, paragraphs: ids }
         }
         .New { text, project: .None } => {
-            let choice = own.over(voice.last_choice()?)
+            let last = voice.last_choice()?
+            let choice = fit_speed(place, own, last)?.over(last)
+            if voice.split_script(text).is_empty() { fail cannot("There is nothing to say in this text") }
             check_choice(place, choice)?
             let id = voice.add_project(AGENTS_PROJECT, text, choice, .Agent)?
             let ids = [p.id for p in voice.paragraphs(id)?]
             voice.Begun { job: speak(ids, .{}, .Agent, false)?.uuid, project: id, paragraphs: ids }
         }
     }
+}
+
+/// `own` with a speed that its engine can do, when the agent named none: the user's speed can be for another
+/// engine.
+priv fn fit_speed(place: Place, own: voice.Own, under: voice.Choice) -> voice.Own
+    needs { sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, ports.Failure } {
+    if own.speed is .Some { return own.clone() }
+    let choice = own.over(under)
+    let can = features_of(engine_named(choice.engine, .Agent)?, place)
+    let speed = std.f32.clamp(choice.speed, can.slowest, can.fastest)
+    if speed == choice.speed { own.clone() } else { voice.Own { speed: .Some(speed), ..own.clone() } }
 }
 
 /// Before anything is stored: a wrong name would only come out in the job.

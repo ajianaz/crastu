@@ -5,8 +5,8 @@ What is behind the Voice page: jobs that speak the paragraphs of a voice project
 ## What an app provides
 
 1. `store.migrate(voice.voice_schema())` in `crastu.database`, and `voice.sweep_sounds(data)` once at the start, before the jobs run.
-2. Once, outside its threads: `sherpa.Tts`, `sherpa.VoiceModel.Loaded(config)` with the folder of `supertonic-3`, and `provider.SpeechServers.Live` over an `http.Client` that looks up addresses.
-3. `VoiceJobs(place)` over its other workers. Each job opens the database for itself.
+2. Once, outside its threads: `Exports.Live`, `sherpa.Tts`, `sherpa.VoiceModel.Loaded(config)` with the folder of `supertonic-3`, and `provider.SpeechServers.Live` over an `http.Client` that looks up addresses.
+3. `VoiceJobs(place)` over its other workers, with a `sherpa.Between` that waits while the user dictates, as `crastu.quiet.Pieces(voiceover.SPEAK)`. Each job opens the database for itself.
 4. For agents, on the connection of the host: `AgentVoice(place)` and `voice.VoiceTools`.
 
 ## What a page calls
@@ -14,12 +14,15 @@ What is behind the Voice page: jobs that speak the paragraphs of a voice project
 | For | Call |
 |---|---|
 | The voices, with licences and what is missing | `offers(place, .User)` |
-| Generate, for all or one paragraph | `speak(paragraphs, own, .User, again)`. The result is a `SpeakResult` |
-| Export | `export(order, place)`. The result is an `ExportResult` with the files and every licence |
+| Generate, for all or one paragraph | `speak(paragraphs, own, .User, again)`. The result is a `SpeakResult`, as JSON in `jobs.Status.Done`: the takes, and every paragraph that failed with the reason. The job fails only when no paragraph has a take |
+| Export | `export(order, place)`, and when that job is done `exported(job)`: the files and every licence |
+| Which paragraphs are out of date | `Paragraph.heard`: `Current`, `OtherVoice` (another voice, speed, language or engine is chosen now; it is exported as it is), `OldWords` (it is not exported) or `Nothing` |
 | A server of the user | `voice.add_engine`, then `save_key`. `remove_engine` deletes the key too |
 | Everything else | `pkg/voice` |
 
-Results are JSON in `jobs.Status.Done`. A paragraph that has its take keeps it unless `again` is set. The voice model takes some 450 MB, so free it with `sherpa.VoiceModel.free()` when nobody has spoken for a while: no timer here does.
+A paragraph that has its take keeps it unless `again` is set. The queue keeps its jobs in the database longer than a project lives, so a job has only ids and tickets. What an export made is kept in memory for the last 50, and not when Crastu starts again.
+
+The voice model takes some 450 MB and is freed two minutes after the last sentence (`VoiceConfig.idle_ms`). It works on threads with a low priority, and `sherpa.Between` is asked between two sentences.
 
 Keys are saved with the server that they are for, and never go to another one. `save_key` and the jobs may make macOS ask for the Keychain, so neither belongs on the thread of the interface.
 
