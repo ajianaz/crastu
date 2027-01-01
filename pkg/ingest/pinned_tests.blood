@@ -128,6 +128,27 @@ test "several files are read and no others, and each is looked at" {
     }
 }
 
+test "a hash that was found later tells a touched file from one with another middle" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let (path, side) = (tmp.join("a.mp4")?, "a".repeat(MIB))
+        let text = "$side$side$side"
+        std.sys.write_text(path, text)?
+        let fingerprint = found(path)?.fingerprint
+        let assert .Some(before) = pin(path, fingerprint)?
+        assert !before.has_hash()
+        let _ = confirm(fingerprint) { _ => true }?
+        for (middle, same) in [(side.clone(), true), ("b".repeat(MIB), false)] {
+            std.sys.write_text("$path.new", "$side$middle$side")?
+            std.sys.Fs.rename("$path.new", path)?
+            let assert .Some(now) = pin(path, fingerprint)?
+            assert now.has_hash() && (try same_content(before.with_hash_of(now)) { _ => true }).is_ok() == same
+        }
+    }
+}
+
 test "a moved file is known by its content, also one that was never imported" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         let _ = store.migrate(facts_schema())?
