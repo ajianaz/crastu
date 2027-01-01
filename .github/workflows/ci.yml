@@ -12,6 +12,9 @@ on:
       mac_only:
         description: "Test only these on macOS, such as: native/mac_media pkg/media. Empty: everything"
         default: ""
+      linux_only:
+        description: "Test only this folder on Linux, with what every FFmpeg says, such as: apps/crastu"
+        default: ""
 
 concurrency:
   # A push must not stop a run on macOS, and the other way round.
@@ -23,7 +26,7 @@ permissions:
 
 jobs:
   check:
-    if: "!inputs.mac_only"
+    if: "!inputs.mac_only && !inputs.linux_only"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -41,7 +44,7 @@ jobs:
         run: sh scripts/ci/local-gates.sh --in-place
 
   macos:
-    if: "!inputs.mac_only && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/mac-'))"
+    if: "!inputs.mac_only && !inputs.linux_only && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/mac-'))"
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -102,3 +105,33 @@ jobs:
               blood test "$part" --skip-tag ffmpeg --skip-tag pace || bad=1
           done
           exit $bad
+
+  # For a test with FFmpeg that fails only on the runner.
+  linux-part:
+    if: github.event_name == 'workflow_dispatch' && inputs.linux_only
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned Blood compiler and FFmpeg
+        run: |
+          sh scripts/ci/install-blood.sh "$HOME/blood"
+          echo "$HOME/blood" >> "$GITHUB_PATH"
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg
+      - name: Test the part
+        env:
+          PART: ${{ inputs.linux_only }}
+          NO_COLOR: "1"
+          FFREPORT: "file=/tmp/reports/%p-%t.log:level=32"
+        run: |
+          mkdir -p /tmp/reports
+          sh scripts/fetch-native.sh
+          uname -r; grep -m1 "model name" /proc/cpuinfo; nproc; df -h / /tmp
+          blood test "$PART" --tag ffmpeg
+      - name: What FFmpeg said
+        if: always()
+        run: |
+          cd /tmp/reports
+          for report in $(ls -tr | tail -60); do
+              echo "== $report"; grep "^Command line" -A1 "$report" | tail -1 | cut -c1-900; tail -5 "$report" | cut -c1-300
+          done
