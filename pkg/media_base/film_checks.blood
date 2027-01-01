@@ -159,3 +159,40 @@ priv fn is_quicktime(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoE
 
 /// A film in HLG, for tests of a layer's own.
 pub fn write_hlg(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { write_sample(path, HLG_2020)? }
+
+/// `samples` are the tone from sample `first` on: exactly at the rate of the file, 48000, and less than
+/// one sample off at another. There a converter may begin between two samples, which nobody hears.
+/// After two seconds one sample off is an error of 0.06, and the encoder alone makes 0.005.
+fn check_tone(samples: [f32], rate: u32, channels: u32, first: u64) needs { std.r#test.Asserts } {
+    assert samples.len() / channels.to_u64() >= rate.to_u64() / 4
+    for channel in 0..channels.to_u64() {
+        let loud = if channels == 1 { 0.75 } else if channel == 0 { 1.0 } else { 0.5 }
+        // In quarters of a sample. Those beyond what may be tell how far off it is.
+        let (nearest, least) = (0i64, error_of(samples, rate, channels, channel, first, 0.0, loud))
+        for quarters in -16i64..17 {
+            let error = error_of(samples, rate, channels, channel, first, quarters.to_f64() / 4.0, loud)
+            if error < least {
+                nearest = quarters
+                least = error
+            }
+        }
+        let exact = error_of(samples, rate, channels, channel, first, 0.0, loud)
+        let well = if rate == 48000 { exact < 0.02 * loud } else { least < 0.02 * loud && nearest > -4 && nearest < 4 }
+        if !well {
+            std.r#test.fail_msg("rate $rate, channel $channel of $channels, from $first: $exact off, $least with $nearest quarters of a sample")
+        }
+    }
+}
+
+priv fn error_of(samples: [f32], rate: u32, channels: u32, channel: u64, first: u64, shift: f64, loud: f64) -> f64 {
+    let count = samples.len() / channels.to_u64()
+    // The encoder needs a moment at the start of the file.
+    let from: u64 = if first < 4096 { 4096 } else { 0 }
+    let error = 0.0
+    for i in from..count {
+        let t = ((first + i).to_f64() + shift) / rate.to_f64()
+        let off = samples[i * channels.to_u64() + channel].to_f64() - tone_at(t) * loud
+        error += off * off
+    }
+    std.f64.sqrt(error / (count - from).to_f64())
+}
