@@ -1,0 +1,274 @@
+/// What the threads share: the page asks and looks, the worker answers, the saving thread writes. Nobody
+/// holds a lock while working, so the interface never waits for a disk, a database or an edit.
+namespace editor
+
+/// What the worker has to do next.
+priv enum Task {
+    Order { number: u64, order: shell.EditorOrder }
+    /// The answer of the file dialog.
+    Chosen { paths: Vec<str>, failed: Option<str> }
+    /// The saving thread wrote what was handed over with this number, or could not.
+    Stored { id: str, number: u64, problem: Option<str> }
+    /// An export has ended.
+    Exported { ticket: u64, result: Result<clips.Made, ports.Failure> }
+    /// An agent's wish waits under that id.
+    ForAgent { id: std.Uuid }
+    /// An agent cancels what it started.
+    StopFor { id: std.Uuid }
+}
+
+/// What an export works on. It never goes into the job itself: the queue is stored, and this is the
+/// user's material. Made in `work`, and then moved to `folder`.
+priv struct Load { order: film.ProjectOrder, folder: str, work: str, name: str, anyway: bool }
+
+/// What waits to be written.
+struct Waiting {
+    store: Store
+    number: u64
+    /// Since when something of it waits, and when it changed last.
+    first_ns: u64
+    last_ns: u64
+    /// After a failure.
+    not_before: u64 = 0
+}
+
+/// The user goes on working for a moment after an edit, and a drag has many of them.
+priv const QUIET_NS: u64 = 300_000_000
+/// But no longer than this.
+priv const MOST_NS: u64 = 2_000_000_000
+priv const RETRY_NS: u64 = 2_000_000_000
+
+fn Waiting.due(w: Waiting) -> u64 { std.num.max(std.num.min(w.last_ns + QUIET_NS, w.first_ns + MOST_NS), w.not_before) }
+
+priv struct Notes {
+    page: shell.EditorSnapshot
+    words: Vec<shell.SaidWord> = []
+    revision: u64 = 0
+    problems: Vec<str> = []
+    /// The project that is open, for the player's state.
+    open: Option<str> = .None
+    playhead: u64 = 0
+    ticket: u64 = 0
+    loads: Map<u64, Load> = Map.new()
+    waiting: Map<str, Waiting> = Map.new()
+    /// The worker has ended, so nothing more comes to be written.
+    last_saved: bool = false
+    wishes: Map<std.Uuid, Wish> = Map.new()
+    /// What became of them, the oldest first.
+    answers: Vec<(std.Uuid, Answer)> = []
+}
+
+/// How many answers for agents are kept, not counting exports that still go on.
+priv const MOST_ANSWERS: u64 = 200
+
+/// Between the page, the worker, the saving thread, the file dialog and the jobs.
+pub shareable service Board {
+    /// Ends `work` and `ask_files` after what they are at. `work` returns when everything is stored.
+    fn close();
+
+    // For the page.
+    priv fn order(number: u64, o: shell.EditorOrder);
+    priv fn revision() -> u64;
+    priv fn snapshot() -> shell.EditorSnapshot;
+    priv fn words() -> Vec<shell.SaidWord>;
+    priv fn take_problem() -> Option<str>;
+    priv fn open_now() -> (Option<str>, u64);
+
+    // For the worker.
+    priv fn next(wait_ms: u64) -> Option<Task>;
+    priv fn is_closed() -> bool;
+    priv fn publish(page: shell.EditorSnapshot, words: Option<Vec<shell.SaidWord>>);
+    priv fn put_open(project: Option<str>, playhead: u64);
+    priv fn say(problem: str);
+    priv fn open_dialog();
+    /// Hands `s` over to the saving thread, together with what still waits for that project.
+    priv fn store(id: str, s: Store, number: u64, now: u64);
+    /// Nothing more comes.
+    priv fn end_saving();
+
+    // For the saving thread.
+    /// What is due, and how long to wait otherwise. With `all` everything is.
+    priv fn take_due(now: u64) -> (Option<(str, Waiting)>, u64);
+    /// Could not be written. What came in between goes over it.
+    priv fn put_back(id: str, w: Waiting);
+    priv fn saving_ends() -> bool;
+    priv fn wait_for_saving(ns: u64);
+
+    // For the dialog, the jobs and agents.
+    priv fn wants_dialog(wait_ms: u64) -> bool;
+    priv fn tell(t: Task);
+    priv fn deposit(l: Load) -> u64;
+    priv fn take_load(ticket: u64) -> Option<Load>;
+    priv fn put_wish(id: std.Uuid, w: Wish);
+    /// Whoever takes it deals with it: the worker, or the agent's thread when it has waited enough.
+    priv fn take_wish(id: std.Uuid) -> Option<Wish>;
+    priv fn put_answer(id: std.Uuid, a: Answer);
+    priv fn answer(id: std.Uuid) -> Option<Answer>;
+}
+
+pub layer Board.Live: Board {
+    let tasks: std.sync.Channel<Task> = open_line()
+    defer release_line(move tasks)
+    let dialogs: std.sync.Channel<u8> = open_bell()
+    defer release_bell(move dialogs)
+    let saving: std.sync.Channel<u8> = open_bell()
+    defer release_bell(move saving)
+    let notes: std.sync.Mutex<Notes> = blank_notes()
+
+    fn close() {
+        tasks.close()
+        dialogs.close()
+    }
+
+    fn order(number: u64, o: shell.EditorOrder) { let _ = tasks.try_send(.Order { number, order: o.clone() }) }
+    fn revision() -> u64 { notes.with { mut n => n.revision } }
+    fn snapshot() -> shell.EditorSnapshot { notes.with { mut n => n.page.clone() } }
+    fn words() -> Vec<shell.SaidWord> { notes.with { mut n => n.words.clone() } }
+    fn take_problem() -> Option<str> { notes.with { mut n => n.problems.try_remove(0) } }
+    fn open_now() -> (Option<str>, u64) { notes.with { mut n => (n.open.clone(), n.playhead) } }
+
+    fn next(wait_ms: u64) -> Option<Task> { (tasks.recv_timeout(wait_ms * 1_000_000)).ok() }
+    fn is_closed() -> bool { tasks.is_closed() }
+    fn publish(page: shell.EditorSnapshot, words: Option<Vec<shell.SaidWord>>) {
+        // The copies are made before the lock is taken.
+        let (own, said) = (page.clone(), words.clone())
+        notes.with { mut n =>
+            if said is .None && n.page == own { return }
+            n.page = std.mem.replace(mut own, shell.EditorSnapshot { orders_seen: 0 })
+            if std.mem.take(mut said) is .Some(w) { n.words = move w }
+            n.revision += 1
+        }
+    }
+    fn put_open(project: Option<str>, playhead: u64) { notes.with { mut n => n.open = project.clone(); n.playhead = playhead } }
+    fn say(problem: str) { notes.with { mut n => if !n.problems.contains(problem) { n.problems.push(problem.clone()) } } }
+    fn open_dialog() { let _ = dialogs.try_send(1) }
+    fn store(id: str, s: Store, number: u64, now: u64) {
+        notes.with { mut n =>
+            let w = Waiting { store: s.clone(), number, first_ns: now, last_ns: now }
+            if n.waiting.remove(id) is .Some(old) {
+                w.first_ns = old.first_ns
+                w.not_before = old.not_before
+                w.store = over(old.store, w.store)
+            }
+            n.waiting.insert(id.clone(), move w)
+        }
+        let _ = saving.try_send(1)
+    }
+    fn end_saving() {
+        notes.with { mut n => n.last_saved = true }
+        let _ = saving.try_send(1)
+    }
+
+    fn take_due(now: u64) -> (Option<(str, Waiting)>, u64) {
+        notes.with { mut n =>
+            let next: Option<(str, u64)> = .None
+            for id in n.waiting.keys_view() {
+                let .Some(w) = n.waiting.get_view(id) else { continue }
+                let due = if n.last_saved { 0 } else { w.due() }
+                if next is .None || next is .Some((_, at)) && due < at { next = .Some((id.clone(), due)) }
+            }
+            let .Some((id, at)) = next else { return (.None, IDLE_NS) }
+            if at > now { return (.None, at - now) }
+            match n.waiting.remove(id) { .Some(w) => (.Some((id, w)), 0), .None => (.None, 0) }
+        }
+    }
+    fn put_back(id: str, w: Waiting) {
+        notes.with { mut n =>
+            let old = Waiting { store: w.store.clone(), number: w.number, first_ns: w.first_ns, last_ns: w.last_ns, not_before: w.not_before }
+            if n.waiting.remove(id) is .Some(newer) {
+                old.store = over(old.store, newer.store)
+                old.number = newer.number
+                old.last_ns = newer.last_ns
+            }
+            n.waiting.insert(id.clone(), move old)
+        }
+    }
+    fn saving_ends() -> bool { notes.with { mut n => n.last_saved } }
+    fn wait_for_saving(ns: u64) { let _ = saving.recv_timeout(ns) }
+
+    fn wants_dialog(wait_ms: u64) -> bool { dialogs.recv_timeout(wait_ms * 1_000_000).is_ok() }
+    fn tell(t: Task) { let _ = tasks.try_send(t.clone()) }
+    fn deposit(l: Load) -> u64 {
+        notes.with { mut n =>
+            n.ticket += 1
+            n.loads.insert(n.ticket, l.clone())
+            n.ticket
+        }
+    }
+    fn take_load(ticket: u64) -> Option<Load> { notes.with { mut n => n.loads.remove(ticket) } }
+    fn put_wish(id: std.Uuid, w: Wish) { notes.with { mut n => n.wishes.insert(id, w.clone()) } }
+    fn take_wish(id: std.Uuid) -> Option<Wish> { notes.with { mut n => n.wishes.remove(id) } }
+    fn put_answer(id: std.Uuid, a: Answer) {
+        notes.with { mut n =>
+            for x in mut n.answers { if x.0 == id { x.1 = a.clone(); return } }
+            n.answers.push((id, a.clone()))
+            if n.answers.len() > MOST_ANSWERS && n.answers.find_index({ x => !(x.1 is .Going { state: .Queued | .Running { .. } }) }) is .Some(at) {
+                let old = n.answers[at].0
+                n.answers.retain { x => x.0 != old }
+            }
+        }
+    }
+    fn answer(id: std.Uuid) -> Option<Answer> {
+        notes.with { mut n => match n.answers.find_index({ x => x.0 == id }) { .Some(at) => .Some(n.answers[at].1.clone()), .None => .None } }
+    }
+}
+
+priv const IDLE_NS: u64 = 5_000_000_000
+
+/// Both together, when nothing was written in between.
+priv fn over(old: Store, new: Store) -> Store {
+    if new.remove { return Store { remove: true } }
+    Store { project: if new.project is .Some(_) { new.project.clone() } else { old.project.clone() }, about: if new.about is .Some(_) { new.about.clone() } else { old.about.clone() } }
+}
+
+priv fn open_line() -> std.sync.Channel<Task> { std.sync.Channel.unbounded() }
+priv fn release_line(move line: std.sync.Channel<Task>) { std.sync.Channel.release(move line) }
+priv fn open_bell() -> std.sync.Channel<u8> { std.sync.Channel.new<u8>(1) }
+priv fn release_bell(move bell: std.sync.Channel<u8>) { std.sync.Channel.release(move bell) }
+priv fn blank_notes() -> std.sync.Mutex<Notes> { std.sync.Mutex.new(Notes { page: shell.EditorSnapshot { orders_seen: 0 } }) }
+
+/// Opens the dialog when the user asks for it, until `Board.close`. It has a thread of its own, because
+/// the user may take their time.
+pub fn ask_files() needs { Board, clips.FileDialog } {
+    while !Board.is_closed() {
+        if !Board.wants_dialog(500) { continue }
+        match try clips.FileDialog.choose() {
+            .Ok(paths) => Board.tell(.Chosen { paths, failed: .None })
+            .Err(f) => Board.tell(.Chosen { paths: [], failed: .Some(f.message) })
+        }
+    }
+}
+
+/// How often a last edit is tried again when Crastu is closed on a disk that takes nothing.
+priv const LAST_TRIES: u64 = 5
+
+/// Writes what the worker hands over, a moment after the last change. Ends after `Board.end_saving`, when
+/// all of it is written or cannot be.
+priv fn keep(projects: str) needs { Board, std.sys.Fs, std.sys.Clock, std.Log } {
+    let failures: u64 = 0
+    while true {
+        // Before looking: what comes after it is not the last.
+        let ends = Board.saving_ends()
+        let (due, wait) = Board.take_due(std.sys.Clock.now())
+        let .Some((id, w)) = due else {
+            if ends { return }
+            Board.wait_for_saving(wait)
+            continue
+        }
+        let wrote: Result<(), std.sys.IoError> = try write_store(projects, id, w.store)
+        let .Err(e) = wrote else {
+            Board.tell(.Stored { id, number: w.number, problem: .None })
+            continue
+        }
+        Board.tell(.Stored { id: id.clone(), number: w.number, problem: .Some(disk_says(e.kind)) })
+        std.Log.log(.Warn, "editor", "a project was not stored", [.Str("why", e.kind.message())])
+        Board.put_back(id, Waiting { not_before: std.sys.Clock.now() + RETRY_NS, ..w })
+        if ends {
+            failures += 1
+            if failures >= LAST_TRIES { return }
+            std.sys.Clock.sleep(std.time.millis(200))
+        }
+    }
+}
+
+priv fn disk_says(kind: std.sys.IoKind) -> str { "The project could not be stored: ${kind.message()}. Crastu keeps trying." }

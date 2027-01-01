@@ -1,0 +1,258 @@
+/// Agents and the worker. A tool's thread leaves a wish and waits for the answer; the worker does it in
+/// line with the orders of the page.
+namespace editor
+
+priv enum Wish {
+    Read { project: str }
+    Propose { project: str, version: str, edits: str }
+    Apply { proposal: Proposal }
+    About { wish: ExportWish }
+    Export { wish: ExportWish }
+}
+
+priv enum Answer {
+    Refused { message: str }
+    /// As JSON.
+    Done { value: str }
+    Going { state: agents.JobState }
+}
+
+priv const CHANGED: str = "There is no such project, or it was changed since. Read it again with timeline_get"
+
+// The worker's side
+
+priv fn serve_agent(mut b: Book, place: Place, id: std.Uuid) needs { Board, std.sys.Fs, std.sys.Clock } {
+    let .Some(wish) = Board.take_wish(id) else { return }
+    if Board.is_closed() { return Board.put_answer(id, .Refused { message: "Crastu is closing" }) }
+    try {
+        match wish {
+            .Read { project } => Board.put_answer(id, .Done { value: read_for_agent(mut b, place, project)?.encode() })
+            .Propose { project, version, edits } => {
+                let h = hold_as(mut b, place, project, version)?
+                let (_, changes) = tried(b, h, edits)?
+                let name = b.entries[b.entry(project)?].about.name.clone()
+                Board.put_answer(id, .Done { value: std.json.encode(Proposal { project, name, version, edits, changes }) })
+            }
+            .Apply { proposal } => {
+                let h = hold_as(mut b, place, proposal.project, proposal.version)?
+                let (edits, _) = tried(b, h, proposal.edits)?
+                if apply(mut b.held[h], edits)? { has_changed(mut b, h) }
+                Board.put_answer(id, .Done { value: std.json.encode(version_of(b.held[h].editor.project())) })
+            }
+            .About { wish } => {
+                let h = hold_known(mut b, place, wish.project)?
+                let p = b.held[h].editor.project()
+                let out = ExportWish {
+                    name: b.entries[b.entry(wish.project)?].about.name.clone(), version: version_of(p)
+                    format: if wish.format == "" { if p.width > p.height { "16:9" } else if p.width == p.height { "1:1" } else { "9:16" } } else { wish.format.clone() }
+                    quality: if wish.quality == "" { "1080p" } else { wish.quality.clone() }
+                    fps: if wish.fps == "" { "as the project" } else { wish.fps.clone() }, ..wish
+                }
+                Board.put_answer(id, .Done { value: std.json.encode(out) })
+            }
+            .Export { wish } => {
+                let _ = hold_as(mut b, place, wish.project, wish.version)?
+                let _ = queue_export(mut b, wish.project, preset_from(wish), false, .Some(id))?
+                b.followed.push(id)
+                Board.put_answer(id, .Going { state: .Queued })
+            }
+        }
+    } catch { ports.Failure { message, .. } => Board.put_answer(id, .Refused { message }) }
+}
+
+/// Not one in the trash, and nothing about why.
+priv fn hold_known(mut b: Book, place: Place, project: str) -> u64 needs { std.sys.Fs } fails { ports.Failure } {
+    let .Ok(at) = try b.entry(project) else { fail trouble(CHANGED) }
+    if b.entries[at].about.deleted_ms is .Some(_) { fail trouble(CHANGED) }
+    hold(mut b, place.projects, project)?
+}
+
+priv fn hold_as(mut b: Book, place: Place, project: str, version: str) -> u64 needs { std.sys.Fs } fails { ports.Failure } {
+    let h = hold_known(mut b, place, project)?
+    if version_of(b.held[h].editor.project()) != version { fail trouble(CHANGED) }
+    h
+}
+
+/// The edits with the files that they name, and what they would change, in words.
+priv fn tried(b: Book, h: u64, edits: str) -> (Vec<timeline.Edit>, Vec<str>) fails { ports.Failure } {
+    let all = std.json.decode<Vec<timeline.Edit>>(edits) catch { _ => fail trouble("The edits cannot be read") }
+    for e in mut all {
+        let .AddSource { fingerprint, .. } = e.clone() else { continue }
+        let Option.Some(k) = b.films.get_view(fingerprint) else { fail trouble("An edit names a file that is not in `media` of this project") }
+        let Option.Some(f) = k.facts else { fail trouble("A file has not been read yet. Try again in a moment") }
+        if !may_use(b, h, fingerprint) { fail trouble("An edit names a file that is not in `media` of this project") }
+        e = .AddSource { fingerprint, path: k.path.clone(), length_us: f.info.duration_us }
+    }
+    let p = b.held[h].editor.project()
+    let after = timeline.apply(p, all) catch { timeline.EditError { edit, reason } => fail trouble(match edit { .Some(n) => "Edit $n is refused: $reason", .None => "The edits are refused: $reason" }) }
+    let changes = in_words(p, after.project)
+    (move all, changes)
+}
+
+priv fn may_use(b: Book, h: u64, fingerprint: str) -> bool {
+    let id = b.held[h].id.clone()
+    b.held[h].places.contains(fingerprint) || b.entries.any({ e => e.id == id && e.about.media.any({ m => m.fingerprint == fingerprint }) })
+}
+
+priv fn preset_from(w: ExportWish) -> shell.ExportPreset {
+    shell.ExportPreset {
+        format: match w.format { "1:1" => .Square, "16:9" => .Wide, _ => .Tall }, quality: if w.quality == "4K" { .P2160 } else { .P1080 }
+        fps: match w.fps { "24" => .Some((24, 1)), "25" => .Some((25, 1)), "29.97" => .Some((30000, 1001)), "30" => .Some((30, 1)), "50" => .Some((50, 1)), "60" => .Some((60, 1)), _ => .None }
+    }
+}
+
+@derive(std.Json)
+priv struct ProjectName { id: str, name: str }
+
+@derive(std.Json)
+priv struct MediaRead { fingerprint: str, source: Option<u64>, name: str, length_us: u64, has_picture: bool, has_sound: bool, missing: bool }
+
+@derive(std.Json)
+priv struct TrackRead { id: u64, kind: timeline.TrackKind, label: str, items: Vec<timeline.Item> }
+
+@derive(std.Json)
+priv struct Read {
+    @std.Json(omit_empty: true)
+    projects: Option<Vec<ProjectName>>
+    project: Option<str>
+    name: str
+    version: str
+    next_id: u64
+    fps_num: u32
+    fps_den: u32
+    width: u32
+    height: u32
+    length_us: u64
+    media: Vec<MediaRead>
+    /// Later video tracks cover earlier ones.
+    tracks: Vec<TrackRead>
+}
+
+priv fn read_for_agent(mut b: Book, place: Place, wanted: str) -> std.json.Value needs { std.sys.Fs } fails { ports.Failure } {
+    let all: Option<Vec<ProjectName>> = if wanted != "" { .None } else { .Some([ProjectName { id: e.id.clone(), name: e.about.name.clone() } for e in b.entries if e.about.deleted_ms is .None && e.problem is .None]) }
+    let id = if wanted == "" { b.open.clone() ?? "" } else { wanted.clone() }
+    if id == "" {
+        return json_of(Read { projects: all, project: .None, name: "", version: "", next_id: 0, fps_num: 0, fps_den: 0, width: 0, height: 0, length_us: 0, media: [], tracks: [] })
+    }
+    let h = hold_known(mut b, place, id)?
+    let p = b.held[h].editor.project()
+    let about: view About = b.entries[b.entry(id)?].about
+    let media: Vec<MediaRead> = []
+    for m in media_of(b, b.held[h], about) {
+        if m.id.starts_with("import:") { continue }
+        media.push(MediaRead {
+            source: if p.sources.find_index({ s => s.fingerprint == m.id }) is .Some(at) { .Some(p.sources[at].id) } else { .None }, fingerprint: m.id.clone(), name: m.name.clone()
+            length_us: m.length_us, has_picture: m.size is .Some(_), has_sound: m.sound_rate is .Some(_), missing: m.state is .Missing
+        })
+    }
+    let labels = tracks_of(b, p)
+    json_of(Read {
+        projects: all, project: .Some(id), name: about.name.clone(), version: version_of(p), next_id: p.next_id, fps_num: p.fps_num, fps_den: p.fps_den
+        width: p.width, height: p.height, length_us: p.length_us(), media
+        tracks: [TrackRead { id: t.id, kind: t.kind, label: label_in(labels, t.id), items: t.items.clone() } for t in p.tracks]
+    })
+}
+
+priv fn label_in(all: [shell.EditorTrack], id: u64) -> str {
+    for t in all { if t.id == id { return t.label.clone() } }
+    ""
+}
+
+priv fn json_of<T: std.Json>(v: T) -> std.json.Value { std.json.Value.parse(std.json.encode(v)) ?? .Null }
+
+/// Says how the exports stand that agents follow. What has ended stays as it is.
+priv fn tell_agents(mut b: Book) needs { Board } {
+    let all = std.mem.take(mut b.followed)
+    for id in all {
+        let state = export_state_for(b, id)
+        Board.put_answer(id, .Going { state: state.clone() })
+        if state is .Queued | .Running { .. } { b.followed.push(id) }
+    }
+}
+
+priv fn export_state_for(b: Book, id: std.Uuid) -> agents.JobState {
+    if b.line.any({ e => e.agent == .Some(id) }) { return .Queued }
+    if b.running is .Some(r) && r.errand.agent == .Some(id) {
+        // It may still be finished: then there is a file.
+        if r.cancelled { return .Running { progress: 0.0, message: "Stopping" } }
+        return if r.state is .Running { part } { .Running { progress: part.to_f64(), message: "Exporting" } } else { .Queued }
+    }
+    for project in b.exports.keys_view() {
+        let .Some(e) = b.exports.get_view(project) else { continue }
+        if e.agent != .Some(id) { continue }
+        let findings = [Found { severity: severity_word(p.severity), at_ms: p.at_ms, text: p.text.clone(), fix: p.fix.clone() } for p in e.findings]
+        return match e.how {
+            .Done { file } => .Done { result: json_of(Rendered { exported: true, file: .Some(file.clone()), findings }) }
+            .Stopped => .Done { result: json_of(Rendered { exported: false, why: .Some(ONLY_USER), findings }) }
+            .Failed { reason } => .Failed { error: reason.clone() }
+            _ => .Cancelled
+        }
+    }
+    .Failed { error: "The user exported the project again or deleted it, so this export ended." }
+}
+
+priv const ONLY_USER: str = "The check found a serious problem, so there is no file. Only the user can export it anyway, in the window"
+
+priv fn severity_word(s: shell.Severity) -> str { match s { .P0 => "P0", .P1 => "P1", .P2 => "P2", .P3 => "P3" } }
+
+@derive(std.Json)
+priv struct Found { severity: str, at_ms: Option<u64>, text: str, fix: str }
+
+@derive(std.Json)
+priv struct Rendered {
+    exported: bool
+    /// Its name alone: where the films go is the user's.
+    @std.Json(omit_empty: true)
+    file: Option<str> = .None
+    @std.Json(omit_empty: true)
+    why: Option<str> = .None
+    findings: Vec<Found>
+}
+
+// The agent's side
+
+/// How long a call waits for the worker, which may be at an order of the user.
+priv const TAKE_MS: u64 = 30_000
+
+priv fn ask_worker(w: Wish) -> (std.Uuid, str) needs { Board, std.sys.Clock, std.sys.Random } fails { ports.Failure } {
+    let id = (core.new_id<core.Job>() catch { _ => fail trouble("No random numbers for an id") }).uuid
+    Board.put_wish(id, w)
+    Board.tell(.ForAgent { id })
+    let until = std.sys.Clock.now() + TAKE_MS * 1_000_000
+    while true {
+        match Board.answer(id) {
+            .Some(.Refused { message }) => fail trouble(message)
+            .Some(.Done { value }) => return (id, value)
+            .Some(.Going { .. }) => return (id, "")
+            .None => if (Board.is_closed() || std.sys.Clock.now() > until) && Board.take_wish(id) is .Some(_) { fail trouble("Crastu is busy or closing. Try again later") }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    (id, "")
+}
+
+priv fn answer_as<T: std.Json>(value: str) -> T fails { ports.Failure } { std.json.decode<T>(value) catch { _ => fail trouble("Crastu gave no answer") } }
+
+pub layer AgentTimelines: Timelines needs { Board, std.sys.Clock, std.sys.Random } {
+    fn read(project: str) -> std.json.Value fails { ports.Failure } { json(ask_worker(.Read { project: project.clone() })?.1) }
+    fn propose(project: str, version: str, edits: str) -> Proposal fails { ports.Failure } {
+        answer_as<Proposal>(ask_worker(.Propose { project: project.clone(), version: version.clone(), edits: edits.clone() })?.1)?
+    }
+    fn apply(p: Proposal) -> str fails { ports.Failure } { answer_as<str>(ask_worker(.Apply { proposal: p.clone() })?.1)? }
+    fn about_export(wish: ExportWish) -> ExportWish fails { ports.Failure } { answer_as<ExportWish>(ask_worker(.About { wish: wish.clone() })?.1)? }
+    fn export(wish: ExportWish) -> std.Uuid fails { ports.Failure } { ask_worker(.Export { wish: wish.clone() })?.0 }
+}
+
+/// Adds what agents started here to the jobs below it.
+pub layer AgentExports: agents.Jobs needs { agents.Jobs, Board } {
+    fn status(job: std.Uuid) -> Option<agents.JobState> {
+        if Board.answer(job) is .Some(.Going { state }) { .Some(state) } else { agents.Jobs.status(job) }
+    }
+    fn cancel(job: std.Uuid) -> bool {
+        let .Some(.Going { state }) = Board.answer(job) else { return agents.Jobs.cancel(job) }
+        if !(state is .Queued | .Running { .. }) { return false }
+        Board.tell(.StopFor { id: job })
+        true
+    }
+    ..
+}

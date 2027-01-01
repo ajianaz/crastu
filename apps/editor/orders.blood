@@ -1,0 +1,305 @@
+/// What the user asked for, one order after the other.
+namespace editor
+
+/// Longer names are cut.
+priv const MOST_NAME: u64 = 120
+
+priv fn carry_out(mut b: Book, place: Place, o: shell.EditorOrder) needs {
+    Board, Library, clips.FileShow, film.Player, proxy.Proxies, jobs.Queue, std.sys.Fs, std.sys.Clock, std.sys.Random
+} fails { ports.Failure } {
+    match o {
+        .Create { name, format } => {
+            let (width, height) = shell.ExportPreset { format }.size()
+            let p = timeline.Project.new(30, 1, width, height) catch { timeline.Refused { reason } => fail trouble(plain(reason)) }
+            add_project(mut b, name.text, p, [])?
+        }
+        .FromClip { clip, format, captions } => {
+            let c = Library.clip(clip, format, captions)?
+            let p = film.project_of(c.order)?
+            add_project(mut b, c.title, p, [KeptMedia { fingerprint: c.order.facts.fingerprint.clone(), path: c.order.source.clone() }])?
+        }
+        .Open { project } => {
+            let at = b.entry(project)?
+            if b.entries[at].about.deleted_ms is .Some(_) { fail trouble("This project is in the trash. Restore it first.") }
+            let _ = hold(mut b, place.projects, project)?
+            show_project(mut b, .Some(project.clone()))
+        }
+        .Close => show_project(mut b, .None)
+        .Rename { project, name } => {
+            let at = sound_entry(b, project)?
+            b.entries[at].about.name = name_from(name.text)
+            save(mut b, project, false)
+        }
+        .Duplicate { project } => {
+            let at = sound_entry(b, project)?
+            let copy = b.held[hold(mut b, place.projects, project)?].project()
+            let about = b.entries[at].about.clone()
+            let id = new_entry(mut b, "${about.name} copy", copy, about.media)?
+            let _ = keep_held(mut b, id, copy)
+            save(mut b, id, true)
+        }
+        .Delete { project } => {
+            let at = b.entry(project)?
+            // Nothing is written into the folder of one that this Crastu cannot read.
+            if b.entries[at].problem is .Some(_) { fail trouble("This project cannot be read, so it was left where it is.") }
+            b.entries[at].about.deleted_ms = .Some(now_ms())
+            if b.open == .Some(project.clone()) { show_project(mut b, .None) }
+            cancel_exports_of(mut b, project)
+            save(mut b, project, false)
+        }
+        .Restore { project } => {
+            let at = b.entry(project)?
+            b.entries[at].about.deleted_ms = .None
+            save(mut b, project, false)
+        }
+        .DeleteForever { project } => {
+            let at = b.entry(project)?
+            if b.entries[at].about.deleted_ms is .None { fail trouble("Only a project in the trash can be deleted for good.") }
+            let _ = b.entries.try_remove(at)
+            if b.place(project) is .Some(h) { let _ = b.held.try_remove(h) }
+            let _ = b.exports.remove(project)
+            hand_over(mut b, project, Store { remove: true })
+        }
+        .ImportMedia => { b.asking = .Some(Asking { project: open_id(b)?, relink: .None }); Board.open_dialog() }
+        .FindMedia { media } => { b.asking = .Some(Asking { project: open_id(b)?, relink: .Some(media.clone()) }); Board.open_dialog() }
+        .ForgetMedia { media } => forget_media(mut b, media)?
+        .Play => {
+            let h = b.now()?
+            if b.held[h].editor.project().length_us() == 0 { fail trouble("There is nothing to play yet. Add a video first.") }
+            if film.Player.state().project != b.open { play_project(mut b) }
+            film.Player.play()
+        }
+        .Pause => if film.Player.state().project == b.open && b.open is .Some(_) { film.Player.pause() }
+        .Seek { us } => seek(mut b, us)?
+        .Step { frames } => {
+            let h = b.now()?
+            if film.Player.state().project == b.open { film.Player.pause() }
+            let p = b.held[h].editor.project()
+            let frame = std.num.max(p.frame_at(b.held[h].playhead).to_i64() + std.num.clamp(frames, -1_000_000, 1_000_000), 0).to_u64()
+            seek(mut b, p.time_of(frame))?
+        }
+        .ExportProject { preset, anyway } => {
+            let id = open_id(b)?
+            let _ = queue_export(mut b, id, preset, anyway, .None)?
+        }
+        .CancelExport => cancel_exports_of(mut b, open_id(b)?)
+        .ShowExport => {
+            let Option.Some(e) = b.exports.get_view(open_id(b)?) else { fail trouble("This project has not been exported.") }
+            if e.path == "" { fail trouble("This project has not been exported.") }
+            if !is_file(e.path) { fail trouble("The exported file is not where Crastu put it.") }
+            clips.FileShow.show(e.path)?
+        }
+        other => edit_open(mut b, other)?
+    }
+}
+
+/// Without the lock: another Crastu may be writing.
+priv fn open_id(b: Book) -> str fails { ports.Failure } { b.open.clone() ?? fail trouble(NOTHING_OPEN) }
+
+/// One that can be read, so it is safe to write into its folder.
+priv fn sound_entry(b: Book, id: str) -> u64 fails { ports.Failure } {
+    let at = b.entry(id)?
+    if b.entries[at].problem is .Some(why) { fail trouble(why) }
+    at
+}
+
+priv fn name_from(text: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.trim().chars() {
+        let code: u32 = c
+        if n >= MOST_NAME { break }
+        if code < 0x20 || code == 0x7f { continue }
+        std.text.push_char(mut out, c)
+        n += 1
+    }
+    if out == "" { UNNAMED } else { out }
+}
+
+priv fn add_project(mut b: Book, name: str, p: timeline.Project, media: Vec<KeptMedia>) needs { Board, std.sys.Clock, std.sys.Random } fails { ports.Failure } {
+    let id = new_entry(mut b, name, p, media)?
+    let _ = keep_held(mut b, id, p)
+    save(mut b, id, true)
+    show_project(mut b, .Some(id))
+}
+
+priv fn new_entry(mut b: Book, name: str, p: timeline.Project, media: Vec<KeptMedia>) -> str needs { std.sys.Clock, std.sys.Random } fails { ports.Failure } {
+    let id = (core.new_id<core.Project>() catch { _ => fail trouble("No random numbers for a name") }).uuid.text()
+    let about = About { name: name_from(name), created_ms: now_ms(), media: media.clone() }
+    describe(mut about, p)
+    b.entries.push(Entry { id: id.clone(), about })
+    id
+}
+
+priv fn show_project(mut b: Book, id: Option<str>) {
+    if b.open == id { return }
+    b.open = id.clone()
+    b.replay = true
+    b.respeak = true
+    b.player_problem = .None
+    b.looked_at = .None
+}
+
+priv fn seek(mut b: Book, us: u64) needs { film.Player } fails { ports.Failure } {
+    let h = b.now()?
+    b.held[h].playhead = std.num.min(us, b.held[h].editor.project().length_us())
+    if film.Player.state().project == b.open { film.Player.seek(b.held[h].playhead) }
+}
+
+/// The orders that change the open project.
+priv fn edit_open(mut b: Book, o: shell.EditorOrder) needs { Board, std.sys.Clock } fails { ports.Failure } {
+    let h = b.now()?
+    let changed = match o {
+        .Undo => b.held[h].editor.undo()
+        .Redo => b.held[h].editor.redo()
+        .DismissSuggestion => { b.held[h].dismissed = true; false }
+        .AddMedia { media, track, at_us, ripple } => {
+            let edits = edits_for_media(mut b, h, media, track, at_us, ripple)?
+            apply(mut b.held[h], edits)?
+        }
+        .Move { drag, item, to_us, track, reach_us } => {
+            let p = b.held[h].editor.project()
+            let Option.Some((_, i)) = p.item(item) else { fail trouble(NO_ITEM) }
+            let to = snapped(p, to_us, [to_us, to_us.saturating_add(i.length_us)], reach_us, item, b.held[h].playhead)
+            dragged(mut b.held[h], drag, [.Move { item, to_us: to, track }])
+        }
+        .Trim { drag, item, edge, to_us, ripple, reach_us } => {
+            let p = b.held[h].editor.project()
+            if p.item(item) is .None { fail trouble(NO_ITEM) }
+            let to = snapped(p, to_us, [to_us], reach_us, item, b.held[h].playhead)
+            dragged(mut b.held[h], drag, [.Trim { item, edge: if edge is .Start { .Start } else { .End }, to_us: to, ripple: ripple_of(ripple) }])
+        }
+        .Set { drag, item, value } => {
+            let edit = edit_for_value(b, h, item, value)?
+            match drag { .Some(n) => dragged(mut b.held[h], n, [edit]), .None => apply(mut b.held[h], [edit])? }
+        }
+        other => { let edits = edits_for(b, h, other)?; apply(mut b.held[h], edits)? }
+    }
+    if changed { has_changed(mut b, h) }
+}
+
+priv const NO_ITEM: str = "This part of the project is not there any more."
+
+/// After an edit of any kind, by whomever.
+priv fn has_changed(mut b: Book, h: u64) needs { Board, std.sys.Clock } {
+    b.states += 1
+    b.held[h].state = b.states
+    b.held[h].playhead = std.num.min(b.held[h].playhead, b.held[h].editor.project().length_us())
+    let id = b.held[h].id.clone()
+    for s in b.held[h].editor.project().sources { if !b.held[h].places.contains(s.fingerprint) { b.held[h].places.insert(s.fingerprint.clone(), s.path.clone()) } }
+    save(mut b, id, true)
+    if b.open == .Some(id) { b.replay = true; b.respeak = true }
+}
+
+priv fn apply(mut h: Held, edits: Vec<timeline.Edit>) -> bool fails { ports.Failure } {
+    let changes = h.editor.apply(edits) catch { timeline.EditError { reason, .. } => fail trouble(plain(reason)) }
+    !changes.is_empty()
+}
+
+/// A place that is refused is passed over: the item stays at the last one that worked.
+priv fn dragged(mut h: Held, drag: u64, edits: Vec<timeline.Edit>) -> bool {
+    let before: timeline.Project = h.editor.project().to_owned()
+    (try h.editor.drag(drag, edits)).is_ok() && h.editor.project() != before
+}
+
+/// What `timeline` says, without the numbers that the user does not see.
+priv fn plain(reason: str) -> str {
+    if reason.contains("overlap") { return "There is no room for it there." }
+    if reason.contains("past the end of source") { return "The file is not that long." }
+    if reason.contains("does not belong on a") { return "This cannot go on a track of that kind." }
+    if reason.contains("does not exist") || reason.contains("there is no") { return NO_ITEM }
+    "This is not possible: ${clips.sentence(reason)}"
+}
+
+/// The place for an edge: at another edge or the playhead when one is near, else at the nearest frame.
+priv fn snapped(p: timeline.Project, to_us: u64, edges: Vec<u64>, reach_us: u64, item: u64, playhead: u64) -> u64 {
+    if reach_us > 0 && p.snap(edges, reach_us, .Some(item), [playhead]) is .Some(s) {
+        return if s.to_us >= s.edge { to_us.saturating_add(s.to_us - s.edge) } else { to_us.saturating_sub(s.edge - s.to_us) }
+    }
+    p.time_of(p.frame_at(std.num.min(to_us, timeline.MAX_TIME_US)))
+}
+
+priv fn ripple_of(r: shell.EditRipple) -> timeline.Ripple { match r { .Off => .Off, .Track => .Track, .All => .All } }
+
+priv fn look_of(l: shell.CaptionLook) -> Option<timeline.CaptionLook> { match l { .Bold => .Some(.Bold), .Highlight => .Some(.Highlight), .Karaoke => .Some(.Karaoke), .Off => .None } }
+
+priv fn edits_for(b: Book, h: u64, o: shell.EditorOrder) -> Vec<timeline.Edit> fails { ports.Failure } {
+    let p = b.held[h].editor.project()
+    match o {
+        .AddTrack { kind } => [.AddTrack { kind: match kind { .Video => .Video, .Voice => .Voice, .Music => .Music, .Captions => .Captions } }]
+        .RemoveTrack { track } => [.RemoveTrack { track }]
+        .Remove { item, ripple } => [.Remove { item, ripple: ripple_of(ripple) }]
+        .Split { item, at_us } => [.Split { item, at_us: p.time_of(p.frame_at(std.num.min(at_us, timeline.MAX_TIME_US))) }]
+        .Correct { source, word, text } => [.Correct { source, word, text: if text is .Some(t) { .Some(t.text.clone()) } else { .None } }]
+        .AddCaptions { look } => {
+            let length_us = p.length_us()
+            if length_us == 0 { fail trouble("Add a video first.") }
+            let Option.Some(look) = look_of(look) else { fail trouble("Choose how the captions look.") }
+            let edits: Vec<timeline.Edit> = []
+            let track = p.next_id
+            if p.tracks.find_index({ t => t.kind == .Captions }) is .Some(at) {
+                track = p.tracks[at].id
+                for i in p.tracks[at].items { edits.push(.Remove { item: i.id }) }
+            } else { edits.push(.AddTrack { kind: .Captions }) }
+            edits.push(.Add { track, start_us: 0, length_us, content: .Captions { look } })
+            edits
+        }
+        // The words are those of the project as it is now, see `do_task`.
+        .TakeSuggestion => suggested(b, h)?.1
+        _ => []
+    }
+}
+
+priv fn edit_for_value(b: Book, h: u64, item: u64, value: shell.ItemValue) -> timeline.Edit fails { ports.Failure } {
+    match value {
+        .Speed { percent, ripple } => .Set { item, speed: .Some(percent), ripple: ripple_of(ripple) }
+        .Volume { percent } => .Set { item, volume: .Some(percent) }
+        .FadeIn { us } => .Set { item, fade_in_us: .Some(us) }
+        .FadeOut { us } => .Set { item, fade_out_us: .Some(us) }
+        .Look { look } => .Set { item, look: .Some(look_of(look) ?? fail trouble("Remove the captions to hide them.")) }
+        .Framing { framing } => .Set { item, framing: .Some(match framing {
+            .OneFace => .OneFace
+            .TwoFaces => .TwoFaces
+            .Whole => .Whole
+            .ByHand { x, y, scale } => {
+                let p = b.held[h].editor.project()
+                let Option.Some((_, timeline.Item { content: .Media { source, .. }, .. })) = p.item(item) else { fail trouble(NO_ITEM) }
+                let Option.Some((w, hh)) = picture_size(b, p, source) else { fail trouble("This file has no picture, or it has not been read yet.") }
+                crop_for((w, hh), (p.width, p.height), x, y, scale)
+            }
+        }) }
+    }
+}
+
+priv fn picture_size(b: Book, p: timeline.Project, source: u64) -> Option<(u32, u32)> {
+    let .Some(s) = p.source(source) else { return .None }
+    let .Some(k) = b.films.get_view(s.fingerprint) else { return .None }
+    let .Some(f) = k.facts else { return .None }
+    if f.info.video is .Some(v) { .Some((v.width, v.height)) } else { .None }
+}
+
+/// The largest part of the picture with the shape of the frame, as shares of its sides.
+priv fn fitting(picture: (u32, u32), frame: (u32, u32)) -> (f64, f64) {
+    let (shape, wanted) = (picture.0.to_f64() / std.num.max(picture.1, 1).to_f64(), frame.0.to_f64() / frame.1.to_f64())
+    if shape > wanted { (wanted / shape, 1.0) } else { (1.0, shape / wanted) }
+}
+
+priv fn crop_for(picture: (u32, u32), frame: (u32, u32), x: u32, y: u32, scale: u32) -> timeline.Framing {
+    let (w, h) = fitting(picture, frame)
+    let ((left, width), (top, height)) = (side(w, x, scale), side(h, y, scale))
+    .Crop { x: left, y: top, width, height }
+}
+
+/// Where a side of the crop begins and how long it is, in ten-thousandths.
+priv fn side(share: f64, middle: u32, scale: u32) -> (u32, u32) {
+    let length = std.f64.clamp(share * 1.0e6 / std.num.max(scale, 100).to_f64(), 1.0, 10_000.0).round().to_u32()
+    (std.num.min(middle.saturating_sub(length / 2), timeline.FULL_SIDE - length), length)
+}
+
+/// The reverse, for the page.
+priv fn by_hand(picture: (u32, u32), frame: (u32, u32), x: u32, y: u32, width: u32, height: u32) -> shell.ItemFraming {
+    let (w, h) = fitting(picture, frame)
+    // From the longer side, which has more digits.
+    let scale = if width > height { w * 1.0e6 / width.to_f64() } else { h * 1.0e6 / height.to_f64() }
+    .ByHand { x: x + width / 2, y: y + height / 2, scale: scale.round().to_u32() }
+}

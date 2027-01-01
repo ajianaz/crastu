@@ -1,0 +1,260 @@
+/// The world of the tests: files that are a line of text, `film SECONDS [silent] [deaf]`, which is also their
+/// content, a fake for the library, the player and the maker of films, and the real threads between them.
+namespace editor
+
+priv struct Props {
+    /// By path: what the library has read.
+    filed: Map<str, str> = Map.new()
+    words: Vec<ports.Word> = []
+    player: film.PlayerState = film.PlayerState {}
+    loaded: Vec<film.ProjectOrder> = []
+    made: Vec<film.ProjectOrder> = []
+    hold_making: bool = false
+    finding: bool = false
+    files: Vec<str> = []
+    shown: Vec<str> = []
+    full: bool = false
+    /// Writes of project files.
+    writes: u64 = 0
+}
+
+priv shareable service Stage {
+    fn props() -> Props;
+    fn change(c: Change);
+}
+
+priv enum Change {
+    File { path: str, content: str }
+    Words { words: Vec<ports.Word> }
+    Load { order: Option<film.ProjectOrder> }
+    Playing { on: bool }
+    At { us: u64 }
+    Made { order: film.ProjectOrder }
+    HoldMaking { on: bool }
+    Finding { on: bool }
+    Chooses { paths: Vec<str> }
+    Shown { path: str }
+    Full { on: bool }
+    Wrote
+}
+
+priv fn new_props() -> std.sync.Mutex<Props> { std.sync.Mutex.new(Props {}) }
+
+priv layer StageLive: Stage {
+    let all: std.sync.Mutex<Props> = new_props()
+    fn props() -> Props { all.with { mut p => p.clone() } }
+    fn change(c: Change) {
+        all.with { mut p =>
+            match c {
+                .File { path, content } => p.filed.insert(path.clone(), content.clone())
+                .Words { words } => p.words = words.clone()
+                .Load { order } => {
+                    let same = if order is .Some(o) { p.player.project == .Some(o.id.clone()) } else { false }
+                    let (playing, at) = if same { (p.player.playing, p.player.position_us) } else { (false, 0u64) }
+                    p.player = film.PlayerState { clip: p.player.clip + 1, playing, position_us: at, project: if order is .Some(o) { .Some(o.id.clone()) } else { .None } }
+                    if order is .Some(o) { p.loaded.push(o.clone()) }
+                }
+                .Playing { on } => p.player.playing = on
+                .At { us } => p.player.position_us = us
+                .Made { order } => p.made.push(order.clone())
+                .HoldMaking { on } => p.hold_making = on
+                .Finding { on } => p.finding = on
+                .Chooses { paths } => p.files = paths.clone()
+                .Shown { path } => p.shown.push(path.clone())
+                .Full { on } => p.full = on
+                .Wrote => p.writes += 1
+            }
+        }
+    }
+}
+
+priv fn content_at(path: str) -> Option<str> needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() }
+
+priv fn facts_of(content: str, words: [ports.Word]) -> ports.Facts {
+    let seconds = std.num.parse_u64(content.split(" ")[1]) ?? 0
+    ports.Facts {
+        version: ports.FACTS_VERSION, fingerprint: content.clone(), done: [.Probe, .Cuts, .Words, .Sounds, .Faces, .Texts]
+        info: ports.MediaInfo {
+            duration_us: seconds * 1_000_000
+            video: if content.contains("deaf") { .None } else { .Some(ports.VideoInfo { codec: "h264", width: 1920, height: 1080, rotation: 0, fps_num: 25, fps_den: 1, matrix: .Bt709, full_range: false, intra_only: false }) }
+            audio: if content.contains("silent") { .None } else { .Some(ports.AudioInfo { codec: "aac", rate: 48000, channels: 2 }) }
+        }
+        picture: .None, cuts_us: [], words: if content.contains("deaf") || content.contains("silent") { [] } else { words.to_vec() }, sounds: [], faces: [], texts: []
+    }
+}
+
+priv layer FakeLibrary: Library needs { Stage, std.sys.Fs } {
+    fn files() -> Vec<Filed> fails { ports.Failure } {
+        let p = Stage.props()
+        let out: Vec<Filed> = []
+        for path in p.filed.keys() {
+            // As when the file is still what it was; anything else is found out by `has_content`.
+            let stamp = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(s) => proxy.Stamp { bytes: s.len, modified_ns: s.modified.ns }, .Err(_) => proxy.Stamp { bytes: 0, modified_ns: 0 } }
+            let content = p.filed.lookup(path) ?? continue
+            if content_at(path) != .Some(content.clone()) { stamp = proxy.Stamp { bytes: 0, modified_ns: 0 } }
+            out.push(Filed { path: path.clone(), fingerprint: content, stamp })
+        }
+        out
+    }
+    fn facts(fingerprint: str) -> Option<ports.Facts> fails { ports.Failure } {
+        let p = Stage.props()
+        for path in p.filed.keys() { if p.filed.lookup(path) == .Some(fingerprint.clone()) { return .Some(facts_of(fingerprint, p.words)) } }
+        .None
+    }
+    fn has_content(path: str, fingerprint: str) -> bool fails { ports.Failure } { content_at(path) == .Some(fingerprint.clone()) }
+    fn clip(clip: str, format: shell.ClipFormat, captions: shell.CaptionLook) -> clips.ClipFilm fails { ports.Failure } {
+        if clip != "c1" { fail trouble("This clip is not there any more.") }
+        let p = Stage.props()
+        for path in p.filed.keys() {
+            let content = p.filed.lookup(path) ?? continue
+            return clips.ClipFilm { title: "The best part", order: film.FilmOrder {
+                source: path.clone(), facts: facts_of(content, p.words), start_us: 1_000_000, end_us: 5_000_000
+                format: format_of(format), captions: if captions is .Off { .Off } else { .Bold }
+            } }
+        }
+        fail trouble("No film")
+    }
+}
+
+/// Finds a file as `ingest` does.
+priv layer FakeReader: jobs.Worker needs { Stage, std.sys.Fs } {
+    fn run(job: jobs.Job) -> str fails { ports.Failure } {
+        let o = std.json.decode<ingest.Order>(job.input) catch { _ => fail trouble("Such a job") }
+        let .Some(content) = content_at(o.path) else { fail trouble("The file could not be read") }
+        if !content.starts_with("film ") { fail trouble("This is not a film") }
+        Stage.change(.File { path: o.path.clone(), content: content.clone() })
+        o.fingerprint = content
+        std.json.encode(o)
+    }
+}
+
+priv layer FakePlayer: film.Player needs { Stage } {
+    fn load(order: Option<film.FilmOrder>) { if order is .None { Stage.change(.Load { order: .None }) } }
+    fn load_project(order: film.ProjectOrder) { Stage.change(.Load { order: .Some(order.clone()) }) }
+    fn play() { Stage.change(.Playing { on: true }) }
+    fn pause() { Stage.change(.Playing { on: false }) }
+    fn seek(us: u64) { Stage.change(.At { us }) }
+    fn fit(_width: u32, _height: u32) {}
+    fn state() -> film.PlayerState { Stage.props().player }
+    fn picture(_after: u64) -> Option<film.Shown> { .None }
+    fn close() {}
+}
+
+priv layer FakeMakes: Makes needs { Stage, jobs.Queue, std.sys.Fs, std.sys.Clock } {
+    fn make(order: film.ProjectOrder, folder: str, name: str, anyway: bool, job: core.Id<core.Job>) -> clips.Made fails { ports.Failure } {
+        Stage.change(.Made { order: order.clone() })
+        while Stage.props().hold_making { if !clips.report(job, .Rendering { part: 0.5 }) { return .Cancelled }; std.sys.Clock.sleep(std.time.millis(2)) }
+        let findings: Vec<shell.Problem> = if Stage.props().finding { [shell.Problem { severity: .P0, at_ms: .None, text: "It ends in a word.", fix: "Move the end." }] } else { [] }
+        if Stage.props().finding && !anyway { return .Stopped { findings } }
+        let path = std.path.join(folder, "$name.mp4")
+        std.sys.write_text(path, name) catch { _ => fail trouble("The disk is full") }
+        .Written { path, findings }
+    }
+}
+
+priv layer FakeApp: clips.FileDialog, clips.FileShow needs { Stage } {
+    fn choose() -> Vec<str> fails { ports.Failure } { Stage.props().files }
+    fn show(path: str) fails { ports.Failure } { Stage.change(.Shown { path: path.clone() }) }
+}
+
+priv layer FakeScreen: clips.Screen {
+    fn window() -> u64 { 1 }
+    fn show(_picture: clips.Picture, _instead: u32) -> u32 { 1 }
+    fn free(_raw: u32) {}
+}
+
+/// A disk that can be full, below the projects only.
+priv layer SmallDisk: std.sys.Fs needs { std.sys.Fs, Stage } {
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        if path.ends_with(".json") {
+            if Stage.props().full { fail std.sys.IoError { path: path.clone(), kind: .Other { code: 28 } } }
+            if path.ends_with(PROJECT_FILE) { Stage.change(.Wrote) }
+        }
+        std.sys.Fs.write(path, bytes)?
+    }
+    ..
+}
+
+priv layer Machine = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks, std.Log.Null }
+
+/// The page, as the shell uses it: numbers its orders and waits for what it wants to see.
+@derive(Copy)
+priv struct User { number: u64 = 0 }
+
+priv fn ask(mut u: User, o: shell.EditorOrder) needs { shell.Editor } {
+    u.number += 1
+    shell.Editor.order(u.number, o)
+}
+
+/// Until the worker has everything that was ordered and `is_so`, at most 20 seconds.
+priv fn until(u: User, is_so: shell.EditorSnapshot -> bool) -> shell.EditorSnapshot needs { shell.Editor, std.sys.Clock } {
+    for _ in 0..4000 {
+        let s = shell.Editor.snapshot()
+        if s.orders_seen >= u.number && is_so(s) { return s }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    assert false
+    shell.Editor.snapshot()
+}
+
+priv fn settle(u: User) -> shell.EditorSnapshot needs { shell.Editor, std.sys.Clock } { until(u) { _ => true } }
+
+/// What is open after everything that was ordered.
+priv fn now(u: User) -> shell.OpenProject needs { shell.Editor, std.sys.Clock } {
+    let s = until(u) { x => x.open is .Some(_) }
+    let assert .Some(p) = s.open
+    p
+}
+
+priv fn until_open(u: User, is_so: shell.OpenProject -> bool) -> shell.OpenProject needs { shell.Editor, std.sys.Clock } {
+    let s = until(u) { x => if x.open is .Some(p) { is_so(p) } else { false } }
+    let assert .Some(p) = s.open
+    p
+}
+
+/// A new project with the files in its library.
+priv fn with_files(mut u: User, name: str, files: Vec<str>) -> shell.OpenProject needs { Stage, shell.Editor, std.sys.Clock } {
+    ask(mut u, .Create { name: shell.Private { text: name.clone() }, format: .Tall })
+    Stage.change(.Chooses { paths: files.clone() })
+    ask(mut u, .ImportMedia)
+    until_open(u) { p => p.media.len() == files.len() && p.media.all({ m => m.state is .Ready }) }
+}
+
+priv fn media_called(p: shell.OpenProject, name: str) -> str {
+    for m in p.media { if m.name == name { return m.id.clone() } }
+    assert false
+    ""
+}
+
+priv fn items_on(p: shell.OpenProject, label: str) -> Vec<shell.EditorItem> {
+    for t in p.tracks { if t.label == label { return t.items.clone() } }
+    []
+}
+
+/// The editor from its start to its end, over the data in `dir`.
+priv fn run_editor(dir: str, act: Act) needs { Stage, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log, std.test.Asserts } {
+    let place = Place { projects: projects_folder(dir), exports: std.path.join(dir, "out") }
+    provide { jobs.Queue.Live, Board.Live, FakeLibrary, FakePlayer, FakeApp, FakeScreen, proxy.Proxies.Off, FakeMakes, PageEditor, AgentTimelines, agents.NoJobs, AgentExports } {
+        scope {
+            let queue = fork { provide { FakeReader, EditorJobs } { jobs.run_jobs(.{ cpu: 2, gpu: 1 }) } }
+            let dialog = fork { ask_files() }
+            let worker = fork { provide { SmallDisk } { work(place) } }
+            play_act(dir, act)
+            Board.close()
+            Stage.change(.HoldMaking { on: false })
+            std.tasks.Task.join_ok(move worker)
+            std.tasks.Task.join_ok(move dialog)
+            jobs.Queue.close()
+            std.tasks.Task.join_ok(move queue)
+        }
+    }
+}
+
+/// One start of the editor after the other, over the same files.
+priv fn run_in_folder(acts: Vec<Act>) needs { Stage, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log, std.test.Asserts } fails { std.sys.IoError } {
+    Stage.change(.Words { words: two_words() })
+    let tmp = std.r#test.TempDir.with_prefix("crastu-editor")?
+    defer std.r#test.TempDir.close(move tmp)?
+    for (name, text) in [("cam A.mp4", "film 20"), ("cam B.mp4", "film 10 silent"), ("music.wav", "film 30 deaf"), ("notes.txt", "hello"), ("still.png", "film 1")] { std.sys.write_text(tmp.join(name)?, text)? }
+    for a in acts { run_editor(tmp.path(), a) }
+}
