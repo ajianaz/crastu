@@ -11,7 +11,8 @@ priv fn stages_for(f: Film) -> Vec<shell.Stage> {
         let done = if f.facts is .Some(known) { known.done.contains(kind) } else { false }
         let state: shell.StageState = if done { .Done } else {
             match f.seen[i] {
-                .Some(.Running { part }) => if f.stopped { shell.StageState.Cancelled } else { .Running { part } }
+                // A job that began before the last reading may have ended unheard.
+                .Some(.Running { part }) => if f.stopped || !f.active { shell.StageState.Cancelled } else { .Running { part } }
                 .Some(.Failed { reason }) => .Failed { reason: reason.clone() }
                 // It ended and there is nothing.
                 .Some(.Done) => .Failed { reason: NOT_FOR_THIS_FILE }
@@ -96,7 +97,11 @@ priv fn follow_queue(mut b: Book) needs { sql.Db, std.sys.Fs, jobs.Queue } fails
             if stage is .Some(_) && j.status.is_finished() { let _ = read.insert(o.fingerprint.clone()) }
         } else { hear_work(mut b, j) }
     }
-    if found { reload_films(mut b)? }
+    if found {
+        let wanted = [f.path.clone() for f in b.films if f.by_user && f.fingerprint is .None]
+        reload_films(mut b)?
+        for j in news.jobs { if found_by(j) is .Some(o) && wanted.contains(o.path) { wanted_now(mut b, o.fingerprint) } }
+    }
     for j in news.jobs { hear_find(mut b, j) }
     for i in 0..b.films.len() {
         if b.films[i].fingerprint is .Some(p) && read.contains(p) {
@@ -105,9 +110,22 @@ priv fn follow_queue(mut b: Book) needs { sql.Db, std.sys.Fs, jobs.Queue } fails
         }
     }
     for o in orders_at_work() { busy.push(o.clone()) }
-    for f in mut b.films { f.active = busy.any({ o => is_about(o, f) }) }
+    for f in mut b.films {
+        f.active = busy.any({ o => is_about(o, f) })
+        if !f.active { f.by_user = false }
+    }
     b.cursor = news.cursor
 }
+
+/// What a job that looks for a file has found.
+priv fn found_by(j: jobs.Job) -> Option<ingest.Order> {
+    if ingest.order_of(j) is .None || ingest.stage_of(j) is .Some(_) { return .None }
+    let .Done { result } = j.status else { return .None }
+    match try std.json.decode<ingest.Order>(result) { .Ok(o) => if o.fingerprint == "" { .None } else { .Some(o) }, .Err(_) => .None }
+}
+
+/// The user chose a file that turned out to have this content.
+priv fn wanted_now(mut b: Book, content: str) { for f in mut b.films { if f.fingerprint == .Some(content.clone()) { f.by_user = true } } }
 
 /// Of the jobs that read a film. The full hash is nothing the user waits for.
 priv fn orders_at_work() -> Vec<ingest.Order> needs { jobs.Queue } {
@@ -133,15 +151,17 @@ priv fn film_from(b: Book, path: str) -> Option<u64> {
 
 priv fn hear_reading(mut f: Film, j: jobs.Job, stage: Option<ports.FactStage>) {
     let old = if f.since is .Some(id) { j.id < id } else { false }
+    // It went on for the last reading, so nothing else says how the stage ended.
+    let joined = old && stage is .Some(s) && f.seen[place_of_stage(s)] is .Some(.Running { .. })
     let state: Option<shell.StageState> = match j.status {
         .Queued => .Some(.Waiting)
         .Running { progress, .. } => .Some(.Running { part: progress })
         .Done { .. } => .Some(.Done)
-        .Failed { reason } => if old { .None } else { .Some(.Failed { reason: sentence(reason) }) }
+        .Failed { reason } => if old && !joined { .None } else { .Some(.Failed { reason: sentence(reason) }) }
         .Cancelled | .Interrupted => if old { .None } else { .Some(.Cancelled) }
     }
     if stage is .Some(s) {
-        if state is .Some(_) { f.seen[place_of_stage(s)] = state }
+        if state is .Some(_) || joined { f.seen[place_of_stage(s)] = state }
     } else if j.kind == "ingest-find" {
         // Finding the file is the first thing of the first stage. That it was found is not all of it.
         if !(state is .Some(.Done) | .None) { f.seen[0] = state } else if f.seen[0] is .Some(.Running { .. }) { f.seen[0] = .None }
@@ -157,8 +177,8 @@ priv fn sentence(message: str) -> str {
 /// Begins to read a file, or goes on with what is missing.
 priv fn read_file(mut b: Book, path: str) needs { jobs.Queue } fails { ports.Failure } {
     let job = ingest.import(path, .None)?
-    wanted_by_user(mut b, job)
     begins(mut b, path, job)
+    for f in mut b.films { if f.path == path && !f.gone { f.by_user = true } }
 }
 
 /// The page shows the film as being read by `job`.

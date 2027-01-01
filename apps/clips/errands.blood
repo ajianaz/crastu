@@ -20,8 +20,8 @@ priv enum Answer {
 priv struct Followed { id: std.Uuid, what: Errands, ended: Option<agents.JobState> = .None }
 
 priv enum Errands {
-    /// `shared` when the user wants the film read too. `asset` and `content` are empty until it was found.
-    Reading { find: core.Id<core.Job>, shared: bool, asset: str, content: str }
+    /// `paths` are what its jobs read. `asset` and `content` are empty until the file was found.
+    Reading { find: core.Id<core.Job>, paths: Vec<str>, asset: str, content: str }
     Exporting
 }
 
@@ -52,11 +52,13 @@ priv fn serve_agent(mut b: Book, id: std.Uuid) needs { Board, jobs.Queue, sql.Db
 
 /// As `read_file`, for the very file that the user agreed to.
 priv fn read_for_agent(mut b: Book, file: agents.AgreedFile) -> Errands needs { jobs.Queue } fails { ports.Failure } {
-    let shared = if film_from(b, file.path) is .Some(at) { b.films[at].active && !b.films[at].stopped } else { false }
     let find = ingest.import_agreed(file)?
-    begins(mut b, file.path, find)
-    .Reading { find, shared, asset: "", content: "" }
+    // What is being read already goes on as it is.
+    if !(film_from(b, file.path) is .Some(at) && goes_on(b.films[at])) { begins(mut b, file.path, find) }
+    .Reading { find, paths: [file.path.clone()], asset: "", content: "" }
 }
+
+priv fn goes_on(f: Film) -> bool { f.active && !f.stopped }
 
 priv fn export_for_agent(mut b: Book, id: std.Uuid, wanted: clipper.Exportable, format: shell.ClipFormat, captions: shell.CaptionLook)
     needs { jobs.Queue, sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
@@ -80,27 +82,20 @@ priv fn exportable(b: Book, id: str, number: i64) -> clipper.Exportable fails { 
     clipper.Exportable { clip: number, title: link.title.clone(), film: name_of(b.films[at].path), start_us: link.start_us, end_us: link.end_us }
 }
 
-/// The user chose a file that is being found for an agent: then the agent cannot stop it any more.
-priv fn wanted_by_user(mut b: Book, job: core.Id<core.Job>) {
-    for f in mut b.followed {
-        if f.what.clone() is .Reading { find, asset, content, .. } && find == job { f.what = .Reading { find, shared: true, asset, content } }
-    }
-}
-
 /// Takes in how finding a file ended. The films are read again by then.
 priv fn hear_find(mut b: Book, j: jobs.Job) {
     for f in mut b.followed {
-        let .Reading { find, shared, .. } = f.what.clone() else { continue }
+        let .Reading { find, paths, .. } = f.what.clone() else { continue }
         if find != j.id { continue }
         match j.status {
             .Queued | .Running { .. } => ()
             .Failed { reason } => f.ended = .Some(.Failed { error: sentence(reason) })
             .Cancelled | .Interrupted => f.ended = .Some(.Cancelled)
-            .Done { result } => {
-                let .Ok(found) = try std.json.decode<ingest.Order>(result) else { f.ended = .Some(.Cancelled); continue }
-                f.what = .Reading { find, shared, asset: found.asset.clone(), content: found.fingerprint.clone() }
+            .Done { .. } => {
+                let .Some(found) = found_by(j) else { f.ended = .Some(.Cancelled); continue }
+                f.what = .Reading { find, paths, asset: found.asset.clone(), content: found.fingerprint.clone() }
                 // Its content can be a film that is there already, and that was stopped once.
-                for x in mut b.films { if x.fingerprint == .Some(found.fingerprint.clone()) && x.since != .Some(find) { begins_again(mut x, find) } }
+                for x in mut b.films { if x.fingerprint == .Some(found.fingerprint.clone()) && x.since != .Some(find) && !goes_on(x) { begins_again(mut x, find) } }
             }
         }
     }
@@ -199,15 +194,32 @@ priv fn stop_for_agent(mut b: Book, id: std.Uuid) needs { jobs.Queue } {
         if b.followed[i].id != id { continue }
         match b.followed[i].what.clone() {
             .Exporting => cancel_some(mut b) { e => e.agent == .Some(id) }
-            .Reading { find, shared, .. } => match b.films.find_index({ f => f.since == .Some(find) }) {
-                .Some(at) if !shared => {
-                    b.films[at].stopped = true
-                    ingest.cancel(b.films[at].path)
-                }
-                _ => b.followed[i].ended = .Some(.Cancelled)
+            .Reading { paths, content, .. } => {
+                b.followed[i].ended = .Some(.Cancelled)
+                stop_reading_for(mut b, paths, content)
             }
         }
     }
+}
+
+/// Stops jobs by the agent's own paths: a copy that the user reads has jobs of its own.
+priv fn stop_reading_for(mut b: Book, paths: Vec<str>, content: str) needs { jobs.Queue } {
+    if b.films.any({ f => f.by_user && !f.stopped && is_one_of(f, paths, content) }) { return }
+    // The last of several agents stops it, for all of them.
+    for f in mut b.followed {
+        if f.ended is .Some(_) { continue }
+        let .Reading { find, paths: theirs, asset, content: known } = f.what.clone() else { continue }
+        if !(content != "" && known == content || theirs.any({ p => paths.contains(p) })) { continue }
+        for p in paths { if !theirs.contains(p) { theirs.push(p.clone()) } }
+        f.what = .Reading { find, paths: theirs, asset, content: known }
+        return
+    }
+    for f in mut b.films { if is_one_of(f, paths, content) { f.stopped = true } }
+    for p in paths { ingest.cancel(p) }
+}
+
+priv fn is_one_of(f: Film, paths: Vec<str>, content: str) -> bool {
+    paths.contains(f.path) || content != "" && f.fingerprint == .Some(content.clone())
 }
 
 // The agent's side
