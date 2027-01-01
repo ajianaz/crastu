@@ -16,7 +16,7 @@ pub struct Place {
 
 /// The built-in model and this way of using it. Another text here makes everything anew, so change it only
 /// when the sound changes: with the pinned files, or with how `native/sherpa` splits and joins.
-priv const BUILT_IN_STATE: str = "3cadd1ee-2"
+priv const BUILT_IN_STATE: str = "3cadd1ee-3"
 
 priv enum Engine {
     BuiltIn
@@ -33,6 +33,13 @@ priv fn engine_named(key: str, by: voice.Maker) -> Engine needs { sql.Db } fails
 }
 
 priv fn cannot(message: str) -> ports.Failure { ports.Failure { kind: .Unsupported, message: message.clone() } }
+
+/// The engine and its address, when it is a server.
+priv fn server_of(e: Engine) -> Option<(voice.OwnEngine, str)> {
+    let .Own { engine } = e else { return .None }
+    let .Server { base_url, .. } = engine.spec else { return .None }
+    .Some((engine.clone(), base_url.clone()))
+}
 
 /// What a take says about its engine.
 priv fn facts_of(e: Engine) -> voice.EngineFacts {
@@ -109,14 +116,39 @@ priv layer OnServer(move to: provider.Endpoint): ports.Synthesizer needs { provi
     }
 }
 
-/// For the model in this process: a piece waits while `sherpa.Between` has it wait.
-priv layer GivingWay: ports.SpeechPace needs { ports.SpeechPace, sherpa.Between } {
-    fn go_on(part: f32) -> bool { sherpa.Between.go_on() && ports.SpeechPace.go_on(part) }
+/// What the work in this process may do now.
+@derive(Copy, Eq, Show)
+pub enum Turn {
+    Go
+    /// The user dictates, which goes first.
+    Wait
+    /// The app ends.
+    End
 }
 
-/// `voice.render` with the engine `e`.
-priv fn render_with(e: Engine, place: Place, p: voice.Paragraph, choice: voice.Choice, by: voice.Maker, again: bool) -> i64 needs {
-    sql.Db, sherpa.VoiceModel, sherpa.Between, provider.SpeechServers, ports.Secrets, ports.SpeechPace, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random
+/// The app says it. It answers at once and knows nothing of jobs: several can speak at a time, and each asks for
+/// itself whether it was cancelled, also while it waits.
+pub shareable service Turns { fn now() -> Turn; }
+
+/// For an app where nobody dictates, and for tests.
+pub layer Turns.Free: Turns { fn now() -> Turn { .Go } }
+
+/// For the model in this process: a piece waits for its turn.
+priv layer GivingWay: ports.SpeechPace needs { ports.SpeechPace, Turns, std.sys.Clock } {
+    fn go_on(part: f32) -> bool { take_turn(part) }
+}
+
+priv fn take_turn(part: f32) -> bool needs { ports.SpeechPace, Turns, std.sys.Clock } {
+    while true {
+        if !ports.SpeechPace.go_on(part) { return false }
+        match Turns.now() { .Go => return true, .End => return false, .Wait => std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    false
+}
+
+/// `voice.render` with the engine `e`. `key` is for a server, from `key_for`.
+priv fn render_with(e: Engine, key: provider.Key, place: Place, p: voice.Paragraph, choice: voice.Choice, by: voice.Maker, again: bool) -> i64 needs {
+    sql.Db, sherpa.VoiceModel, Turns, provider.SpeechServers, ports.SpeechPace, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random
 } fails { sql.Error, ports.Failure } {
     if problem_of(e, place) is .Some(message) { fail cannot(message) }
     let facts = facts_of(e)
@@ -125,7 +157,7 @@ priv fn render_with(e: Engine, place: Place, p: voice.Paragraph, choice: voice.C
         .Own { engine } => match engine.spec {
             .Server { base_url, model, .. } => {
                 let to = provider.Endpoint {
-                    base_url: base_url.clone(), model: model.clone(), key: key_for(engine, base_url)?, purpose: "voiceover", timeout_ms: provider.SPEECH_TIMEOUT_MS,
+                    base_url: base_url.clone(), model: model.clone(), key: key.clone(), purpose: "voiceover", timeout_ms: provider.SPEECH_TIMEOUT_MS,
                 }
                 provide { OnServer(to) } { voice.render(place.data, p, choice, facts, by, again)? }
             }

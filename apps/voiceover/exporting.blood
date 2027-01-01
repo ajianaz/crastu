@@ -36,7 +36,11 @@ pub struct ExportResult {
 /// once, outside its threads.
 pub shareable service Exports {
     priv fn deposit(order: ExportOrder) -> u64;
+    /// The job that will ask for it.
+    priv fn belongs(ticket: u64, job: core.Id<core.Job>);
     priv fn withdraw(ticket: u64) -> Option<ExportOrder>;
+    /// The orders that nobody has asked for.
+    priv fn waiting() -> Vec<(u64, core.Id<core.Job>)>;
     priv fn put_made(job: core.Id<core.Job>, made: ExportResult);
     priv fn made(job: core.Id<core.Job>) -> Option<ExportResult>;
 }
@@ -44,19 +48,34 @@ pub shareable service Exports {
 /// So many results are kept, the last ones.
 priv const MOST_RESULTS: u64 = 50
 
-priv struct Counter { ticket: u64 = 0, orders: Map<u64, ExportOrder> = Map.new(), results: Vec<(core.Id<core.Job>, ExportResult)> = [] }
+priv struct Waiting { order: ExportOrder, job: Option<core.Id<core.Job>> = .None }
 
-pub layer Exports.Live: Exports {
+/// The first ticket is a random one: a job from before a restart must not find the order of another.
+priv struct Counter { ticket: u64, orders: Map<u64, Waiting> = Map.new(), results: Vec<(core.Id<core.Job>, ExportResult)> = [] }
+
+pub layer Exports.Live: Exports needs { std.sys.Random } {
     let all: std.sync.Mutex<Counter> = no_exports()
 
     fn deposit(order: ExportOrder) -> u64 {
         all.with { mut c =>
             c.ticket += 1
-            c.orders.insert(c.ticket, order.clone())
+            c.orders.insert(c.ticket, Waiting { order: order.clone() })
             c.ticket
         }
     }
-    fn withdraw(ticket: u64) -> Option<ExportOrder> { all.with { mut c => c.orders.remove(ticket) } }
+    fn withdraw(ticket: u64) -> Option<ExportOrder> {
+        all.with { mut c => if c.orders.remove(ticket) is .Some(w) { .Some(w.order.clone()) } else { .None } }
+    }
+    fn belongs(ticket: u64, job: core.Id<core.Job>) {
+        all.with { mut c => let _ = c.orders.modify(ticket) { mut w => w.job = .Some(job) } }
+    }
+    fn waiting() -> Vec<(u64, core.Id<core.Job>)> {
+        all.with { mut c =>
+            let out: Vec<(u64, core.Id<core.Job>)> = []
+            for (ticket, w) in c.orders.entries() { if w.job is .Some(job) { out.push((ticket, job)) } }
+            out
+        }
+    }
     fn put_made(job: core.Id<core.Job>, made: ExportResult) {
         all.with { mut c =>
             let kept: Vec<(core.Id<core.Job>, ExportResult)> = [(job, made.clone())]
@@ -72,7 +91,16 @@ pub layer Exports.Live: Exports {
     }
 }
 
-priv fn no_exports() -> std.sync.Mutex<Counter> { std.sync.Mutex.new(Counter {}) }
+priv fn no_exports() -> std.sync.Mutex<Counter> needs { std.sys.Random } {
+    std.sync.Mutex.new(Counter { ticket: std.rand.below(1_000_000_000_000_000) ?? 0 })
+}
+
+/// A job that is cancelled while it waits never runs, so nobody asks for its order.
+fn drop_cancelled() needs { Exports, jobs.Queue } {
+    for (ticket, job) in Exports.waiting() {
+        if !(jobs.Queue.job(job) is .Some(j) && !j.status.is_finished()) { let _ = Exports.withdraw(ticket) }
+    }
+}
 
 /// The input of a job.
 @derive(Copy, std.Json)
@@ -87,11 +115,14 @@ pub fn export(order: ExportOrder, place: Place) -> core.Id<core.Job> needs { Exp
         fail cannot(if f == .Mp3 { "MP3 needs FFmpeg on this computer. WAV always works" } else { "M4A needs macOS or FFmpeg. WAV always works" })
     }
     if order.loudness is .Some(l) && !(l >= -40.0 && l <= -5.0) { fail cannot("The loudness is between -40 and -5 LUFS") }
+    drop_cancelled()
     let ticket = Exports.deposit(order)
-    jobs.Queue.submit(EXPORT, .Cpu, std.json.encode(Ticket { ticket })) catch { f => {
+    let job = jobs.Queue.submit(EXPORT, .Cpu, std.json.encode(Ticket { ticket })) catch { f => {
         let _ = Exports.withdraw(ticket)
         fail f
     } }
+    Exports.belongs(ticket, job)
+    job
 }
 
 priv fn format_of(s: SoundFile) -> Option<media.SoundFormat> { match s { .Wav => .None, .Mp3 => .Some(.Mp3), .M4a => .Some(.M4a) } }

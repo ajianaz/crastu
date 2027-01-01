@@ -103,10 +103,12 @@ priv fn Reader.number(mut r: Reader) -> bool {
         r.at += 1
     }
     if !r.digit_at(r.at) { return false }
-    if r.date() || r.time() || r.telephone_number() || r.share() || r.version() { return true }
+    if r.date() || r.time() || r.telephone_number() || r.share() || r.slashed() || r.version() { return true }
     r.was_clock = false
     let n = r.read_number(r.at)
-    if r.ordinal(n) { return true }
+    if r.ordinal(n) || r.decade(n) { return true }
+    let code = n.plain && r.after(CODES)
+    let score = r.t is .Indonesian && n.plain && r.after(SCORES)
     let begun = r.at
     r.at = n.end
     let many_of = r.thousands()
@@ -114,23 +116,44 @@ priv fn Reader.number(mut r: Reader) -> bool {
     let value = std.text.parse_u64(n.whole) ?? 0
     let is_year = r.t is .English && n.plain && unit == "" && many_of == "" && n.whole.len() == 4 && value >= 1100 && value < 2100
     r.telephone = r.telephone || (n.plain && n.whole.len() > 1 && n.whole.byte(0) == '0')
-    let said = if is_year { year_en(value) } else if r.telephone { digit_by_digit(n.whole, r.t) } else { amount(n.whole, n.fraction, r.t) }
+    let said = if is_year { year_en(value) } else if r.telephone || code { digit_by_digit(n.whole, r.t) } else { amount(n.whole, n.fraction, r.t) }
     // `COVID-19`, `A4`
     if begun > 0 && r.peek(begun - 1) == '-' && r.out.ends_with("-") { r.out = r.out[0..r.out.len() - 1].clone() }
     r.say(said)
     if many_of != "" { r.say(many_of) }
     if unit != "" { r.say(many(unit, n, r.t)) }
-    r.range()
+    // `1.500.000,-`
+    if r.t is .Indonesian && r.peek(r.at) == ',' && r.peek(r.at + 1) == '-' && !r.digit_at(r.at + 2) { r.at += 2 }
+    let dash = r.dash_at(r.at)
+    if score && dash > 0 && r.digit_at(r.at + dash) { r.at += dash } else { r.range() }
+    // `1 1/2`: Indonesian has nothing in between.
+    if r.t is .English && n.plain && unit == "" && r.peek(r.at) == ' ' && r.share_at(r.at + 1) is .Some(_) { r.say("and") }
     r.part()
     true
 }
+
+/// A number behind these is said digit by digit.
+priv const CODES: [str; 3] = ["kode pos", "zip code", "postal code"]
+
+/// And between two numbers behind these, nothing is said.
+priv const SCORES: [str; 6] = ["skor", "skor akhir", "menang", "kalah", "unggul", "imbang"]
+
+/// Whether what was said last is one of `phrases`.
+priv fn Reader.after(r: Reader, phrases: [str]) -> bool {
+    let said = std.text.trim_bytes(r.out[r.out.floor_char_boundary(r.out.len().saturating_sub(16))..r.out.len()], { b => is_space(b) || b == ':' })
+    let tail = " ${std.text.lower(said)}"
+    std.slice.any(phrases, { p => tail.ends_with(" $p") })
+}
+
+/// How long the dash at `at` is. 0 when there is none.
+fn Reader.dash_at(r: Reader, at: u64) -> u64 { if r.peek(at) == '-' { 1 } else if r.mark_at(at) && r.peek(at + 2) == 0x93 { 3 } else { 0 } }
 
 /// `10-15`, and the groups of a telephone number.
 fn Reader.range(mut r: Reader) {
     let telephone = r.telephone
     r.telephone = false
-    let dash: u64 = if r.peek(r.at) == '-' { 1 } else if r.text[r.at..r.text.len()].starts_with("–") { 3 } else { return }
-    if !r.digit_at(r.at + dash) { return }
+    let dash = r.dash_at(r.at)
+    if dash == 0 || !r.digit_at(r.at + dash) { return }
     r.at += dash
     r.telephone = telephone
     let next = std.text.skip_bytes(r.text, r.at, std.text.is_ascii_digit)
@@ -164,17 +187,21 @@ priv const SHARES: [(str, str, str); 5] = [
     ("1/4", "seperempat", "one quarter"), ("3/4", "tiga perempat", "three quarters"),
 ]
 
-priv fn Reader.share(mut r: Reader) -> bool {
-    for (written, indonesian, english) in SHARES {
-        let end = r.at + written.len()
-        if r.text[r.at..r.text.len()].starts_with(written) && !r.digit_at(end) && r.peek(end) != '/' {
-            r.say(r.t.say(indonesian, english))
-            r.at = end
-            r.part()
-            return true
-        }
+/// The place in `SHARES` of the one at `at`.
+priv fn Reader.share_at(r: Reader, at: u64) -> Option<u64> {
+    for i in 0..SHARES.len() {
+        let end = at + 3
+        if end <= r.text.len() && r.text.is_char_boundary(end) && r.text[at..end] == SHARES[i].0 && !r.digit_at(end) && r.peek(end) != '/' { return .Some(i) }
     }
-    false
+    .None
+}
+
+priv fn Reader.share(mut r: Reader) -> bool {
+    let .Some(i) = r.share_at(r.at) else { return false }
+    r.say(r.t.say(SHARES[i].1, SHARES[i].2))
+    r.at += 3
+    r.part()
+    true
 }
 
 // Short forms
@@ -227,6 +254,11 @@ priv fn Reader.short(mut r: Reader) -> bool {
         r.word = long.clone()
         // The full stop of a sentence stays.
         if with_stop && std.text.skip_bytes(r.text, end, is_space) >= r.text.len() { r.out.push(".") }
+        // `8 a.m.-5 p.m.`
+        if word == "a.m" || word == "p.m" {
+            r.telephone = false
+            r.range()
+        }
         return true
     }
     false

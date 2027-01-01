@@ -5,34 +5,49 @@ namespace utterance
 pub const LOWEST_RATE: u32 = 8000
 pub const HIGHEST_RATE: u32 = 192_000
 
-/// `data` as mono sound. `.None` when it is no WAV, or has a sample rate that no voice has. A program that
-/// writes to a pipe cannot know the length yet and puts a very large one; then all that came is the sound.
+/// Twenty minutes in one piece: the longest paragraph at a quarter of the speed. Bytes alone are no limit,
+/// because a small file with a low rate becomes more than a gigabyte.
+pub const LONGEST_RECORDING_S: u64 = 1200
+
+/// `data` as mono sound. `.None` when it is no WAV, has a sample rate that no voice has, or is too long. A
+/// program that writes to a pipe cannot know the lengths yet and puts very large ones; then all that came is
+/// the sound.
 pub fn recording(data: [u8]) -> Option<audio.WavClip> {
-    let whole: Option<Vec<u8>> = with_true_length(data)
-    let clip = if whole is .Some(w) { try audio.decode_wav_mono(w) } else { try audio.decode_wav_mono(data) }
-    if clip is .Ok(c) && c.sample_rate >= LOWEST_RATE && c.sample_rate <= HIGHEST_RATE { .Some(c) } else { .None }
+    let sound = sound_in(data) ?? return .None
+    if sound.rate < LOWEST_RATE || sound.rate > HIGHEST_RATE || sound.length / sound.frame > LONGEST_RECORDING_S * sound.rate.to_u64() { return .None }
+    let end = sound.start + sound.length
+    let whole = std.bytes.load_u32_le(data, 4).to_u64() + 8
+    let good = sound.length == sound.claimed && whole >= end && whole <= data.len()
+    let clip = if good { try audio.decode_wav_mono(data) } else {
+        let fixed = data[0..end].to_vec()
+        fixed.put_u32_le(4, (end - 8).to_u32())
+        fixed.put_u32_le(sound.start - 4, sound.length.to_u32())
+        try audio.decode_wav_mono(fixed)
+    }
+    if clip is .Ok(c) { .Some(c) } else { .None }
 }
 
-/// The file with lengths that fit, when it claims more sound than there is.
-priv fn with_true_length(data: [u8]) -> Option<Vec<u8>> {
+/// Where the sound is, by the header. `length` is what there is of the `claimed` bytes, in whole frames.
+@derive(Copy)
+priv struct Sound { rate: u32, frame: u64, start: u64, length: u64, claimed: u64 }
+
+priv fn sound_in(data: [u8]) -> Option<Sound> {
     if data.len() < 12 || data[0..4] != b"RIFF" || data[8..12] != b"WAVE" { return .None }
     let at: u64 = 12
-    let frame: u64 = 0
+    let (rate, frame): (u32, u64) = (0, 0)
     while at + 8 <= data.len() {
-        let length = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let claimed = std.bytes.load_u32_le(data, at + 4).to_u64()
         let left = data.len() - at - 8
-        if data[at..at + 4] == b"fmt " && left >= 16 { frame = data[at + 20].to_u64() + data[at + 21].to_u64() * 256 }
         if data[at..at + 4] == b"data" {
-            if length <= left || frame == 0 { return .None }
-            // A last frame that is not whole is left out.
-            let usable = left - left % frame
-            let out = data[0..at + 8 + usable].to_vec()
-            out.put_u32_le(4, (out.len() - 8).to_u32())
-            out.put_u32_le(at + 4, usable.to_u32())
-            return .Some(out)
+            if frame == 0 { return .None }
+            return .Some(Sound { rate, frame, start: at + 8, length: if claimed <= left { claimed } else { left - left % frame }, claimed })
         }
-        if length > left { return .None }
-        at += 8 + length + length % 2
+        if data[at..at + 4] == b"fmt " && left >= 16 {
+            rate = std.bytes.load_u32_le(data, at + 12)
+            frame = data[at + 20].to_u64() + data[at + 21].to_u64() * 256
+        }
+        if claimed > left { return .None }
+        at += 8 + claimed + claimed % 2
     }
     .None
 }

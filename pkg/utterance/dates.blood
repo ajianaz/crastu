@@ -75,7 +75,8 @@ fn Reader.telephone_number(mut r: Reader) -> bool {
     let (plus, open) = (r.peek(at) == '+', r.peek(at) == '(')
     if r.at > 0 && (r.after_letter() || r.digit_at(r.at - 1)) { return false }
     if plus || open { at += 1 }
-    if !r.digit_at(at) || (open && r.peek(at) != '0') { return false }
+    // A zero alone is a number: `(0)`, `0 100 200`.
+    if !r.digit_at(at) || (!plus && !(r.peek(at) == '0' && r.digit_at(at + 1))) { return false }
     let digits = ""
     while true {
         let end = std.text.skip_bytes(r.text, at, std.text.is_ascii_digit)
@@ -98,7 +99,7 @@ fn Reader.telephone_number(mut r: Reader) -> bool {
     true
 }
 
-/// `1.2.3`, when the points are not the ones between thousands.
+/// `1.2.3`. In Indonesian `1.250.000` is no version, whatever follows.
 fn Reader.version(mut r: Reader) -> bool {
     let groups: Vec<str> = []
     let at = r.at
@@ -109,9 +110,40 @@ fn Reader.version(mut r: Reader) -> bool {
         if r.peek(at) != '.' || !r.digit_at(at + 1) { break }
         at += 1
     }
-    if groups.len() < 3 || (r.t is .Indonesian && r.peek(at) != ',' && std.slice.all(groups[1..groups.len()], { g => g.len() == 3 })) { return false }
+    let thousands = r.t is .Indonesian && groups[0] != "0" && groups[0].len() <= 3 && std.slice.all(groups[1..groups.len()], { g => g.len() == 3 })
+    if groups.len() < 3 || thousands { return false }
     r.say(std.text.join([amount(g, "", r.t) for g in groups], r.t.say(" titik ", " point ")))
     r.at = at
+    r.part()
+    true
+}
+
+/// `24/7`, and two years as `2024/2025`.
+fn Reader.slashed(mut r: Reader) -> bool {
+    let a = std.text.skip_bytes(r.text, r.at, std.text.is_ascii_digit)
+    if r.peek(a) != '/' { return false }
+    let b = std.text.skip_bytes(r.text, a + 1, std.text.is_ascii_digit)
+    if r.peek(b) == '/' { return false }
+    let (first, second) = (r.text[r.at..a].clone(), r.text[a + 1..b].clone())
+    if first == "24" && second == "7" { r.say("${cardinal(24, r.t)} ${cardinal(7, r.t)}") } else {
+        let (from, to) = (std.text.parse_u64(first) ?? 0, std.text.parse_u64(second) ?? 0)
+        if first.len() != 4 || second.len() != 4 || from < 1100 || from >= 2100 || to < 1100 || to >= 2100 { return false }
+        r.say("${year(from, r.t)} ${r.t.say("garis miring", "slash")} ${year(to, r.t)}")
+    }
+    r.at = b
+    r.part()
+    true
+}
+
+priv fn year(n: u64, t: Tongue) -> str { if t is .English { year_en(n) } else { cardinal(n, t) } }
+
+/// `1990s` in English.
+fn Reader.decade(mut r: Reader, n: Number) -> bool {
+    let first = std.text.parse_u64(n.whole) ?? 0
+    if r.t is .Indonesian || !n.plain || n.whole.len() != 4 || first % 10 != 0 || first < 1100 || first >= 2100 || !r.stands(n.end, "s") { return false }
+    let said = year_en(first)
+    r.say(if said.ends_with("y") { "${said[0..said.len() - 1]}ies" } else { "${said}s" })
+    r.at = n.end + 1
     r.part()
     true
 }
