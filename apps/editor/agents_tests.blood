@@ -1,0 +1,114 @@
+/// Agents through the tools, as the host calls them.
+namespace editor
+
+/// As the host: the arguments are made plain, and then the call gets those.
+priv fn use_tool(name: str, args: str) -> std.json.Value needs { Timelines } fails { ports.Failure } {
+    provide { NoTools, EditorTools } {
+        let plain = agents.Toolbox.prepare(name, json(args)) catch { e => fail trouble(e.text()) }
+        agents.Toolbox.call(name, plain) catch { e => fail trouble(e.text()) }
+    }
+}
+
+/// What the person would see.
+priv fn asked(name: str, args: str) -> std.json.Value needs { Timelines } fails { ports.Failure } {
+    provide { NoTools, EditorTools } { agents.Toolbox.prepare(name, json(args)) catch { e => fail trouble(e.text()) } }
+}
+
+priv layer NoTools: agents.Toolbox {
+    fn specs() -> Vec<agents.ToolSpec> { [] }
+    fn call(name: str, _args: std.json.Value) -> std.json.Value fails { agents.ToolError } { fail .Unknown { name: name.clone() } }
+}
+
+priv fn field(v: std.json.Value, name: str) -> std.json.Value { v.get(name) ?? .Null }
+
+priv fn refusal(name: str, args: str) -> str needs { Timelines } { match try use_tool(name, args) { .Ok(_) => "", .Err(f) => f.message } }
+
+priv fn by_agent(mut u: User, dir: str) needs { Stage, shell.Editor, Timelines, std.sys.Clock } fails { ports.Failure, std.sys.IoError } {
+    let p = with_files(mut u, "Trip", [file(dir, "cam A.mp4"), file(dir, "music.wav")])
+    ask(mut u, .AddMedia { media: media_called(p, "cam A.mp4"), track: .None, at_us: .None, ripple: .Off })
+    let item = items_on(now(u), "V1")[0].id
+    let read = use_tool("timeline_get", "{}")?
+    assert field(read, "project") == text(p.id) && field(read, "projects") is .List { items } && items.len() == 1
+    let all = read.encode()
+    assert !all.contains(dir) && all.contains("music.wav") && !all.contains("\"one\"")
+    let version = field(read, "version").as_str() ?? ""
+    let music = media_called(p, "music.wav")
+    let edits = r#"[{"do":"split","item":ITEM,"at_us":5000000},{"do":"remove","item":ITEM,"ripple":"track"},{"do":"add_track","kind":"music"},{"do":"add_source","fingerprint":"MUSIC"}]"#.replace("ITEM", "$item").replace("MUSIC", music)
+    let args = "{\"project\":\"${p.id}\",\"version\":\"$version\",\"edits\":$edits"
+    // A dry run tells and changes nothing.
+    let dry = use_tool("timeline_apply_edits", "$args,\"dry_run\":true}")?
+    assert field(dry, "applied") == .Bool { value: false } && field(dry, "changes").encode().contains("Remove \\\"cam A\\\" at 0.0 s, 20.0 s long")
+    assert items_on(now(u), "V1")[0].length_us == 20_000_000
+    // The person is asked with the same words, without a path, and what goes stands first.
+    let question = asked("timeline_apply_edits", "$args}")?
+    assert field(question, "project") == text("Trip") && (field(question, "changes").as_str() ?? "").starts_with("Remove \"cam A\"") && question.get_view(agents.HELD) is .Some(_)
+    let done = use_tool("timeline_apply_edits", "$args}")?
+    assert field(done, "applied") == .Bool { value: true } && field(done, "version") != text(version)
+    let after = now(u)
+    assert items_on(after, "V1")[0].length_us == 15_000_000 && items_on(after, "V1")[0].start_us == 0 && after.tracks.len() == 2
+    // The old version is refused now.
+    assert refusal("timeline_apply_edits", "$args}") == CHANGED
+    // All of it is one step, and brings back what was removed.
+    ask(mut u, .Undo)
+    let back = now(u)
+    assert items_on(back, "V1").len() == 1 && items_on(back, "V1")[0].length_us == 20_000_000 && back.tracks.len() == 1
+    // After that it is the state that the agent knew. A change by the user in between is not written over.
+    let waiting = asked("timeline_apply_edits", "$args}")?
+    ask(mut u, .Set { drag: .None, item, value: .Volume { percent: 50 } })
+    let _ = settle(u)
+    provide { NoTools, EditorTools } { assert (try agents.Toolbox.call("timeline_apply_edits", waiting)) is .Err(.Failed { message }) && message == CHANGED }
+    // No agent brings in a file that is not in the project, and mistakes are named.
+    let version = field(use_tool("timeline_get", "{\"project\":\"${p.id}\"}")?, "version").as_str() ?? ""
+    let begin = "{\"project\":\"${p.id}\",\"version\":\"$version\",\"edits\":"
+    assert refusal("timeline_apply_edits", "${begin}[{\"do\":\"add_source\",\"fingerprint\":\"film 99\"}]}").contains("not in `media`")
+    assert refusal("timeline_apply_edits", "${begin}[{\"do\":\"fly\"}]}").contains("edit 0")
+    assert refusal("timeline_apply_edits", "${begin}[{\"do\":\"remove\",\"item\":7777}]}").contains("Edit 0 is refused")
+    assert refusal("timeline_apply_edits", "{\"project\":\"nobody\",\"version\":\"$version\",\"edits\":[{\"do\":\"remove\",\"item\":1}]}") == CHANGED
+    assert refusal("timeline_get", "{\"project\":\"nobody\"}") == CHANGED && refusal("timeline_get", "{\"path\":1}") != ""
+}
+
+test "an agent reads a project and changes it as one step that can be undone" { provide { Machine, StageLive } { run_in_folder([.ByAgent])? } }
+
+priv fn agent_exports(mut u: User, dir: str) needs { Stage, shell.Editor, Timelines, agents.Jobs, std.sys.Clock } fails { ports.Failure, std.sys.IoError } {
+    let p = with_files(mut u, "Trip", [file(dir, "cam A.mp4")])
+    ask(mut u, .AddMedia { media: p.media[0].id.clone(), track: .None, at_us: .None, ripple: .Off })
+    let _ = settle(u)
+    let args = "{\"project\":\"${p.id}\",\"quality\":\"4K\"}"
+    let question = asked("export_render", args)?
+    assert [field(question, k) for k in ["project", "format", "quality", "fps"]] == [text("Trip"), text("9:16"), text("4K"), text("as the project")]
+    Stage.change(.HoldMaking { on: true })
+    let job = job_of(use_tool("export_render", args)?)
+    for _ in 0..4000 { if agents.Jobs.status(job) is .Some(.Running { .. }) { break }; std.sys.Clock.sleep(std.time.millis(5)) }
+    assert agents.Jobs.status(job) is .Some(.Running { .. })
+    assert refusal("export_render", args) == "This project is being exported already."
+    Stage.change(.HoldMaking { on: false })
+    assert ended(job) is .Done { result } && field(result, "file") == text("Trip 9x16 4K.mp4") && !result.encode().contains(dir)
+    assert !agents.Jobs.cancel(job)
+    // Only the user exports in spite of a finding.
+    Stage.change(.Finding { on: true })
+    assert ended(job_of(use_tool("export_render", args)?)) is .Done { result } && field(result, "exported") == .Bool { value: false } && result.encode().contains("Only the user")
+    Stage.change(.HoldMaking { on: true })
+    let last = job_of(use_tool("export_render", args)?)
+    assert agents.Jobs.cancel(last) && ended(last) is .Cancelled
+}
+
+priv fn job_of(v: std.json.Value) -> std.Uuid { std.Uuid.parse(field(v, "job").as_str() ?? "") ?? std.Uuid.nil() }
+
+priv fn ended(job: std.Uuid) -> agents.JobState needs { agents.Jobs, std.sys.Clock } {
+    for _ in 0..4000 {
+        if agents.Jobs.status(job) is .Some(s) && !(s is .Queued | .Running { .. }) { return s }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    assert false
+    .Queued
+}
+
+test "an agent exports a project and follows it" { provide { Machine, StageLive } { run_in_folder([.AgentExports])? } }
+
+test "a long list of changes is cut with a number, after what would be lost" {
+    let changes = ["Remove \"cam $i\" at 0.0 s, 20.0 s long" for i in 0..200u64]
+    let shown = question(Proposal { project: "p", name: "Trip", version: "v", edits: "[]", changes }, false)
+    let assert .Object { keys, values } = shown
+    assert keys.len() <= 12 && keys[0] == "project" && keys[keys.len() - 2] == "more" && (values[values.len() - 2].as_str() ?? "").ends_with("200 in all")
+    for v in values.view_of()[0..values.len() - 1] { assert (v.as_str() ?? "").len() <= 400 }
+}

@@ -45,6 +45,14 @@ Measured 2026-12-31 on an Intel Xeon with 4 threads (a cloud machine), 5 seconds
 
 A dropped frame is still read, and its time counts for the next one that is shown.
 
+A project is measured with a folder that holds `a.mp4` and the sounds `v.m4a` and `m.m4a` of ten minutes, and `b.mp4` of one:
+
+```sh
+FILM_PROJECT=/path/folder FILM_SPEED=10 blood test --release apps/film -k 'four tracks keeps up' --show-output
+```
+
+It makes ten minutes of them: a main video in 120 parts that jump to another place every five seconds, 20 parts of another one over it, a voice and music, 1080x1920 at 25 a second. Measured 2027-01-01 on the same kind of machine, with 1080p H.264 that has a key frame every second, while other work kept all four threads busy (load 8): 232 of 249 frames shown, 18.7 ms to read and draw one (40 ms are there), the longest 200 ms, both at the beginning and in the fifth minute. Two things are behind that. A part is opened up to three seconds before it shows, by another task, and a video that another one covers whole is not read.
+
 **What remains.** 4K HDR has little to spare on this machine. In a spell in which the same machine ran slower, FFmpeg alone needed longer than the film lasts to decode it and turn its colours into sRGB; then 39 to 71 frames were shown and 60 to 94 dropped, and the picture stood still for up to 0.8 seconds while the sound went on. 1080p lost 106 of 280 in that spell. No player can help that: it needs the proxy, which HDR gets at any size. A copy of 1280x720 of the same film took 1.9 ms to wait for a frame. A Mac decodes with its own hardware and must be measured on its own.
 
 Not measured yet: a Mac. The steps are in [MAC-TEST.md](MAC-TEST.md).

@@ -96,6 +96,14 @@ priv fn follow_queue(mut b: Book) needs { sql.Db, std.sys.Fs, jobs.Queue } fails
     }
     if found {
         let wanted = [f.path.clone() for f in b.films if f.by_user && f.fingerprint is .None]
+        for j in news.jobs {
+            let .Some(o) = found_by(j) else { continue }
+            for f in mut b.films {
+                if f.since != .Some(j.id) || f.fingerprint is .None || is_about(o, f) { continue }
+                if f.by_user { wanted.push(o.path.clone()) }
+                was_another(mut f)
+            }
+        }
         reload_films(mut b)?
         for j in news.jobs { if found_by(j) is .Some(o) && wanted.contains(o.path) { wanted_now(mut b, o.fingerprint, j.id) } }
     }
@@ -142,8 +150,9 @@ priv fn orders_at_work() -> Vec<ingest.Order> needs { jobs.Queue } {
     out
 }
 
+/// By the content when both have one, as another film may have come under the same name.
 priv fn is_about(o: ingest.Order, f: Film) -> bool {
-    o.path == f.path || o.fingerprint != "" && f.fingerprint == .Some(o.fingerprint.clone())
+    if f.fingerprint is .Some(p) && o.fingerprint != "" { p == o.fingerprint } else { o.path == f.path }
 }
 
 /// A film that is still being found.
@@ -177,7 +186,7 @@ priv fn hear_reading(mut f: Film, j: jobs.Job, stage: Option<ports.FactStage>) {
 }
 
 /// A message as the page shows it.
-priv fn sentence(message: str) -> str {
+pub fn sentence(message: str) -> str {
     let m = message.trim()
     if m == "" || ends_sentence(m) { m } else { "$m." }
 }
@@ -204,10 +213,20 @@ priv fn begins(mut b: Book, path: str, job: core.Id<core.Job>) {
 }
 
 priv fn begins_again(mut f: Film, job: core.Id<core.Job>) {
+    if f.since != .Some(job) { f.before = f.seen.clone() }
     f.since = .Some(job)
     f.stopped = false
     f.active = true
     for i in 0..f.seen.len() { if !(f.seen[i] is .Some(.Running { .. })) { f.seen[i] = .None } }
+}
+
+/// The reading that began is about another film, so what was known of this one holds again.
+priv fn was_another(mut f: Film) {
+    f.by_user = false
+    for i in 0..f.before.len() {
+        // The first may show how the file was looked for.
+        if !(f.before[i] is .Some(.Running { .. })) && (i == 0 || f.seen[i] is .None) { f.seen[i] = f.before[i].clone() }
+    }
 }
 
 /// What nobody waits for: files that went away, proxies for films that are read.

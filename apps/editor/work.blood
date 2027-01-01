@@ -1,0 +1,159 @@
+/// The worker: the one thread that changes projects. It does what the page and agents ordered, follows the
+/// jobs, and leaves a new snapshot whenever something changed.
+namespace editor
+
+/// Where things are.
+pub struct Place {
+    /// For the projects, in the data folder. See `projects_folder`.
+    pub projects: str
+    /// For finished files. See `clips.clips_folder`.
+    pub exports: str
+}
+
+pub fn projects_folder(data: str) -> str { std.path.join(data, "projects") }
+
+/// Between two looks at the jobs and the player.
+priv const LOOK_MS: u64 = 150
+/// Between two looks at the files.
+priv const AROUND_NS: u64 = 2_000_000_000
+/// Between two tries to get the projects from another Crastu.
+priv const LOCK_MS: u64 = 1_000
+
+/// Works until `Board.close`, and returns when everything the user did is stored. Fork it once, next to
+/// `ask_files`.
+pub fn work(place: Place) needs {
+    Board, Library, clips.FileShow, film.Player, proxy.Proxies, jobs.Queue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log
+} {
+    let b = Book {}
+    while true {
+        match try take_lock(place.projects) {
+            .Ok(.Some(lock)) => {
+                scope {
+                    let writer = fork { keep(place.projects) }
+                    b.elsewhere = false
+                    serve(mut b, place)
+                    Board.end_saving()
+                    std.tasks.Task.join_ok(move writer)
+                }
+                std.sys.close_quiet(move lock)
+                return
+            }
+            .Ok(.None) => { b.elsewhere = true; if refuse_all(mut b, ELSEWHERE) { return } }
+            .Err(e) => if refuse_all(mut b, "The folder of the projects cannot be used: ${e.kind.message()}.") { return }
+        }
+    }
+}
+
+/// Answers for a while without the projects. True when the board was closed.
+priv fn refuse_all(mut b: Book, why: str) -> bool needs { Board, std.sys.Clock } {
+    let until = std.sys.Clock.now() + LOCK_MS * 1_000_000
+    while std.sys.Clock.now() < until {
+        Board.publish(page_of(b), .None)
+        let .Some(t) = Board.next(100) else {
+            if Board.is_closed() { return true }
+            continue
+        }
+        match t {
+            .Order { number, .. } => { Board.say(why); b.orders_seen = std.num.max(b.orders_seen, number) }
+            .ForAgent { id } => if Board.take_wish(id) is .Some(_) { Board.put_answer(id, .Refused { message: why.clone() }) }
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn serve(mut b: Book, place: Place) needs {
+    Board, Library, clips.FileShow, film.Player, proxy.Proxies, jobs.Queue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log
+} {
+    remove_old_work(place.projects)
+    b.entries = read_entries(place.projects) catch { e => {
+        std.Log.log(.Warn, "editor", "the projects cannot be listed", [.Str("why", e.kind.message())])
+        Board.say("The projects cannot be read: ${e.kind.message()}.")
+        []
+    } }
+    for e in b.entries { if e.lost_about && e.problem is .None {
+        Board.say("The name of a project was damaged, so it is called \"$UNNAMED\" now. If it was in the trash, it is back in the list. What you edited is all there.")
+    } }
+    publish(mut b)
+    while true {
+        let next = Board.next(LOOK_MS)
+        // Everything that waits is done before the page hears of it: a drag sends many orders.
+        while move next is .Some(t) {
+            do_task(mut b, place, t)
+            next = Board.next(0)
+        }
+        if Board.is_closed() {
+            // The last ones may have come in between.
+            while Board.next(0) is .Some(t) { do_task(mut b, place, t) }
+            return stop_work(mut b)
+        }
+        follow_imports(mut b)
+        let now = std.sys.Clock.now()
+        if b.looked_at is .None || now - (b.looked_at ?? 0) >= AROUND_NS { look_now(mut b) }
+        follow_player(mut b)
+        // Not while the user plays a clip: the next look after that will do.
+        let played = film.Player.state()
+        if b.replay && !(played.project is .None && played.playing) { play_project(mut b) }
+        next_export(mut b, place)
+        follow_export(mut b, place)
+        tell_agents(mut b)
+        publish(mut b)
+    }
+}
+
+/// After a project came into memory nothing is known about its files, and an order may need it.
+priv fn look_now(mut b: Book) needs { Board, Library, jobs.Queue, std.sys.Fs, std.sys.Clock } {
+    look_around(mut b)
+    b.looked_at = .Some(std.sys.Clock.now())
+}
+
+/// Quitting. What is stored is up to the saving thread.
+priv fn stop_work(mut b: Book) needs { proxy.Proxies, jobs.Queue } {
+    cancel_some(mut b) { _ => true }
+    for hold in b.holds { proxy.Proxies.let_go(hold) }
+    b.holds = []
+}
+
+priv fn do_task(mut b: Book, place: Place, t: Task) needs {
+    Board, Library, clips.FileShow, film.Player, jobs.Queue, std.sys.Fs, std.sys.Clock, std.sys.Random, proxy.Proxies
+} {
+    if b.looked_at is .None && (t is .Order { .. } | .ForAgent { .. }) { look_now(mut b) }
+    match t {
+        .Order { number, order } => {
+            // What is about a place in time needs to know where the player is.
+            follow_player(mut b)
+            if order is .TakeSuggestion { hear(mut b) }
+            carry_out(mut b, place, order) catch { ports.Failure { message, .. } => Board.say(clips.sentence(message)) }
+            b.orders_seen = std.num.max(b.orders_seen, number)
+        }
+        .Chosen { paths, failed } => {
+            if failed is .Some(why) { Board.say("The file dialog could not be opened: ${clips.sentence(why)}") }
+            take_chosen(mut b, paths)
+            b.asking = .None
+        }
+        .Stored { id, number, problem } => stored(mut b, id, number, problem)
+        .Exported { ticket, result } => take_export(mut b, ticket, result, place)
+        .ForAgent { id } => serve_agent(mut b, place, id)
+        .StopFor { id } => cancel_some(mut b) { e => e.agent == .Some(id) }
+    }
+}
+
+/// Reads what is said, after a change.
+priv fn hear(mut b: Book) {
+    if !b.respeak { return }
+    b.respeak = false
+    let said: Vec<shell.SaidWord> = if b.open is .Some(id) && b.place(id) is .Some(h) { words_of(b, b.held[h].editor.project()) } else { [] }
+    if said == b.said { return }
+    b.said = said
+    b.words += 1
+    b.news_of_words = true
+}
+
+priv fn publish(mut b: Book) needs { Board } {
+    hear(mut b)
+    let words: Option<Vec<shell.SaidWord>> = if b.news_of_words { .Some(b.said.clone()) } else { .None }
+    b.news_of_words = false
+    let playhead: u64 = if b.open is .Some(id) && b.place(id) is .Some(h) { b.held[h].playhead } else { 0 }
+    Board.put_open(b.open, playhead)
+    Board.publish(page_of(b), words)
+}

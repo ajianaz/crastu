@@ -320,3 +320,24 @@ test "two features with the same tool do not start" {
         provide { ClipTools } { assert (try Host.new()) is .Err(_) }
     }
 }
+
+/// A tool that can say first what it would do.
+priv layer Planner: Toolbox needs { Toolbox } {
+    fn specs() -> Vec<ToolSpec> { [ToolSpec { has_dry_run: true, asks: true, ..spec("plan", "Plans", .Change, NO_ARGS) }, spec("bare", "Changes", .Change, NO_ARGS)] }
+    fn call(_name: str, args: std.json.Value) -> std.json.Value fails { ToolError } { args.clone() }
+    ..
+}
+
+test "a dry run is a read, and only for a tool that has one" {
+    provide { std.sys.Clock.Live, MemoryStore([]), NoJobs, CoreTools, Planner, DenyAsk, NoRefusals } {
+        let host = Host.new()?
+        set_policy_default(.Change, .Auto)?
+        assert (try host.call(paired("tole"), "plan", json_of(r#"{"dry_run":true}"#))).is_ok()
+        assert AgentStore.recent_activity(1)?[0].activity.risk == "read"
+        for args in [r#"{"dry_run":false}"#, r#"{"dry_run":"true"}"#, r#"{"dry_run":1}"#, "{}"] {
+            assert (try host.call(paired("tole"), "plan", json_of(args))) is .Err(.NotApproved { .. })
+        }
+        set_policy_default(.Change, .Ask)?
+        assert (try host.call(paired("tole"), "bare", json_of(r#"{"dry_run":true}"#))) is .Err(.NotApproved { .. })
+    }
+}

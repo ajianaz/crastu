@@ -17,6 +17,16 @@ pub struct WordList {
     priv unread: Vec<str> = []
 }
 
+/// The words that count: the first `WORDS_MAX` that are not too long. A file that was written by hand can
+/// hold more.
+pub fn WordList.in_use(list: WordList) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in list.words { if out.len() < WORDS_MAX && fits(w) { out.push(w.clone()) } }
+    out
+}
+
+priv fn fits(word: str) -> bool { std.text.char_count(word) <= WORD_LENGTH }
+
 /// A word that is being typed.
 @derive(Eq)
 priv struct WordDraft {
@@ -26,13 +36,14 @@ priv struct WordDraft {
 }
 
 @derive(Eq)
-pub struct WordRow { pub word: str, pub edit: Button, pub remove: Button }
+/// `note`: why the word is not used.
+pub struct WordRow { pub word: str, pub note: str, pub edit: Button, pub remove: Button }
 
 @derive(Eq)
 pub struct DictionaryPart {
     pub title: str
     pub about: str
-    /// Why the list does nothing now.
+    /// Why the list, or a part of it, does nothing now.
     pub note: Option<str>
     pub field: TextField
     /// The first one is also pressed by Enter.
@@ -61,12 +72,17 @@ priv fn list_text(items: Vec<str>) -> Option<str> {
     if items.len() == 0 { .None } else { .Some("[${std.text.join(items, ",")}]") }
 }
 
-/// The words in the text of `WORDS_KEY`. Blank ones and repetitions are left out.
+/// The words in the text of `WORDS_KEY`, also those that are not `in_use`. Blank ones and repetitions are
+/// left out.
 pub fn read_words(text: str) -> WordList {
     let list = WordList {}
+    let known: Set<str> = Set.new()
     for item in list_items(text) {
         match item.as_str() {
-            .Some(word) => if !word.trim().is_empty() && !knows_word(list.words, word) { list.words.push(one_line(word)) }
+            .Some(raw) => {
+                let word = one_line(raw)
+                if !word.is_empty() && known.insert(std.text.lower(word)) { list.words.push(move word) }
+            }
             .None => list.unread.push(item.encode())
         }
     }
@@ -74,8 +90,6 @@ pub fn read_words(text: str) -> WordList {
 }
 
 priv fn same_word(a: str, b: str) -> bool { std.text.lower(a.trim()) == std.text.lower(b.trim()) }
-
-priv fn knows_word(words: [str], word: str) -> bool { words.any({ w => same_word(w, word) }) }
 
 /// Single spaces between the parts, and nothing that cannot be seen.
 priv fn one_line(text: str) -> str {
@@ -101,14 +115,13 @@ priv fn says_something(text: str) -> bool {
 /// The word as it is stored, or why it cannot be.
 priv fn check_word(list: WordList, d: WordDraft) -> Result<str, str> {
     let word = one_line(d.typed)
-    let count: u64 = 0
-    for _ in word.chars() { count += 1 }
-    if count > WORD_LENGTH { return .Err("Use at most $WORD_LENGTH characters.") }
+    if !fits(word) { return .Err("Use at most $WORD_LENGTH characters.") }
     if !says_something(word) { return .Err("Type a word with letters or digits.") }
     let others = list.words.clone()
     if d.was is .Some(old) { others.retain { w => w != old } }
     if others.find_index({ w => same_word(w, word) }) is .Some(i) { return .Err("\"${others[i]}\" is in the dictionary already.") }
-    if others.len() >= WORDS_MAX { return .Err("The dictionary is full with $WORDS_MAX words. Remove one first.") }
+    // A change makes the list no longer.
+    if d.was is .None && list.in_use().len() >= WORDS_MAX { return .Err("The dictionary is full with $WORDS_MAX words. Make room first.") }
     .Ok(word)
 }
 
@@ -122,6 +135,8 @@ priv fn dictionary_part(s: State) -> DictionaryPart {
     let d = s.cleanup.draft
     let sorted = list.words.clone()
     sorted.sort_by_key { w => std.text.lower(w) }
+    let used: Set<str> = Set.new()
+    for w in list.in_use() { let _ = used.insert(w.clone()) }
     let can_save = check_word(list, d).is_ok()
     let buttons: Vec<Button> = []
     if d.was is .Some(_) {
@@ -131,11 +146,14 @@ priv fn dictionary_part(s: State) -> DictionaryPart {
     DictionaryPart {
         title: "Dictionary"
         about: "Names and terms in your spelling. Crastu writes them this way from your next dictation on, also when a long one is one letter off. It does not teach the speech model to hear them. With the language model on, the list goes to your server with each dictation."
-        note: if s.cleanup.rules { .None } else { .Some("The cleanup above is off, so the dictionary is not used.") }
+        note: if !s.cleanup.rules { .Some("The cleanup above is off, so the dictionary is not used.") }
+            else if used.len() < list.words.len() { .Some("The dictionary uses the first $WORDS_MAX words of at most $WORD_LENGTH characters. The rest of your list, marked below, is not used.") }
+            else { .None }
         field: draft_field(list, d, if d.was is .Some(old) { "Change \"$old\"" } else { "New word or name" })
         buttons: move buttons
         rows: [WordRow {
             word: w.clone()
+            note: if used.contains(w) { "" } else { "Not used" }
             edit: button(.Ghost, "Edit", .Cleanup(.EditWord(w.clone())))
             remove: button(.QuietDanger, "Remove", .Cleanup(.RemoveWord(w.clone())))
         } for w in sorted]

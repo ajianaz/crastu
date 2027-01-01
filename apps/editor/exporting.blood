@@ -1,0 +1,207 @@
+/// Finished files, one after the other.
+namespace editor
+
+/// The kind of its job, for who gives jobs a low priority.
+pub const EXPORT: str = "editor-export"
+
+@derive(std.Json)
+priv struct Ticket { ticket: u64 }
+
+/// Makes films. `apps/film` does it.
+pub shareable service Makes {
+    /// Renders, checks and writes a file into `folder`. Waits until it is done, tells `job` how far it is and
+    /// stops when the job is cancelled. Leaves no file behind unless it is `Written`. Reads `files` and no
+    /// others.
+    fn make(order: film.ProjectOrder, files: Vec<ingest.Pinned>, folder: str, name: str, anyway: bool, job: core.Id<core.Job>) -> clips.Made fails { ports.Failure };
+}
+
+/// `fonts` are those of the captions.
+pub layer RealMakes(move fonts: render.Fonts): Makes needs { jobs.Queue, ports.Media, std.sys.Fs, std.tasks.Tasks } {
+    fn make(order: film.ProjectOrder, files: Vec<ingest.Pinned>, folder: str, name: str, anyway: bool, job: core.Id<core.Job>) -> clips.Made fails { ports.Failure } {
+        let length_us = order.project.length_us()
+        let made = provide { ingest.OnlyThese(files.clone()) } {
+            film.make_project(order, fonts, folder, name, anyway, { (stage, share) -> bool => clips.report(job, .Rendering { part: clips.part_of(stage, share) }) })?
+        }
+        match made {
+            .Done { path, report: found } => .Written { path, findings: clips.problems_of(found.findings, length_us) }
+            .Stopped { report: found } => .Stopped { findings: clips.problems_of(found.findings, length_us) }
+            .Cancelled => .Cancelled
+        }
+    }
+}
+
+/// Runs the exports of this package and passes the other jobs on. Provide it over the worker of the app.
+pub layer EditorJobs: jobs.Worker needs { jobs.Worker, jobs.Queue, Board, Library, Makes, std.sys.Fs } {
+    fn run(job: jobs.Job) -> str fails { ports.Failure } { if job.kind == EXPORT { run_export(job) } else { jobs.Worker.run(job)? } }
+}
+
+priv fn run_export(job: jobs.Job) -> str needs { Board, Library, Makes, jobs.Queue, std.sys.Fs } {
+    let done = r#"{"state":"done"}"#
+    let .Ok(t) = try std.json.decode<Ticket>(job.input) else { return done }
+    let .Some(l) = Board.take_load(t.ticket) else { return done }
+    let result: Result<clips.Made, ports.Failure> = try {
+        match same_files(l.order.project, l.files, job.id)? {
+            .None => .Ok(.Cancelled)
+            .Some(files) => {
+                let made = try Makes.make(l.order, files, l.work, l.name, l.anyway, job.id)
+                // How it went is about another file otherwise, also when it failed.
+                if !(made is .Ok(.Cancelled)) { for f in files { if !ingest.is_unchanged(f) { fail file_changed(f) } } }
+                match made? {
+                    .Written { path, findings } => .Ok(.Written { path: film.move_out(path, l.folder)?, findings })
+                    other => .Ok(other)
+                }
+            }
+        }
+    } catch { ports.Failure { kind, message } => .Err(ports.Failure { kind, message }) }
+    remove_work(l.work)
+    Board.tell(.Exported { ticket: t.ticket, result })
+    done
+}
+
+/// The files as they are now, each with the content that it had when the export was ordered. One that was only
+/// touched is read as a whole and compared. Its hash may have been found since the order; while nobody knows it,
+/// its size, beginning and end decide, as they did when it was ordered. `.None` when the job was cancelled meanwhile.
+priv fn same_files(p: timeline.Project, files: Vec<ingest.Pinned>, job: core.Id<core.Job>) -> Option<Vec<ingest.Pinned>> needs { Library, jobs.Queue, std.sys.Fs } fails { ports.Failure } {
+    let out: Vec<ingest.Pinned> = []
+    for f in files {
+        let known = f.clone()
+        if !f.has_hash() && !ingest.is_unchanged(f) {
+            let .Some(at) = p.sources.find_index({ s => s.path == f.path }) else { fail file_changed(f) }
+            let again = Library.pin(f.path, p.sources[at].fingerprint) catch { ports.Failure { kind, message } => { if is_file(f.path) { fail ports.Failure { kind, message } }; fail file_changed(f) } }
+            let .Some(now) = again else { fail file_changed(f) }
+            if !now.has_hash() { out.push(now); continue }
+            known = f.with_hash_of(now)
+        }
+        let now = ingest.same_content(known, { _ => !jobs.Queue.is_cancelled(job) }) catch { _ => fail file_changed(f) }
+        let .Some(same) = now else { return .None }
+        out.push(same)
+    }
+    .Some(out)
+}
+
+priv fn file_changed(f: ingest.Pinned) -> ports.Failure { trouble("${name_of(f.path)} was changed or taken away after the export was ordered, so there is no file.") }
+
+priv fn format_of(f: shell.ClipFormat) -> film.Format { match f { .Tall => .Tall, .Square => .Square, .Wide => .Wide } }
+
+/// One that is being stopped does not count.
+priv fn is_exporting(b: Book, id: str) -> bool { b.line.any({ e => e.project == id }) || (if b.running is .Some(r) { r.errand.project == id && !r.cancelled } else { false }) }
+
+/// The project as it is now goes into the line. What is changed later is not in the file.
+priv fn queue_export(mut b: Book, id: str, preset: shell.ExportPreset, anyway: bool, agent: Option<std.Uuid>) -> u64 needs { Library } fails { ports.Failure } {
+    let Option.Some(h) = b.place(id) else { fail trouble(NO_PROJECT) }
+    let at = b.entry(id)?
+    if is_exporting(b, id) { fail trouble("This project is being exported already.") }
+    let p = b.held[h].project()
+    if p.pictures().is_empty() { fail trouble("There is no picture in this project yet.") }
+    let has_captions = !p.captions().is_empty()
+    let files: Vec<ingest.Pinned> = []
+    for s in p.sources {
+        if !is_used(p, s.fingerprint) { continue }
+        let Option.Some(k) = b.films.get_view(s.fingerprint) else { fail trouble("The files of this project are still being looked at. Try again in a moment.") }
+        let name = name_of(k.path)
+        if k.gone { fail trouble("$name is missing, so the project cannot be exported. Put it back, or show Crastu where it is now.") }
+        let Option.Some(f) = k.facts else { fail trouble("$name has not been read yet. Try again in a moment.") }
+        // Otherwise the words or the people would be missing in the file without anybody saying so.
+        if k.reading && (has_captions && !f.done.contains(.Words) || f.info.video is .Some(_) && !f.done.contains(.Faces)) { fail trouble("$name is still being read. Try again in a moment.") }
+        // It may wait for long, and only these very files are what the user saw.
+        files.push(Library.pin(s.path, s.fingerprint)? ?? fail trouble("$name is another file now, so the project cannot be exported. Put the old one back, or show Crastu where it is."))
+    }
+    let quality: film.Quality = if preset.quality is .P2160 { .P2160 } else { .P1080 }
+    // Only what is used: a file that is not may be missing.
+    let (ready, known) = ready_part(b, p)
+    let project = film.in_preset(ready, film.Preset { format: format_of(preset.format), quality, fps: preset.fps })?
+    b.line.push(Errand {
+        project: id.clone(), state: b.held[h].state, version: version_of(b.held[h].editor.project()), order: film.ProjectOrder { id: id.clone(), project, known }, files
+        name: file_name(b.entries[at].about.name, preset), preset, anyway, agent
+    })
+    let _ = b.exports.remove(id)
+    b.held[h].state
+}
+
+/// The name, the shape, and the size when it is 4K.
+priv fn file_name(name: str, x: shell.ExportPreset) -> str {
+    let shape = match x.format { .Tall => "9x16", .Square => "1x1", .Wide => "16x9" }
+    let out = "${clips.plain_name(name, 80)} $shape"
+    if out.starts_with(".") { out = "Project $out" }
+    if x.quality is .P2160 { "$out 4K" } else { out }
+}
+
+/// Begins the next one when none is running.
+priv fn next_export(mut b: Book, place: Place) needs { Board, jobs.Queue, std.sys.Fs, std.sys.Clock } {
+    while b.running is .None && b.line.try_remove(0) is .Some(e) {
+        match try begin_export(e, place) {
+            .Ok(r) => b.running = .Some(r)
+            .Err(f) => put_ended(mut b, e, .Failed { reason: clips.sentence(f.message) }, "", [])
+        }
+    }
+}
+
+priv fn begin_export(e: Errand, place: Place) -> Running needs { Board, jobs.Queue, std.sys.Fs, std.sys.Clock } fails { ports.Failure } {
+    let work = std.path.join(place.exports, "$WORK_PREFIX${std.sys.Clock.wall().ns}")
+    // Its name is kept first, so that a crash leaves nothing behind that nobody knows.
+    std.sys.Fs.write(std.path.join(place.projects, WORK_FILE), std.bytes.of_str(work)) catch { x => fail trouble("The export cannot begin: ${x.kind.message()}") }
+    std.sys.Fs.make_dir_all(work) catch { x => fail trouble("The folder for the films cannot be used: ${x.kind.message()}") }
+    let ticket = Board.deposit(Load { order: e.order.clone(), files: e.files.clone(), folder: place.exports.clone(), work: work.clone(), name: e.name.clone(), anyway: e.anyway })
+    let job = jobs.Queue.submit(EXPORT, .Gpu, std.json.encode(Ticket { ticket })) catch { f => {
+        let _ = Board.take_load(ticket)
+        remove_work(work)
+        fail f
+    } }
+    Running { job, ticket, errand: e.clone(), work }
+}
+
+priv fn put_ended(mut b: Book, e: Errand, how: shell.ExportState, path: str, findings: Vec<shell.Problem>) {
+    b.exports.insert(e.project.clone(), Ended { state: e.state, version: e.version.clone(), preset: e.preset, how: how.clone(), path: path.clone(), findings: findings.clone(), agent: e.agent })
+}
+
+priv fn take_export(mut b: Book, ticket: u64, result: Result<clips.Made, ports.Failure>, place: Place) needs { std.sys.Fs } {
+    let .Some(r) = std.mem.take(mut b.running) else { return }
+    if r.ticket != ticket { b.running = .Some(move r); return }
+    forget_work(r.work, place)
+    match result {
+        // Also when it was cancelled a moment too late: the file is there.
+        .Ok(.Written { path, findings }) => put_ended(mut b, r.errand, .Done { file: name_of(path) }, path, findings)
+        .Ok(.Stopped { findings }) => put_ended(mut b, r.errand, .Stopped, "", findings)
+        .Ok(.Cancelled) => put_ended(mut b, r.errand, .Cancelled, "", [])
+        .Err(f) => put_ended(mut b, r.errand, if r.cancelled { .Cancelled } else { .Failed { reason: clips.sentence(f.message) } }, "", [])
+    }
+}
+
+priv fn forget_work(work: str, place: Place) needs { std.sys.Fs } {
+    remove_work(work)
+    let _ = try std.sys.Fs.remove(std.path.join(place.projects, WORK_FILE))
+}
+
+priv fn follow_export(mut b: Book, place: Place) needs { Board, jobs.Queue, std.sys.Fs } {
+    let .Some(r) = std.mem.take(mut b.running) else { return }
+    match jobs.Queue.job(r.job) {
+        .Some(jobs.Job { status: .Running { progress, .. }, .. }) => r.state = .Running { part: progress }
+        // One that never began still has its load. Of any other the end comes as a task of its own, which may
+        // be on its way: a job that was cancelled too late has a file.
+        .Some(jobs.Job { status: .Cancelled | .Interrupted | .Failed { .. }, .. }) | .None => if Board.take_load(r.ticket) is .Some(_) {
+            forget_work(r.work, place)
+            put_ended(mut b, r.errand, .Cancelled, "", [])
+            return
+        }
+        _ => ()
+    }
+    b.running = .Some(move r)
+}
+
+priv fn cancel_exports_of(mut b: Book, project: str) needs { jobs.Queue } { cancel_some(mut b) { e => e.project == project } }
+
+priv fn cancel_some(mut b: Book, which: Errand -> bool) needs { jobs.Queue } {
+    let line = std.mem.take(mut b.line)
+    for e in move line { if which(e) { put_ended(mut b, e, .Cancelled, "", []) } else { b.line.push(move e) } }
+    if std.mem.take(mut b.running) is .Some(r) {
+        if which(r.errand) && !r.cancelled { let _ = jobs.Queue.cancel(r.job); r.cancelled = true }
+        b.running = .Some(move r)
+    }
+}
+
+priv fn export_of(b: Book, h: Held) -> Option<shell.ProjectExport> {
+    for e in b.line { if e.project == h.id { return .Some(shell.ProjectExport { preset: e.preset, state: .Waiting, old: e.state != h.state }) } }
+    if b.running is .Some(r) && r.errand.project == h.id { return .Some(shell.ProjectExport { preset: r.errand.preset, state: if r.cancelled { .Cancelled } else { r.state.clone() }, old: r.errand.state != h.state }) }
+    let .Some(e) = b.exports.get_view(h.id) else { return .None }
+    .Some(shell.ProjectExport { preset: e.preset, state: e.how.clone(), findings: e.findings.clone(), old: e.state != h.state })
+}

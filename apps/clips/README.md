@@ -27,6 +27,8 @@ One database file for everything, opened again by each thread that needs it.
 
 Threads: get the file from `database.ready` first and give it to `Place.database`. Then fork `work(place)` once, `ask_files()` once, `ingest.serve()` and `jobs.run_jobs` as those packages say. `clips_folder(home, os)` is where exports go. To quit: `Board.close()`, wait for `work` (it stores what the user did last), then close the queue and the `ingest.Desk`. The app joins `ask_files` too; when a dialog keeps it, the time limit for quitting ends the process.
 
+`film_of_clip` gives a clip of the page as the order for its film, for the editor. While the player has a project, `RealFilms` leaves it alone.
+
 ## How it works
 
 - **The interface never waits.** `order` puts the order in a line and returns. `work` is the only one that opens the database for the page; it does what waits and then leaves a whole new snapshot. The page gets only the sources that changed, cleaned already, and takes them over without a copy: with 200 films of 15 clips a change of one costs its thread less than 2 ms (`speed_tests.blood`).

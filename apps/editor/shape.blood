@@ -1,0 +1,183 @@
+/// The projects as the page shows them.
+namespace editor
+
+priv fn page_of(b: Book) -> shell.EditorSnapshot {
+    let out = shell.EditorSnapshot { orders_seen: b.orders_seen, choosing: b.asking is .Some(_), elsewhere: b.elsewhere }
+    let all = [(e.about.deleted_ms ?? e.about.changed_ms, e.about.deleted_ms is .Some(_), entry_of(e)) for e in b.entries]
+    all.sort_by({ (x: (i64, bool, shell.ProjectEntry), y: (i64, bool, shell.ProjectEntry)) -> Ordering => (y.0, y.2.id.clone()).cmp((x.0, x.2.id.clone())) })
+    for (_, gone, e) in move all { if gone { out.trash.push(move e) } else { out.projects.push(move e) } }
+    if b.open is .Some(id) && b.place(id) is .Some(h) { out.open = open_project(b, h) }
+    out
+}
+
+priv fn entry_of(e: Entry) -> shell.ProjectEntry {
+    shell.ProjectEntry {
+        id: e.id.clone(), name: e.about.name.clone(), width: e.about.width, height: e.about.height, length_us: e.about.length_us,
+        changed_ms: e.about.changed_ms, problem: e.problem.clone(),
+    }
+}
+
+priv fn open_project(b: Book, h: u64) -> Option<shell.OpenProject> {
+    let held: view Held = b.held[h]
+    let p = held.editor.project()
+    let Option.Some(at) = b.entries.find_index({ e => e.id == held.id }) else { return .None }
+    let about: view About = b.entries[at].about
+    .Some(shell.OpenProject {
+        id: held.id.clone(), name: about.name.clone(), width: p.width, height: p.height, fps_num: p.fps_num, fps_den: p.fps_den, length_us: p.length_us()
+        can_undo: held.editor.can_undo(), can_redo: held.editor.can_redo(), saving: saving_of(b, held.id)
+        tracks: tracks_of(b, p), media: media_of(b, held, about)
+        suggestion: if (try suggested(b, h)) is .Ok((s, _)) { .Some(s) } else { .None }
+        words: b.words, export: export_of(b, held)
+        no_preview: preview_problem(b, p)
+    })
+}
+
+priv fn saving_of(b: Book, id: str) -> shell.Saving {
+    let .Some(u) = b.unsaved.get_view(id) else { return .Saved }
+    if u.problem is .Some(reason) { .Failed { reason: reason.clone() } } else { .Soon }
+}
+
+priv fn kind_of(k: timeline.TrackKind) -> shell.TrackSort { match k { .Video => .Video, .Voice => .Voice, .Music => .Music, .Captions => .Captions } }
+
+/// Pictures first, the top one above the others, then sound and captions. The names count within a kind.
+priv fn tracks_of(b: Book, p: timeline.Project) -> Vec<shell.EditorTrack> {
+    let (pictures, sounds, captions): (Vec<shell.EditorTrack>, Vec<shell.EditorTrack>, Vec<shell.EditorTrack>) = ([], [], [])
+    for t in p.tracks {
+        let items = [item_of(b, p, i) for i in t.items]
+        let (letter, n, name) = match t.kind {
+            .Video => ("V", pictures.len() + 1, if pictures.is_empty() { "Main" } else { "B-roll" })
+            .Voice => ("A", sounds.len() + 1, "Voice")
+            .Music => ("A", sounds.len() + 1, "Music")
+            .Captions => ("C", captions.len() + 1, "Captions")
+        }
+        let track = shell.EditorTrack { id: t.id, label: "$letter$n", name: name.clone(), kind: kind_of(t.kind), items }
+        match t.kind { .Video => pictures.push(track), .Voice | .Music => sounds.push(track), .Captions => captions.push(track) }
+    }
+    let out: Vec<shell.EditorTrack> = []
+    while pictures.try_remove(pictures.len().saturating_sub(1)) is .Some(t) { out.push(t) }
+    for t in move sounds { out.push(move t) }
+    for t in move captions { out.push(move t) }
+    out
+}
+
+priv fn item_of(b: Book, p: timeline.Project, i: timeline.Item) -> shell.EditorItem {
+    match i.content {
+        .Captions { look } => shell.EditorItem {
+            id: i.id, label: first_words(b.said, i), start_us: i.start_us, length_us: i.length_us
+            content: .Captions { look: match look { .Bold => .Bold, .Highlight => .Highlight, .Karaoke => .Karaoke } }
+        }
+        .Media { source, from_us, speed, volume, fade_in_us, fade_out_us, framing } => {
+            let (media, path) = match p.source(source) { .Some(s) => (s.fingerprint.clone(), s.path.clone()), .None => ("", "") }
+            let known: Option<view Known> = b.films.get_view(media)
+            if known is .Some(k) { path = k.path.clone() }
+            let on_video = p.tracks.any({ t => t.kind == .Video && t.items.any({ x => x.id == i.id }) })
+            let shown: shell.ItemFraming = match framing {
+                .OneFace => .OneFace
+                .TwoFaces => .TwoFaces
+                .Whole => .Whole
+                .Crop { x, y, width, height } => match picture_size(b, p, source) {
+                    .Some(size) => by_hand(size, (p.width, p.height), x, y, width, height)
+                    .None => .ByHand { x: x + width / 2, y: y + height / 2, scale: 100 }
+                }
+            }
+            shell.EditorItem {
+                id: i.id, start_us: i.start_us, length_us: i.length_us
+                label: if volume == 100 { stem_of(path) } else { "${stem_of(path)}, ${shell.volume_text(volume)}" }
+                content: .Media {
+                    media, from_us, speed, volume, fade_in_us, fade_out_us, framing: if on_video { .Some(shown) } else { .None }
+                    missing: if known is .Some(k) { k.gone } else { false }
+                }
+            }
+        }
+    }
+}
+
+/// What a caption says when it begins.
+priv fn first_words(said: [shell.SaidWord], i: timeline.Item) -> str {
+    let out = ""
+    let n: u64 = 0
+    for w in said {
+        if w.at_us + w.length_us <= i.start_us || w.text == "" { continue }
+        if w.at_us >= i.end_us() || n == 4 { break }
+        if out != "" { out.push(" ") }
+        out.push(w.text)
+        n += 1
+    }
+    if out == "" { "Captions" } else { out }
+}
+
+priv fn media_of(b: Book, held: Held, about: About) -> Vec<shell.MediaEntry> {
+    let out: Vec<shell.MediaEntry> = []
+    let p = held.editor.project()
+    let names: Vec<(str, str)> = [(m.fingerprint.clone(), m.path.clone()) for m in about.media]
+    // One that the user took out comes back with an undo that uses it.
+    for s in p.sources { if is_used(p, s.fingerprint) && !names.any({ n => n.0 == s.fingerprint }) { names.push((s.fingerprint.clone(), s.path.clone())) } }
+    for (fingerprint, path) in names {
+        let e = shell.MediaEntry { id: fingerprint.clone(), name: name_of(path), state: .Reading { part: 0.0 }, used: is_used(p, fingerprint) }
+        if b.films.get_view(fingerprint) is .Some(k) {
+            e.name = name_of(k.path)
+            e.state = if k.gone { .Missing } else if k.reading { .Reading { part: facts_done(k).to_f32() / ingest.STAGES.len().to_f32() } } else if k.facts is .Some(_) { .Ready } else { .Failed { reason: "This file could not be read." } }
+            if k.facts is .Some(f) {
+                e.length_us = f.info.duration_us
+                if f.info.video is .Some(v) { e.size = .Some((v.width, v.height)) }
+                if f.info.audio is .Some(a) { e.sound_rate = .Some(a.rate) }
+            }
+        }
+        out.push(move e)
+    }
+    for i in b.imports { if i.project == held.id { out.push(shell.MediaEntry { id: "import:${i.path}", name: name_of(i.path), state: .Reading { part: 0.0 } }) } }
+    out
+}
+
+/// Everything that is said, where the project says it.
+priv fn words_of(b: Book, p: timeline.Project) -> Vec<shell.SaidWord> {
+    let out: Vec<shell.SaidWord> = []
+    for s in p.sounds() {
+        if s.kind == .Music { continue }
+        let .Some(source) = p.source(s.source) else { continue }
+        let .Some(k) = b.films.get_view(source.fingerprint) else { continue }
+        let .Some(f) = k.facts else { continue }
+        let end = s.from_us + s.length_us * s.speed.to_u64() / 100
+        for n in 0..f.words.len() {
+            let w: view ports.Word = f.words[n]
+            if w.start_us < s.from_us || w.start_us >= end { continue }
+            let fixed = source.corrections.find_index { c => c.word == n }
+            out.push(shell.SaidWord {
+                source: s.source, word: n, at_us: s.start_us + (w.start_us - s.from_us) * 100 / s.speed.to_u64()
+                length_us: w.end_us.saturating_sub(w.start_us) * 100 / s.speed.to_u64()
+                text: match fixed { .Some(at) => source.corrections[at].text.clone(), .None => w.text.clone() }, is_corrected: fixed is .Some(_)
+            })
+        }
+    }
+    out.sort_by({ (x: shell.SaidWord, y: shell.SaidWord) -> Ordering => x.at_us.cmp(y.at_us) })
+    out
+}
+
+/// Shorter silences before the first word belong to it.
+priv const LONG_SILENCE_US: u64 = 3_000_000
+priv const AIR_US: u64 = 500_000
+
+/// To begin where somebody speaks. Only when the first video is all there is until then, so nothing else
+/// loses its place.
+priv fn suggested(b: Book, h: u64) -> (shell.EditorSuggestion, Vec<timeline.Edit>) fails { ports.Failure } {
+    let none = trouble("There is nothing to do any more.")
+    if b.held[h].dismissed || b.said.is_empty() || b.open != .Some(b.held[h].id.clone()) { fail none }
+    let first = b.said[0].at_us
+    let p = b.held[h].editor.project()
+    if first < LONG_SILENCE_US { fail none }
+    let seconds = (first - AIR_US) / 1_000_000
+    let to_us = p.time_of(p.frame_at(seconds * 1_000_000))
+    let item: Option<u64> = .None
+    for t in p.tracks {
+        for i in t.items {
+            if t.kind == .Captions || i.start_us >= to_us { continue }
+            if t.kind != .Video || i.start_us != 0 || i.end_us() <= to_us || item is .Some(_) { fail none }
+            item = .Some(i.id)
+        }
+    }
+    let Option.Some(item) = item else { fail none }
+    (
+        shell.EditorSuggestion { text: "Trim the first $seconds seconds", why: "Nobody speaks there." },
+        [.Trim { item, edge: .Start, to_us, ripple: .All }]
+    )
+}

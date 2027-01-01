@@ -130,6 +130,22 @@ Call it once per turn of the loop, after `exchange`. Until the first call the wi
 | `clipper.hide_low` | `true` when the user wants low scores hidden. It counts only while `may_hide` |
 | `storage.proxy_limit_gb` | 5, 20, 50 or 100. Missing: the app's own limit, which the page then shows |
 
+### The Editor
+
+`editor_data.blood` has the service `Editor`, `editor.blood` the state of the page, `EditorState`, and one function between them:
+
+```blood
+if shell.exchange_editor(mut e) { /* draw the window again */ }
+```
+
+Call it once per turn of the loop, as `exchange_clips`. `EditorState` is not a part of `State` yet: that comes with the page. `shell.FakeEditor` provides the service in memory; `FakeEditorControl.step_editor` lets its work go on.
+
+- **Orders** go through `e.ask(..)`, which numbers them. `orders_seen` says up to which one a snapshot has them, and `e.is_waiting()` whether some are still on their way.
+- **A drag** begins with `e.grab()`. What `drag_item`, `drag_edge` and `slide` order until the next one belongs to it and becomes one step of undo. One that cannot be leaves the item where it was.
+- **The view** is the page's own: the tool, `snapping`, `zoom` and what is selected. The playhead and what is stored are the service's.
+- **`playback()`** is asked every turn and is cheap. `words()` is large: ask when `OpenProject.words` has another number.
+- **`elsewhere`** is true while another Crastu has the projects. Nothing can be changed then.
+
 ### Settings of the other pages
 
 Settings these pages write, through `Settings.put`:
@@ -141,7 +157,7 @@ Settings these pages write, through `Settings.put`:
 | `dictation.keep_microphone` | `true`: the microphone stays open between dictations. Missing is off |
 | `cleanup.rules` | `false`: paste the text as it was recognised, and ask no model either. Missing is on |
 | `cleanup.apps` | What the user chose for single apps, as a JSON list: `[{"id":"com.example.app","name":"App","style":"chat","model":false}]`. `style` is `prose`, `chat`, `terminal` or empty for automatic. Apps without a choice are not in it; `read_app_rules` reads it item by item. An item that cannot be read stays in the file and turns the language model off for every app that has no readable choice, until the user forgets it |
-| `dictation.vocabulary` | The dictionary, as a JSON list of words. `read_words` reads it; what is no word stays in the file |
+| `dictation.vocabulary` | The dictionary, as a JSON list of words. `read_words` reads it and `in_use` gives the first 200 of at most 60 characters, which are all that count; the rest, and what is no word, stays in the file |
 | `cleanup.provider` | `openai` or `anthropic` while the language model is on, missing while it is off |
 | `cleanup.format` | The same word, kept while it is off. The test uses it; missing is `openai` |
 | `cleanup.base_url`, `cleanup.model` | The server. They can be there while the model is off, and without a key: a local server often needs none |

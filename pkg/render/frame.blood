@@ -32,11 +32,13 @@ pub enum Op {
 @derive(Eq, Show)
 pub struct Frame { pub t: f64, pub width: u32, pub height: u32, pub ops: Vec<Op> }
 
-/// Draws the layers active at `t` seconds, bottom to top. A time that is not finite counts as 0.
+/// Draws the layers active at `t` seconds, bottom to top, without those that a video covers whole: nobody
+/// would see them, and reading another film takes its time. A time that is not finite counts as 0.
 pub fn render_at<L: TextLayout>(comp: Composition, t: f64, layout: L) -> Frame {
     let frame = Frame { t: frame_instant(t), width: comp.width, height: comp.height, ops: [] }
     let whole = Rect.new(0.0, 0.0, comp.width.to_f64(), comp.height.to_f64())
-    for layer in comp.layers {
+    for n in first_seen(comp, frame.t)..comp.layers.len() {
+        let layer: view Layer = comp.layers[n]
         if !layer.is_active(frame.t) { continue }
         let opacity = unit(finite(layer.opacity))
         match layer.kind {
@@ -45,15 +47,38 @@ pub fn render_at<L: TextLayout>(comp: Composition, t: f64, layout: L) -> Frame {
                 kind: .Image, asset: asset.clone(), rect: to_pixels(area, whole),
                 crop: crop_at(crop, frame.t - layer.start), source_time: 0.0, opacity,
             }),
-            .Video { asset, area, source_start, crop } => frame.ops.push(.Asset {
+            .Video { asset, area, source_start, crop, speed } => frame.ops.push(.Asset {
                 kind: .Video, asset: asset.clone(), rect: to_pixels(area, whole), crop: crop_at(crop, frame.t - layer.start),
-                source_time: finite(source_start) + (frame.t - layer.start), opacity,
+                source_time: video_time(layer, source_start, speed, frame.t), opacity,
             }),
             .Title { .. } => draw_title(layer.kind, frame.t - layer.start, opacity, whole, layout, mut frame.ops),
             .Caption { words, style } => draw_caption(words, style, frame.t, opacity, whole, layout, mut frame.ops),
         }
     }
     frame
+}
+
+/// The place of the lowest layer that can be seen at `t`. The picture of a video is opaque.
+priv fn first_seen(comp: Composition, t: f64) -> u64 {
+    let out: u64 = 0
+    for n in 0..comp.layers.len() {
+        let l: view Layer = comp.layers[n]
+        if l.kind is .Video { area, .. } && l.is_active(t) && l.opacity >= 1.0 && area == Rect.new(0.0, 0.0, 1.0, 1.0) { out = n }
+    }
+    out
+}
+
+priv fn video_time(l: Layer, source_start: f64, speed: f64, t: f64) -> f64 { finite(source_start) + (t - l.start) * finite(speed) }
+
+/// The videos that a frame at `t` shows, each with the time in it. A caller can have them opened before.
+pub fn videos_at(comp: Composition, t: f64) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    let at = frame_instant(t)
+    for n in first_seen(comp, at)..comp.layers.len() {
+        let l: view Layer = comp.layers[n]
+        if l.kind is .Video { asset, source_start, speed, .. } && l.is_active(at) { out.push((asset.clone(), video_time(l, source_start, speed, at))) }
+    }
+    out
 }
 
 /// The time a frame is drawn and keyed at. Minus zero is zero.
