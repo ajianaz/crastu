@@ -47,4 +47,4 @@ The update check reads the tag of GitHub's "latest" release, so the tag is `v` a
 - Apple answers "Invalid": `xcrun notarytool log <id> --keychain-profile crastu-notary` names each file and the reason.
 - The microphone stays silent in the signed app only: the entitlement is missing. `codesign -d --entitlements - build/Crastu.app` shows what is there.
 - The speech model does not load in the signed app only: the libraries were signed with another team than the program.
-- A bad release: mark it as a pre-release on GitHub. The update check then offers the one before it. Then make a new version; never put another file under the same number.
+- A bad release: mark it as a pre-release on GitHub, so that nobody else is told about it. **That does not reach the people who have it**: the newest release is then an older one, and Crastu tells them that they have the newest version. Only a new version with a higher number does, so make one at once, also when it only brings back the code before. Never put another file under the same number.
