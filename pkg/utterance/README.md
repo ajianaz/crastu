@@ -20,4 +20,6 @@ It looks at signs and the word before, not at the meaning. Write these out in th
 - Scores are known only behind `skor`, `menang`, `kalah`, `unggul` and `imbang`, so `menang 10-15 kali` is said as one. English says `to`.
 - Postal codes only behind `kode pos`, `zip code` and `postal code`. Account numbers, plates and serial numbers are said as numbers.
 - Roman numbers, mathematics, chemical formulas, web and mail addresses.
-- Telephone numbers that begin with neither `0` nor `+`.
+- Telephone numbers that begin with neither `0` nor `+`, and those with the area in brackets behind the country, such as `+1 (555) 123-4567`.
+- Addresses of computers such as `192.168.100.200` in Indonesian: groups of three digits are thousands.
+- The second of two scores: `21-19, 21-17`.
