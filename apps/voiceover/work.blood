@@ -1,0 +1,70 @@
+/// The jobs of the voice projects.
+namespace voiceover
+
+/// The kinds of the jobs here.
+pub const SPEAK: str = "voice-speak"
+pub const EXPORT: str = "voice-export"
+
+/// Runs the jobs of this package and passes the others on. Provide it over the worker of the app. Each job
+/// opens the database for itself.
+pub layer VoiceJobs(place: Place): jobs.Worker needs {
+    jobs.Worker, jobs.Queue, sherpa.VoiceModel, provider.SpeechServers, ports.Secrets, ports.Media, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random
+} {
+    fn run(job: jobs.Job) -> str fails { ports.Failure } {
+        if job.kind == SPEAK { run_speak(place, job)? } else if job.kind == EXPORT { run_export(place, job)? } else { jobs.Worker.run(job)? }
+    }
+}
+
+/// The input of a job: ids, and never the text.
+@derive(std.Json)
+priv struct SpeakOrder { paragraphs: Vec<i64>, own: voice.Own, by_agent: bool, again: bool }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Spoken { pub paragraph: i64, pub take: i64, pub ms: u64 }
+
+/// The result of a job of kind `SPEAK`, as JSON.
+@derive(Eq, Show, std.Json)
+pub struct SpeakResult { pub takes: Vec<Spoken> }
+
+/// Starts a job that makes a take of each paragraph, in the voice of the paragraph, or with what `own` changes
+/// in it. Without `again`, a paragraph that has its take already keeps it.
+pub fn speak(paragraphs: Vec<i64>, own: voice.Own, by: voice.Maker, again: bool) -> core.Id<core.Job> needs { jobs.Queue } fails { ports.Failure } {
+    jobs.Queue.submit(SPEAK, .Cpu, std.json.encode(SpeakOrder { paragraphs: paragraphs.clone(), own: own.clone(), by_agent: by == .Agent, again }))?
+}
+
+/// The part of a job that one paragraph is.
+priv layer JobPace(job: core.Id<core.Job>, done: u64, of: u64): ports.SpeechPace needs { jobs.Queue } {
+    fn go_on(part: f32) -> bool {
+        jobs.Queue.progress(job, (done.to_f32() + std.f32.clamp(part, 0.0, 1.0)) / of.to_f32(), "Speaking ${done + 1} of $of")
+        !jobs.Queue.is_cancelled(job)
+    }
+}
+
+priv fn database_trouble(e: sql.Error) -> ports.Failure {
+    ports.Failure { kind: if e is .Busy { .Timeout } else { .Internal }, message: if e is .Busy { "The database is in use" } else { "The voice projects could not be read or kept" } }
+}
+
+priv fn order_in<T: std.Json>(job: jobs.Job) -> T fails { ports.Failure } {
+    std.json.decode<T>(job.input) catch { _ => fail ports.Failure { kind: .Internal, message: "This job cannot be read" } }
+}
+
+priv fn run_speak(place: Place, job: jobs.Job) -> str needs {
+    jobs.Queue, sherpa.VoiceModel, provider.SpeechServers, ports.Secrets, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random
+} fails { ports.Failure } {
+    let order = order_in<SpeakOrder>(job)?
+    try {
+        provide { sql.sqlite.Open(place.database, .{}) } {
+            let result = SpeakResult { takes: [] }
+            for i in 0..order.paragraphs.len() {
+                // One that was deleted meanwhile is left out.
+                let .Some(p) = voice.paragraph(order.paragraphs[i])? else { continue }
+                let by: voice.Maker = if order.by_agent { .Agent } else { .User }
+                let choice = order.own.over(voice.choice_for(p)?)
+                let engine = engine_named(choice.engine, by)?
+                let id = provide { JobPace(job.id, i, order.paragraphs.len()) } { render_with(engine, place, p, choice, by, order.again)? }
+                if voice.take(id)? is .Some(t) { result.takes.push(Spoken { paragraph: p.id, take: id, ms: t.length * 1000 / voice.RATE.to_u64() }) }
+            }
+            std.json.encode(result)
+        }
+    } catch { ports.Failure { kind, message } => fail ports.Failure { kind, message }, e => fail database_trouble(e) }
+}

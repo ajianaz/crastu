@@ -1,0 +1,211 @@
+/// The whole way: a project, its jobs in a real queue, and the files. The voices are a program and a server
+/// that are not real; voices_tests.blood has the real model.
+namespace voiceover
+
+layer NoWorker: jobs.Worker {
+    fn run(job: jobs.Job) -> str fails { ports.Failure } { if job.kind == "other" { "passed on" } else { fail cannot("no worker") } }
+}
+
+/// The mixer asks for it, but only reads takes from memory.
+layer NoVoiceModel: sherpa.VoiceModel {
+    fn load() fails { ports.Failure } { fail cannot("no model") }
+    fn speak(_line: sherpa.Line) -> (Vec<f32>, u32) fails { ports.Failure } { fail cannot("no model") }
+    fn free() {}
+}
+
+/// Says a tone for a tenth of a second per byte, and stops when it is told to. Keeps what it was asked with.
+layer ToneServer(asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>): provider.SpeechServers {
+    fn speak(to: provider.Endpoint, want: ports.SpeechWant, go_on: f32 -> bool) -> ports.Speech fails { ports.Failure } {
+        asked.with_mutex { mut list => list.push("${to.base_url} ${to.model} ${want.voice} ${want.text}") }
+        if want.text.contains("berhenti") { while go_on(0.5) { } }
+        if !go_on(0.0) { fail ports.speech_stopped() }
+        let n = want.text.len() * 2400
+        ports.Speech { samples: [(if i % 48 < 24 { 0.05f32 } else { -0.05 }) for i in 0..n], rate: 24000, parts: [] }
+    }
+}
+
+fn place_in(dir: str) -> Place needs { std.sys.Fs } fails { std.sys.IoError } {
+    store.make_data_dir(dir)?
+    Place { data: dir.clone(), database: store.database_file(dir)?, models: std.path.join(dir, "models"), ffmpeg: "/nowhere/ffmpeg" }
+}
+
+fn server() -> voice.NewEngine {
+    voice.NewEngine {
+        name: "Kokoro", licence: voice.Licence { name: "Apache-2.0", commercial: .Allowed },
+        spec: .Server { base_url: "http://localhost:8880/v1", model: "kokoro", voices: ["ani", "budi"], languages: [] },
+    }
+}
+
+/// Waits for the job's end.
+fn ended(id: core.Id<core.Job>) -> jobs.Job needs { jobs.Queue, std.sys.Clock } fails { std.NotFound } {
+    while true {
+        let j = jobs.Queue.job(id) ?? fail std.NotFound {}
+        if j.status.is_finished() { return j }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    fail std.NotFound {}
+}
+
+fn until_asked(asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { std.sys.Clock } {
+    while asked.with_mutex({ mut list => list.is_empty() }) { std.sys.Clock.sleep(std.time.millis(2)) }
+}
+
+fn result_of(j: jobs.Job) -> str { match j.status { .Done { result } => result.clone(), .Failed { reason } => "failed: $reason", .Cancelled => "cancelled", _ => "?" } }
+
+/// What the jobs need besides the place.
+layer World = {
+    std.sys.Host, std.tasks.PoolTasks, store.Secrets.Memory, NoVoiceModel, jobs.Queue.Live, NoWorker,
+}
+
+@timeout(ms: 60000)
+test "a script is spoken by a server, exported with captions, and every file has its own name" {
+    let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer { let _ = std.sync.Shared.release_mutex(move asked) }
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("voiceover")? }
+    provide { World, media.Ffmpeg(media.Programs { ffmpeg: "/nowhere", ffprobe: "/nowhere" }), ToneServer(asked) } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        provide { VoiceJobs(place), sql.sqlite.Open(place.database, .{}) } {
+            let _ = store.migrate(voice.voice_schema())?
+            let engine = voice.add_engine(server())?
+            let key = "own-$engine"
+            let id = voice.add_project("Dana: darurat?", "Halo dunia.\n\nApa kabar?", voice.Choice { engine: key, voice: "ani", speed: 1.0 })?
+            let all = [p.id for p in voice.paragraphs(id)?]
+            scope {
+                let work = fork { jobs.run_jobs(.{}) }
+                defer std.tasks.Task.join_ok(move work)
+                defer jobs.Queue.close()
+                let first = result_of(ended(speak(all, .{}, .User, false)?)?)
+                let takes = std.json.decode<SpeakResult>(first)?.takes
+                assert takes.len() == 2 && takes[0].paragraph == all[0] && takes[0].ms > 1050 && takes[0].ms < 1150
+                // The other voice, for one paragraph.
+                let other = std.json.decode<SpeakResult>(result_of(ended(speak([all[1]], voice.Own { voice: .Some("budi") }, .User, false)?)?))?
+                assert asked.with_mutex { mut list => list.clone() } == [
+                    "http://localhost:8880/v1 kokoro ani Halo dunia.", "http://localhost:8880/v1 kokoro ani Apa kabar?",
+                    "http://localhost:8880/v1 kokoro budi Apa kabar?",
+                ]
+                assert voice.pick(other.takes[0].take, .User)? == .Done
+
+                let out = std.path.join(tmp.path(), "out")
+                std.sys.Fs.make_dir_all(out)?
+                let order = ExportOrder { project: id, folder: out.clone(), vtt: true }
+                let done = std.json.decode<ExportResult>(result_of(ended(export(order, place)?)?))?
+                let names = [f[out.len() + 1..f.len()].clone() for f in done.files]
+                assert names == ["Dana darurat.wav", "Dana darurat.srt", "Dana darurat.vtt"]
+                // -26 dB was spoken, and -14 LUFS comes out.
+                assert done.lufs is .Some(l) && l > -14.3 && l < -13.7
+                assert done.licences == [UsedLicence { engine: "Kokoro", licence: server().licence }]
+                let sound = audio.decode_wav_mono(std.sys.Fs.read(done.files[0])?)?
+                assert sound.sample_rate == 48000 && sound.samples.len() * 1000 / 48000 == done.ms
+                assert std.sys.Fs.read_text(done.files[1])?.contains("Apa kabar?")
+                let again = std.json.decode<ExportResult>(result_of(ended(export(order, place)?)?))?
+                assert again.files[0].ends_with("Dana darurat 2.wav") && again.files[1].ends_with("Dana darurat 2.srt")
+                // Nothing of the work is left.
+                assert std.sys.Fs.list(out)?.len() == 6
+
+                // Changed words have to be spoken first.
+                assert voice.edit_paragraph(all[0], "Lain.")?
+                assert result_of(ended(export(order, place)?)?).contains("Paragraph 1 was changed")
+                let refused = try export(ExportOrder { sound: .Mp3, folder: out.clone(), project: id }, place)
+                assert refused is .Err(f) && f.message.contains("MP3 needs FFmpeg")
+
+                assert result_of(ended(jobs.Queue.submit("other", .Cpu, "")?)?) == "passed on"
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a job that is cancelled stops between pieces and leaves no take" {
+    let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer { let _ = std.sync.Shared.release_mutex(move asked) }
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("voiceover")? }
+    provide { World, media.Ffmpeg(media.Programs { ffmpeg: "/nowhere", ffprobe: "/nowhere" }), ToneServer(asked) } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        provide { VoiceJobs(place), sql.sqlite.Open(place.database, .{}) } {
+            let _ = store.migrate(voice.voice_schema())?
+            let engine = voice.add_engine(server())?
+            let id = voice.add_project("Satu", "Jangan berhenti.", voice.Choice { engine: "own-$engine", voice: "ani" })?
+            let p = voice.paragraphs(id)?[0].id
+            scope {
+                let work = fork { jobs.run_jobs(.{}) }
+                defer std.tasks.Task.join_ok(move work)
+                defer jobs.Queue.close()
+                let job = speak([p], .{}, .User, false)?
+                until_asked(asked)
+                assert jobs.Queue.cancel(job)
+                assert result_of(ended(job)?) == "cancelled"
+            }
+            assert voice.takes(p)?.is_empty()
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "agents speak and pick, but not with an engine that they may not use" {
+    let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer { let _ = std.sync.Shared.release_mutex(move asked) }
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("voiceover")? }
+    provide { World, media.Ffmpeg(media.Programs { ffmpeg: "/nowhere", ffprobe: "/nowhere" }), ToneServer(asked) } {
+        defer std.r#test.TempDir.close(move tmp)?
+        let place = place_in(tmp.path())?
+        provide { VoiceJobs(place), sql.sqlite.Open(place.database, .{}), AgentVoice(place) } {
+            let _ = store.migrate(voice.voice_schema())?
+            let engine = voice.add_engine(server())?
+            let mine = voice.Choice { engine: "own-$engine", voice: "ani", speed: 1.0 }
+            let id = voice.add_project("Satu", "Halo.", mine)?
+            refuses_agents(engine, id)?
+            assert voice.let_agents_use(engine, true)?
+            assert voice.VoiceDesk.offers()?.0.len() == 2
+            scope {
+                let work = fork { jobs.run_jobs(.{}) }
+                defer std.tasks.Task.join_ok(move work)
+                defer jobs.Queue.close()
+                let begun = voice.VoiceDesk.generate(.New { text: "Satu.\n\nDua.", project: .Some(id) }, voice.Wanted { voice: .Some("budi") })?
+                assert begun.project == id && begun.paragraphs.len() == 2
+                let made = std.json.decode<SpeakResult>(result_of(ended(core.Id<core.Job> { uuid: begun.job })?))?.takes
+                assert made.len() == 2 && voice.take(made[0].take)? is .Some(t) && t.made_by == .Agent && t.choice.voice == "budi"
+                let again = voice.VoiceDesk.generate(.Again { paragraph: begun.paragraphs[0] }, .{})?
+                let second = std.json.decode<SpeakResult>(result_of(ended(core.Id<core.Job> { uuid: again.job })?))?.takes[0].take
+                assert second != made[0].take && voice.VoiceDesk.pick(second, .Agent)? == .Done
+                assert voice.paragraphs(id)?.len() == 3
+                // A project of the agent's own does not change what the user begins with.
+                let own = voice.VoiceDesk.generate(.New { text: "Tiga.", project: .None }, voice.Wanted { voice: .Some("budi") })?
+                assert own.project != id && voice.last_choice()? == mine
+                for bad in [voice.Wanted { voice: .Some("x") }, voice.Wanted { speed: .Some(0.1) }, voice.Wanted { engine: .Some("own-99"), voice: .Some("ani") }] {
+                    assert (try voice.VoiceDesk.generate(.New { text: "Empat.", project: .Some(id) }, bad)) is .Err
+                }
+                assert voice.paragraphs(id)?.len() == 3
+            }
+        }
+    }
+}
+
+/// Before the user allowed the engine: it is not listed, and not used.
+fn refuses_agents(engine: i64, project: i64) needs { voice.VoiceDesk, sql.Db } fails { ports.Failure, sql.Error, std.NotFound } {
+    let (offers, _) = voice.VoiceDesk.offers()?
+    if offers.len() != 1 || offers[0].engine != voice.BUILT_IN || offers[0].problem is .None { fail std.NotFound {} }
+    let asked = try voice.VoiceDesk.generate(.New { text: "Satu.", project: .Some(project) }, voice.Wanted { engine: .Some("own-$engine"), voice: .Some("ani") })
+    if !(asked is .Err(f) && f.message.contains("has not allowed")) { fail std.NotFound {} }
+    if voice.paragraphs(project)?.len() != 1 { fail std.NotFound {} }
+}
+
+test "a key goes only to the server that it was saved for" {
+    provide { std.sys.Host, store.Secrets.Memory, sql.sqlite.Memory } {
+        let _ = store.migrate(voice.voice_schema())?
+        let id = voice.add_engine(server())?
+        let e = voice.own_engine(id)? ?? fail std.NotFound {}
+        let url = "http://localhost:8880/v1"
+        assert key_for(e, url)?.is_empty()
+        save_key(e, shell.Secret.new("abc"))?
+        assert !key_for(e, url)?.is_empty() && !key_for(e, "http://localhost:8880/v2")?.is_empty()
+        assert (try key_for(e, "https://example.com/v1")) is .Err(f) && f.message.contains("another server")
+        assert remove_engine(e)? && ports.Secrets.get(e.secret_name())? is .None && voice.own_engine(id)? is .None
+    }
+}
+
+test "the built-in voice has the licence of the catalogue" {
+    let l = built_in_licence()
+    assert l.commercial == .Conditional && l.name.contains("OpenRAIL") && l.note.contains("machine generated") && l.url.starts_with("https://")
+}

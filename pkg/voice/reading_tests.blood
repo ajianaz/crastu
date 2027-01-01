@@ -1,0 +1,66 @@
+namespace voice
+
+fn placed(text: str, start_s: u64, parts: Vec<ports.SpokenPart>, seconds: u64) -> Placed {
+    Placed {
+        start: start_s * RATE.to_u64()
+        take: Take {
+            id: 1, paragraph: 1, sound: "s", length: seconds * RATE.to_u64(), text: text.clone(), parts: parts.clone(), choice: Choice {}, number: 0,
+            engine_name: "E", licence: Licence { name: "L" }, made_by: .User, created_ms: 0,
+        }
+    }
+}
+
+test "captions follow the times of the sentences, in the written words" {
+    let text = "Ada 3 anak. Mereka <pulang> --> jauh!"
+    let rate = RATE.to_u64()
+    let parts: Vec<ports.SpokenPart> = [
+        ports.SpokenPart { text_start: 0, text_end: 11, start: 0, end: rate },
+        ports.SpokenPart { text_start: 12, text_end: text.len(), start: rate * 3 / 2, end: rate * 3 },
+    ]
+    let r = Reading { takes: [placed(text, 3661, parts, 3)], length: 0 }
+    let cues = r.cues()
+    assert cues.len() == 2 && cues[0] == Cue { start_ms: 3_661_000, end_ms: 3_662_000, text: "Ada 3 anak." } && cues[1].start_ms == 3_662_500
+    assert srt(cues) == "1\n01:01:01,000 --> 01:01:02,000\nAda 3 anak.\n\n2\n01:01:02,500 --> 01:01:04,000\nMereka <pulang> -> jauh!\n\n"
+    assert vtt(cues).starts_with("WEBVTT\n\n01:01:01.000 --> 01:01:02.000\nAda 3 anak.\n\n")
+    assert vtt(cues).ends_with("Mereka &lt;pulang&gt; -&gt; jauh!\n\n")
+}
+
+test "without times they go by the characters, in lines that fit" {
+    let text = "Banyak yang bilang dana darurat tiga bulan sudah cukup, tapi bagaimana kalau kamu punya anak dan cicilan rumah yang masih panjang. Ya."
+    let cues = Reading { takes: [placed(text, 0, [], 10)], length: 0 }.cues()
+    assert cues.len() == 3 && cues[0].start_ms == 0 && cues[2].end_ms == 10_000
+    for i in 0..cues.len() {
+        assert cues[i].end_ms > cues[i].start_ms && (i == 0 || cues[i].start_ms == cues[i - 1].end_ms)
+        assert cues[i].text.count("\n") <= 1
+        for line in cues[i].text.split("\n") { assert characters(line) <= 50 }
+    }
+    assert std.text.join([c.text.replace("\n", " ") for c in cues], " ") == text
+}
+
+fn refusal(id: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let _ = reading(id) catch { ports.Failure { message, .. } => return message.clone(), _ => ? }
+    ""
+}
+
+test "the whole has every picked take in its place, and says what is missing" {
+    let asked = std.sync.Shared.new_mutex<Vec<ports.SpeechWant>>([])
+    defer { let _ = std.sync.Shared.release_mutex(move asked) }
+    provide { Fresh, Fake(asked) } {
+        let _ = store.migrate(voice_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-voice")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let data = tmp.path().clone()
+        let id = add_project("Satu", "Halo.\n\nDunia!", Choice { speed: 1.0 })?
+        let all = paragraphs(id)?
+        let _ = speak(data, all[0].id, .User, false)?
+        let missing = refusal(id)?
+        assert missing == "Paragraph 2 has no take yet"
+        let _ = speak(data, all[1].id, .User, false)?
+        let r = reading(id)?
+        assert r.takes.len() == 2 && r.takes[1].start == r.takes[0].take.length + 36_000 && r.length == r.takes[1].start + r.takes[1].take.length
+        assert r.licences().len() == 1 && r.cues().len() == 2
+        assert edit_paragraph(all[1].id, "Bumi!")?
+        let changed = refusal(id)?
+        assert changed.starts_with("Paragraph 2 was changed")
+    }
+}

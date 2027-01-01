@@ -1,0 +1,308 @@
+/// Voice projects in SQLite: a script of paragraphs and how each is to be spoken. Run `store.migrate` on
+/// `voice_schema` once after opening the database. What was written is private: nothing here shows or logs it.
+namespace voice
+
+pub fn voice_schema() -> store.Schema {
+    // Ids are never used again, so an id that an agent holds cannot come to name something else.
+    store.Schema { part: "voice", steps: [[
+        "CREATE TABLE voice_projects (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            choice TEXT NOT NULL,
+            created_ms INTEGER NOT NULL,
+            changed_ms INTEGER NOT NULL
+        )",
+        "CREATE TABLE voice_paragraphs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project INTEGER NOT NULL,
+            position INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            -- What differs from the project, as JSON.
+            own TEXT NOT NULL DEFAULT '{}',
+            picked INTEGER,
+            -- 'user', 'agent', or '' for the first take that was made.
+            picked_by TEXT NOT NULL DEFAULT '',
+            -- How often it was spoken again.
+            readings INTEGER NOT NULL DEFAULT 0
+        )",
+        "CREATE INDEX voice_paragraphs_by_project ON voice_paragraphs (project, position)",
+        "CREATE TABLE voice_takes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paragraph INTEGER NOT NULL,
+            sound TEXT NOT NULL,
+            -- The words that are spoken. The paragraph can have changed since.
+            text TEXT NOT NULL,
+            choice TEXT NOT NULL,
+            number INTEGER NOT NULL,
+            engine_name TEXT NOT NULL,
+            licence TEXT NOT NULL,
+            made_by TEXT NOT NULL,
+            created_ms INTEGER NOT NULL
+        )",
+        "CREATE INDEX voice_takes_by_paragraph ON voice_takes (paragraph, id)",
+        "CREATE INDEX voice_takes_by_sound ON voice_takes (sound)",
+        // One row per file in the folder of the sounds.
+        "CREATE TABLE voice_sounds (name TEXT PRIMARY KEY, samples INTEGER NOT NULL, parts TEXT NOT NULL)",
+        "CREATE TABLE voice_engines (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            spec TEXT NOT NULL,
+            licence TEXT NOT NULL,
+            version INTEGER NOT NULL DEFAULT 1,
+            for_agents INTEGER NOT NULL DEFAULT 0,
+            created_ms INTEGER NOT NULL
+        )",
+        "CREATE TABLE voice_last (id INTEGER PRIMARY KEY CHECK (id = 1), choice TEXT NOT NULL)",
+    ]] }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Quality { Draft, Balanced, Best }
+
+/// Who speaks, and how.
+@derive(Eq, Show, std.Json)
+pub struct Choice {
+    /// `BUILT_IN`, or the key of an `OwnEngine`.
+    pub engine: str = BUILT_IN
+    pub voice: str = "F2"
+    /// A BCP 47 code, or `.None` to leave it to the engine.
+    pub language: Option<str> = .Some("id")
+    pub speed: f32 = 1.05
+    pub quality: Quality = .Balanced
+}
+
+/// Where a paragraph differs from its project.
+@derive(Eq, Show, std.Json)
+pub struct Own {
+    /// An engine and a voice go together.
+    pub engine: Option<str> = .None
+    pub voice: Option<str> = .None
+    pub language: Option<str> = .None
+    pub speed: Option<f32> = .None
+}
+
+pub fn Own.over(o: Own, project: Choice) -> Choice {
+    Choice {
+        engine: o.engine.clone() ?? project.engine.clone(), voice: o.voice.clone() ?? project.voice.clone(),
+        language: if o.language is .Some { o.language.clone() } else { project.language.clone() }, speed: o.speed ?? project.speed, quality: project.quality,
+    }
+}
+
+/// No `Show`: it holds what was written.
+@derive(Eq)
+pub struct Project { pub id: i64, pub name: str, pub choice: Choice, pub created_ms: i64, pub changed_ms: i64 }
+
+@derive(Copy, Eq, Show)
+pub enum Maker { User, Agent }
+
+pub fn Maker.name(m: Maker) -> str { match m { .User => "user", .Agent => "agent" } }
+pub fn Maker.named(name: str) -> Maker { if name == "user" { .User } else { .Agent } }
+
+@derive(Eq)
+pub struct Paragraph {
+    pub id: i64
+    pub project: i64
+    pub text: str
+    pub own: Own
+    /// The take that is heard in the whole.
+    pub picked: Option<i64>
+    /// `.None` when nobody picked it: it was the first one.
+    pub picked_by: Option<Maker>
+}
+
+/// Paragraphs in one project: more than an hour of speech.
+pub const MOST_PARAGRAPHS: u64 = 2000
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// The paragraphs of a script: what is between empty lines. One that is too long for a voice is cut between
+/// sentences.
+pub fn split_script(script: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let open = ""
+    let clean = script.replace("\r\n", "\n")
+    for line in clean.split("\n") {
+        if line.trim() == "" {
+            add_cut(mut out, open)
+            open = ""
+        } else {
+            if open != "" { open.push("\n") }
+            open.push(line.trim())
+        }
+    }
+    add_cut(mut out, open)
+    out
+}
+
+priv fn add_cut(mut out: Vec<str>, text: str) {
+    if text == "" { return }
+    if text.len() <= LONGEST_PARAGRAPH { return out.push(text.clone()) }
+    let from: u64 = 0
+    let to: u64 = 0
+    for s in utterance.sentences(text, LONGEST_PARAGRAPH / 4) {
+        if s.end - from > LONGEST_PARAGRAPH && to > from {
+            out.push(text[from..to].trim().clone())
+            from = s.start
+        }
+        to = s.end
+    }
+    if to > from { out.push(text[from..to].trim().clone()) }
+}
+
+/// Bytes in one paragraph: about five minutes.
+pub const LONGEST_PARAGRAPH: u64 = 5000
+
+// Projects
+
+/// The voice of the last project that was made or changed, for a new one.
+pub fn last_choice() -> Choice needs { sql.Db } fails { sql.Error } {
+    let .Some(json) = sql"SELECT choice FROM voice_last".scalar_opt<str>()? else { return Choice {} }
+    choice_from(json)?
+}
+
+fn choice_from(json: str) -> Choice fails { sql.Error } { std.json.decode<Choice>(json) catch { _ => fail sql.Error.Decode } }
+
+priv fn remember(mut tx: sql.Tx, choice: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT INTO voice_last (id, choice) VALUES (1, $choice) ON CONFLICT (id) DO UPDATE SET choice = excluded.choice")?
+}
+
+/// Makes a project of `script`. An agent's does not change `last_choice`. Fails with `.Unsupported` when there is nothing in it, or too much.
+pub fn add_project(name: str, script: str, choice: Choice, by: Maker = .User) -> i64
+    needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    let texts = split_script(script)
+    if texts.len() > MOST_PARAGRAPHS { fail no("This script has more than $MOST_PARAGRAPHS paragraphs") }
+    let (now, json) = (now_ms(), std.json.encode(choice))
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let id = tx.scalar<i64>(sql"INSERT INTO voice_projects (name, choice, created_ms, changed_ms) VALUES ($name, $json, $now, $now) RETURNING id")?
+        for i in 0..texts.len() {
+            let _ = tx.exec(sql"INSERT INTO voice_paragraphs (project, position, text) VALUES ($id, ${i.to_i64()}, ${texts[i]})")?
+        }
+        if by == .User { remember(mut tx, json)? }
+        id
+    })?
+}
+
+@derive(sql.Row)
+priv struct ProjectRow { id: i64, name: str, choice: str, created_ms: i64, changed_ms: i64 }
+
+priv fn project_of(r: ProjectRow) -> Project fails { sql.Error } {
+    Project { id: r.id, name: r.name.clone(), choice: choice_from(r.choice)?, created_ms: r.created_ms, changed_ms: r.changed_ms }
+}
+
+/// The last changed first.
+pub fn projects() -> Vec<Project> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Project> = []
+    for r in sql"SELECT id, name, choice, created_ms, changed_ms FROM voice_projects ORDER BY changed_ms DESC, id DESC".query_as<ProjectRow>()? { out.push(project_of(r)?) }
+    out
+}
+
+pub fn project(id: i64) -> Option<Project> needs { sql.Db } fails { sql.Error } {
+    let .Some(r) = sql"SELECT id, name, choice, created_ms, changed_ms FROM voice_projects WHERE id = $id".query_opt<ProjectRow>()? else { return .None }
+    .Some(project_of(r)?)
+}
+
+pub fn rename_project(id: i64, name: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql"UPDATE voice_projects SET name = $name, changed_ms = ${now_ms()} WHERE id = $id".exec()? > 0
+}
+
+/// The voice of the whole project, which is also the one that the next project begins with.
+pub fn set_choice(id: i64, choice: Choice) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let (now, json) = (now_ms(), std.json.encode(choice))
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        if tx.exec(sql"UPDATE voice_projects SET choice = $json, changed_ms = $now WHERE id = $id")? == 0 { return false }
+        remember(mut tx, json)?
+        true
+    })?
+}
+
+// Paragraphs
+
+@derive(sql.Row)
+priv struct ParagraphRow { id: i64, project: i64, text: str, own: str, picked: Option<i64>, picked_by: str }
+
+priv fn paragraph_of(r: ParagraphRow) -> Paragraph fails { sql.Error } {
+    Paragraph {
+        id: r.id, project: r.project, text: r.text.clone(), own: std.json.decode<Own>(r.own) catch { _ => fail sql.Error.Decode },
+        picked: r.picked, picked_by: match r.picked_by { "" => .None, by => .Some(Maker.named(by)) },
+    }
+}
+
+pub fn paragraphs(project: i64) -> Vec<Paragraph> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Paragraph> = []
+    for r in sql"SELECT id, project, text, own, picked, picked_by FROM voice_paragraphs WHERE project = $project ORDER BY position, id".query_as<ParagraphRow>()? {
+        out.push(paragraph_of(r)?)
+    }
+    out
+}
+
+pub fn paragraph(id: i64) -> Option<Paragraph> needs { sql.Db } fails { sql.Error } {
+    let .Some(r) = sql"SELECT id, project, text, own, picked, picked_by FROM voice_paragraphs WHERE id = $id".query_opt<ParagraphRow>()? else { return .None }
+    .Some(paragraph_of(r)?)
+}
+
+/// Adds a paragraph behind `after`, or at the end. `.None` when there is no such project.
+pub fn add_paragraph(project: i64, text: str, after: Option<i64> = .None) -> Option<i64> needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    check_text(text)?
+    let now = now_ms()
+    let added = sql.tx_write(|mut tx: sql.Tx| -> Option<i64> {
+        if tx.exec(sql"UPDATE voice_projects SET changed_ms = $now WHERE id = $project")? == 0 { return .None }
+        let count = tx.scalar<i64>(sql"SELECT count(*) FROM voice_paragraphs WHERE project = $project")?
+        if count >= MOST_PARAGRAPHS.to_i64() { return .Some(0) }
+        let before = tx.scalar_opt<i64>(sql"SELECT position FROM voice_paragraphs WHERE project = $project AND id = ${after ?? 0}")?
+        let place = match before {
+            .Some(p) => p + 1
+            .None => tx.scalar<i64>(sql"SELECT coalesce(max(position) + 1, 0) FROM voice_paragraphs WHERE project = $project")?
+        }
+        let _ = tx.exec(sql"UPDATE voice_paragraphs SET position = position + 1 WHERE project = $project AND position >= $place")?
+        .Some(tx.scalar<i64>(sql"INSERT INTO voice_paragraphs (project, position, text) VALUES ($project, $place, $text) RETURNING id")?)
+    })?
+    if added == .Some(0) { fail no("A project has at most $MOST_PARAGRAPHS paragraphs") }
+    added
+}
+
+priv fn check_text(text: str) fails { ports.Failure } {
+    if text.trim() == "" { fail no("There is nothing to say in this text") }
+    if text.len() > LONGEST_PARAGRAPH { fail no("A paragraph has at most $LONGEST_PARAGRAPH bytes. Make two of it") }
+}
+
+/// Takes of the old words stay, but are not heard in the whole until the words are the same again.
+pub fn edit_paragraph(id: i64, text: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, ports.Failure } {
+    check_text(text)?
+    change(id, sql"text = $text")?
+}
+
+pub fn set_own(id: i64, own: Own) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    change(id, sql"own = ${std.json.encode(own)}")?
+}
+
+priv fn change(id: i64, what: sql.Query) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        if tx.exec(sql"UPDATE voice_paragraphs SET $what WHERE id = $id")? == 0 { return false }
+        let _ = tx.exec(sql"UPDATE voice_projects SET changed_ms = $now WHERE id = (SELECT project FROM voice_paragraphs WHERE id = $id)")?
+        true
+    })?
+}
+
+/// Moves a paragraph to the place `to`, counted from 0.
+pub fn move_paragraph(id: i64, to: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let .Some(project) = tx.scalar_opt<i64>(sql"SELECT project FROM voice_paragraphs WHERE id = $id")? else { return false }
+        let order = tx.query_as<IdRow>(sql"SELECT id FROM voice_paragraphs WHERE project = $project AND id <> $id ORDER BY position, id")?
+        let place: i64 = 0
+        for i in 0..order.len() + 1 {
+            if i == std.num.min(to, order.len()) {
+                let _ = tx.exec(sql"UPDATE voice_paragraphs SET position = $place WHERE id = $id")?
+                place += 1
+            }
+            if i < order.len() {
+                let _ = tx.exec(sql"UPDATE voice_paragraphs SET position = $place WHERE id = ${order[i].id}")?
+                place += 1
+            }
+        }
+        true
+    })?
+}
+
+@derive(Copy, sql.Row)
+struct IdRow { id: i64 }

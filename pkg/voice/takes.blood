@@ -1,0 +1,197 @@
+/// Takes: each is one reading of a paragraph. They are compared, one is picked, and any can be made again.
+namespace voice
+
+/// No `Show`: it holds what was written.
+@derive(Eq)
+pub struct Take {
+    pub id: i64
+    pub paragraph: i64
+    /// For `sound_file` and `read_sound`.
+    pub sound: str
+    pub length: u64
+    pub text: str
+    /// Where the sentences of `text` are heard. Empty when the engine does not say.
+    pub parts: Vec<ports.SpokenPart>
+    pub choice: Choice
+    /// 0 for the first reading, then counted for the paragraph.
+    pub number: u32
+    pub engine_name: str
+    pub licence: Licence
+    pub made_by: Maker
+    pub created_ms: i64
+}
+
+/// What the takes say about the engine that made them.
+@derive(Eq)
+pub struct EngineFacts {
+    pub name: str
+    /// Another one for every state of the engine that sounds different.
+    pub version: str
+    pub licence: Licence
+}
+
+@derive(sql.Row)
+priv struct TakeRow {
+    id: i64
+    paragraph: i64
+    sound: str
+    samples: i64
+    text: str
+    parts: str
+    choice: str
+    number: u32
+    engine_name: str
+    licence: str
+    made_by: str
+    created_ms: i64
+}
+
+priv const TAKE: str = "SELECT t.id, t.paragraph, t.sound, s.samples, t.text, s.parts, t.choice, t.number, t.engine_name, t.licence, t.made_by, t.created_ms
+    FROM voice_takes t JOIN voice_sounds s ON s.name = t.sound"
+
+@derive(Copy, std.Json)
+priv struct StoredPart { a: u64, b: u64, from: u64, to: u64 }
+
+priv fn take_of(r: TakeRow) -> Take fails { sql.Error } {
+    let parts = std.json.decode<Vec<StoredPart>>(r.parts) catch { _ => fail sql.Error.Decode }
+    Take {
+        id: r.id, paragraph: r.paragraph, sound: r.sound.clone(), length: r.samples.to_u64(), text: r.text.clone(),
+        parts: [ports.SpokenPart { text_start: p.a, text_end: p.b, start: p.from, end: p.to } for p in parts], choice: choice_from(r.choice)?, number: r.number,
+        engine_name: r.engine_name.clone(), licence: std.json.decode<Licence>(r.licence) catch { _ => fail sql.Error.Decode }, made_by: Maker.named(r.made_by),
+        created_ms: r.created_ms,
+    }
+}
+
+/// The takes of a paragraph, the first one first.
+pub fn takes(paragraph: i64) -> Vec<Take> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Take> = []
+    for r in sql"${sql.frag(TAKE)} WHERE t.paragraph = $paragraph ORDER BY t.id".query_as<TakeRow>()? { out.push(take_of(r)?) }
+    out
+}
+
+pub fn take(id: i64) -> Option<Take> needs { sql.Db } fails { sql.Error } {
+    let .Some(r) = sql"${sql.frag(TAKE)} WHERE t.id = $id".query_opt<TakeRow>()? else { return .None }
+    .Some(take_of(r)?)
+}
+
+/// How `paragraph` is to be spoken now.
+pub fn choice_for(paragraph: Paragraph) -> Choice needs { sql.Db } fails { sql.Error, ports.Failure } {
+    let p = project(paragraph.project)? ?? fail no("There is no such project")
+    paragraph.own.over(p.choice)
+}
+
+/// Speaks `paragraph` and keeps it as a take, whose id it returns. `ports.Synthesizer` has to be the engine of
+/// `choice`, which is `choice_for(paragraph)` unless the caller wants another one. With `again` it is a new
+/// reading; without, sound that is there already is used, and a take that is there already is returned. Nothing
+/// of the user's pick changes: only a paragraph without a take of its words gets this one.
+///
+/// Meant for a job: it can take minutes, and ends when `ports.SpeechPace` says so.
+pub fn render(data: str, paragraph: Paragraph, choice: Choice, engine: EngineFacts, by: Maker, again: bool) -> i64
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, ports.Synthesizer } fails { sql.Error, ports.Failure } {
+    let chosen = std.json.encode(choice)
+    let same: Vec<Take> = [t.clone() for t in takes(paragraph.id)? if t.text == paragraph.text && t.choice == choice]
+    // Counted in the paragraph, so that a reading the user deleted does not come back as the next one.
+    let number = if again {
+        sql"UPDATE voice_paragraphs SET readings = readings + 1 WHERE id = ${paragraph.id} RETURNING readings".scalar_opt<u32>()? ?? fail no("The paragraph was deleted")
+    } else { 0 }
+    let want = ports.SpeechWant {
+        text: paragraph.text.clone(), voice: choice.voice.clone(), language: choice.language.clone(), speed: choice.speed, take: number,
+        quality: match choice.quality { .Draft => .Draft, .Balanced => .Balanced, .Best => .Best },
+    }
+    let name = sound_name(choice.engine, engine.version, want)
+    let here = std.sys.Fs.exists(sound_file(data, name)) ?? false
+    let known = sql"SELECT samples FROM voice_sounds WHERE name = $name".scalar_opt<i64>()? is .Some
+    if here && known { for t in same { if t.sound == name { return t.id } } }
+    let (samples, parts): (i64, str) = if here && known { (0, "") } else {
+        let speech = ports.Synthesizer.synthesize(want)?
+        let (n, parts) = write_sound(data, name, speech)?
+        (n.to_i64(), std.json.encode([StoredPart { a: p.text_start, b: p.text_end, from: p.start, to: p.end } for p in parts]))
+    }
+    let (now, licence) = (now_ms(), std.json.encode(engine.licence))
+    let made = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        // Deleted while it was spoken.
+        if tx.scalar<i64>(sql"SELECT count(*) FROM voice_paragraphs WHERE id = ${paragraph.id}")? == 0 { return 0 }
+        if parts != "" {
+            let _ = tx.exec(sql"INSERT INTO voice_sounds (name, samples, parts) VALUES ($name, $samples, $parts)
+                ON CONFLICT (name) DO UPDATE SET samples = excluded.samples, parts = excluded.parts")?
+        } else if tx.scalar<i64>(sql"SELECT count(*) FROM voice_sounds WHERE name = $name")? == 0 { return -1 }
+        // Its file was lost, or another job was quicker.
+        if tx.scalar_opt<i64>(sql"SELECT id FROM voice_takes WHERE paragraph = ${paragraph.id} AND sound = $name")? is .Some(id) { return id }
+        let id = tx.scalar<i64>(sql"INSERT INTO voice_takes (paragraph, sound, text, choice, number, engine_name, licence, made_by, created_ms)
+            VALUES (${paragraph.id}, $name, ${paragraph.text}, $chosen, $number, ${engine.name}, $licence, ${by.name()}, $now) RETURNING id")?
+        let _ = tx.exec(sql"UPDATE voice_paragraphs SET picked = $id, picked_by = '' WHERE id = ${paragraph.id} AND NOT EXISTS
+            (SELECT 1 FROM voice_takes t WHERE t.id = voice_paragraphs.picked AND t.text = voice_paragraphs.text) AND text = ${paragraph.text}")?
+        id
+    })?
+    if made > 0 { return made }
+    if sql"SELECT count(*) FROM voice_sounds WHERE name = $name".scalar<i64>()? == 0 { delete_files(data, [name]) }
+    if made < 0 { fail broke("The recording was deleted in the meantime. Try again") }
+    fail no("The paragraph was deleted")
+}
+
+@derive(Copy, Eq, Show)
+pub enum Picked {
+    Done
+    NoTake
+    /// The paragraph has other words now.
+    OldWords
+    /// The user has picked one, so an agent leaves it alone.
+    UsersPick
+}
+
+/// Makes `take` the one that is heard in the whole. An agent cannot change what the user picked, as long as
+/// that is still a take of the paragraph's words.
+pub fn pick(take: i64, by: Maker) -> Picked needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    sql.tx_write(|mut tx: sql.Tx| -> Picked {
+        let .Some(p) = tx.query_opt<PickRow>(sql"SELECT p.id, p.project, t.text = p.text AS fits, p.picked_by = 'user' AND EXISTS
+                (SELECT 1 FROM voice_takes u WHERE u.id = p.picked AND u.text = p.text) AS users
+            FROM voice_takes t JOIN voice_paragraphs p ON p.id = t.paragraph WHERE t.id = $take")? else { return .NoTake }
+        if !p.fits { return .OldWords }
+        if p.users && by == .Agent { return .UsersPick }
+        let _ = tx.exec(sql"UPDATE voice_paragraphs SET picked = $take, picked_by = ${by.name()} WHERE id = ${p.id}")?
+        let _ = tx.exec(sql"UPDATE voice_projects SET changed_ms = $now WHERE id = ${p.project}")?
+        .Done
+    })?
+}
+
+@derive(Copy, sql.Row)
+priv struct PickRow { id: i64, project: i64, fits: bool, users: bool }
+
+// Deleting. The rows go first, then the files. Call `store.scrub` after these, off the interface's thread: until
+// then the text is still in the free space of the database.
+
+/// False when there is none. When it was the picked one, the last take of the paragraph's words takes its place.
+pub fn delete_take(data: str, id: i64) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let (found, unused) = sql.tx_write(|mut tx: sql.Tx| -> (bool, Vec<str>) {
+        let .Some(of) = tx.scalar_opt<i64>(sql"DELETE FROM voice_takes WHERE id = $id RETURNING paragraph")? else { return (false, []) }
+        let _ = tx.exec(sql"UPDATE voice_paragraphs SET picked_by = '', picked =
+                (SELECT t.id FROM voice_takes t WHERE t.paragraph = $of AND t.text = voice_paragraphs.text ORDER BY t.id DESC LIMIT 1)
+            WHERE id = $of AND picked = $id")?
+        (true, drop_unused(mut tx)?)
+    })?
+    delete_files(data, unused)
+    found
+}
+
+pub fn delete_paragraph(data: str, id: i64) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let (found, unused) = sql.tx_write(|mut tx: sql.Tx| -> (bool, Vec<str>) {
+        if tx.exec(sql"DELETE FROM voice_paragraphs WHERE id = $id")? == 0 { return (false, []) }
+        let _ = tx.exec(sql"DELETE FROM voice_takes WHERE paragraph = $id")?
+        (true, drop_unused(mut tx)?)
+    })?
+    delete_files(data, unused)
+    found
+}
+
+/// Its paragraphs, takes and sounds too.
+pub fn delete_project(data: str, id: i64) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let (found, unused) = sql.tx_write(|mut tx: sql.Tx| -> (bool, Vec<str>) {
+        if tx.exec(sql"DELETE FROM voice_projects WHERE id = $id")? == 0 { return (false, []) }
+        let _ = tx.exec(sql"DELETE FROM voice_takes WHERE paragraph IN (SELECT id FROM voice_paragraphs WHERE project = $id)")?
+        let _ = tx.exec(sql"DELETE FROM voice_paragraphs WHERE project = $id")?
+        (true, drop_unused(mut tx)?)
+    })?
+    delete_files(data, unused)
+    found
+}

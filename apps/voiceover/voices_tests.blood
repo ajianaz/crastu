@@ -1,0 +1,59 @@
+/// A long script with the real voice model. Passes without doing anything when the model is not there. To
+/// run it (400 MB):
+///   blood run models.cli.main -- download native/sherpa/test-voice supertonic-3
+///   BLOOD_NO_VERDICT_CACHE=1 blood test apps/voiceover --tag model --show-output
+/// `CRASTU_VOICE_PARTS=10` makes it five minutes long.
+namespace voiceover
+
+const MODELS: str = "native/sherpa/test-voice"
+
+/// Takes half a minute to say.
+const PART: str = "Banyak yang bilang dana darurat tiga bulan sudah cukup. Tapi kalau kamu freelancer, pemasukanmu tidak bisa ditebak.
+
+Jadi targetkan minimal 6 bulan pengeluaran, misalnya Rp24.000.000 kalau kamu butuh empat juta sebulan. Simpan di rekening yang terpisah.
+
+Mulai dari kecil: sisihkan 10% setiap ada pembayaran masuk, sebelum dipakai untuk yang lain. Pelan-pelan saja, yang penting jalan terus."
+
+@tag("model") @timeout(ms: 1800000)
+test "a script of several minutes is spoken with the built-in voice and exported" {
+    let tmp = provide { std.sys.Host } { std.r#test.TempDir.with_prefix("voiceover")? }
+    provide { std.sys.Host } {
+        defer std.r#test.TempDir.close(move tmp)?
+        if !(std.sys.Fs.exists("$MODELS/supertonic-3/vocoder.onnx") ?? false) {
+            std.sys.Stdio.eprintln("not run: no test voice, see voices_tests.blood")
+            return
+        }
+        let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer { let _ = std.sync.Shared.release_mutex(move asked) }
+        let place = Place { models: MODELS.clone(), ..place_in(tmp.path())? }
+        let times = std.num.parse_u64(std.sys.Env.var("CRASTU_VOICE_PARTS") ?? "1") ?? 1
+        provide {
+            std.tasks.PoolTasks, store.Secrets.Memory, ToneServer(asked), media.Ffmpeg(media.Programs { ffmpeg: "/nowhere", ffprobe: "/nowhere" }), jobs.Queue.Live, NoWorker, sherpa.Tts,
+            sherpa.VoiceModel.Loaded(sherpa.VoiceConfig { model_dir: "$MODELS/supertonic-3", library_dir: .Some("native/sherpa/vendor/lib") }),
+            VoiceJobs(place), sql.sqlite.Open(place.database, .{}),
+        } {
+            let _ = store.migrate(voice.voice_schema())?
+            // The same words would only be spoken once.
+            let script = ""
+            for n in 1..times + 1 { script.push("Bagian $n. ${PART.replace("\n\n", "\n\nBagian $n. ")}\n\n") }
+            let id = voice.add_project("Dana darurat", script, .{})?
+            scope {
+                let work = fork { jobs.run_jobs(.{}) }
+                defer std.tasks.Task.join_ok(move work)
+                defer jobs.Queue.close()
+                let all = [p.id for p in voice.paragraphs(id)?]
+                let began = std.perf.now_ns()
+                let made = std.json.decode<SpeakResult>(result_of(ended(speak(all, .{}, .User, false)?)?))?
+                assert made.takes.len() == all.len()
+                let spoke_ms = (std.perf.now_ns() - began) / 1_000_000
+                let done = std.json.decode<ExportResult>(result_of(ended(export(ExportOrder { project: id, folder: place.data.clone() }, place)?)?))?
+                let all_ms = (std.perf.now_ns() - began) / 1_000_000
+                std.sys.Stdio.eprintln("spoken in $spoke_ms ms, exported after $all_ms ms, ${done.ms} ms long at ${done.lufs ?? 0.0} LUFS")
+                assert done.ms > 20_000 && done.lufs is .Some(l) && l > -14.5 && l < -13.5
+                assert done.licences[0].licence == built_in_licence()
+                // Written as in the script, not as it is spoken.
+                assert std.sys.Fs.read_text(done.files[1])?.contains("Rp24.000.000")
+            }
+        }
+    }
+}
