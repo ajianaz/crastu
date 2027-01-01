@@ -1,0 +1,97 @@
+/// The speech server layer against a server on this machine, as provider_tests.blood.
+namespace provider
+
+priv const SAID: str = "Halo. Apa kabar? Ada 3 anak."
+
+/// Takes `bodies.len()` requests and answers each with the next one, status 200. Returns the requests.
+priv fn serve_sound(listener: std.os.Fd, bodies: [Vec<u8>]) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let seen: Vec<str> = []
+    for body in bodies {
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        seen.push(read_request(peer)?)
+        std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n")?
+        std.sys.Net.send(peer, body)?
+    }
+    seen
+}
+
+priv struct Spoke { answer: Result<ports.Speech, ports.Failure>, requests: Vec<str> }
+
+priv fn say(text: str, bodies: [Vec<u8>]) -> Spoke
+    needs { std.sys.Net, std.tasks.Tasks, http.Client, ports.NetGate, ports.SpeechPace } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let to = Endpoint { timeout_ms: 5000, ..endpoint("http://127.0.0.1:$port/v1/") }
+    scope {
+        let server = fork { serve_sound(listener, bodies) ?? [] }
+        let answer = provide { SpeechServer(to, ["nova"]) } {
+            try ports.Synthesizer.synthesize(ports.SpeechWant { text: text.clone(), voice: "nova", language: .Some("id"), speed: 1.25 })
+        }
+        Spoke { answer, requests: std.tasks.Task.join_ok(move server) }
+    }
+}
+
+/// A second of a tone.
+priv fn recording(rate: u32) -> Vec<u8> {
+    audio.encode_wav_mono_i16([(if i % 40 < 20 { 0.5f32 } else { -0.5 }) for i in 0..rate.to_u64()], rate) ?? []
+}
+
+test "a text goes to the speech API and its WAV comes back" {
+    provide { Local, ports.SpeechPace.Always, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(client_config()) } {
+        let spoke = say(SAID, [recording(24000)])?
+        let speech = spoke.answer?
+        assert speech.rate == 24000 && speech.samples.len() == 24000
+        assert speech.parts == [ports.SpokenPart { text_start: 0, text_end: SAID.len(), start: 0, end: 24000 }]
+        let request = std.text.lower(spoke.requests[0])
+        assert request.starts_with("post /v1/audio/speech http/1.1\r\n")
+        assert request.contains("\r\nauthorization: bearer $SECRET\r\n")
+        assert request.ends_with(r#"{"model":"test-model","input":"halo. apa kabar? ada 3 anak.","voice":"nova","response_format":"wav","speed":1.25}"#)
+    }
+}
+
+test "a WAV that was streamed, with no length in its header, is read" {
+    provide { Local, ports.SpeechPace.Always, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(client_config()) } {
+        let sound = recording(24000)
+        for at in [4u64, 40] { for i in 0..4u64 { sound[at + i] = 255 } }
+        assert say("Halo.", [sound])?.answer?.samples.len() == 24000
+    }
+}
+
+test "paragraphs are asked for one by one and joined at one rate" {
+    provide { Local, ports.SpeechPace.Always, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(client_config()) } {
+        let speech = say("Satu.\n\nDua.", [recording(24000), recording(48000)])?.answer?
+        assert speech.rate == 24000 && speech.parts.len() == 2
+        assert speech.parts[1].end - speech.parts[1].start > 23900 && speech.parts[1].end - speech.parts[1].start < 24100
+    }
+}
+
+priv fn why(move to: Endpoint, want: ports.SpeechWant) -> Option<ports.Failure> needs { http.Client, ports.NetGate, ports.SpeechPace } {
+    provide { SpeechServer(move to, []) } {
+        match try ports.Synthesizer.synthesize(want) { .Err(f) => .Some(ports.Failure { kind: f.kind, message: f.message.clone() }), .Ok(_) => .None }
+    }
+}
+
+test "what is no recording, and a server that may not be asked" {
+    provide { Local, ports.SpeechPace.Always, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(client_config()) } {
+        let spoke = say("Halo.", [[73u8, 68, 51]])?
+        assert spoke.answer is .Err(f) && f.message.contains("did not send a WAV") && !f.message.contains("Halo")
+        let want = ports.SpeechWant { text: "Halo.", voice: "nova" }
+        // Plain http leaves this machine unencrypted, with the key.
+        assert why(endpoint("http://voice.example/v1"), want) is .Some(f) && f.kind == .Unsupported && f.message.contains("https")
+        assert why(endpoint("https://voice.example/v1"), ports.SpeechWant { voice: " ", ..want.clone() }) is .Some(f) && f.message.contains("No voice")
+        assert why(endpoint("https://voice.example/v1"), ports.SpeechWant { text: "...", ..want.clone() }) is .Some(f) && f.message.contains("nothing to say")
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, Gate.Offline, ports.SpeechPace.Always, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(client_config()) } {
+        assert why(endpoint("https://api.test/v1"), ports.SpeechWant { text: "Halo.", voice: "nova" }) is .Some(f) && f.kind == .Offline
+    }
+}
+
+priv layer Never: ports.SpeechPace { fn go_on(_done: f32) -> bool { false } }
+
+test "a stopped text is not sent" {
+    provide { Local, Never, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(client_config()) } {
+        assert why(endpoint("https://voice.example/v1"), ports.SpeechWant { text: "Halo.", voice: "nova" }) == .Some(ports.speech_stopped())
+    }
+}
