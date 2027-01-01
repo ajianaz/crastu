@@ -1,0 +1,378 @@
+namespace shell
+
+priv layer Booth = { Fake, FakeVoice }
+
+priv fn edit_voice(edit: |mut VoiceWorld| -> ()) needs { FakeVoiceControl } {
+    let w = FakeVoiceControl.voice_world()
+    edit(mut w)
+    FakeVoiceControl.set_voice_world(w)
+}
+
+priv fn voice_orders() -> Vec<str> needs { FakeVoiceControl } { FakeVoiceControl.voice_world().orders.clone() }
+
+/// The Voice page with the model of the built-in voices.
+priv fn open_booth() -> State needs { Booth } {
+    change() { mut w =>
+        w.settings.push(line("app.onboarded", "true"))
+        w.catalogue.push(ModelInfo {
+            id: BUILT_IN_ENGINE, name: "Supertonic 3", task: .TextToSpeech, licence: "OpenRAIL-M", licence_url: "https://example.com/licence"
+            terms: .Conditional("Recordings have to be disclosed as machine generated."), size: .Some(401_653_341), attribution: .None
+        })
+        w.installed = [BUILT_IN_ENGINE]
+    }
+    let s = start()
+    let _ = exchange_voice(mut s)
+    say(mut s, .Do(.Go(.Voice)))
+    s
+}
+
+/// A message, and the turn of the loop after it.
+priv fn say(mut s: State, move msg: Msg) needs { Booth } {
+    let _ = update(mut s, move msg)
+    settle(mut s)
+}
+
+/// Takes the news, and the news after what it asked for.
+priv fn settle(mut s: State) needs { Booth } { for _ in 0..3u64 { let _ = exchange_voice(mut s) } }
+
+priv fn tell_voice(mut s: State, move m: VoiceMsg) needs { Booth } { say(mut s, .Voice(move m)) }
+
+/// Presses a button as the page shows it.
+priv fn press(mut s: State, b: Button) needs { Booth } {
+    assert b.enabled
+    say(mut s, b.msg.clone())
+}
+
+priv fn work_on(mut s: State, steps: u64) needs { Booth } { for _ in 0..steps { FakeVoiceControl.step_voice(1.0); settle(mut s) } }
+
+priv fn named(list: Vec<Button>, label: str) -> Button {
+    let found = [b.clone() for b in list if b.label == label]
+    assert found.len() == 1
+    found[0].clone()
+}
+
+priv fn private(text: str) -> Private { Private { text: text.clone() } }
+
+priv fn texts(s: State) -> Vec<str> {
+    let assert .Some(p) = s.voice_page().script
+    [r.text.clone() for r in p.rows]
+}
+
+priv fn details(s: State) -> Vec<str> {
+    let assert .Some(p) = s.voice_page().script
+    [r.detail.clone() for r in p.rows]
+}
+
+priv fn takes_shown(s: State) -> Vec<TakeCard> {
+    let assert .Some(t) = s.voice_page().takes
+    t.cards
+}
+
+/// A project with the two paragraphs of the file, the first one on screen.
+priv fn with_script() -> State needs { Booth } {
+    let s = open_booth()
+    say(mut s, .Do(.Voice(.Import)))
+    let assert .Some(p) = s.voice_page().script
+    say(mut s, p.rows[0].msg.clone())
+    s
+}
+
+priv fn inspector_of(s: State) -> VoiceInspector {
+    let assert .Some(i) = s.voice_page().inspector
+    i
+}
+
+test "the Voice page is offered only by an app that has it" {
+    provide { Fake, FakeVoice } {
+        change() { mut w => w.settings.push(line("app.onboarded", "true")) }
+        let s = start()
+        assert s.rail().len() == 2 && found("voiceover", offered(s)).is_empty()
+        assert exchange_voice(mut s) && !exchange_voice(mut s)
+        assert [i.label.clone() for i in s.rail()] == ["Dictate", "Voice", "Settings"]
+        assert s.settings_sidebar().any({ i => i.label == "Voice engines" }) && !s.settings_sidebar().any({ i => i.label == "Clipper" })
+        assert found("new voiceover", offered(s)).len() == 1
+    }
+}
+
+test "a project is made, named, copied and deleted" {
+    provide { Fake, FakeVoice } {
+        let s = open_booth()
+        assert s.voice_page().script is .None
+        let assert .Some(e) = s.voice_page().start
+        let assert .Some(b) = e.action
+        press(mut s, b)
+        assert s.voice_page().title == "Voiceover" && s.voice_page().projects[0].selected && s.voice_page().start is .None
+        press(mut s, named(s.voice_page().tools, "Rename"))
+        tell_voice(mut s, .NameTyped(private("  ")))
+        let assert .Some((_, save, _)) = s.voice_page().name
+        assert !save.enabled
+        tell_voice(mut s, .NameTyped(private("Money talk")))
+        let assert .Some((_, save, _)) = s.voice_page().name
+        press(mut s, save)
+        assert s.voice_page().title == "Money talk" && s.header().breadcrumb == ["Voice", "Money talk"]
+        press(mut s, named(s.voice_page().tools, "Duplicate"))
+        assert s.voice_page().projects.len() == 2 && s.voice_page().title == "Copy"
+        press(mut s, named(s.voice_page().tools, "Delete project"))
+        let assert .Some(d) = s.dialog()
+        assert d.title == "Delete Copy?"
+        say(mut s, .Cancel)
+        assert s.voice_page().projects.len() == 2
+        tell_voice(mut s, .AskDeleteProject)
+        say(mut s, .Confirm)
+        assert [p.name.clone() for p in s.voice_page().projects] == ["Money talk"] && s.voice_page().title == "Money talk"
+    }
+}
+
+test "paragraphs are added, edited, moved, split, joined and deleted" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        tell_voice(mut s, .FreshTyped(private("In between.")))
+        let assert .Some(p) = s.voice_page().script
+        press(mut s, p.add)
+        assert texts(s) == ["The first paragraph of the file.", "In between.", "The second one. It has two sentences."]
+        // The new one is on screen.
+        let assert .Some(p) = s.voice_page().script
+        let assert .Some((1, e)) = p.editor
+        press(mut s, named(e.buttons, "Down"))
+        assert texts(s)[2] == "In between."
+        tell_voice(mut s, .SelectParagraph(p.rows[2].id))
+        let assert .Some(p) = s.voice_page().script
+        let assert .Some((1, e)) = p.editor
+        press(mut s, named(e.buttons, "Split"))
+        let assert .Some(p) = s.voice_page().script
+        let assert .Some((_, e)) = p.editor
+        let assert .Some(parts) = e.split
+        assert parts.len() == 2 && parts[1].1 is .None
+        let assert .Some(b) = parts[0].1
+        press(mut s, b)
+        assert texts(s) == ["The first paragraph of the file.", "The second one.", "It has two sentences.", "In between."]
+        let assert .Some(p) = s.voice_page().script
+        let assert .Some((2, e)) = p.editor
+        press(mut s, named(e.buttons, "Join with next"))
+        assert texts(s)[2] == "It has two sentences. In between."
+        // Without a take it goes at once.
+        tell_voice(mut s, .AskDeleteParagraph)
+        assert s.dialog() is .None && texts(s).len() == 2 && s.voice_page().takes is .None
+    }
+}
+
+test "an empty paragraph stays in the field and is not saved" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        tell_voice(mut s, .Typed(private("Changed.")))
+        assert texts(s)[0] == "Changed."
+        let count = voice_orders().len()
+        tell_voice(mut s, .Typed(private(" ")))
+        let assert .Some(p) = s.voice_page().script
+        let assert .Some((0, e)) = p.editor
+        assert e.field.text == " " && e.problem is .Some && texts(s)[0] == "Changed." && voice_orders().len() == count
+        assert !can_voice(s, .Generate)
+        tell_voice(mut s, .Typed(private("Back.")))
+        assert texts(s)[0] == "Back." && can_voice(s, .Generate)
+    }
+}
+
+test "takes are made, compared, picked, heard and deleted" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        assert details(s) == ["No take", "No take"]
+        press(mut s, s.voice_page().buttons[3])
+        assert details(s)[0] == "Waiting" && !s.voice_page().buttons[3].enabled
+        FakeVoiceControl.step_voice(0.5)
+        settle(mut s)
+        assert details(s)[0] == "Speaking"
+        let assert .Some(w) = s.voice_page().working
+        assert w.part > 0.4
+        work_on(mut s, 1)
+        assert takes_shown(s).len() == 1 && takes_shown(s)[0].picked && s.voice_page().working is .None
+        // The same again is another reading, and the first stays picked.
+        press(mut s, s.voice_page().buttons[3])
+        assert voice_orders().any({ o => o.contains("Speak") && o.contains("again: true") })
+        work_on(mut s, 1)
+        let two = takes_shown(s)
+        assert two.len() == 2 && two[0].picked && !two[1].picked && two[1].meta == "F2, 1.05×, balanced"
+        press(mut s, two[1].pick)
+        assert takes_shown(s)[1].picked
+        press(mut s, takes_shown(s)[1].play)
+        assert s.voice.playback.playing && takes_shown(s)[1].is_playing
+        // Another paragraph on screen ends the sound.
+        let assert .Some(p) = s.voice_page().script
+        say(mut s, p.rows[1].msg.clone())
+        assert !s.voice.playback.playing && !FakeVoiceControl.voice_world().playback.playing
+        say(mut s, p.rows[0].msg.clone())
+        press(mut s, takes_shown(s)[1].delete)
+        assert s.dialog() is .Some
+        say(mut s, .Confirm)
+        assert takes_shown(s).len() == 1 && details(s)[0] == "No take"
+    }
+}
+
+test "a take of older text, or of another voice, says so" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        say(mut s, .Do(.Voice(.GenerateAll)))
+        work_on(mut s, 3)
+        assert !details(s).any({ d => d.contains("No take") }) && !can_voice(s, .GenerateAll)
+        tell_voice(mut s, .SetSpeed(1.2))
+        assert details(s) == ["Take is of another voice", "Take is of another voice"] && can_voice(s, .GenerateAll)
+        let assert .Some(b) = takes_shown(s)[0].badge
+        assert b.label == "Other voice or speed"
+        // Back to what it was.
+        tell_voice(mut s, .SetSpeed(1.05))
+        assert takes_shown(s)[0].badge is .None
+        tell_voice(mut s, .Typed(private("Other words.")))
+        assert details(s)[0] == "Take is of older text"
+        let assert .Some(b) = takes_shown(s)[0].badge
+        assert b.label == "Older text"
+        say(mut s, .Do(.Voice(.Export)))
+        let assert .Some(x) = s.voice_export()
+        assert x.notes[0].1.contains("Paragraph 1 has no take") && !x.buttons[x.buttons.len() - 1].enabled
+    }
+}
+
+test "one paragraph can have its own voice, language and speed" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        say(mut s, inspector_of(s).scope.msgs[1].clone())
+        tell_voice(mut s, .SetVoice { engine: BUILT_IN_ENGINE, voice: "M3" })
+        tell_voice(mut s, .SetSpeed(0.9))
+        assert details(s) == ["M3, 0.90× · No take", "No take"] && inspector_of(s).title == "Voice M3"
+        say(mut s, inspector_of(s).language.msgs[2].clone())
+        assert inspector_of(s).language.options[inspector_of(s).language.selected] == "English"
+        say(mut s, inspector_of(s).language.msgs[0].clone())
+        assert inspector_of(s).language.options[inspector_of(s).language.selected] == "As the project"
+        let assert .Some(b) = inspector_of(s).reset
+        press(mut s, b)
+        assert details(s)[0] == "No take" && inspector_of(s).title == "Voice F2"
+        say(mut s, inspector_of(s).scope.msgs[0].clone())
+        tell_voice(mut s, .SetVoice { engine: BUILT_IN_ENGINE, voice: "F5" })
+        tell_voice(mut s, .SetSpeed(9.0))
+        let assert .Some(x) = s.voice.known.open
+        assert x.choice.voice == "F5" && x.choice.speed == 1.5 && s.voice_page().voices[4].selected
+    }
+}
+
+test "generate all counts, can be stopped, and a failure is told at its paragraph" {
+    provide { Fake, FakeVoice } {
+        edit_voice() { mut w => w.file = ["One.", "Two.", "Three."] }
+        let s = with_script()
+        press(mut s, s.voice_page().buttons[2])
+        work_on(mut s, 1)
+        let assert .Some(w) = s.voice_page().working
+        assert w.text == "Speaking 2 of 3"
+        press(mut s, w.cancel)
+        assert s.voice_page().working is .None && details(s)[1] == "No take" && details(s)[0] != "No take"
+        edit_voice() { mut w => w.broken = .Some("The server did not answer") }
+        press(mut s, s.voice_page().buttons[2])
+        work_on(mut s, 2)
+        assert details(s)[1] == "Failed: The server did not answer"
+        assert voice_orders()[voice_orders().len() - 1].contains("Speak")
+    }
+}
+
+test "without the model the page offers it with its size and conditions" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        change() { mut w => w.installed = [] }
+        say(mut s, .Do(.Go(.Dictation)))
+        say(mut s, .Do(.Go(.Voice)))
+        let assert .Some((n, card)) = s.voice_page().model
+        assert n.text.contains("401.7 MB") && card.terms == Option<str>.Some("Recordings have to be disclosed as machine generated.")
+        assert !s.voice_page().buttons[3].enabled && card.action.label == "Download"
+        press(mut s, card.action)
+        assert calls().any({ c => c.contains("download") && c.contains(BUILT_IN_ENGINE) })
+        // Editing goes on without it.
+        tell_voice(mut s, .Typed(private("Still works.")))
+        assert texts(s)[0] == "Still works."
+    }
+}
+
+test "an older snapshot does not undo what was just done" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        edit_voice() { mut w => w.is_slow = true }
+        settle(mut s)
+        tell_voice(mut s, .Typed(private("New words.")))
+        edit_voice() { mut w => w.complaints.push("Something else happened.") }
+        settle(mut s)
+        assert texts(s)[0] == "New words." && only_toast(s) == "Something else happened."
+    }
+}
+
+test "leaving the page, closing the window and a question end the sound" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        say(mut s, .Do(.Voice(.Generate)))
+        work_on(mut s, 1)
+        say(mut s, .Do(.Voice(.PlayPause)))
+        assert s.voice.playback.playing
+        say(mut s, .WindowClosed)
+        assert !FakeVoiceControl.voice_world().playback.playing
+        say(mut s, .Do(.Voice(.PlayPause)))
+        say(mut s, .Do(.Go(.Dictation)))
+        assert !FakeVoiceControl.voice_world().playback.playing
+        say(mut s, .Do(.Go(.Voice)))
+        assert !s.voice.playback.playing
+    }
+}
+
+test "a voiceover is exported, and says under which licence" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        say(mut s, .Do(.Voice(.GenerateAll)))
+        work_on(mut s, 3)
+        say(mut s, .Do(.Voice(.Export)))
+        let assert .Some(x) = s.voice_export()
+        assert x.notes.is_empty() && x.missing == ["MP3 needs FFmpeg on this computer. WAV always works"]
+        // A file that cannot be made here is not taken.
+        say(mut s, x.file.msgs[1].clone())
+        let assert .Some(x) = s.voice_export()
+        assert x.file.selected == 0
+        say(mut s, x.switches[2].msg.clone())
+        let assert .Some(x) = s.voice_export()
+        press(mut s, named(x.buttons, "Export"))
+        assert last(voice_orders()).contains("vtt: true")
+        FakeVoiceControl.step_voice(0.5)
+        settle(mut s)
+        let assert .Some(x) = s.voice_export()
+        assert x.part == Option<f32>.Some(0.5) && named(x.buttons, "Stop").enabled && !named(x.buttons, "Export").enabled
+        work_on(mut s, 1)
+        let assert .Some(x) = s.voice_export()
+        let assert .Some((.Accent, done)) = x.status
+        assert done == "Saved Voiceover.wav, Voiceover.srt" && x.licences[0].value.contains("machine generated")
+        press(mut s, named(x.buttons, "Show in folder"))
+        assert last(voice_orders()).contains("ShowExport")
+    }
+}
+
+test "a long script is shown in parts" {
+    provide { Fake, FakeVoice } {
+        edit_voice() { mut w => w.file = ["Paragraph $i." for i in 1..2001u64] }
+        let s = with_script()
+        let assert .Some(p) = s.voice_page().script
+        let assert .Some((text, back, next)) = p.pages
+        assert p.rows.len() == PARAGRAPHS_SHOWN && text == "Paragraphs 1 to 40 of 2000" && !back.enabled
+        press(mut s, next)
+        let assert .Some(p) = s.voice_page().script
+        assert p.rows[0].number == "41" && p.editor is .None
+        tell_voice(mut s, .ShowPage(49))
+        let assert .Some(p) = s.voice_page().script
+        let assert .Some((_, _, next)) = p.pages
+        assert !next.enabled && p.rows[39].text == "Paragraph 2000."
+        // No room for another one.
+        tell_voice(mut s, .FreshTyped(private("More.")))
+        let assert .Some(p) = s.voice_page().script
+        assert !p.add.enabled
+    }
+}
+
+test "what a script says is in no log" {
+    provide { Fake, FakeVoice } {
+        let s = with_script()
+        tell_voice(mut s, .Typed(private("Nobody may read this.")))
+        tell_voice(mut s, .FreshTyped(private("Nor this.")))
+        tell_voice(mut s, .Add)
+        assert !voice_orders().any({ o => o.contains("Nobody") || o.contains("Nor this") }) && voice_orders().any({ o => o.contains("Private(") })
+        assert !"${VoiceMsg.Typed(private("Nobody"))}".contains("Nobody")
+    }
+}

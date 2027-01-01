@@ -1,0 +1,245 @@
+/// The plain data of the Voice page and of Settings, Voice engines, as their service reports it.
+///
+/// Scripts are the user's material: the types that hold them have no `Show`, so they cannot end up in a
+/// log line.
+namespace shell
+
+/// Keeps scripts, speaks them, plays takes and exports. Every call runs on the UI thread and returns at
+/// once: `order` starts work somewhere else, and `snapshot` tells how it goes.
+pub service Voices {
+    /// Another number whenever `snapshot` would say something new.
+    fn revision() -> u64;
+    /// Asked only when `revision` changed.
+    fn snapshot() -> VoiceSnapshot;
+    /// The player, asked on every `exchange_voice`.
+    fn playback() -> TakePlayback;
+    /// The project and the paragraph on screen, whenever one is another. `snapshot` has details only of these.
+    fn looks_at(project: Option<i64>, paragraph: Option<i64>);
+    /// `number` counts up. A snapshot says in `orders_seen` that it has it, also when it did nothing.
+    fn order(number: u64, o: VoiceOrder);
+    /// Why something the user asked for did not work, once, as a whole sentence without a path.
+    fn take_problem() -> Option<str>;
+}
+
+/// The engine of the built-in voices, which is also the id of their model.
+pub const BUILT_IN_ENGINE: str = "supertonic-3"
+
+/// Paragraphs in one project.
+pub const MOST_PARAGRAPHS: u64 = 2000
+/// Bytes in one paragraph.
+pub const LONGEST_PARAGRAPH: u64 = 5000
+
+@derive(Copy, Eq, Show)
+pub enum VoiceQuality { Draft, Balanced, Best }
+
+/// Who speaks, and how.
+@derive(Eq, Show)
+pub struct VoiceChoice {
+    pub engine: str = BUILT_IN_ENGINE
+    pub voice: str = "F2"
+    /// `.None` leaves it to the engine.
+    pub language: Option<str> = .Some("id")
+    pub speed: f32 = 1.05
+    pub quality: VoiceQuality = .Balanced
+}
+
+/// Where a paragraph differs from its project. An engine and a voice go together.
+@derive(Eq, Show)
+pub struct OwnVoice {
+    pub engine: Option<str> = .None
+    pub voice: Option<str> = .None
+    pub language: Option<str> = .None
+    pub speed: Option<f32> = .None
+}
+
+pub fn OwnVoice.over(o: OwnVoice, project: VoiceChoice) -> VoiceChoice {
+    VoiceChoice {
+        engine: o.engine.clone() ?? project.engine.clone()
+        voice: o.voice.clone() ?? project.voice.clone()
+        language: if o.language is .Some { o.language.clone() } else { project.language.clone() }
+        speed: o.speed ?? project.speed
+        quality: project.quality
+    }
+}
+
+pub fn OwnVoice.is_empty(o: OwnVoice) -> bool { o == OwnVoice {} }
+
+/// Whether sound may be used commercially.
+@derive(Copy, Eq, Show)
+pub enum VoiceTerms { Unknown, Allowed, Conditional, Denied }
+
+@derive(Eq, Show)
+pub struct VoiceLicence { pub name: str, pub url: str = "", pub terms: VoiceTerms = .Unknown, pub note: str = "" }
+
+/// A voice engine that a script can be spoken with.
+@derive(Eq, Show)
+pub struct VoiceEngine {
+    /// As `VoiceChoice.engine` names it.
+    pub id: str
+    pub name: str
+    pub features: ports.VoiceFeatures
+    pub licence: VoiceLicence
+}
+
+/// Whether a take is of what the paragraph says and how it is to be spoken now.
+@derive(Copy, Eq, Show)
+pub enum Fit { Current, OtherVoice, OldWords }
+
+@derive(Eq, Show)
+pub struct VoiceTake {
+    pub id: i64
+    pub fit: Fit = .Current
+    pub choice: VoiceChoice
+    pub engine_name: str
+    pub licence: VoiceLicence
+    pub ms: u64
+    pub by_agent: bool = false
+    /// How loud it is from start to end, 0 to 1. Empty until it is read.
+    pub levels: Vec<f32> = []
+}
+
+@derive(Eq, Show)
+pub enum ParagraphWork { Waiting, Speaking, Failed { reason: str } }
+
+@derive(Eq)
+pub struct VoiceParagraph {
+    pub id: i64
+    pub text: str
+    pub own: OwnVoice = OwnVoice {}
+    pub takes: u64 = 0
+    /// The take that is heard in the whole.
+    pub picked: Option<i64> = .None
+    /// Whether the picked take still fits. `.None` without one.
+    pub fit: Option<Fit> = .None
+    pub ms: u64 = 0
+    pub work: Option<ParagraphWork> = .None
+}
+
+@derive(Eq)
+pub struct VoiceProject { pub id: i64, pub name: str, pub paragraphs: u64 }
+
+/// The project on screen.
+@derive(Eq)
+pub struct OpenVoice {
+    pub id: i64
+    pub choice: VoiceChoice
+    pub paragraphs: Vec<VoiceParagraph> = []
+    /// The paragraph that `takes` belongs to, the first take first.
+    pub paragraph: Option<i64> = .None
+    pub takes: Vec<VoiceTake> = []
+}
+
+/// A job that speaks. `done` and `total` count paragraphs.
+@derive(Copy, Eq, Show)
+pub struct Speaking { pub project: i64, pub done: u64, pub total: u64, pub part: f32, pub stopping: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum VoiceFile { Wav, Mp3, M4a }
+
+@derive(Eq, Show)
+pub enum VoiceExportState {
+    Running { part: f32 }
+    Stopping
+    /// The names of the files, without their folder.
+    Done { files: Vec<str>, licences: Vec<(str, VoiceLicence)> }
+    Failed { reason: str }
+    Cancelled
+}
+
+/// The last export of this run.
+@derive(Eq, Show)
+pub struct VoiceExport { pub project: i64, pub state: VoiceExportState }
+
+@derive(Eq)
+pub enum EngineSpec {
+    /// A server with OpenAI's speech API.
+    Server { address: str, model: str }
+    Program { path: str, args: Vec<str>, writes_file: bool }
+}
+
+/// An engine as the user declared it.
+@derive(Eq)
+pub struct EngineFacts { pub name: str, pub spec: EngineSpec, pub voices: Vec<str>, pub languages: Vec<str>, pub licence: VoiceLicence }
+
+@derive(Eq, Show)
+pub enum EngineTest { Idle, Running, Ok { ms: u64 }, Failed { reason: str } }
+
+@derive(Eq)
+pub struct UserEngine {
+    pub id: i64
+    /// As `VoiceChoice.engine` names it.
+    pub key: str
+    pub facts: EngineFacts
+    pub for_agents: bool
+    pub has_key: bool = false
+    pub trial: EngineTest = .Idle
+}
+
+@derive(Eq)
+pub struct VoiceSnapshot {
+    /// The last changed first.
+    pub projects: Vec<VoiceProject> = []
+    pub open: Option<OpenVoice> = .None
+    pub engines: Vec<VoiceEngine> = []
+    pub own: Vec<UserEngine> = []
+    pub speaking: Option<Speaking> = .None
+    pub export: Option<VoiceExport> = .None
+    /// Why such a file cannot be made on this computer.
+    pub no_mp3: Option<str> = .None
+    pub no_m4a: Option<str> = .None
+    /// The system's file dialog is open.
+    pub choosing: bool = false
+    pub orders_seen: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct TakePlayback { pub take: Option<i64> = .None, pub playing: bool = false, pub at_ms: u64 = 0 }
+
+/// What the user asked for.
+@derive(Eq, Show)
+pub enum VoiceOrder {
+    NewProject { name: Private }
+    /// Opens the system's file dialog for a text file and makes a project of it.
+    Import
+    Duplicate { project: i64 }
+    Rename { project: i64, name: Private }
+    DeleteProject { project: i64 }
+    Choose { project: i64, choice: VoiceChoice }
+    /// Behind `after`, or at the end.
+    Add { project: i64, after: Option<i64>, text: Private }
+    Edit { paragraph: i64, text: Private }
+    SetOwn { paragraph: i64, own: OwnVoice }
+    /// To the place `to`, counted from 0.
+    Move { paragraph: i64, to: u64 }
+    /// The paragraph keeps `first` and its takes; `second` comes behind it.
+    Split { paragraph: i64, first: Private, second: Private }
+    /// With the one behind it.
+    Merge { paragraph: i64 }
+    Delete { paragraph: i64 }
+    /// With `again` another reading, also when there is a take that fits.
+    Speak { project: i64, paragraphs: Vec<i64>, again: bool }
+    StopSpeaking
+    Pick { take: i64 }
+    DeleteTake { take: i64 }
+    Play { take: i64 }
+    Pause
+    /// Opens the system's dialog for a folder first.
+    Export { project: i64, file: VoiceFile, even_loudness: bool, srt: bool, vtt: bool }
+    StopExport
+    ShowExport
+    /// A new one without `id`. `key` is saved with the server of the engine; `.None` keeps the saved one.
+    SaveEngine { id: Option<i64>, engine: EngineFacts, key: Option<Secret> }
+    DeleteEngine { id: i64 }
+    ForgetKey { id: i64 }
+    LetAgents { id: i64, yes: bool }
+    /// Speaks a short sentence and keeps nothing.
+    TestEngine { id: i64 }
+}
+
+impl std.Show for EngineFacts {
+    fn show(e: EngineFacts, mut out: str) { out.push("Engine(${match e.spec { .Server { .. } => "server", .Program { .. } => "program" }})") }
+}
+
+impl std.Show for UserEngine {
+    fn show(e: UserEngine, mut out: str) { out.push("UserEngine(${e.id})") }
+}

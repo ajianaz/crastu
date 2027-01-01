@@ -1,0 +1,383 @@
+/// What the Voice page shows: the projects and voices on the left, the script with its takes in the middle,
+/// and how it is spoken on the right.
+namespace shell
+
+@derive(Eq)
+pub struct ProjectRow { pub id: i64, pub name: str, pub detail: str, pub selected: bool, pub msg: Msg }
+
+/// A voice of the built-in model, or an engine of the user.
+@derive(Eq, Show)
+pub struct VoiceTile { pub label: str, pub name: str, pub selected: bool, pub enabled: bool, pub msg: Msg }
+
+@derive(Eq, Show)
+pub struct EngineTile { pub name: str, pub about: str, pub badges: Vec<Badge>, pub selected: bool, pub enabled: bool, pub msg: Msg }
+
+@derive(Eq)
+pub struct ParagraphRow {
+    pub id: i64
+    pub number: str
+    pub text: str
+    /// Its own voice, its length, or what is to be done.
+    pub detail: str
+    pub tone: Tone
+    /// For a screen reader.
+    pub label: str
+    pub selected: bool
+    pub msg: Msg
+}
+
+/// The paragraph on screen, in the place of its row. Its field has one line, so `whole` is shown with it.
+@derive(Eq)
+pub struct ParagraphEditor {
+    pub field: TextField
+    pub whole: str
+    pub buttons: Vec<Button>
+    /// Its sentences while it is being split, each but the last with the button behind it.
+    pub split: Option<Vec<(str, Option<Button>)>>
+    pub problem: Option<str>
+}
+
+@derive(Eq)
+pub struct ScriptPart {
+    /// Its voice, language and length.
+    pub summary: Vec<Line>
+    pub about: str
+    pub rows: Vec<ParagraphRow>
+    /// The place in `rows` that `editor` takes.
+    pub editor: Option<(u64, ParagraphEditor)>
+    /// For more than `PARAGRAPHS_SHOWN`: where the rows are in the script, and the buttons to go on.
+    pub pages: Option<(str, Button, Button)>
+    /// Which rows are shown. A list with another number begins at its top.
+    pub page: u64
+    pub fresh: TextField
+    pub add: Button
+}
+
+@derive(Eq)
+pub struct TakeCard {
+    pub id: i64
+    pub name: str
+    pub meta: str
+    pub length: str
+    pub levels: Vec<f32>
+    /// How much of it was heard, 0 to 1.
+    pub heard: f32
+    pub picked: bool
+    pub badge: Option<Badge>
+    pub is_playing: bool
+    pub play: Button
+    pub pick: Button
+    pub delete: Button
+}
+
+@derive(Eq)
+pub struct TakesPart { pub title: str, pub empty: Option<str>, pub cards: Vec<TakeCard> }
+
+/// One value out of a list that opens. Taking row `i` sends `msgs[i]`.
+@derive(Eq)
+pub struct VoiceSelect { pub list: VoiceList, pub label: str, pub options: Vec<str>, pub msgs: Vec<Msg>, pub selected: u64, pub open: bool, pub at: u64, pub enabled: bool }
+
+/// Speed, between `slowest` and `fastest`.
+@derive(Eq)
+pub struct SpeedPart { pub shown: str, pub value: f32, pub slowest: f32, pub fastest: f32, pub enabled: bool }
+
+@derive(Eq)
+pub struct LicencePart { pub title: str, pub text: str, pub tone: Tone, pub link: Option<Button> }
+
+@derive(Eq)
+pub struct VoiceInspector {
+    pub title: str
+    pub about: str
+    pub scope: Choices
+    /// Gives the paragraph the voice of the project again.
+    pub reset: Option<Button>
+    pub voice: VoiceSelect
+    pub speed: SpeedPart
+    pub language: VoiceSelect
+    pub quality: Option<VoiceSelect>
+    pub facts: Vec<Line>
+    pub licence: Option<LicencePart>
+}
+
+@derive(Eq)
+pub struct VoiceExportPart {
+    pub title: str
+    pub about: str
+    pub file: Choices
+    /// Why some of the choices do nothing here.
+    pub missing: Vec<str>
+    pub switches: Vec<Switch>
+    /// What has to be done first, or what to know before it goes out.
+    pub notes: Vec<(Tone, str)>
+    pub licences: Vec<Line>
+    pub part: Option<f32>
+    pub status: Option<(Tone, str)>
+    pub buttons: Vec<Button>
+    pub close: Msg
+}
+
+@derive(Eq)
+pub struct VoicePage {
+    pub projects: Vec<ProjectRow>
+    pub add: Button
+    pub no_projects: Option<str>
+    pub built_in_about: str
+    pub built_in_badge: Badge
+    pub voices: Vec<VoiceTile>
+    pub engines: Vec<EngineTile>
+    pub connect: Button
+    pub footer: str
+    pub title: str
+    pub about: str
+    /// The field for another name, with its two buttons.
+    pub name: Option<(TextField, Button, Button)>
+    pub tools: Vec<Button>
+    pub buttons: Vec<Button>
+    /// The model of the built-in voices while it is not on this computer.
+    pub model: Option<(Notice, ModelCard)>
+    pub working: Option<Working>
+    pub start: Option<Start>
+    pub script: Option<ScriptPart>
+    pub takes: Option<TakesPart>
+    pub inspector: Option<VoiceInspector>
+}
+
+priv fn voice_button(kind: ButtonKind, label: str, enabled: bool, move m: VoiceMsg) -> Button { Button { enabled, ..button(kind, label, .Voice(move m)) } }
+
+priv fn action_button(s: State, kind: ButtonKind, label: str, a: VoiceAction) -> Button { Button { enabled: can_voice(s, a), ..button(kind, label, .Do(.Voice(a))) } }
+
+priv fn plural(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+/// `0:07`, or `1:02:07`.
+priv fn take_clock(ms: u64) -> str {
+    let all = (ms + 500) / 1000
+    let (h, m, sec) = (all / 3600, all / 60 % 60, all % 60)
+    if h > 0 { "$h:${two(m)}:${two(sec)}" } else { "$m:${two(sec)}" }
+}
+
+priv fn seconds_text(ms: u64) -> str { "${std.text.fmt_f64_fixed(ms.to_f64() / 1000.0, 1)} s" }
+
+priv fn speed_text(speed: f32) -> str { "${std.text.fmt_f64_fixed(speed.to_f64(), 2)}×" }
+
+/// Bytes a voice speaks in a second at speed 1, for the estimate of a script.
+priv const BYTES_A_SECOND: f32 = 14.0
+
+priv fn about_length(bytes: u64, speed: f32) -> str {
+    let seconds = bytes.to_f32() / BYTES_A_SECOND / std.num.max(speed, 0.1)
+    if bytes == 0 { return "Empty script" }
+    if seconds < 45.0 { return "Script, less than a minute" }
+    let minutes = (seconds / 60.0 + 0.5).to_u64()
+    if minutes <= 1 { "Script, about one minute" } else { "Script, about $minutes minutes" }
+}
+
+priv fn engine_of(k: VoiceSnapshot, id: str) -> Option<view VoiceEngine> from { k } {
+    for e in k.engines { if e.id == id { return .Some(e) } }
+    .None
+}
+
+priv fn voice_name(k: VoiceSnapshot, c: VoiceChoice) -> str {
+    if c.engine != BUILT_IN_ENGINE && engine_of(k, c.engine) is .Some(e) { return "${clean(c.voice, LABEL_MAX)}, ${e.name}" }
+    clean(c.voice, LABEL_MAX)
+}
+
+/// Empty while the app has no Voice page.
+pub fn State.voice_page(s: State) -> VoicePage {
+    let c = s.voice
+    let k = c.known
+    let now = choice_on_screen(c)
+    let open = open_voice(c)
+    let model = find_model(s.models, BUILT_IN_ENGINE)
+    let missing = model is .Some(i) && !(s.models.rows[i].status is .Installed)
+    VoicePage {
+        projects: [project_row(c, p) for p in k.projects]
+        add: action_button(s, .Secondary, "New project", .NewProject)
+        no_projects: if k.projects.is_empty() { .Some("No projects yet.") } else { .None }
+        built_in_about: match engine_of(k, BUILT_IN_ENGINE) { .Some(e) => "${e.name}, ${plural(e.features.voices.len(), "preset")}", .None => "Supertonic 3" }
+        built_in_badge: match model { .Some(i) => licence_badge(s.models.rows[i].info.terms), .None => terms_badge(.Conditional) }
+        voices: match engine_of(k, BUILT_IN_ENGINE) {
+            .Some(e) => [VoiceTile {
+                label: x.id.clone(), name: x.name.clone(), selected: open is .Some && now.engine == e.id && now.voice == x.id, enabled: open is .Some
+                msg: .Voice(.SetVoice { engine: e.id.clone(), voice: x.id.clone() })
+            } for x in e.features.voices]
+            .None => []
+        }
+        engines: [engine_tile(e, now, open is .Some) for e in k.engines if e.id != BUILT_IN_ENGINE]
+        connect: button(.Secondary, "Connect an engine", .Do(.OpenSettings(.VoiceEngines)))
+        footer: "Engines you connect run on your terms. Crastu shows their licence on every export."
+        title: match open_project(c) { .Some(p) => p.name.clone(), .None => "Voice studio" }
+        about: "Write or import a script, have it spoken, and keep the takes you like."
+        name: match c.name {
+            .Some(text) => .Some((
+                TextField { label: "Name of the project", placeholder: "Voiceover", text: text.clone() },
+                voice_button(.Primary, "Save name", text.trim() != "", .SaveName),
+                voice_button(.Secondary, "Cancel", true, .KeepName),
+            ))
+            .None => .None
+        }
+        tools: if c.project is .None || c.name is .Some { [] } else {
+            [voice_button(.Ghost, "Rename", true, .Rename), voice_button(.Ghost, "Duplicate", true, .Duplicate), voice_button(.QuietDanger, "Delete project", true, .AskDeleteProject)]
+        }
+        buttons: [
+            action_button(s, .Secondary, "Import script", .Import),
+            action_button(s, .Secondary, "Export", .Export),
+            action_button(s, .Secondary, "Generate all", .GenerateAll),
+            action_button(s, .Primary, "Generate take", .Generate),
+        ]
+        model: match model {
+            .Some(i) if missing => .Some((
+                Notice { tone: .Warn, title: "The built-in voices are not on this computer yet.", text: "They need one download of ${size_text(s.models.rows[i].info.size)}. After that they work without the internet. Read the conditions first: they say what you may use the sound for." },
+                model_card(s.models.rows[i], s.offline),
+            ))
+            _ => .None
+        }
+        working: working_part(s)
+        start: if open is .Some || c.project is .Some { .None } else {
+            .Some(Start { title: "No voiceover yet", text: "A project holds a script and everything that was spoken from it.", action: .Some(Button { label: "New project", ..action_button(s, .Primary, "", .NewProject) }) })
+        }
+        script: match open { .Some(x) => .Some(script_part(c, x)), .None => .None }
+        takes: match open { .Some(x) => takes_part(c, x), .None => .None }
+        inspector: match open { .Some(x) => .Some(voice_inspector(s, x, now)), .None => .None }
+    }
+}
+
+priv fn open_project(c: VoiceState) -> Option<view VoiceProject> from { c } {
+    for p in c.known.projects { if c.project == Option.Some(p.id) { return .Some(p) } }
+    .None
+}
+
+priv fn project_row(c: VoiceState, p: VoiceProject) -> ProjectRow {
+    ProjectRow { id: p.id, name: clean(p.name, LABEL_MAX), detail: plural(p.paragraphs, "paragraph"), selected: c.project == Option.Some(p.id), msg: .Voice(.SelectProject(p.id)) }
+}
+
+priv fn engine_tile(e: VoiceEngine, now: VoiceChoice, enabled: bool) -> EngineTile {
+    let voice = if e.features.voices.is_empty() { "" } else { e.features.voices[0].id.clone() }
+    EngineTile {
+        name: e.name.clone(), about: plural(e.features.voices.len(), "voice"), badges: [terms_badge(e.licence.terms), Badge { label: "User-installed", tone: .Neutral }]
+        selected: enabled && now.engine == e.id, enabled, msg: .Voice(.SetVoice { engine: e.id.clone(), voice })
+    }
+}
+
+priv fn working_part(s: State) -> Option<Working> {
+    let .Some(w) = s.voice.known.speaking else { return .None }
+    let of = if s.voice.project == Option.Some(w.project) { "" } else { " for another project" }
+    .Some(Working {
+        text: if w.stopping { "Stopping" } else if w.total <= 1 { "Speaking$of" } else { "Speaking ${std.num.min(w.done + 1, w.total)} of ${w.total}$of" }
+        part: w.part
+        cancel: action_button(s, .Secondary, "Stop", .StopSpeaking)
+    })
+}
+
+priv fn script_part(c: VoiceState, x: OpenVoice) -> ScriptPart {
+    let count = x.paragraphs.len()
+    let from = std.num.min(c.page * PARAGRAPHS_SHOWN, count)
+    let to = std.num.min(from + PARAGRAPHS_SHOWN, count)
+    let bytes: u64 = 0
+    for p in x.paragraphs { bytes += p.text.len() }
+    let here = place_on_screen(c)
+    let fresh = c.fresh.trim() != ""
+    ScriptPart {
+        summary: [
+            line("Voice", voice_name(c.known, x.choice)),
+            line("Language", language_of(x.choice.language)),
+            line("Speed", speed_text(x.choice.speed)),
+        ]
+        about: about_length(bytes, x.choice.speed)
+        rows: [paragraph_row(c, x, i) for i in from..to]
+        editor: match here { .Some(i) if i >= from && i < to => .Some((i - from, paragraph_editor(c, x, i))), _ => .None }
+        pages: if count <= PARAGRAPHS_SHOWN { .None } else {
+            .Some((
+                "Paragraphs ${from + 1} to $to of $count",
+                voice_button(.Ghost, "Previous", c.page > 0, .ShowPage(if c.page > 0 { c.page - 1 } else { 0 })),
+                voice_button(.Ghost, "Next", to < count, .ShowPage(c.page + 1)),
+            ))
+        }
+        page: c.page
+        fresh: TextField {
+            label: match here { .Some(i) => "New paragraph after ${i + 1}", .None => "New paragraph at the end" }
+            placeholder: "Type what is to be said", text: c.fresh.clone()
+            error: if fresh { text_problem(c.fresh) } else { .None }
+        }
+        add: voice_button(.Secondary, "Add", fresh && text_problem(c.fresh) is .None && count < MOST_PARAGRAPHS, .Add)
+    }
+}
+
+priv fn paragraph_row(c: VoiceState, x: OpenVoice, i: u64) -> ParagraphRow {
+    let p = x.paragraphs[i]
+    let (state, tone): (str, Tone) = match p.work {
+        .Some(.Waiting) => ("Waiting", .Neutral)
+        .Some(.Speaking) => ("Speaking", .Accent)
+        .Some(.Failed { reason }) => ("Failed: ${clean(reason, DETAIL_MAX)}", .Danger)
+        .None => match p.fit {
+            .None => ("No take", .Neutral)
+            .Some(.Current) => (take_clock(p.ms), .Neutral)
+            .Some(.OldWords) => ("Take is of older text", .Warn)
+            .Some(.OtherVoice) => ("Take is of another voice", .Warn)
+        }
+    }
+    let own = if p.own.is_empty() { "" } else {
+        let now = p.own.over(x.choice)
+        let v = voice_name(c.known, now)
+        if now.speed != x.choice.speed { "$v, ${speed_text(now.speed)}" } else { v }
+    }
+    let detail = if own == "" { state } else { "$own · $state" }
+    ParagraphRow { id: p.id, number: "${i + 1}", text: p.text.clone(), label: "Paragraph ${i + 1}, $detail", detail, tone, selected: c.paragraph == Option.Some(p.id), msg: .Voice(.SelectParagraph(p.id)) }
+}
+
+priv fn paragraph_editor(c: VoiceState, x: OpenVoice, i: u64) -> ParagraphEditor {
+    let p = x.paragraphs[i]
+    let text = c.draft.clone() ?? p.text.clone()
+    let parts = sentences_of(p.text)
+    let ready = c.draft is .None
+    ParagraphEditor {
+        // The toolkit's field has one line: a line break is shown, and kept once something is typed, as a space.
+        field: TextField { label: "Paragraph ${i + 1}", placeholder: "What is to be said", text: text.replace("\n", " ") }
+        whole: text
+        buttons: [
+            voice_button(.Ghost, "Up", i > 0, .Move(false)),
+            voice_button(.Ghost, "Down", i + 1 < x.paragraphs.len(), .Move(true)),
+            voice_button(.Ghost, if c.splitting { "Keep whole" } else { "Split" }, ready && parts.len() > 1, .Splitting(!c.splitting)),
+            voice_button(.Ghost, "Join with next", ready && can_merge(c), .Merge),
+            voice_button(.QuietDanger, "Delete", true, .AskDeleteParagraph),
+        ]
+        split: if !c.splitting || !ready { .None } else {
+            .Some([(parts[j].clone(), if j + 1 < parts.len() { .Some(voice_button(.Secondary, "Split here", true, .SplitAfter(j))) } else { .None }) for j in 0..parts.len()])
+        }
+        problem: text_problem(text)
+    }
+}
+
+priv fn takes_part(c: VoiceState, x: OpenVoice) -> Option<TakesPart> {
+    let .Some(i) = place_on_screen(c) else { return .None }
+    let here = x.paragraph == c.paragraph
+    .Some(TakesPart {
+        title: "Takes of paragraph ${i + 1}"
+        empty: if here && x.takes.is_empty() { .Some("No takes yet. Generate one, listen, and generate another to compare.") } else { .None }
+        cards: if here { [take_card(c, x, i, n) for n in 0..x.takes.len()] } else { [] }
+    })
+}
+
+priv fn take_card(c: VoiceState, x: OpenVoice, i: u64, n: u64) -> TakeCard {
+    let t = x.takes[n]
+    let picked = x.paragraphs[i].picked == Option.Some(t.id)
+    let on_air = c.playback.take == Option.Some(t.id)
+    let playing = on_air && c.playback.playing
+    let name = "Take ${n + 1}"
+    let quality = match t.choice.quality { .Draft => "draft", .Balanced => "balanced", .Best => "best" }
+    let voice = if t.choice.engine == BUILT_IN_ENGINE { clean(t.choice.voice, LABEL_MAX) } else { "${clean(t.choice.voice, LABEL_MAX)}, ${clean(t.engine_name, LABEL_MAX)}" }
+    let tail = if t.by_agent { ", by an agent" } else { "" }
+    TakeCard {
+        id: t.id, name: name.clone(), meta: "$voice, ${speed_text(t.choice.speed)}, $quality$tail", length: take_clock(t.ms), levels: t.levels.clone()
+        heard: if on_air && t.ms > 0 { std.num.min(c.playback.at_ms.to_f32() / t.ms.to_f32(), 1.0) } else { 0.0 }
+        picked
+        badge: match t.fit {
+            .Current => .None
+            .OldWords => .Some(Badge { label: "Older text", tone: .Warn })
+            .OtherVoice => .Some(Badge { label: "Other voice or speed", tone: .Warn })
+        }
+        is_playing: playing
+        play: voice_button(.Secondary, if playing { "Pause $name" } else { "Play $name" }, true, if playing { .Pause } else { .Play(t.id) })
+        // The app refuses old words in the whole.
+        pick: voice_button(.Secondary, if picked { "Picked" } else { "Pick" }, !picked && t.fit != Fit.OldWords, .Pick(t.id))
+        delete: voice_button(.QuietDanger, "Delete", true, .AskDeleteTake(t.id))
+    }
+}

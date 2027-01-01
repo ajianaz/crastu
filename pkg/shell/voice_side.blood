@@ -1,0 +1,139 @@
+/// The right side of the Voice page, how the script is spoken, and the dialog that exports it.
+namespace shell
+
+/// Codes that the built-in voices speak, and a few more, as people call them.
+priv const LANGUAGE_NAMES: [(str, str); 40] = [
+    ("ar", "Arabic"), ("bg", "Bulgarian"), ("ca", "Catalan"), ("cs", "Czech"), ("da", "Danish"), ("de", "German"), ("el", "Greek"), ("en", "English"),
+    ("es", "Spanish"), ("et", "Estonian"), ("fi", "Finnish"), ("fr", "French"), ("he", "Hebrew"), ("hi", "Hindi"), ("hr", "Croatian"), ("hu", "Hungarian"),
+    ("id", "Indonesian"), ("it", "Italian"), ("ja", "Japanese"), ("jv", "Javanese"), ("ko", "Korean"), ("lt", "Lithuanian"), ("lv", "Latvian"), ("ms", "Malay"),
+    ("nl", "Dutch"), ("no", "Norwegian"), ("pl", "Polish"), ("pt", "Portuguese"), ("ro", "Romanian"), ("ru", "Russian"), ("sk", "Slovak"), ("sl", "Slovenian"),
+    ("su", "Sundanese"), ("sv", "Swedish"), ("th", "Thai"), ("tl", "Filipino"), ("tr", "Turkish"), ("uk", "Ukrainian"), ("vi", "Vietnamese"), ("zh", "Chinese"),
+]
+
+priv fn language_of(code: Option<str>) -> str {
+    let .Some(c) = code else { return "Automatic" }
+    for (known, name) in LANGUAGE_NAMES { if known == c { return name.clone() } }
+    clean(c, LABEL_MAX)
+}
+
+priv fn voice_select(c: VoiceState, list: VoiceList, label: str, options: Vec<str>, msgs: Vec<VoiceMsg>, selected: u64) -> VoiceSelect {
+    let (open, at): (bool, u64) = match c.list { .Some((l, at)) if l == list => (true, at), _ => (false, selected) }
+    VoiceSelect { list, label: label.clone(), msgs: [Msg.Voice(m.clone()) for m in msgs], selected, open, at, enabled: options.len() > 1, options: options.clone() }
+}
+
+priv fn voice_inspector(s: State, x: OpenVoice, now: VoiceChoice) -> VoiceInspector {
+    let c = s.voice
+    let here = place_on_screen(c)
+    let engine = engine_of(c.known, now.engine)
+    let is_built_in = now.engine == BUILT_IN_ENGINE
+    let features = match engine { .Some(e) => e.features.clone(), .None => ports.VoiceFeatures { voices: [], languages: [] } }
+    let single = c.for_paragraph && here is .Some
+    let own = match here { .Some(i) => x.paragraphs[i].own.clone(), .None => OwnVoice {} }
+    let languages: Vec<Option<str>> = [.None]
+    for l in features.languages { languages.push(.Some(l.clone())) }
+    // A paragraph has no word for "automatic": without its own it follows the project.
+    let at = languages.find_index({ l => l == now.language }) ?? 0
+    let voices = [v.clone() for v in features.voices]
+    if !voices.any({ v => v.id == now.voice }) { voices.push(ports.Voice { id: now.voice.clone(), name: now.voice.clone() }) }
+    VoiceInspector {
+        title: "Voice ${clean(now.voice, LABEL_MAX)}"
+        about: match engine { .Some(e) => if is_built_in { "${e.name} preset" } else { e.name.clone() }, .None => "This engine was deleted" }
+        scope: Choices {
+            title: "Applies to", about: "", selected: if single { 1 } else { 0 }
+            labels: ["Whole project", match here { .Some(i) => "Paragraph ${i + 1}", .None => "One paragraph" }]
+            enabled: here is .Some
+            msgs: [.Voice(.SetScope(false)), .Voice(.SetScope(true))]
+        }
+        reset: if single && !own.is_empty() { .Some(voice_button(.Secondary, "Use the project's voice", true, .UseProjectVoice)) } else { .None }
+        voice: voice_select(c, .Voice, "Voice", [clean(v.name, LABEL_MAX) for v in voices], [.SetVoice { engine: now.engine.clone(), voice: v.id.clone() } for v in voices], voices.find_index({ v => v.id == now.voice }) ?? 0)
+        speed: SpeedPart { shown: speed_text(now.speed), value: now.speed, slowest: features.slowest, fastest: features.fastest, enabled: features.fastest > features.slowest }
+        language: voice_select(c, .Language, "Language", [if l is .None && single { "As the project" } else { language_of(l) } for l in languages], [.SetLanguage(l.clone()) for l in languages], if single && own.language is .None { 0 } else { at })
+        quality: if single || !features.grades { .None } else {
+            .Some(voice_select(c, .Quality, "Quality", ["Balanced", "Fast draft", "Best"], [.SetQuality(.Balanced), .SetQuality(.Draft), .SetQuality(.Best)], match now.quality { .Balanced => 0, .Draft => 1, .Best => 2 }))
+        }
+        facts: [line("Output", "WAV, 48 kHz"), line("Loudness", "−14 LUFS"), line("Runs on", if is_built_in { "This computer" } else { runs_on(c.known, now.engine) })]
+        licence: match engine { .Some(e) => .Some(licence_part(e.licence)), .None => .None }
+    }
+}
+
+priv fn runs_on(k: VoiceSnapshot, engine: str) -> str {
+    for e in k.own {
+        if e.key == engine {
+            return match e.facts.spec { .Server { address, .. } => clean(server_origin(address) ?? "Your server", LABEL_MAX), .Program { .. } => "A program of yours" }
+        }
+    }
+    "Your engine"
+}
+
+priv fn licence_part(l: VoiceLicence) -> LicencePart {
+    let name = clean(l.name, LABEL_MAX)
+    let note = clean(l.note, 4 * DETAIL_MAX)
+    LicencePart {
+        title: match l.terms { .Unknown => "Commercial use unknown", .Allowed => "Commercial use allowed", .Conditional => "Conditional licence", .Denied => "Non-commercial licence" }
+        text: if note == "" { "Licence: $name." } else { "$name. $note" }
+        tone: terms_badge(l.terms).tone
+        link: licence_link(l)
+    }
+}
+
+priv fn form(m: ExportMsg) -> Msg { .Voice(.Form(m)) }
+
+/// `.None` while the dialog is closed.
+pub fn State.voice_export(s: State) -> Option<VoiceExportPart> {
+    let c = s.voice
+    let .Some(f) = c.export else { return .None }
+    let .Some(x) = open_voice(c) else { return .None }
+    let files: [VoiceFile; 3] = [.Wav, .Mp3, .M4a]
+    let busy = is_exporting_voice(c.known)
+    let lacking = [i + 1 for i in 0..x.paragraphs.len() if lacks_take(x.paragraphs[i])]
+    let other = [i + 1 for i in 0..x.paragraphs.len() if x.paragraphs[i].fit == Option.Some(Fit.OtherVoice)]
+    let notes: Vec<(Tone, str)> = []
+    if !lacking.is_empty() { notes.push((.Danger, "${numbered(lacking)} no take of its text yet. Generate all makes what is missing.")) }
+    if !other.is_empty() { notes.push((.Warn, "${numbered(other)} a take of another voice or speed. It is exported as it is.")) }
+    let (part, status, licences) = export_state(c, x.id)
+    let buttons: Vec<Button> = []
+    if busy { buttons.push(Button { enabled: !(c.known.export is .Some(e) && e.state is .Stopping), ..button(.Secondary, "Stop", form(.Stop)) }) }
+    if c.known.export is .Some(e) && e.project == x.id && e.state is .Done { .. } { buttons.push(button(.Secondary, "Show in folder", form(.Show))) }
+    buttons.push(button(.Secondary, "Close", form(.Close)))
+    buttons.push(Button { enabled: can_export(c), ..button(.Primary, if c.known.choosing { "Choosing a folder" } else { "Export" }, form(.Start)) })
+    .Some(VoiceExportPart {
+        title: "Export the voiceover"
+        about: "All ${plural(x.paragraphs.len(), "paragraph")} in one file, with the picked takes. You choose the folder."
+        file: Choices {
+            title: "Sound", about: "", labels: ["WAV", "MP3", "M4A"], selected: std.slice.find_index(files, { t => t == f.file }) ?? 0, enabled: !busy
+            msgs: [form(.SetFile(t)) for t in files]
+        }
+        missing: [why.clone() for t in files if file_problem(c.known, t) is .Some(why)]
+        switches: [
+            Switch { label: "Even loudness, −14 LUFS", on: f.even, enabled: !busy, msg: form(.SetEven(!f.even)) },
+            Switch { label: "Captions as SRT", on: f.srt, enabled: !busy, msg: form(.SetSrt(!f.srt)) },
+            Switch { label: "Captions as VTT", on: f.vtt, enabled: !busy, msg: form(.SetVtt(!f.vtt)) },
+        ]
+        notes, licences, part, status, buttons, close: form(.Close)
+    })
+}
+
+/// "Paragraph 3 has", or "Paragraphs 1, 2, 3 and 9 more have".
+priv fn numbered(places: Vec<u64>) -> str {
+    if places.len() == 1 { return "Paragraph ${places[0]} has" }
+    let shown = ["${places[i]}" for i in 0..std.num.min(places.len(), 5)]
+    if places.len() > 5 { return "Paragraphs ${std.text.join(shown, ", ")} and ${places.len() - 5} more have" }
+    let end = shown.len() - 1
+    "Paragraphs ${std.text.join([shown[i].clone() for i in 0..end], ", ")} and ${shown[end]} have"
+}
+
+/// The bar, how it goes, and under which licences the sound is.
+priv fn export_state(c: VoiceState, project: i64) -> (Option<f32>, Option<(Tone, str)>, Vec<Line>) {
+    let .Some(e) = c.known.export else { return (.None, .None, []) }
+    if e.project != project { return (.None, if is_exporting_voice(c.known) { .Some((.Neutral, "Another project is being exported.")) } else { .None }, []) }
+    match e.state {
+        .Running { part } => (.Some(part), .Some((.Neutral, "Exporting, ${(part * 100.0).to_u64()}%")), [])
+        .Stopping => (.Some(1.0), .Some((.Neutral, "Stopping")), [])
+        .Cancelled => (.None, .Some((.Neutral, "Stopped. Nothing was written.")), [])
+        .Failed { reason } => (.None, .Some((.Danger, clean(reason, 2 * DETAIL_MAX))), [])
+        .Done { files, licences } => (
+            .None, .Some((.Accent, "Saved ${std.text.join([clean(f, LABEL_MAX) for f in files], ", ")}")),
+            [line(clean(name, LABEL_MAX), "${clean(l.name, LABEL_MAX)}. ${clean(l.note, 4 * DETAIL_MAX)}") for (name, l) in licences]
+        )
+    }
+}
