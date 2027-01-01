@@ -13,9 +13,11 @@ pub struct Rasterizer {
     pub surface: Surface
     priv inks: Vec<Ink>
     priv pictures: Vec<Picture>
+    /// What the inks were made with.
+    priv fonts: str
 }
 
-pub fn Rasterizer.new() -> Rasterizer { Rasterizer { surface: Surface.new(0, 0), inks: [], pictures: [] } }
+pub fn Rasterizer.new() -> Rasterizer { Rasterizer { surface: Surface.new(0, 0), inks: [], pictures: [], fonts: "" } }
 
 /// What is left of a display list when everything is measured. Numbers point into the rasteriser.
 priv enum Step {
@@ -28,8 +30,32 @@ priv enum Step {
 /// picture cannot be had; `surface` then still holds the frame before.
 pub fn Rasterizer.draw(mut r: Rasterizer, frame: Frame, fonts: Fonts)
     needs { Frames, std.tasks.Tasks } fails { ports.Failure } {
-    if r.surface.width != frame.width || r.surface.height != frame.height {
-        r.surface = Surface.new(frame.width, frame.height)
+    let pictures = std.mem.take(mut r.pictures)
+    let got = try load_pictures(frame, mut pictures)
+    if got is .Ok(_) { paint(mut r, frame, pictures, fonts) }
+    r.pictures = move pictures
+    got?
+}
+
+/// The pictures `frame` shows, in the order of its operations. What is left of an earlier frame is used
+/// again.
+priv fn load_pictures(frame: Frame, mut pictures: Vec<Picture>) needs { Frames } fails { ports.Failure } {
+    let shown: u64 = 0
+    for op in frame.ops {
+        let .Asset { kind, asset, source_time, .. } = op else { continue }
+        if shown == pictures.len() { pictures.push(Picture {}) }
+        Frames.load(kind, asset, source_time, mut pictures[shown])?
+        shown += 1
+    }
+}
+
+/// Draws `frame` with its `pictures`.
+priv fn paint(mut r: Rasterizer, frame: Frame, pictures: [Picture], fonts: Fonts) needs { std.tasks.Tasks } {
+    let id = fonts.cache_id()
+    if r.surface.width != frame.width || r.surface.height != frame.height || r.fonts != id {
+        if r.surface.width != frame.width || r.surface.height != frame.height { r.surface = Surface.new(frame.width, frame.height) }
+        for ink in mut r.inks { ink.of = .None }
+        r.fonts = move id
     }
     let whole = bounds(r.surface)
     let steps: Vec<Step> = []
@@ -41,10 +67,8 @@ pub fn Rasterizer.draw(mut r: Rasterizer, frame: Frame, fonts: Fonts)
             .Fill { rect, color, opacity } => {
                 steps.push(.Fill { area: to_box(rect), color, alpha: alpha_of(color, opacity) })
             }
-            .Asset { kind, asset, rect, crop, source_time, opacity } => {
-                if shown == r.pictures.len() { r.pictures.push(Picture {}) }
-                Frames.load(kind, asset, source_time, mut r.pictures[shown])?
-                if place(r.pictures[shown], crop, rect, whole) is .Some(p) {
+            .Asset { rect, crop, opacity, .. } => {
+                if place(pictures[shown], crop, rect, whole) is .Some(p) {
                     let alpha = alpha_of(Rgba.rgb(0, 0, 0), opacity)
                     steps.push(.Shown { picture: shown, place: p, alpha })
                 }
@@ -63,14 +87,13 @@ pub fn Rasterizer.draw(mut r: Rasterizer, frame: Frame, fonts: Fonts)
     let inks = r.inks.slice_mut(0, runs.len())
     std.tasks.par_for_chunks_mut(mut inks, 1) { (i: u64, mut one: [Ink]) -> () =>
         let (op, line) = runs[i]
-        if frame.ops[op] is .Text { run } { make_ink(mut one[0], run, if line { run.outline } else { .None }, fonts, whole) }
+        if frame.ops[op] is .Text { run } { make_ink(mut one[0], run, line, fonts, whole) }
     }
     let width = r.surface.width.to_u64()
     if whole.x1 == 0 || whole.y1 == 0 { return }
     // What an opaque picture or colour hides needs no drawing.
     let first: Option<u64> = .None
-    for i in 0..steps.len() { if hides_all(steps[i], r.pictures, whole) { first = .Some(i) } }
-    let pictures = r.pictures.view_of()
+    for i in 0..steps.len() { if hides_all(steps[i], pictures, whole) { first = .Some(i) } }
     let written = r.inks.view_of()
     let pixels = r.surface.pixels.slice_mut(0, r.surface.pixels.len())
     std.tasks.par_for_chunks_mut(mut pixels, BAND * width * 4) { (n: u64, mut rows: [u8]) -> () =>

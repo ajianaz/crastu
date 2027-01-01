@@ -1,0 +1,80 @@
+/// The export side by side gives what one thread gives that does all in turn.
+namespace render
+
+/// What fails, and when.
+@derive(Copy)
+priv struct Trouble { load_from: f64 = 1.0e9, sound_from: u64 = std.u64.MAX }
+
+/// The pictures of the layer below, until the film is torn.
+priv layer Torn(t: Trouble): Frames needs { Frames } {
+    fn load(kind: AssetKind, asset: str, time: f64, mut out: Picture) fails { ports.Failure } {
+        if time >= t.load_from { fail ports.Failure { kind: .Internal, message: "the film is torn" } }
+        Frames.load(kind, asset, time, mut out)?
+    }
+}
+
+priv layer Hoarse(t: Trouble): Sound needs { Sound } {
+    fn read(from: u64, count: u64, rate: u32, mut out: Vec<f32>) fails { ports.Failure } {
+        if from >= t.sound_from { fail ports.Failure { kind: .Internal, message: "no voice" } }
+        Sound.read(from, count, rate, mut out)?
+    }
+}
+
+/// What came out, and what was written until then.
+@derive(Eq)
+priv struct Outcome { said: str, frames: Vec<Vec<u8>>, sound: Vec<f32>, pieces: Vec<u64>, left: bool, writers: u64 }
+
+/// Exports until `most` frames are done, with the writer broken at frame `broken`.
+priv fn outcome(c: Composition, f: Fonts, most: u64, broken: u64) -> Outcome
+    needs { ports.Media, MediaControl, Frames, Sound, std.sys.Fs, std.tasks.Tasks } {
+    MediaControl.break_at(broken)
+    let said = try {
+        match export(c, f, "out.mp4", SPEC, { (done, _all) -> bool => done < most })? { .Done { frames } => "$frames frames", .Cancelled => "cancelled" }
+    } catch {
+        ports.Failure { message, .. } => message,
+        e => e.message(),
+    }
+    Outcome {
+        said, frames: MediaControl.frames(), sound: MediaControl.sound(), pieces: MediaControl.pieces(),
+        left: (std.sys.Fs.exists("out.mp4") ?? true) || (std.sys.Fs.exists("out.mp4.partial") ?? true), writers: MediaControl.world().2,
+    }
+}
+
+@timeout(ms: 120000)
+test "an export side by side is the export in turn, also when it is stopped or fails" {
+    provide { std.sys.Host } {
+        let f = inter()?
+        let c = film_page()
+        // Each with what it says and the frames that are written.
+        let cases: [(Trouble, u64, u64, str, u64); 8] = [
+            (.{}, 1000, 1000, "90 frames", 90),
+            (.{}, 7, 1000, "cancelled", 7),
+            (.{}, 90, 1000, "cancelled", 90),
+            (.{}, 1000, 20, "disk full", 20),
+            (.{ load_from: 1.5 }, 1000, 1000, "the film is torn", 30),
+            // Of two failures the first one counts.
+            (.{ load_from: 1.5 }, 1000, 29, "disk full", 29),
+            (.{ load_from: 1.5 }, 1000, 30, "the film is torn", 30),
+            (.{ sound_from: 4410 }, 1000, 1000, "no voice", 4),
+        ]
+        for (trouble, most, broken, said, written) in cases {
+            let in_turn = provide {
+                std.sys.MemFs, std.tasks.Tasks.Deterministic, Direct, FakeMedia, FileFrames(1 << 20, 0, 0), Counting, Torn(trouble), Hoarse(trouble)
+            } {
+                assert std.tasks.Tasks.width() == 1
+                outcome(c, f, most, broken)
+            }
+            assert in_turn.said == said && in_turn.frames.len() == written
+            assert in_turn.writers == 0 && in_turn.left == (said == "90 frames")
+            // Often, because the order of the tasks changes.
+            for _ in 0u64..5 {
+                let side_by_side = provide {
+                    std.sys.MemFs, std.tasks.PoolTasks, Direct, FakeMedia, FileFrames(1 << 20, 0, 0), Counting, Torn(trouble), Hoarse(trouble)
+                } {
+                    outcome(c, f, most, broken)
+                }
+                assert side_by_side == in_turn
+            }
+        }
+    }
+}

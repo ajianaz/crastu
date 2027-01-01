@@ -30,6 +30,9 @@ film.still(order, fonts, at_us, 270, 480)?
 | `make`, `files`, `watched`, `subject` | The file, its name, and the export check, which sees every frame and sample that is written |
 | `player`, `playing`, `clock` | The player: what it is asked, its two tasks, and the clock for the picture |
 
+`make` and `judge` get the pictures, draw them, and check and write them side by side (`pkg/render/line.blood`).
+How long that takes, for a film of your own: `FILM_EXPORT=/path/film.mp4 blood test --release apps/film -k 'how long an export takes' --show-output`.
+
 What the preview promises and how to measure it: [docs/PREVIEW.md](../../docs/PREVIEW.md).
 
 `make` always reads the original. The player reads the proxy when the order has one.
