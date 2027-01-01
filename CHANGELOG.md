@@ -4,6 +4,19 @@ All notable changes are listed here, newest first. Versions stay below 1.0 until
 
 ## Unreleased
 
+What the first release holds. Crastu is now written in Blood (decision 42); the entries further down describe the Rust version before it.
+
+- **Dictation**: hold a key, talk, and the cleaned text lands in the app in front. Whisper runs on the Mac. Rules or the user's own language model clean the text, with a style per app and a word list. History with search, and the time from the key to the text.
+- **Voice**: a script becomes a voiceover with ten built-in voices (Supertonic 3), or with a server or program of the user. Takes to compare, numbers read aloud in Indonesian and English, export as WAV, M4A or MP3 with captions.
+- **Clip**: a long video becomes short clips with reasons, a crop that follows the speaker, captions word by word, and a check of every frame and sample before the file is done.
+- **Edit**: a timeline for video, voice, music and captions, with undo, a save after every edit, missing files and export. A clip opens as a project.
+- **Agents**: all of it over MCP, behind questions that the user answers.
+- **Private**: no account and no telemetry. The network is used for model downloads, for the update check, and for servers the user adds; one switch turns all of it off.
+
+Not in it: images and titles on the timeline, undo after a restart, cloning of voices, Windows. See `docs/KNOWN-ISSUES.md`.
+
+### Before, in Rust
+
 - Spike #35 slice 2 (`docs/spikes/render-gpu-measurements.md`, throwaway crate `spikes/render-gpu`): Vello on wgpu (Metal) and `vello_cpu` with Parley, headless, on an M2. 60 s at 30 fps with readback in 4.6 to 9.3 s on the GPU; GPU frames flip one pixel by one level in 1 to 2 of 120 frames once glyphs are scaled, `vello_cpu` was byte-identical in every run; what `Painter` and `TextLayout` must change; `cargo deny` and mobile `cargo check` pass. Proposed decision 41.
 - Render, slice 1 of #35 (`crastu-render`): motion as closed-form functions of time (cubic and back easings, analytic damped springs), a versioned composition and style data model (solid, image and video references, titles, captions with word highlight, pop-in and karaoke fill derived from word timings), `render_at(t)` over a `Painter` trait (display-list recorder and a rects-only software rasterizer for tests), a `TextLayout` trait with a fixed-advance test layout, and a SHA-256 content-hash frame key. No GPU, fonts or wall clock; the same frame in any order (display lists and software frames compare equal; there is no state between calls, so a seek test cannot fail by construction and guards against future caching). Spike note `docs/spikes/render-gpu-stack.md` on Vello and Parley for slice 2; decision 39.
 - Audio mixer, slice 1 of #33: the new engine crates `crastu-mix` and `crastu-loudness` (std only, safe code) with a timeline-to-events rule, clip gain with built-in de-click fades, gain automation, voice-over-music ducking that is a pure function of the sample position, a look-ahead true-peak limiter (4x oversampled estimate), BS.1770-4 integrated loudness with gating and `gain_to_target` (-14 LUFS social preset constant), a `PcmSource` trait and a keyed PCM cache. `Mixer::process` (the callback shape: no allocation or locks) and `Mixer::bounce` are the same code; tests show bit-identical output for block sizes 1, 64, 480, 4096 and random sizes, a live tap equal to the bounce, no clicks at cuts and fades, the limiter under its ceiling, and loudness within 0.1 LU of the 997 Hz sine calibration and of an independent reference on pink noise, with a bounce brought to -14 LUFS. Spike `docs/spikes/mixer-graph.md` and decision 40 chose our own graph over Firewheel (its offline and block-size behaviour was not tested). Not covered: the device callback itself and loudness of real music and voice.

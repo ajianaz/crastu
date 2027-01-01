@@ -31,10 +31,10 @@ Progress lives in the GitHub [milestones](https://github.com/ajianaz/crastu/mile
 | Phase | Outcome | Release | State | Still open |
 |---|---|---|---|---|
 | [P0 Foundation](#p0-foundation) | Workspace, core, agents, design system, shell | none | Built | Hands-on test on a Mac (#4, #7, #56) |
-| [P1 Dictation](#p1-dictation-macos--v01) | Hold a key, talk, text lands in any app | v0.1 | Partly | Hands-on test, latency, signed release, update check |
-| [P2 Voice](#p2-voice--v02) | Script to voiceover with presets and user engines | v0.2 | Started | Everything |
-| [P3 Auto-clipper](#p3-auto-clipper--v03) | Long video to short captioned clips | v0.3 | Partly | Hands-on test, moving crop, clips as timeline projects |
-| [P4 Editor](#p4-editor--v04) | Timeline editing, render and export | v0.4 | Parts only | Editor pages, autosave, tools |
+| [P1 Dictation](#p1-dictation-macos--v01) | Hold a key, talk, text lands in any app | v0.1 | Built | Hands-on test, latency on a Mac, signed release |
+| [P2 Voice](#p2-voice--v02) | Script to voiceover with presets and user engines | v0.2 | Built | Hands-on test, judging the voices by ear |
+| [P3 Auto-clipper](#p3-auto-clipper--v03) | Long video to short captioned clips | v0.3 | Built | Hands-on test, a 60-minute video on a Mac |
+| [P4 Editor](#p4-editor--v04) | Timeline editing, render and export | v0.4 | Built | Hands-on test, smooth playback on an M1 |
 | [P5 Windows](#p5-windows--v05) | Everything above on Windows | v0.5 | Not started, paused | Everything |
 | [v1.0](#v10) | Stable formats and tools, audited, documented | v1.0 | Not started | |
 | [Later](#later) | Dub, meetings, plugins, Linux, mobile, sync, cloning | | Ideas | |
@@ -81,17 +81,17 @@ The spikes of this phase are in `docs/spikes/`: ONNX Runtime, video in the UI, m
 
 | Area | Scope | Packages | State |
 |---|---|---|---|
-| Audio | Microphone at 16 kHz mono, level meter, a lost microphone is noticed | `native/mac_audio`, `pkg/dictation` | Built. Warm microphone with pre-roll: not started. Silero voice detection was dropped from the catalogue |
+| Audio | Microphone at 16 kHz mono, level meter, a lost microphone is noticed | `native/mac_audio`, `pkg/dictation` | Built, with a microphone that is ready before the key (off by default, because macOS then shows its microphone sign all the time). Silero voice detection was dropped from the catalogue |
 | Speech to text | Whisper Small and Large v3 Turbo through sherpa-onnx | `native/sherpa` | Built. Live partial text: cut (Whisper is not a streaming model). Cloud speech: not started |
 | Input | Hold or tap a key, paste with clipboard restore, typing as the fallback | `native/mac_input` | Built |
 | Permissions | Microphone, Accessibility, Input Monitoring: state and guides | `native/mac_input`, `pkg/shell` | Built |
-| Cleanup | Rules without a key; Anthropic or an OpenAI-compatible server with one; a style for the app in front; vocabulary | `pkg/cleanup`, `pkg/provider` | Built. The user cannot set a style per app |
-| Dictation UI | Pill, history with search, transcribe again, undo offer | `apps/crastu`, `pkg/shell`, `pkg/views` | Built. Settings per app: not started |
+| Cleanup | Rules without a key; Anthropic or an OpenAI-compatible server with one; a style for the app in front; vocabulary | `pkg/cleanup`, `pkg/provider` | Built, with a style per app that the user can set |
+| Dictation UI | Pill, history with search, transcribe again, undo offer | `apps/crastu`, `pkg/shell`, `pkg/views` | Built. Each dictation shows how long it took from the key to the start of the paste |
 | Memory | Full-text search over the history | `pkg/store` | Built. Embedded memory: cut |
 | MCP | `dictation_history_search`, `transcribe_file` | `pkg/tools` | Built. `moments_search`: not started |
-| Packaging | App bundle | `scripts/bundle-mac.sh` | Partly. Signed and notarised `.dmg` and the update check: not started |
+| Packaging | App bundle, update check | `scripts/bundle-mac.sh`, `scripts/release-mac.sh`, `pkg/update` | Built: the check tells about a new version and never installs one. A signed and notarised `.dmg` needs the owner's Apple certificate |
 
-**Exit criteria** (none is met yet)
+**Exit criteria** (1 to 4 need a Mac. Of 5 the quick start, the known issues and the release notes exist)
 
 1. Works in VS Code, Chrome, Slack, Terminal, Notes and Mail without losing the clipboard.
 2. Target latency: under 1 s from key-up to text for a 10-second utterance with Whisper Small on an M1 (measured and recorded; a miss is a decision, not a silent slip).
@@ -103,19 +103,20 @@ The spikes of this phase are in `docs/spikes/`: ONNX Runtime, video in the UI, m
 
 **Goal:** turn a script into a voiceover with built-in presets or an engine the user brings.
 
-**State:** started on 2027-01-01 ([LANES.md](LANES.md)). Nothing is in the app yet.
+**State:** built on 2027-01-01. On Linux an Indonesian script was typed, spoken by the real model, played and exported, and Whisper heard the exported words as they were written. Nobody has listened to the voices on a Mac yet.
 
 **Licence of the Supertonic weights**, read on 2027-01-01: OpenRAIL-M. Commercial use and redistribution are allowed (section 4) when its use restrictions are passed on, a copy of the licence comes along, and notices stay. Crastu downloads the files at a pinned revision, and shows the licence and its restrictions before the download. One restriction matters to users: generated speech must be disclosed as machine generated.
 
-| Area | Scope |
-|---|---|
-| Contract | A synthesizer service with capabilities (presets, languages, streaming, cloning) |
-| Built-in | Supertonic 3, 10 presets, through sherpa-onnx; labelled Conditional (OpenRAIL-M) |
-| User engines | Local server (OpenAI speech API or Crastu engine protocol), cloud with the user's key, command engine; the user declares the licence, the UI shows it (decision 7) |
-| Voice studio | Script editor, voice and speed per paragraph, takes with compare and pick, regenerate one line |
-| Export | WAV and MP3, loudness normalisation, SRT from the script timing |
-| Memory | Remembers preferred voices and settings per project |
-| MCP | `tts_generate`, `voice_list`, `voice_take_pick` |
+| Area | Scope | Packages | State |
+|---|---|---|---|
+| Contract | A synthesizer service with its languages, voices and speeds | `pkg/ports` | Built. No streaming, no cloning |
+| Built-in | Supertonic 3, 10 presets, through sherpa-onnx; labelled Conditional (OpenRAIL-M) | `native/sherpa`, `pkg/models` | Built, with the official weights (401 MB) |
+| User engines | A server with the OpenAI speech interface, or a program; the user declares the licence and the UI shows it (decision 7) | `pkg/voice`, `pkg/provider` | Built. The Crastu engine protocol: cut, a program does the same |
+| Voice studio | Script editor, voice and speed per paragraph, takes with compare and pick, regenerate one line | `pkg/shell`, `pkg/views`, `apps/studio` | Built. 2000 paragraphs and 30 minutes of sound per project |
+| Reading aloud | Numbers, money, dates and units in words, Indonesian and English | `pkg/utterance` | Built; its limits are in the package's README |
+| Export | WAV, M4A and MP3 at −14 LUFS, SRT from the script timing | `apps/voiceover` | Built. MP3 needs an installed FFmpeg |
+| Memory | Voice and settings per project | `pkg/voice` | Built |
+| MCP | `tts_generate`, `voice_list`, `voice_take_pick` | `pkg/voice` | Built. Engines of the user are closed to agents until the user opens them |
 
 **Exit criteria**
 
@@ -133,15 +134,15 @@ The spikes of this phase are in `docs/spikes/`: ONNX Runtime, video in the UI, m
 | Reading a video | Cuts, words with times, sounds, faces, text in the picture | `pkg/ingest`, `native/mac_vision`, `native/sherpa` | #28 | Built, closed. Faces, text and named sounds need macOS |
 | Proxies | Smaller copies for the preview | `pkg/proxy` | #32 | Built, closed |
 | Scoring | The user's language model, or rules without one; earlier decisions count | `pkg/clipper` | #31 | Built, closed |
-| Framing | One or two faces, or the whole picture | `apps/film` | | Partly. One still crop per shot; a crop that follows a face is not started |
+| Framing | One or two faces, or the whole picture | `apps/film` | | Built: the crop follows a face smoothly, and cuts to the other person where panning would be too fast. Films read before this need "Look for faces again" for the best result |
 | Captions | Three styles, word by word, clear of what apps cover | `pkg/render` | #35 | Built, closed. No coloured emoji, and no shaping for Arabic, Hindi or Thai |
 | Preview | Plays the clip as it will be exported, 30 frames a second or more | `apps/film` | #40 | Built, closed. Speed on a Mac is not measured ([PREVIEW.md](PREVIEW.md)) |
 | Export | 9:16, 1:1 and 16:9, loudness at −14 LUFS, a check of every frame and sample | `apps/film`, `pkg/check` | #29 | Built, closed |
 | Clip page | Suggestions with reasons, preview, accept or reject, cut by words, batch export | `apps/clips`, `pkg/shell`, `pkg/views` | | Built |
-| Timeline projects | Each clip saved as an editable project | `pkg/timeline`, `apps/film` | | Core built: a clip becomes a project with the same picture and sound. The app does not save one yet |
+| Timeline projects | Each clip saved as an editable project | `pkg/timeline`, `apps/film`, `apps/editor` | | Built: "Edit as project" on the Clip page |
 | MCP | `asset_import`, `asset_facts`, `clip_suggest`, `clip_list`, `clip_accept`, `clip_reject`, `clip_move`, `export_check`, `clip_export` | `pkg/ingest`, `pkg/clipper`, `pkg/check`, `apps/clips` | | Built |
 
-**Exit criteria** (1 and 2 are covered by tests and the run on Linux, but not yet with a 60-minute video on a Mac; 3 is not started)
+**Exit criteria** (1 and 2 are covered by tests and the run on Linux, but not yet with a 60-minute video on a Mac; 3 is covered by tests)
 
 1. A 60-minute talking-head video yields ranked candidates; a 1-minute clip exports with reframing and captions.
 2. Without any provider, heuristics still produce usable suggestions.
@@ -233,5 +234,5 @@ Not scheduled. Each idea gets a design and a decision before it moves into a pha
 | macOS permissions confuse users, and macOS 27.3 split the one for pasting | Dictation looks broken | Onboarding checks each permission live; the 27.3 steps are in [MAC-TEST.md](MAC-TEST.md) |
 | The app is not signed with an Apple certificate | macOS blocks the first start and asks for permissions again after each build | A signing identity before v0.1 |
 | No FFmpeg is shipped | Some formats cannot be read on a Mac without it | Apple's frameworks first, a clear message otherwise; shipping an LGPL build is open (decision 37) |
-| Supertonic upstream archived | Cannot update or redistribute | Confirm the licence before P2; a synthesizer contract allows a replacement |
+| Supertonic upstream archived | No updates | The licence allows passing it on, the files are pinned by hash, and a synthesizer contract allows a replacement |
 | No commercially clean cloning model in the installer | Feature gap against other apps | Keep cloning user-installed with licence badges (decision 7) |

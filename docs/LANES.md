@@ -88,7 +88,7 @@ Two lanes joined the parts, both merged:
 
 The owner asked on 2027-01-01 to finish P1 to P4, tested without a Mac as far as that goes. So the voice studio is no longer paused.
 
-Wave 8, at the same time:
+Wave 8, at the same time (merged):
 
 | Lane | Branch | Owns | Delivers |
 |---|---|---|---|
@@ -97,7 +97,14 @@ Wave 8, at the same time:
 | Crop | `feat/follow-crop` | `apps/film` (framing) | A crop that follows a face |
 | Editor session | `feat/editor-session` | `pkg/timeline`, `apps/editor`, `apps/film/project.blood` | A clip saved as a project, autosave, export, and the tools `timeline_get`, `timeline_apply_edits`, `export_render` |
 
-Wave 9, on top of it: the Voice page and the Editor page from the design boards (Screen 3 and Screen 5), the wiring in `apps/crastu`, and the voice tools. Then the whole is tried in its real window on Linux, and one macOS run ends it.
+Wave 9, on top of it (merged):
+
+| Lane | Branch | Owns | Delivers |
+|---|---|---|---|
+| Voice page | `feat/voice-page` | `apps/studio`, the Voice parts of `pkg/shell` and `pkg/views` | Projects, script, takes, engines of the user, export, and the voice tools in the app |
+| Edit page | `feat/editor-page` | The Edit parts of `pkg/shell` and `pkg/views`, `apps/crastu/edit_*.blood` | Timeline, viewer, media, captions, export, one player for three pages |
+
+Each lane had an independent review and a second one of its fixes. Afterwards the whole was tried in its real window on Linux.
 
 **What stays for the owner:** the hands-on test on a Mac, the Apple certificate with the signed and notarised release, and the judgement of voices by ear. A phase is only closed when its exit criteria in [ROADMAP.md](ROADMAP.md) are met, those included.
 
