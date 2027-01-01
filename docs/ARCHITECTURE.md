@@ -128,12 +128,18 @@ Exports run one after the other. After a restart nothing goes on by itself.
 | `job_cancel` | Change | no | `pkg/agents/tools.blood` |
 | `dictation_history_search`, `transcribe_file` | Read | yes | `pkg/tools` |
 | `asset_facts` | Read | yes | `pkg/ingest/tools.blood` |
+| `asset_import` | Change | yes | `pkg/ingest/import_tool.blood` |
 | `clip_list` | Read | yes | `pkg/clipper/tools.blood` |
 | `clip_suggest` | Change | yes | `pkg/clipper/tools.blood` |
 | `clip_accept`, `clip_reject`, `clip_move` | Change | no | `pkg/clipper/tools.blood` |
+| `clip_export` | Change | yes | `pkg/clipper/export_tool.blood` |
 | `export_check` | Read | no | `pkg/check/tool.blood` |
 
 An agent sees only the jobs it started. What `transcribe_file` heard stays in memory and is never stored.
+
+An import and an export are orders to the worker of the Clip page (`apps/clips/errands.blood`), not jobs of their own beside it: same line, same check, shown on the page. Each gets an id of its own for `job_status` and `job_cancel`, because a film is read in several jobs and an export that waits has none yet.
+
+`transcribe_file` and `asset_import` take a path (`pkg/agents/files.blood`). Links are resolved before the question, and the identity of the file goes with it, so another file at that path is refused after the yes. An export or a check for an agent is tied to the file whose content was read (`apps/clips/own_file.blood`); one that was only touched or copied back is read as a whole to compare. `ingest.OnlyThis` looks at the file around every opening, and only a swap there and back between two looks stays unnoticed. What is missing or cannot be used is asked about too, and has one answer. So neither an unpaired agent nor one that is refused learns what is on the disk.
 
 ## Where data is
 

@@ -21,6 +21,9 @@ pub struct Order {
     /// Empty until the file was found.
     pub asset: str = ""
     pub fingerprint: str = ""
+    /// What the user said yes to, until the file was found.
+    @std.Json(omit_empty: true)
+    agreed: Option<agents.AgreedFile> = .None
 }
 
 /// Reads the file at `path`, as far as that is not done. Poll `jobs.Queue` for the jobs whose `Order`
@@ -28,6 +31,17 @@ pub struct Order {
 pub fn import(path: str, language: Option<str>) -> core.Id<core.Job> needs { jobs.Queue } fails { ports.Failure } {
     let order = Order { path: path.clone(), language: language.clone() }
     if running(FIND, order) is .Some(id) { return id }
+    jobs.Queue.submit(FIND, .Cpu, std.json.encode(order))?
+}
+
+/// As `import`, for the file that the user allowed an agent to import. When another one is in its place
+/// by then, the job fails and nothing of it is kept.
+pub fn import_agreed(file: agents.AgreedFile) -> core.Id<core.Job> needs { jobs.Queue } fails { ports.Failure } {
+    let order = Order { path: file.path.clone(), agreed: .Some(file.clone()) }
+    if running(FIND, order) is .Some(id) {
+        if jobs.Queue.job(id) is .Some(j) && order_of(j) == .Some(order.clone()) { return id }
+        fail ports.Failure { kind: .Internal, message: "Crastu is looking at this file already. Try again in a moment" }
+    }
     jobs.Queue.submit(FIND, .Cpu, std.json.encode(order))?
 }
 
@@ -182,9 +196,10 @@ priv fn do_job(job: jobs.Job) -> str needs {
     let .Some(order) = order_of(job) else { fail ports.Failure { kind: .Internal, message: "The job has no order" } }
     if jobs.Queue.is_cancelled(job.id) { return DONE }
     if job.kind == FIND {
-        let .Some(a) = find_asset(order.path) { share => go_on(r, (share * 1000.0).to_u64(), 1000) }? else { return DONE }
+        let .Some(a) = find_agreed(order.path, order.agreed) { share => go_on(r, (share * 1000.0).to_u64(), 1000) }? else { return DONE }
         order.asset = a.id.uuid.text()
         order.fingerprint = a.fingerprint.clone()
+        order.agreed = .None
         submit_missing(r, order, [.Probe])?
         return std.json.encode(order)
     }
@@ -207,13 +222,13 @@ priv fn do_job(job: jobs.Job) -> str needs {
 priv fn run_stage(r: Run, stage: ports.FactStage, order: Order) -> str needs {
     jobs.Queue, ports.Media, ports.WordFinder, ports.PictureSense, ports.SoundSense, sql.Db, std.sys.Fs
 } fails { ports.Failure, sql.Error } {
-    check_unchanged(order)?
+    let only = check_unchanged(order)?
     let known = facts(order.fingerprint)?
     if known is .Some(f) {
         // A copy of the file was faster.
         if f.done.contains(stage) { submit_missing(r, order, after(stage))?; return DONE }
     }
-    let found: Option<str> = try { find_facts(r, stage, order.path, known, order.language)? } catch {
+    let found: Option<str> = try { provide { OnlyThis(only) } { find_facts(r, stage, order.path, known, order.language)? } } catch {
         ports.Failure { kind, message } => {
             // The recogniser fails when it is told to stop in the middle.
             if jobs.Queue.is_cancelled(r.job) { return DONE }
@@ -225,7 +240,7 @@ priv fn run_stage(r: Run, stage: ports.FactStage, order: Order) -> str needs {
     }
     let .Some(data) = found else { return DONE }
     // What was read while the file changed belongs to no content.
-    check_unchanged(order)?
+    let _ = check_unchanged(order)?
     let _ = save_stage(order.fingerprint, stage, data)?
     submit_missing(r, order, after(stage))?
     DONE
@@ -257,7 +272,9 @@ priv fn submit_once(r: Run, kind: str, order: Order) needs { jobs.Queue } fails 
     if jobs.Queue.is_cancelled(r.job) { let _ = jobs.Queue.cancel(id) }
 }
 
-priv fn check_unchanged(order: Order) needs { sql.Db, std.sys.Fs } fails { ports.Failure, sql.Error } {
+/// The file whose content the order is about.
+priv fn check_unchanged(order: Order) -> Pinned needs { sql.Db, std.sys.Fs } fails { ports.Failure, sql.Error } {
     let .Some(a) = asset_at(order.path)? else { fail ports.Failure { kind: .Internal, message: "The file is not imported any more" } }
     if a.fingerprint != order.fingerprint || identity(order.path)? != a.file { fail changed() }
+    Pinned { path: a.path.clone(), file: a.file }
 }

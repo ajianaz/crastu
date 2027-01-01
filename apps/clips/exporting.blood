@@ -53,7 +53,7 @@ priv fn next_export(mut b: Book, folder: str) needs { Board, jobs.Queue, sql.Db,
 priv fn begin_export(mut b: Book, e: Errand, folder: str) -> Running
     needs { Board, jobs.Queue, sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, ports.Failure } {
     let (at, link) = clip_at(b, e.clip)?
-    let piece = piece_of(b, at, link, e.format, e.captions)?
+    let piece = if e.agent is .Some(_) { piece_for_agent(b, at, link, e.format, e.captions)? } else { piece_of(b, at, link, e.format, e.captions)? }
     let name = file_name(b.films[at].path, link.title, e.format)
     // What is made is in a folder of its own until it is finished. The database has its name first, so
     // that a crash leaves nothing behind that nobody knows.
@@ -196,9 +196,11 @@ priv fn take_export(mut b: Book, ticket: u64, result: Result<Made, ports.Failure
 }
 
 /// The one that runs and all that wait. It needs no database, so it always works.
-priv fn cancel_exports(mut b: Book) needs { jobs.Queue } {
-    for e in std.mem.take(mut b.line) { b.ended.push(Ended { errand: e.clone(), state: "cancelled" }) }
-    if b.running.clone() is .Some(r) && !r.cancelled {
+priv fn cancel_exports(mut b: Book) needs { jobs.Queue } { cancel_some(mut b) { _ => true } }
+
+priv fn cancel_some(mut b: Book, which: Errand -> bool) needs { jobs.Queue } {
+    for e in std.mem.take(mut b.line) { if which(e) { b.ended.push(Ended { errand: e.clone(), state: "cancelled" }) } else { b.line.push(e.clone()) } }
+    if b.running.clone() is .Some(r) && !r.cancelled && which(r.errand) {
         let _ = jobs.Queue.cancel(r.job)
         r.cancelled = true
         b.ended.push(Ended { errand: r.errand.clone(), state: "cancelled" })

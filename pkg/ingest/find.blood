@@ -16,11 +16,19 @@ priv fn database(e: sql.Error) -> ports.Failure {
 /// share that is done of the one thing that takes long: reading the whole file. That is needed only
 /// when another content has the same quick key.
 priv fn find_asset(path: str, go_on: f32 -> bool) -> Option<Asset>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ports.Failure, sql.Error } { find_agreed(path, .None, go_on)? }
+
+/// As `find_asset`. Fails when `agreed` is another file than the one at `path`, or was written to since.
+priv fn find_agreed(path: str, agreed: Option<agents.AgreedFile>, go_on: f32 -> bool) -> Option<Asset>
     needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ports.Failure, sql.Error } {
+    // Everything below is about this very file, and so is each stage: see `check_unchanged`.
     let file = identity(path)?
+    if agreed is .Some(a) && !(a.dev == file.device && a.low == file.inode && a.bytes == file.size && a.modified_ns == file.modified_ns) {
+        fail ports.Failure { kind: .Unsupported, message: agents.UNUSABLE }
+    }
     let here = asset_at(path)?
     if here is .Some(a) { if a.file == file { return .Some(a.clone()) } }
-    let quick = quick_key(path, file.size)?
+    let quick = quick_key(path, file)?
     if same_file(file, quick)? is .Some(a) {
         // Renamed or moved on its disk, or another name for one file.
         return keep_asset(path, file, Name { fingerprint: a.fingerprint, quick, claim: .Known }, go_on)?
@@ -54,7 +62,7 @@ priv fn same_file(file: Identity, quick: str) -> Option<Asset> needs { sql.Db } 
 /// The content with the quick key and the full hash of the file, or a new one.
 priv fn named_by_all(path: str, file: Identity, quick: str, go_on: f32 -> bool) -> Option<Name>
     needs { sql.Db, std.sys.Fs } fails { ports.Failure, sql.Error } {
-    let .Some(full) = full_hash(path, file.size, go_on)? else { return .None }
+    let .Some(full) = full_hash(path, file, go_on)? else { return .None }
     let fingerprint = "$quick-${full[0..16]}"
     for c in sql"SELECT fingerprint, full_hash FROM contents WHERE quick = $quick".query_as<ContentRow>()? {
         let theirs = match c.full_hash {
@@ -96,7 +104,7 @@ priv fn confirm(fingerprint: str, go_on: f32 -> bool) -> Read needs { sql.Db, st
 
 priv fn unchanged_hash(a: Asset, go_on: f32 -> bool) -> Read needs { std.sys.Fs } fails { ports.Failure } {
     if identity(a.path)? != a.file { return .Unknown }
-    let .Some(full) = full_hash(a.path, a.file.size, go_on)? else { return .Stopped }
+    let .Some(full) = full_hash(a.path, a.file, go_on)? else { return .Stopped }
     if identity(a.path)? != a.file { .Unknown } else { .Same { full } }
 }
 
@@ -177,9 +185,9 @@ priv fn now_at(a: Asset, quick: str, full: Option<str>, go_on: f32 -> bool) -> N
     try {
         let now = identity(a.path)?
         if now == a.file { return .Itself }
-        if quick_key(a.path, now.size)? != quick { return .Other }
+        if quick_key(a.path, now)? != quick { return .Other }
         let .Some(known) = full else { return .Itself }
-        match full_hash(a.path, now.size, go_on)? {
+        match full_hash(a.path, now, go_on)? {
             .Some(h) => if h == known { .Itself } else { .Other }
             .None => .Stopped
         }

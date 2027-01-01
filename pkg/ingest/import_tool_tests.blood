@@ -1,0 +1,139 @@
+namespace ingest
+
+priv layer Started: Imports {
+    /// Says what it was given.
+    fn start(file: agents.AgreedFile) -> Importing fails { ports.Failure } {
+        if file.path.contains("busy") { fail ports.Failure { kind: .Internal, message: "not now" } }
+        let job = std.Uuid.parse("0193a7e2-0000-7000-8000-000000000001") catch { _ => fail changed() }
+        Importing { job, asset: if file.path.contains("slow") { .None } else { .Some("id") } }
+    }
+}
+
+priv fn named(path: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("path", as_value(path))
+    o.finish()
+}
+
+/// What the person is asked, with what goes with the question.
+priv fn question(path: str) -> std.json.Value needs { agents.Toolbox } fails { agents.ToolError } { agents.Toolbox.prepare(IMPORT, named(path))? }
+
+priv fn path_in(v: std.json.Value) -> str { if v.get_view("path") is .Some(.Str { value }) { value.clone() } else { "" } }
+
+/// After a yes.
+priv fn said_yes(asked: std.json.Value) -> str needs { agents.Toolbox } {
+    match try agents.Toolbox.call(IMPORT, asked) { .Ok(v) => v.encode(), .Err(e) => e.text() }
+}
+
+priv fn bring(path: str) -> str needs { agents.Toolbox } {
+    match try question(path) { .Ok(q) => said_yes(q), .Err(e) => e.text() }
+}
+
+test "an agent imports the very file that the person agreed to" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-import")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let own = std.path.join(dir, "data")
+        std.sys.Fs.create_dir(own)?
+        provide { NoTools, Started, ImportTool(own) } {
+            let spec = agents.checked_specs(agents.Toolbox.specs())?[0].clone()
+            assert spec.risk == .Change && spec.asks && spec.jobs is .Starts
+            let film = std.path.join(dir, "talk.MP4")
+            std.sys.write_text(film, "film 5")?
+            let begun = r#"{"job":"0193a7e2-0000-7000-8000-000000000001","asset":"id"}"#
+            assert bring(film) == begun
+            // The person sees where a link leads.
+            std.sys.Fs.symlink(film, std.path.join(dir, "link.mp4"))?
+            let asked = question(std.path.join(dir, "link.mp4"))?
+            assert path_in(asked) == film && said_yes(asked) == begun
+            let slow = std.path.join(dir, "slow.mov")
+            std.sys.write_text(slow, "film 5")?
+            assert bring(slow) == r#"{"job":"0193a7e2-0000-7000-8000-000000000001"}"#
+            let busy = std.path.join(dir, "busy.mov")
+            std.sys.write_text(busy, "film 5")?
+            assert bring(busy) == "not now"
+
+            // Another file in its place, and the same one with more in it.
+            let first = question(film)?
+            std.sys.write_text(std.path.join(dir, "other.mp4"), "film 5")?
+            std.sys.Fs.rename(std.path.join(dir, "other.mp4"), film)?
+            assert said_yes(first) == agents.UNUSABLE
+            let second = question(film)?
+            std.sys.write_text(film, "film 500")?
+            assert said_yes(second) == agents.UNUSABLE
+            // A path that was never asked about.
+            assert said_yes(named(film)) == agents.UNUSABLE
+        }
+    }
+}
+
+test "what cannot be imported is asked about like the rest, and has one answer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("crastu-import")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let own = std.path.join(dir, "data")
+        std.sys.Fs.create_dir(own)?
+        std.sys.Fs.create_dir(std.path.join(own, "deep"))?
+        std.sys.Fs.create_dir(std.path.join(dir, "folder.mp4"))?
+        std.sys.write_text(std.path.join(own, "deep/mine.mp4"), "film 5")?
+        std.sys.write_text(std.path.join(dir, "notes.txt"), "film 5")?
+        std.sys.Fs.symlink(std.path.join(dir, "notes.txt"), std.path.join(dir, "notes.mp4"))?
+        std.sys.Fs.symlink(own, std.path.join(dir, "way"))?
+        provide { NoTools, Started, ImportTool(own) } {
+            for name in ["gone.mp4", "folder.mp4", "notes.mp4", "data/deep/mine.mp4", "way/deep/mine.mp4"] {
+                let asked = question(std.path.join(dir, name))?
+                assert path_in(asked).starts_with(dir) && said_yes(asked) == agents.UNUSABLE
+            }
+            // What is wrong with the text alone is said at once, whether there is a file or not.
+            let types = bring(std.path.join(dir, "notes.txt"))
+            assert types.contains("has to name a video") && types == bring(std.path.join(dir, "gone.txt")) && types == bring(dir)
+            for odd in ["talk.mp4", "./talk.mp4", "~/talk.mp4", "", "/a\0.mp4"] { assert bring(odd).contains("full path") }
+            let long = "/"
+            for _ in 0..500 { long.push("a") }
+            assert bring("$long.mp4").contains("too long")
+            let extra = std.json.decode<std.json.Value>(r#"{"path":"/a.mp4","folder":"/b"}"#)?
+            assert (try agents.Toolbox.prepare(IMPORT, extra)).is_err() && (try agents.Toolbox.prepare(IMPORT, std.json.Value.parse("{}")?)).is_err()
+        }
+        // Without its own folder nothing can be told apart.
+        let film = std.path.join(dir, "talk.mp4")
+        std.sys.write_text(film, "film 5")?
+        provide { NoTools, Started, ImportTool(std.path.join(dir, "nowhere")) } { assert bring(film) == agents.UNUSABLE }
+    }
+}
+
+test "a file that is swapped once the import began is not taken in" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, sql.sqlite.Memory,
+        jobs.Queue.Live, Cinema, Ears, Senses, Desk.Live, OtherWork, Ingester
+    } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-import")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = std.path.join(std.sys.Fs.resolve(tmp.path())?, "a.mp4")
+        std.sys.write_text(path, "film 20")?
+        let assert .Some(agreed) = agents.file_now(path)
+        let late = import_agreed(agreed)?
+        // Asking twice is one job, which the user's own import of that path joins.
+        assert import_agreed(agreed)? == late && import(path, .None)? == late
+        std.sys.write_text("$path.new", "film 30")?
+        std.sys.Fs.rename("$path.new", path)?
+        let assert .Some(now) = agents.file_now(path)
+        assert (try import_agreed(now)) is .Err(e) && e.message.contains("already")
+        scope {
+            let work = fork { serve() }
+            defer std.tasks.Task.join_ok(move work)
+            let queue = fork { jobs.run_jobs(.{ cpu: 2, gpu: 2 }) }
+            defer std.tasks.Task.join_ok(move queue)
+            defer jobs.Queue.close()
+            defer Desk.close()
+            wait_idle()
+            let assert .Some(j) = jobs.Queue.job(late)
+            assert j.status is .Failed { reason } && reason.contains(agents.UNUSABLE)
+            let again = import_agreed(now)?
+            wait_idle()
+            assert jobs.Queue.job(again) is .Some(k) && k.status is .Done { .. } && asset_at(path)? is .Some(_)
+        }
+    }
+}

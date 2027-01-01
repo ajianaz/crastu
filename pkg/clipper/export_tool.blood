@@ -1,0 +1,82 @@
+/// `clip_export`: an agent asks for the file of an accepted clip, and the person is asked each time.
+namespace clipper
+
+/// A clip as the person is asked about it. It goes with its question, so that a clip which changed since
+/// is not exported.
+@derive(Eq, std.Json)
+pub struct Exportable {
+    pub clip: i64
+    pub title: str
+    /// The name of the video's file, without its folder.
+    pub film: str
+    pub start_us: u64
+    pub end_us: u64
+}
+
+/// How the clip is to look: one of `FORMATS` and one of `CAPTIONS`.
+@derive(Eq)
+pub struct ExportLook { pub format: str, pub captions: str }
+
+pub const FORMATS: [str; 3] = ["9:16", "1:1", "16:9"]
+pub const CAPTIONS: [str; 4] = ["bold", "highlight", "karaoke", "none"]
+
+/// What the tool needs from the app. A failure's message goes to the agent.
+pub service ClipExports {
+    /// `.None` when there is no such clip.
+    fn about(clip: i64) -> Option<Exportable> fails { ports.Failure };
+    /// As the page exports now.
+    fn look() -> ExportLook;
+    /// Puts the clip in the line of the page's exports and returns what `job_status` takes. Fails unless
+    /// it is accepted and still as `clip` says. A P0 finding stops it: only the user can export anyway.
+    fn export(clip: Exportable, look: ExportLook) -> std.Uuid fails { ports.Failure };
+}
+
+priv const EXPORT: str = "clip_export"
+
+priv const ABOUT_EXPORT: str = "Export an accepted clip as a video file into the user's folder for clips. A serious problem (P0) stops it, and then only the user can export it anyway, in the window. The agent gets a job: job_status has the progress, and at the end the name of the file and what the check found."
+
+priv const EXPORT_ARGS: str = r#"{"type":"object","additionalProperties":false,"required":["clip"],"properties":{"clip":{"type":"integer","description":"The id of the clip, from clip_list."},"format":{"type":"string","enum":["9:16","1:1","16:9"],"description":"As the user's page has it when left out."},"captions":{"type":"string","enum":["bold","highlight","karaoke","none"],"description":"As the user's page has it when left out."}}}"#
+
+/// Adds the tool to the ones below it.
+pub layer ExportTool: agents.Toolbox needs { agents.Toolbox, ClipExports } {
+    fn specs() -> Vec<agents.ToolSpec> {
+        let all = agents.Toolbox.specs()
+        all.push(agents.ToolSpec { asks: true, jobs: .Starts, ..tool(EXPORT, ABOUT_EXPORT, .Change, EXPORT_ARGS) })
+        all
+    }
+    fn prepare(name: str, args: std.json.Value) -> std.json.Value fails { agents.ToolError } {
+        if name != EXPORT { return agents.Toolbox.prepare(name, args)? }
+        agents.only_args(args, ["clip", "format", "captions"])?
+        let clip = clip_arg(args)?
+        let now = ClipExports.look()
+        let format = choice_of(args, "format", FORMATS, now.format)?
+        let captions = choice_of(args, "captions", CAPTIONS, now.captions)?
+        // That a clip is not there, or is not accepted, is told after a yes.
+        let about = ClipExports.about(clip) catch { f => fail .Failed { message: f.message } }
+        let shown = std.json.object()
+        shown.push("clip", value_of("$clip"))
+        if about is .Some(x) {
+            shown.push("title", .Str { value: x.title.clone() })
+            shown.push("film", .Str { value: x.film.clone() })
+        }
+        shown.push("format", .Str { value: format })
+        shown.push("captions", .Str { value: captions })
+        if about is .Some(x) { shown.push(agents.HELD, value_of(std.json.encode(x))) }
+        shown.finish()
+    }
+    fn call(name: str, args: std.json.Value) -> std.json.Value fails { agents.ToolError } {
+        if name != EXPORT { return agents.Toolbox.call(name, args)? }
+        let held = args.get_view(agents.HELD) ?? fail .Failed { message: "there is no such clip" }
+        let clip = std.json.decode<Exportable>(held.encode()) catch { _ => fail .Failed { message: "there is no such clip" } }
+        let look = ExportLook { format: choice_of(args, "format", FORMATS, "")?, captions: choice_of(args, "captions", CAPTIONS, "")? }
+        let job = ClipExports.export(clip, look) catch { f => fail .Failed { message: f.message } }
+        value_of(std.json.encode(Started { job: job.text() }))
+    }
+}
+
+priv fn choice_of(args: std.json.Value, name: str, known: [str], otherwise: str) -> str fails { agents.ToolError } {
+    let .Some(v) = args.get_view(name) else { return otherwise.clone() }
+    let given = v.as_str() ?? ""
+    if !known.any({ k => k == given }) { fail .InvalidArgs { message: "`$name` is one of ${std.text.join(known.to_vec(), ", ")}" } }
+    given
+}

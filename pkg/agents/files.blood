@@ -1,0 +1,97 @@
+/// A file that an agent names by its path, for the tools that take one.
+///
+/// The links of the path are resolved once, before the person is asked, and that path is the one that is
+/// opened. The person is asked about a file that is not there too, so the question tells the agent
+/// nothing. After a yes, a file that is missing, one that is no regular file and one that is not the
+/// file from before the question get the same answer, `UNUSABLE`.
+namespace agents
+
+/// The one answer for every file that cannot be used.
+pub const UNUSABLE: str = "the file cannot be used"
+
+/// The approval card shows this many characters of a value, and the person has to see the whole path.
+priv const MAX_PATH: u64 = 400
+
+/// A regular file as it was when the person was asked. It goes with its own question, as `HELD`, so two
+/// questions about one path do not mix and a denied one leaves nothing behind.
+@derive(Eq, std.Json)
+pub struct AgreedFile {
+    pub path: str
+    pub dev: u64
+    pub low: u64
+    pub high: u64
+    pub bytes: u64
+    pub modified_ns: i64
+}
+
+/// Whether both are one file, also when it was written to in between.
+pub fn AgreedFile.is_same_file(a: AgreedFile, b: AgreedFile) -> bool {
+    a.path == b.path && a.dev == b.dev && a.low == b.low && a.high == b.high
+}
+
+/// For the `prepare` of a tool whose only argument is `path`: what the person is asked, and the file
+/// there under `HELD`.
+pub fn prepare_file(args: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { ToolError } {
+    only_args(args, ["path"])?
+    let (path, file) = look_at(path_arg(args)?)?
+    let shown = std.json.object()
+    shown.push("path", json_str(path))
+    if file is .Some(f) { shown.push(HELD, json_of(std.json.encode(f))) }
+    shown.finish()
+}
+
+/// For the `call` of that tool: the file that was agreed to. Also refuses a path that did not go through
+/// `prepare_file`. Compare it with `file_now` before it is opened.
+pub fn agreed_file(args: std.json.Value) -> AgreedFile fails { ToolError } {
+    let held = args.get_view(HELD) ?? fail .Failed { message: UNUSABLE }
+    std.json.decode<AgreedFile>(held.encode()) catch { _ => fail .Failed { message: UNUSABLE } }
+}
+
+/// The regular file at `path` now, without following a link at its end. A link that was put anywhere
+/// into the path leads to another file, which has another identity.
+pub fn file_now(path: str) -> Option<AgreedFile> needs { std.sys.Fs } {
+    try {
+        // Does not wait for a pipe.
+        let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        known(path, std.sys.Fs.stat_fd(fd)?)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The path as an agent gave it. Nothing is looked up.
+pub fn path_arg(args: std.json.Value) -> str fails { ToolError } {
+    match args.get_view("path") {
+        .None | .Some(.Null) => fail .InvalidArgs { message: "`path` is required" }
+        .Some(.Str { value }) => value.clone()
+        .Some(_) => fail .InvalidArgs { message: "`path` has to be text" }
+    }
+}
+
+/// The path the person is asked about, and the file there. The path has no links, dots or double
+/// slashes. Without a file nothing is opened after a yes: that is so for one that leads nowhere, and
+/// for one whose real path is too long to show, which is then shown as it was given.
+priv fn look_at(given: str) -> (str, Option<AgreedFile>) needs { std.sys.Fs } fails { ToolError } {
+    if !given.starts_with("/") || given.contains("\0") { fail .InvalidArgs { message: "`path` has to be a full path, starting with /" } }
+    if !can_show(given) { fail .InvalidArgs { message: "`path` is too long to be shown" } }
+    let real = std.sys.Fs.resolve(given) catch { std.sys.IoError { .. } => return (given.clone(), .None) }
+    if !can_show(real) { return (given.clone(), .None) }
+    let file = try {
+        let found = known(real, std.sys.Fs.lstat(real)?)
+        // A folder on the way that became a link meanwhile would lead to a file that is not shown.
+        if std.sys.Fs.resolve(real)? == real { found } else { Option<AgreedFile>.None }
+    } catch { std.sys.IoError { .. } => .None }
+    (real, file)
+}
+
+priv fn can_show(path: str) -> bool {
+    let count: u64 = 0
+    for _ in path.chars() { count += 1 }
+    count <= MAX_PATH
+}
+
+/// The file as `stat` has it, when it is a regular one that can be told from others.
+priv fn known(path: str, stat: std.sys.Stat) -> Option<AgreedFile> {
+    if !(stat.kind is .File) { return .None }
+    let .Some(id) = stat.file_id() else { return .None }
+    .Some(AgreedFile { path: path.clone(), dev: id.dev, low: id.low, high: id.high, bytes: stat.len, modified_ns: stat.modified.ns })
+}

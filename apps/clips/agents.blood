@@ -52,18 +52,27 @@ priv fn tell_source(clip: i64) needs { Board, sql.Db } {
 }
 
 /// `export_check` for agents: what the export would find, for the look that the user has chosen.
-pub layer AgentChecks: check.ClipChecks needs { Films, Choices, core.NetSwitch, sql.Db, std.sys.Fs } {
+pub layer AgentChecks: check.ClipChecks needs { Board, Films, Choices, core.NetSwitch, sql.Db, std.sys.Fs } {
     fn check(clip: i64) -> Option<check.Report> fails { ports.Failure } {
-        let b = Book { model: model_now() }
         let piece = try {
-            reload_films(mut b)?
+            let b = stored_book()?
             let .Some(id) = clip_id(b, clip) else { return .None }
             let (at, link) = clip_at(b, id)?
             let (format, captions) = Choices.look()
-            piece_of(b, at, link, format, captions)?
+            piece_for_agent(b, at, link, format, captions)?
         } catch { ports.Failure { kind, message } => fail ports.Failure { kind, message }, e => fail unread(e) }
-        .Some(Films.judge(piece)?)
+        let now = with_its_file(piece) { _ => !Board.is_closed() }? ?? fail trouble("The check was stopped")
+        let found = try Films.judge(now)
+        check_its_file(now)?
+        .Some(found?)
     }
+}
+
+/// What is stored, for a thread that is not the worker's.
+priv fn stored_book() -> Book needs { Choices, core.NetSwitch, sql.Db, std.sys.Fs } fails { sql.Error } {
+    let b = Book { model: model_now() }
+    reload_films(mut b)?
+    b
 }
 
 /// The clip on the page that has the number of `clip_list`.

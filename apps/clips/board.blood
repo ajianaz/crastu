@@ -16,6 +16,10 @@ priv enum Task {
     /// Somebody else changed the clips of a source.
     Changed { source: str }
     ClearProxies
+    /// An agent's wish waits under that id.
+    ForAgent { id: std.Uuid }
+    /// An agent cancels what it started.
+    StopFor { id: std.Uuid }
 }
 
 /// What a job works on. It never goes into the job itself: the queue is stored, and this is what was
@@ -53,7 +57,14 @@ priv struct Notes {
     loads: Map<u64, Load> = Map.new()
     /// Searches whose clips are in the database.
     saved: Set<u64> = Set.new()
+    /// What agents ask for, until the worker takes it.
+    wishes: Map<std.Uuid, Wish> = Map.new()
+    /// What became of it, the oldest first.
+    answers: Vec<(std.Uuid, Answer)> = []
 }
+
+/// How many answers for agents are kept, not counting what still goes on.
+priv const MOST_ANSWERS: u64 = 200
 
 /// Between the page, the worker, the file dialog and the jobs.
 pub shareable service Board {
@@ -93,6 +104,11 @@ pub shareable service Board {
     priv fn take_load(ticket: u64) -> Option<Load>;
     priv fn put_saved(ticket: u64);
     priv fn is_saved(ticket: u64) -> bool;
+    priv fn put_wish(id: std.Uuid, w: Wish);
+    /// Whoever takes it deals with it: the worker, or the agent's thread when it has waited enough.
+    priv fn take_wish(id: std.Uuid) -> Option<Wish>;
+    priv fn put_answer(id: std.Uuid, a: Answer);
+    priv fn answer(id: std.Uuid) -> Option<Answer>;
     /// For the dialog's thread. `.None` when nobody asked in that time.
     priv fn wants_dialog(wait_ms: u64) -> bool;
 }
@@ -206,6 +222,23 @@ pub layer Board.Live: Board {
     fn take_load(ticket: u64) -> Option<Load> { notes.with { mut n => n.loads.remove(ticket) } }
     fn put_saved(ticket: u64) { notes.with { mut n => let _ = n.saved.insert(ticket) } }
     fn is_saved(ticket: u64) -> bool { notes.with { mut n => n.saved.remove(ticket) } }
+    fn put_wish(id: std.Uuid, w: Wish) { notes.with { mut n => n.wishes.insert(id, w.clone()) } }
+    fn take_wish(id: std.Uuid) -> Option<Wish> { notes.with { mut n => n.wishes.remove(id) } }
+    fn put_answer(id: std.Uuid, a: Answer) {
+        notes.with { mut n =>
+            for x in mut n.answers { if x.0 == id { x.1 = a.clone(); return } }
+            n.answers.push((id, a.clone()))
+            if n.answers.len() > MOST_ANSWERS && n.answers.find_index({ x => !(x.1 is .Going { state: .Queued | .Running { .. }, .. }) }) is .Some(at) {
+                let old = n.answers[at].0
+                n.answers.retain { x => x.0 != old }
+            }
+        }
+    }
+    fn answer(id: std.Uuid) -> Option<Answer> {
+        notes.with { mut n =>
+            match n.answers.find_index({ x => x.0 == id }) { .Some(at) => .Some(n.answers[at].1.clone()), .None => .None }
+        }
+    }
     fn wants_dialog(wait_ms: u64) -> bool { dialogs.recv_timeout(wait_ms * 1_000_000).is_ok() }
 }
 
