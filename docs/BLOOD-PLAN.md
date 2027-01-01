@@ -100,7 +100,7 @@ About 17 packages replace more than 50 crates: a package is added when a second 
 | `cargo xtask deps-check` | `tools/gates` reads the manifests. Features never depend on each other except the clipper on the timeline; only `apps`, `pkg/design` and `*/ui` depend on `ui`; every member declares `caps` |
 | `size-check` | The same 500 lines per file; no limit per package |
 | `ui-literals` | Same rule: colours, sizes and durations only from `pkg/design` |
-| `licences`, `cargo deny` | `native/pins.json` with version, URL, SHA-256, licence id and commercial flag; the gate fails without them |
+| `licences`, `cargo deny` | `native/sherpa/pins.json` with version, URL, SHA-256 and licence; `scripts/fetch-native.sh` refuses a file with another checksum. No rule checks licences yet |
 | `mobile-check`, `build-matrix`, `vendor-check` | Dropped. Mobile comes back when it is scheduled |
 
 ### Module map
@@ -109,7 +109,7 @@ About 17 packages replace more than 50 crates: a package is added when a second 
 |---|---|---|---|
 | Loudness, mixing, WAV, resampling, voice detection | Built | `audio` | Mostly replaced; port the ducking rules and compare on the same input |
 | Store, settings, jobs, logs, redaction | Built | `sql.sqlite`, std, `log` | Port; keep the schemas |
-| Secrets | Built | `ui.desktop` credentials | Use as is |
+| Secrets | Built | Own Keychain shim, `native/mac_shell/keychain.blood` | Done |
 | Model catalogue and download | Built | `http` with `tls.awslc` | Port; the catalogue JSON is reused |
 | MCP, pairing, approval policy | Built | `mcp`, `mcp.stdio`, local socket | Port the rules and their tests |
 | Shell, controls, gallery, onboarding | Built on GPUI | `ui`, `ui.app`, `ui.kit` | Rebuild from the design boards; no code carries over |

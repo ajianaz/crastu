@@ -16,14 +16,14 @@ One database file for everything, opened again by each thread that needs it.
 
 | The app fills | How |
 |---|---|
-| `FileDialog.choose` | `ui.desktop.open_files` with `allows_multiple`. It may be called off the main thread |
+| `FileDialog.choose` | `ui.desktop.open_files` with `allows_multiple`. The app shows it on the interface's thread, so dictation stands still while it is open |
 | `FileShow.show` | `ui.desktop.reveal_file` |
 | `Choices` | The model from the settings, its key and address, the format and captions of the page, and `storage.proxy_limit_gb`. `reply` is `provider.TextModel.reply` with `PURPOSE` and `TIMEOUT_MS` |
 | `RealFilms(fonts)` | `Films` over `apps/film`: it needs `film.Player.Live`, once for the whole app, and the fonts of the captions. Fork `film.run_player(fonts)` and call `film.Player.fit` with the size of the player on screen |
 | `Screen` | The images of the main window: `sh.replace_image` for `show`, `sh.release_image` for `free`, and a number that is another one for each window that was opened. Called on the interface's thread |
 | `proxy.Proxies`, `core.NetSwitch`, `jobs.Queue`, `ingest.Desk` | As everywhere |
 
-Threads: get the file from `database.ready` first and give it to `Place.database`. Then fork `work(place)` once, `ask_files()` once, `ingest.serve()` and `jobs.run_jobs` as those packages say. `clips_folder(home, os)` is where exports go. To quit: `Board.close()`, wait for `work` (it stores what the user did last), then close the queue and the `ingest.Desk`. `ask_files` can be left behind when a dialog is open.
+Threads: get the file from `database.ready` first and give it to `Place.database`. Then fork `work(place)` once, `ask_files()` once, `ingest.serve()` and `jobs.run_jobs` as those packages say. `clips_folder(home, os)` is where exports go. To quit: `Board.close()`, wait for `work` (it stores what the user did last), then close the queue and the `ingest.Desk`. The app joins `ask_files` too; when a dialog keeps it, the time limit for quitting ends the process.
 
 ## How it works
 

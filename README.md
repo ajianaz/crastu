@@ -43,7 +43,7 @@ Two parts stay outside Blood because nothing else exists: thin Objective-C shims
 
 ## What an agent can see
 
-An AI agent reaches Crastu only while "Let agents connect to this app" is on. Most tools that only read answer without asking. These give away private text, so Crastu shows a window and asks every single time; no setting turns that off, and without the app running they are refused:
+An AI agent reaches Crastu only while "Let agents connect to this app" is on. `project_list`, `job_status` and `export_check` only read and answer without asking. The tools below give away private text, so Crastu shows a window and asks every single time; no setting turns that off, and without the app running they are refused:
 
 - `dictation_history_search`: the full text of the dictations that match, with the app they went to, the language and the time. At most 50 entries per call, and never a deleted one.
 - `transcribe_file`: the full text of one sound or video file. The window shows the path the file really has, after links. The agent also learns whether the file is there and usable, once you have said yes. The file itself is not handed over. Only a paired agent can use it, and only the agent that started a job can ask for its text with `job_status`. The text and the path are never written to disk: they are in memory for an hour after the job ends, or until Crastu quits.
