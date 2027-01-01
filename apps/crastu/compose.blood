@@ -29,6 +29,9 @@ pub struct Place {
     pub fonts: Option<str> = .None
     /// Where finished clips go.
     pub exports: str = ""
+    /// How long quitting waits for each thread. A test on a busy computer waits longer, so that only a
+    /// thread that is stuck ends the process, and the test with it.
+    pub grace_ms: u64 = crastu.app.QUIT_GRACE_MS
 }
 
 /// How long quitting waits for texts that are on their way to the database.
@@ -121,7 +124,7 @@ priv fn run_threads(o: crastu.app.Settings, place: Place, right: std.sync.Channe
                 } else {
                     provide { media.Ffmpeg(ffmpeg), clips.RealFilms(fonts.clone()), crastu.clip_outside.NotedFilms } { run_parts(o, place, right, true) }
                 }
-                join_or_leave(move player, status)
+                join_or_leave(move player, status, place.grace_ms)
             }
             status
         } else { provide { crastu.clip_outside.NoFilms } { run_parts(o, place, right, false) } }
@@ -130,8 +133,8 @@ priv fn run_threads(o: crastu.app.Settings, place: Place, right: std.sync.Channe
 
 /// Joins a thread that was told to end. One that is stuck, for example in a file on a disk that is gone,
 /// would hold up quitting, so the process ends instead.
-fn join_or_leave(move worker: std.tasks.Task<(), std.tasks.NoError>, status: u8) needs { crastu.journal.Journal, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
-    if !crastu.app.wind_down(worker, crastu.app.QUIT_GRACE_MS) {
+fn join_or_leave(move worker: std.tasks.Task<(), std.tasks.NoError>, status: u8, grace_ms: u64) needs { crastu.journal.Journal, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    if !ended_in_time("player", worker, grace_ms) {
         let _ = crastu.journal.Journal.close_and_wait(crastu.app.QUIT_GRACE_MS)
         std.sys.Process.exit(status)
     }
@@ -196,7 +199,7 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
             starts.close()
             crastu.clip_desk.stop()
             // It stores what the user did last, and stops its jobs while the queue still takes orders.
-            let ended = ended_in_time("cutting", cutting, crastu.app.QUIT_GRACE_MS)
+            let ended = ended_in_time("cutting", cutting, place.grace_ms)
             crastu.engines.stop()
             crastu.approvals.Board.close()
             crastu.host_switch.Switch.close()
@@ -207,10 +210,10 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
             let saved = ended_in_time("desk", desk, DESK_GRACE_MS)
             ended = ended && saved
             for ok in [
-                ended_in_time("keys", keys, crastu.app.QUIT_GRACE_MS),
-                ended_in_time("speech", speech, crastu.app.QUIT_GRACE_MS), ended_in_time("engines", engines, crastu.app.QUIT_GRACE_MS),
-                ended_in_time("addresses", addresses, crastu.app.QUIT_GRACE_MS), ended_in_time("host", host, crastu.app.QUIT_GRACE_MS),
-                ended_in_time("trials", trials, crastu.app.QUIT_GRACE_MS), ended_in_time("updates", updates, crastu.app.QUIT_GRACE_MS),
+                ended_in_time("keys", keys, place.grace_ms),
+                ended_in_time("speech", speech, place.grace_ms), ended_in_time("engines", engines, place.grace_ms),
+                ended_in_time("addresses", addresses, place.grace_ms), ended_in_time("host", host, place.grace_ms),
+                ended_in_time("trials", trials, place.grace_ms), ended_in_time("updates", updates, place.grace_ms),
             ] { ended = ended && ok }
             if !ended {
                 let _ = crastu.journal.Journal.close_and_wait(crastu.app.QUIT_GRACE_MS)
