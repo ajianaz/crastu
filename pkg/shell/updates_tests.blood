@@ -1,0 +1,64 @@
+namespace shell
+
+priv fn answer_update(mut s: State, asked: bool, outcome: UpdateOutcome) needs { Ready } {
+    change() { mut w => w.updates.push(UpdateResult { asked, outcome: outcome.clone() }) }
+    assert exchange(mut s, 0)
+}
+
+test "the button asks once, says what came back, and opens only the page of the releases" {
+    provide { Fake } {
+        let s = open_window()
+        send(mut s, .Do(.OpenSettings(.About)))
+        assert s.about_page().updates.result is .None && s.about_page().updates.open is .None
+        send(mut s, s.about_page().updates.check.msg.clone())
+        assert !s.about_page().updates.check.enabled && calls().is_empty()
+        send(mut s, .About(.CheckUpdates))
+        let _ = exchange(mut s, 0)
+        assert calls() == ["check_updates"]
+        answer_update(mut s, true, .Newer("0.2.0"))
+        let u = s.about_page().updates
+        assert u.check.enabled && u.result == .Some((Tone.Accent, "Crastu 0.2.0 is out. This is 0.1.0."))
+        let assert .Some(open) = u.open
+        send(mut s, open.msg.clone())
+        assert last(calls()) == "open_url $RELEASES_PAGE"
+        // The user knows it, so the first page does not say it.
+        assert s.dictation_page().update is .None
+        for (outcome, words) in [(UpdateOutcome.Newest, "newest"), (.NoRelease, "No version"), (.Failed("GitHub did not answer"), "GitHub did not answer")] {
+            send(mut s, .About(.CheckUpdates))
+            answer_update(mut s, true, outcome)
+            assert s.about_page().updates.open is .None
+            assert s.about_page().updates.result is .Some((_, text)) && text.contains(words)
+        }
+    }
+}
+
+test "the daily check is off until the user turns it on, and only speaks up when there is something new" {
+    provide { Fake } {
+        let s = open_window()
+        let _ = exchange(mut s, 0)
+        assert !s.about_page().updates.daily.on && !FakeControl.world().checks_daily
+        send(mut s, s.about_page().updates.daily.msg.clone())
+        let _ = exchange(mut s, 0)
+        assert FakeControl.world().checks_daily && start().updates.daily
+        answer_update(mut s, false, .Newest)
+        assert s.dictation_page().update is .None
+        answer_update(mut s, false, .Newer("0.3.0"))
+        let assert .Some(n) = s.dictation_page().update
+        assert n.title == "Crastu 0.3.0 is out." && n.action is .Some(b) && b.msg == Msg.About(.OpenReleases)
+        // A failure that nobody waits for changes nothing.
+        answer_update(mut s, false, .Failed("no network"))
+        assert s.dictation_page().update is .Some(_) && s.toasts.items().is_empty()
+    }
+}
+
+test "with Offline on there is nothing to press, and it says why" {
+    provide { Fake } {
+        let s = open_window()
+        send(mut s, .Do(.SetOffline(true)))
+        assert !s.about_page().updates.check.enabled
+        assert s.about_page().updates.result is .Some((_, text)) && text.contains("Offline is on")
+        send(mut s, .About(.CheckUpdates))
+        let _ = exchange(mut s, 0)
+        assert !calls().contains("check_updates")
+    }
+}

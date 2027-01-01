@@ -1,0 +1,125 @@
+/// The check for a newer Crastu: one request on a thread of its own, when the user asks or, if they
+/// turned that on, once a day.
+namespace crastu.updates
+
+/// Every check has an outcome by then, also when the system's name lookup hangs.
+const LIMIT_MS: u64 = 15_000
+const DAY_MS: u64 = 86_400_000
+/// After a check by itself that failed.
+const RETRY_MS: u64 = 3_600_000
+/// When the last answer came, in milliseconds since 1970.
+const CHECKED_KEY: str = "updates.checked_ms"
+
+@derive(Copy)
+struct Waiting { run: u64, asked: bool, since_ms: u64 }
+
+struct Notes { runs: u64 = 0, waiting: Option<Waiting> = .None, done: Option<shell.UpdateResult> = .None, not_before_ms: u64 = 0 }
+
+pub shareable service Checks {
+    /// Starts one, unless one is running: then that one counts as asked for too.
+    fn start(asked: bool);
+    /// Whether the app may start one by itself: none is running and none failed a short while ago.
+    fn is_free() -> bool;
+    fn take() -> Option<shell.UpdateResult>;
+    fn close();
+
+    // For the thread of the checks.
+    fn next() -> Option<u64>;
+    fn finish(run: u64, outcome: shell.UpdateOutcome);
+}
+
+pub layer Live: Checks needs { std.sys.Clock } {
+    let line: std.sync.Channel<u64> = open_line()
+    defer release_line(move line)
+    let notes: std.sync.Mutex<Notes> = blank()
+
+    fn start(asked: bool) {
+        let now = now_ms()
+        let run = notes.with { mut n =>
+            if n.waiting is .Some(w) {
+                n.waiting = .Some(Waiting { asked: w.asked || asked, ..w })
+                0
+            } else {
+                n.runs += 1
+                n.waiting = .Some(Waiting { run: n.runs, asked, since_ms: now })
+                n.runs
+            }
+        }
+        if run != 0 { let _ = line.try_send(run) }
+    }
+    fn is_free() -> bool {
+        let now = now_ms()
+        notes.with { mut n => n.waiting is .None && n.done is .None && now >= n.not_before_ms }
+    }
+    fn take() -> Option<shell.UpdateResult> {
+        let now = now_ms()
+        notes.with { mut n =>
+            if n.waiting is .Some(w) && now - w.since_ms >= LIMIT_MS { n.end(w, now, .Failed { reason: "GitHub did not answer in time" }) }
+            std.mem.replace(mut n.done, .None)
+        }
+    }
+    fn close() { line.close() }
+    fn next() -> Option<u64> { (try line.recv()).ok() }
+    fn finish(run: u64, outcome: shell.UpdateOutcome) {
+        let now = now_ms()
+        // One that took too long has its outcome already.
+        notes.with { mut n => if n.waiting is .Some(w) && w.run == run { n.end(w, now, outcome) } }
+    }
+}
+
+fn Notes.end(mut n: Notes, w: Waiting, now_ms: u64, outcome: shell.UpdateOutcome) {
+    n.waiting = .None
+    if outcome is .Failed { .. } { n.not_before_ms = now_ms + RETRY_MS }
+    n.done = .Some(shell.UpdateResult { asked: w.asked, outcome: outcome.clone() })
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+fn release_line(move line: std.sync.Channel<u64>) { std.sync.Channel.release(move line) }
+fn open_line() -> std.sync.Channel<u64> { std.sync.Channel.unbounded() }
+fn blank() -> std.sync.Mutex<Notes> { std.sync.Mutex.new(Notes {}) }
+
+/// Answers until `Checks` is closed, with a client of its own that speaks https only.
+pub fn run(version: str) needs {
+    Checks, ports.NetGate, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
+} {
+    provide { http.DnsLookup, http.Client.Live } { serve(version) }
+}
+
+fn serve(version: str) needs { Checks, http.Client, ports.NetGate } {
+    while Checks.next() is .Some(n) { Checks.finish(n, judge(try update.latest(), version)) }
+}
+
+/// What the newest release means for this version.
+fn judge(found: Result<Option<update.Version>, ports.Failure>, version: str) -> shell.UpdateOutcome {
+    match found {
+        .Err(f) => .Failed { reason: f.message.clone() }
+        .Ok(.None) => .NoRelease
+        .Ok(.Some(v)) => {
+            let .Some(own) = update.read_version(version) else { return .Failed { reason: "this build has no version number" } }
+            if v.is_newer_than(own) { .Newer { version: v.text() } } else { .Newest }
+        }
+    }
+}
+
+pub layer ShellUpdates: shell.Updates needs { Checks, crastu.prefs.Prefs, core.NetSwitch, std.sys.Clock } {
+    fn check_updates() { Checks.start(true) }
+    fn consider_updates(daily: bool) {
+        if daily && !core.NetSwitch.is_offline() && Checks.is_free() && is_due() { Checks.start(false) }
+    }
+    fn take_update() -> Option<shell.UpdateResult> {
+        let result = Checks.take()?
+        // Not saved: then the next start of the app asks again.
+        if !(result.outcome is .Failed { .. }) { crastu.prefs.Prefs.put(CHECKED_KEY, .Some(std.json.Value.from_u64(wall_ms()))) ?? () }
+        .Some(result)
+    }
+}
+
+fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64() }
+
+/// Whether the last answer is a day old. One from the future was noted under a wrong clock.
+fn is_due() -> bool needs { crastu.prefs.Prefs, std.sys.Clock } {
+    let .Some(v) = crastu.prefs.Prefs.value(CHECKED_KEY) else { return true }
+    let .Some(then) = v.as_u64() else { return true }
+    let now = wall_ms()
+    then > now || now - then >= DAY_MS
+}

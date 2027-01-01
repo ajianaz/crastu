@@ -51,6 +51,9 @@ Until the first `exchange`, the pages do not show the parts that need it, so an 
 | `Wipe.delete_all()` | Delete all, confirmed | Is `.Running` at once, then deletes every entry on the desk's thread, also texts that wait in a file |
 | `Wipe.scrub_words()` | Try now | Is `.Running` at once, then only tries to clear the files again; no entry is deleted |
 | `Wipe.wipe_status()` | every `exchange` | `.Failed` when nothing was deleted; `.WordsLeft` while the files still have to be cleared, also after one deleted entry and after a restart; then `.Idle` |
+| `Updates.check_updates()` | Check for updates | Starts one request on another thread, with a time limit |
+| `Updates.consider_updates(daily)` | every `exchange` | With `daily`, starts one by itself when the last answer is a day old and Offline is off |
+| `Updates.take_update()` | every `exchange` | Each outcome once. `asked` is false for a check that the app made by itself: its failure is not shown |
 
 Send `.History(.Refresh)` after a deletion too: a text may have come in meanwhile.
 
@@ -113,6 +116,7 @@ Settings these pages write, through `Settings.put`:
 | `cleanup.provider` | `openai` or `anthropic` while the language model is on, missing while it is off |
 | `cleanup.format` | The same word, kept while it is off. The test uses it; missing is `openai` |
 | `cleanup.base_url`, `cleanup.model` | The server. They can be there while the model is off, and without a key: a local server often needs none |
+| `updates.daily` | `true`: look for a newer version once a day. Missing is off |
 | `agents.host` | Whether this app answers agents |
 
 - **A key belongs to one server.** `shell.server_origin(address)` names a server by its scheme, host and port. Before every request the app compares it with the origin stored with the key, and asks no model when they differ. That holds while a removal is on its way or has failed.
@@ -162,7 +166,7 @@ Keys the views bind: ⌘K `.Palette(.Open)`, ⌘B `.Do(.ToggleSidebar)`, ⌥⌘B
 | Settings, Agents | `s.agents_page()` | `AgentsState` | `.Agents(AgentsMsg)` |
 | Settings, Shortcuts | `s.shortcuts_page()` | `Shortcut` | `.Do(.SetHotkey(key))`, `.Do(.SetHold(on))` |
 | Settings, Privacy | `s.privacy_page()` | `State.offline` | `.Do(.ToggleOffline)` |
-| Settings, About | `s.about_page()` | `AboutInfo` | `.About(AboutMsg)` |
+| Settings, About | `s.about_page()` | `AboutInfo`, `UpdatesState` | `.About(AboutMsg)` |
 | Command palette, when open (⌘K) | `s.palette_view()` | `Palette` | `.Palette(PaletteMsg)` |
 | Question, when open | `s.dialog()` | `Question` | `.Confirm`, `.Cancel` |
 | Toasts | `s.toasts.items()` | `Toasts` | `.DismissToast(id)` |
