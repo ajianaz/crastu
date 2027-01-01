@@ -17,12 +17,14 @@ What does not work yet, or works differently than you may expect. [ARCHITECTURE.
 - With "Keep the microphone ready" on, macOS shows its microphone indicator all the time, Bluetooth headphones play with lower quality, and the Mac may not go to sleep by itself. It was tested with a microphone made of code only, not with a real one.
 - Nothing is inserted while a password field is active. The pill says so, and ⌃⌥V pastes the text later.
 - Dictation stands still while the dialog to choose a file is open.
-- Names and terms of your own have no page yet. They are a list in `settings.json`, in `~/Library/Application Support/Crastu`: `"dictation.vocabulary": ["Crastu", "Uteke"]`. Quit Crastu before you edit it.
+- When the sound system of macOS is stuck, opening the microphone can hold Crastu's window for about five seconds. With "Keep the microphone ready" on, this can happen once without a key press; Crastu then waits ten minutes before it tries again by itself. The dictation key still tries at once.
+- The dictionary changes how a word is written, not what the speech model hears. A word that comes out as something quite different stays wrong, and a repeated mistake cannot be given a correction of its own.
 - The time shown for a text ends when Crastu starts to paste it. An app that is slow to draw it adds its own time. A text that you paste again, bring back or transcribe again has no time.
 
 ## Language model
 
 - With a language model on, the text waits for its answer. A slow server makes every dictation slow.
+- The words of your dictionary go to that server with each dictation.
 - With the model turned off for an app, no text is sent from there. Crastu may still look up the name of the server, as it does for any dictation while the model is on.
 
 ## Updates

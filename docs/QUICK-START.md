@@ -34,6 +34,7 @@ Good to know:
 - If a text did not land, ⌃⌥V pastes it again and ⌃⌥C copies it.
 - If you pressed another key while talking, the recording stops. ⌃⌥Z brings it back while the pill offers it.
 - History, on the Dictate page, has every text until you delete it. Choose one to see what was heard before the cleanup, and how long the text took to appear.
+- A name comes out with the wrong spelling? Choose the text in History and press Add to dictionary, or open Dictionary at the end of Settings, Dictation. It counts from your next dictation on.
 - For each app you dictated into, Settings, Dictation has a style (prose, chat, terminal, or automatic) and whether the language model may edit there.
 - If the start of your first word is missing, try "Keep the microphone ready" there. It keeps the microphone open all the time, and the page says what that costs.
 
@@ -49,7 +50,7 @@ Settings, Privacy has a switch Offline that stops all three, and a list of what 
 
 ## A language model for cleaner text (optional)
 
-The cleanup on this computer removes filler words and writes spoken punctuation. A language model can also fix sentences. **The text of your dictations then goes to that server**, never the sound.
+The cleanup on this computer removes filler words and writes spoken punctuation. A language model can also fix sentences. **The text of your dictations and the words of your dictionary then go to that server**, never the sound.
 
 1. Settings, Dictation, Language model: choose the kind of server. OpenAI-compatible fits OpenAI, OpenRouter, Groq, Ollama, LM Studio and others.
 2. Type the address and the model's name, and press Save server.

@@ -15,6 +15,21 @@ pub enum AppStyle { Prose, Chat, Terminal }
 @derive(Eq, Show)
 pub struct AppRule { pub id: str, pub name: str, pub style: Option<AppStyle> = .None, pub model: bool = true }
 
+/// What `APPS_KEY` holds.
+@derive(Eq)
+pub struct AppRules {
+    pub rules: Vec<AppRule> = []
+    /// What cannot be read, as JSON. One of them may say that an app's text must not go to the model.
+    priv unread: Vec<str> = []
+}
+
+/// What counts for an app. When some choice cannot be read it may have been about any app, so the model is
+/// off where no readable choice turns it on.
+pub fn AppRules.of(r: AppRules, id: str) -> Option<AppRule> {
+    if r.rules.find_index({ x => x.id == id }) is .Some(i) { return .Some(r.rules[i].clone()) }
+    if r.unread.is_empty() { .None } else { .Some(AppRule { id: id.clone(), name: "", model: false }) }
+}
+
 /// As it is in settings.json: a list of these.
 @derive(std.Json)
 priv struct StoredRule {
@@ -35,24 +50,38 @@ priv const APP_STYLES: [AppStyle; 3] = [.Prose, .Chat, .Terminal]
 
 priv fn app_style_word(s: AppStyle) -> str { match s { .Prose => "prose", .Chat => "chat", .Terminal => "terminal" } }
 
-/// The rules in the text of `APPS_KEY`. A damaged text has none, and an unknown style is automatic.
-pub fn read_app_rules(text: str) -> Vec<AppRule> {
-    let stored = std.json.decode<Vec<StoredRule>>(text) ?? Vec<StoredRule>.new()
-    let rules: Vec<AppRule> = []
-    for r in stored {
-        if r.id.trim().is_empty() || rules.any({ known => known.id == r.id }) { continue }
-        let i = APP_STYLES.find_index { s => app_style_word(s) == r.style }
+/// The rules in the text of `APPS_KEY`. An unknown style is automatic. A model that is neither on nor off
+/// counts as off.
+pub fn read_app_rules(text: str) -> AppRules {
+    let out = AppRules {}
+    for item in list_items(text) {
+        let id = word_in(item, "id").trim()
+        if id.is_empty() { out.unread.push(item.encode()); continue }
+        let model = match try item.get("model") { .Ok(on) => on.as_bool() ?? false, .Err(_) => true }
+        if out.rules.find_index({ known => known.id == id }) is .Some(at) {
+            if !model { out.rules[at].model = false }
+            continue
+        }
+        let word = word_in(item, "style")
+        let i = APP_STYLES.find_index { s => app_style_word(s) == word }
         let style: Option<AppStyle> = match i { .Some(at) => .Some(APP_STYLES[at]), .None => .None }
-        rules.push(AppRule { id: r.id.clone(), name: r.name.clone(), style, model: r.model })
+        out.rules.push(AppRule { id, name: word_in(item, "name"), style, model })
     }
-    rules
+    out
 }
 
-priv fn write_app_rules(rules: [AppRule]) -> str {
-    std.json.encode([StoredRule {
+/// A text in an object, or nothing.
+priv fn word_in(item: std.json.Value, key: str) -> str {
+    match try item.get(key) { .Ok(v) => v.as_str() ?? "", .Err(_) => "" }
+}
+
+priv fn write_app_rules(rules: [AppRule], unread: [str]) -> Option<str> {
+    let items = [std.json.encode(StoredRule {
         id: r.id.clone(), name: r.name.clone(), model: r.model
         style: match r.style { .Some(s) => app_style_word(s), .None => "" }
-    } for r in rules])
+    }) for r in rules]
+    for raw in unread { items.push(raw.clone()) }
+    list_text(items)
 }
 
 /// One app with its two settings.
@@ -60,12 +89,20 @@ priv fn write_app_rules(rules: [AppRule]) -> str {
 pub struct AppRow { pub name: str, pub style: Choices, pub model: Switch }
 
 @derive(Eq)
-pub struct AppsPart { pub title: str, pub about: str, pub rows: Vec<AppRow>, pub empty: str }
+pub struct AppsPart { pub title: str, pub about: str, pub notice: Option<Notice>, pub rows: Vec<AppRow>, pub empty: str }
 
 priv fn apps_part(s: State) -> AppsPart {
     AppsPart {
         title: "Style in each app"
         about: "Automatic writes commands in terminals, leaves out the last full stop in chat apps, and writes full sentences everywhere else. The language model never edits a command."
+        notice: if s.cleanup.apps.unread.is_empty() { .None } else {
+            .Some(Notice {
+                tone: .Warn
+                title: "Some choices for apps could not be read."
+                text: "So the language model edits nothing in an app until you turn it on for that app here. Your other choices still count."
+                action: .Some(button(.Secondary, "Forget the unreadable ones", .Cleanup(.ForgetUnreadApps)))
+            })
+        }
         rows: [app_row(s, app) for app in listed_apps(s)]
         empty: "Apps appear here once you have dictated into them, or used one just before you opened this window."
     }
@@ -75,7 +112,7 @@ priv fn apps_part(s: State) -> AppsPart {
 priv fn listed_apps(s: State) -> Vec<SeenApp> {
     let out: Vec<SeenApp> = []
     if s.front is .Some(app) { out.push(app.clone()) }
-    for r in s.cleanup.apps {
+    for r in s.cleanup.apps.rules {
         if !out.any({ a => a.id == r.id }) { out.push(SeenApp { id: r.id.clone(), name: r.name.clone() }) }
     }
     let more: u64 = 0
@@ -87,10 +124,9 @@ priv fn listed_apps(s: State) -> Vec<SeenApp> {
 }
 
 priv fn rule_of(s: State, app: SeenApp) -> AppRule {
-    match s.cleanup.apps.find_index({ r => r.id == app.id }) {
-        .Some(i) => s.cleanup.apps[i].clone()
-        .None => AppRule { id: app.id.clone(), name: app.name.clone() }
-    }
+    let r = s.cleanup.apps.of(app.id) ?? AppRule { id: app.id.clone(), name: "" }
+    if r.name.is_empty() { r.name = app.name.clone() }
+    r
 }
 
 priv fn app_row(s: State, app: SeenApp) -> AppRow {
@@ -119,16 +155,20 @@ priv fn app_row(s: State, app: SeenApp) -> AppRow {
 
 /// Stores the rule, or takes it out when nothing in it differs from the default.
 priv fn set_app_rule(mut s: State, move rule: AppRule) needs { Settings } {
-    let rules = s.cleanup.apps.clone()
+    let rules = s.cleanup.apps.rules.clone()
     let at = rules.find_index { r => r.id == rule.id }
-    let plain = rule.style is .None && rule.model
+    // While some choice cannot be read, the default is another one.
+    let plain = rule.style is .None && rule.model && s.cleanup.apps.unread.is_empty()
     match at {
         .Some(i) if plain => { let _ = rules.try_remove(i) }
         .Some(i) => rules[i] = move rule
         .None => if !plain { rules.push(move rule) }
     }
-    let value: Option<str> = if rules.is_empty() { .None } else { .Some(write_app_rules(rules)) }
-    if put(mut s, APPS_KEY, value) { s.cleanup.apps = move rules }
+    if put(mut s, APPS_KEY, write_app_rules(rules, s.cleanup.apps.unread)) { s.cleanup.apps.rules = move rules }
+}
+
+priv fn forget_unread_apps(mut s: State) needs { Settings } {
+    if put(mut s, APPS_KEY, write_app_rules(s.cleanup.apps.rules, [])) { s.cleanup.apps.unread = [] }
 }
 
 /// Tells the page which app was in front before this window. True when that is new.

@@ -24,7 +24,7 @@ test "the style of an app is chosen, stored and read again, and automatic forget
         assert app_rows(s)[1].style.selected == 0
         send(mut s, app_rows(s)[1].style.msgs[2].clone())
         let want = AppRule { id: "com.apple.mail", name: "Mail", style: .Some(.Chat) }
-        assert s.cleanup.apps == [want.clone()] && start().cleanup.apps == [want]
+        assert s.cleanup.apps.rules == [want.clone()] && start().cleanup.apps.rules == [want]
         // One with a rule comes first, and stays when its history is gone.
         assert app_rows(s)[0].name == "Mail" && app_rows(s)[0].style.selected == 2
         change() { mut w => w.apps = [] }
@@ -41,7 +41,7 @@ test "the language model is switched off for one app, and never on for commands"
         let s = open_apps([slack()])
         assert app_rows(s)[0].model.on
         send(mut s, app_rows(s)[0].model.msg.clone())
-        assert !app_rows(s)[0].model.on && start().cleanup.apps == [AppRule { id: slack().id, name: "Slack", model: false }]
+        assert !app_rows(s)[0].model.on && start().cleanup.apps.rules == [AppRule { id: slack().id, name: "Slack", model: false }]
         // The style does not touch that choice.
         send(mut s, app_rows(s)[0].style.msgs[3].clone())
         assert !app_rows(s)[0].model.on && !app_rows(s)[0].model.enabled
@@ -68,9 +68,40 @@ test "a choice that cannot be saved is not shown as made" {
 }
 
 test "stored rules: unknown styles are automatic, missing parts have defaults, and damage is no rule" {
-    let rules = read_app_rules(r#"[{"id":"a","style":"shouting"},{"id":"b","name":"B","style":"terminal","model":false},{"id":"a","style":"chat"},{"id":" "}]"#)
-    assert rules == [AppRule { id: "a", name: "" }, AppRule { id: "b", name: "B", style: .Some(.Terminal), model: false }]
-    for damaged in ["", "{}", "[1]", "null"] { assert read_app_rules(damaged).is_empty() }
+    let read = read_app_rules(r#"[{"id":"a","style":"shouting"},{"id":"b","name":"B","style":"terminal","model":false},{"id":"a","style":"chat"}]"#)
+    assert read.unread.is_empty() && read.of("c") is .None
+    assert read.rules == [AppRule { id: "a", name: "" }, AppRule { id: "b", name: "B", style: .Some(.Terminal), model: false }]
+    for nothing in ["[]", "null"] { assert read_app_rules(nothing) == AppRules {} }
+}
+
+test "what cannot be read keeps the model away, and the readable choices still count" {
+    for damaged in ["", "{}", "[1]", "oops", r#""oops""#, r#"[{"id":7,"model":false}]"#, r#"[{"id":" "}]"#] {
+        let read = read_app_rules(damaged)
+        assert read.rules.is_empty() && read.of("x") is .Some(r) && !r.model && r.style is .None
+    }
+    let read = read_app_rules(r#"[{"id":"a","model":true},17,{"id":"b","style":3,"model":"no"},{"id":"a","model":false}]"#)
+    assert read.of("a") is .Some(a) && !a.model
+    assert read.of("b") is .Some(b) && !b.model && b.style is .None
+    assert read.of("c") is .Some(c) && !c.model
+}
+
+test "a choice next to unreadable ones keeps them, until the user forgets them" {
+    provide { Fake } {
+        change() { mut w => w.settings.push(line(APPS_KEY, r#"[{"id":"com.apple.mail","name":"Mail","style":"chat"},17]"#)) }
+        let s = open_apps([slack(), mail()])
+        let assert .Some(p) = s.dictation_settings().cleanup
+        let assert .Some(n) = p.apps.notice
+        assert app_rows(s)[0].name == "Mail" && app_rows(s)[0].model.on && !app_rows(s)[1].model.on
+        // Said so for this app, it counts, though it is the default otherwise.
+        send(mut s, app_rows(s)[1].model.msg.clone())
+        assert start().cleanup.apps == s.cleanup.apps && s.cleanup.apps.of(slack().id) is .Some(r) && r.model
+        assert (stored(APPS_KEY) ?? "").ends_with(",17]") && s.cleanup.apps.of("another") is .Some(other) && !other.model
+        let assert .Some(forget) = n.action
+        send(mut s, forget.msg.clone())
+        assert s.cleanup.apps.of("another") is .None && start().cleanup.apps == s.cleanup.apps
+        let assert .Some(after) = s.dictation_settings().cleanup
+        assert after.apps.notice is .None && after.apps.rows[0].style.selected == 2
+    }
 }
 
 test "deleting every dictation also forgets the apps" {

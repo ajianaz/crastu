@@ -40,6 +40,12 @@ With every new build macOS may ask for the permissions and the Keychain again, f
 3. With a language model on, switch it off for one app and dictate there. The text comes faster, and the server's own log shows no request.
 4. Restart Crastu: the choices are still there.
 
+## Dictionary
+
+1. Dictate a sentence with a name that comes out with the wrong capitals, such as "github". Choose it in History, press Add to dictionary, type the name as it should be, and press Enter.
+2. Dictate the sentence again: the name is spelled your way.
+3. Settings, Dictation, at the end of the page: change the word, dictate, remove it, dictate.
+
 ## Keep the microphone ready
 
 Settings, Dictation. It is off at first; the microphone indicator of macOS must be off between dictations until you turn it on.
@@ -47,7 +53,7 @@ Settings, Dictation. It is off at first; the microphone indicator of macOS must 
 1. Turn it on. The indicator stays on. Dictate five times and start to speak at the same moment as you press: the first word is complete. Compare with the switch off.
 2. `first_sample_ms` in the log is now close to 0.
 3. Do step 1 with AirPods. Is the first word complete, and how much worse does music sound?
-4. Connect and remove AirPods while nothing is recorded, then dictate. The first dictation after the change works, or the pill says why not.
+4. Connect and remove AirPods while nothing is recorded, then dictate. The first dictation after the change works, or the pill says why not. Press the key within a second after connecting them, too: the start of the sentence may be missing, and the rest is there.
 5. Let the Mac sleep for a minute, wake it, and dictate at once.
 6. Leave the Mac alone for longer than its time to sleep. Does it go to sleep? `pmset -g assertions` in Terminal shows what holds it awake.
 7. Play a clip, and dictate while it plays. The text has no word of the clip, also not at its beginning.
