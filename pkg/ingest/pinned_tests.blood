@@ -67,7 +67,7 @@ test "one very file is read, and the same content elsewhere on the disk counts a
         let a = found(path)?
         assert pinned(path, "another")? is .None && pinned("$path.x", a.fingerprint)? is .None
         let assert .Some(only) = pinned(path, a.fingerprint)?
-        provide { OnlyThis(only) } {
+        provide { OnlyThese([only.clone()]) } {
             assert ports.Media.probe(path)?.duration_us == 20_000_000
             std.sys.write_text("$path.other", "film 50")?
             assert (try ports.Media.probe("$path.other")) is .Err(_)
@@ -94,5 +94,55 @@ test "one very file is read, and the same content elsewhere on the disk counts a
         assert is_unchanged(now) && !is_unchanged(known)
         std.sys.write_text(path, "film 21")?
         assert (try same_content(known) { _ => true }) is .Err(_)
+    }
+}
+
+test "several files are read and no others, and each is looked at" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, Cinema } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let (a, b, c) = (tmp.join("a.mp4")?, tmp.join("b.mp4")?, tmp.join("c.mp4")?)
+        for (path, text) in [(a.clone(), "film 20"), (b.clone(), "film 21"), (c.clone(), "film 22"), ("$b.other", "film 50")] { std.sys.write_text(path, text)? }
+        let (first, second) = (found(a)?, found(b)?)
+        let assert .Some(one) = pin(a, first.fingerprint)?
+        let assert .Some(two) = pin(b, second.fingerprint)?
+        // Another content is not it. One that was put back from a copy is, as far as its beginning and end tell.
+        assert pin(a, second.fingerprint)? is .None && pinned(a, first.fingerprint)? == .Some(one.clone())
+        std.sys.write_text("$a.new", "film 20")?
+        std.sys.Fs.rename("$a.new", a)?
+        let assert .Some(touched) = pin(a, first.fingerprint)?
+        assert touched != one && is_unchanged(touched)
+        provide { OnlyThese([touched, two]) } {
+            assert ports.Media.probe(a)?.duration_us == 20_000_000 && ports.Media.probe(b)?.duration_us == 21_000_000
+            assert (try ports.Media.probe(c)) is .Err(_)
+            let pixels: Vec<u8> = []
+            let want = ports.VideoWant { format: .Luma, width: 96 }
+            let (x, y) = (ports.Media.open_video(a, want)?, ports.Media.open_video(b, want)?)
+            swap(b)
+            // Only the reader of the file that was swapped fails.
+            assert (try ports.Media.next_frame(x, mut pixels)).is_ok() && (try ports.Media.next_frame(y, mut pixels)) is .Err(_)
+            assert (try ports.Media.probe(b)) is .Err(_) && (try ports.Media.probe(a)).is_ok()
+            for id in [x, y] { ports.Media.close(id) }
+        }
+    }
+}
+
+test "a moved file is known by its content, also one that was never imported" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let _ = store.migrate(facts_schema())?
+        let tmp = std.r#test.TempDir.with_prefix("crastu-ingest")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let (a, b) = (tmp.join("a.mp4")?, tmp.join("b.mp4")?)
+        std.sys.write_text(a, "film 20")?
+        std.sys.write_text(b, "film 21")?
+        let (key, other) = (quick_key(a, identity(a)?)?, quick_key(b, identity(b)?)?)
+        assert has_content(a, key)? && !has_content(b, key)? && has_content(b, other)?
+        // Two contents that share the quick key are told apart by everything in them.
+        let full = full_hash(a, identity(a)?, { _ => true })?
+        let _ = sql"INSERT INTO contents (fingerprint, quick, full_hash) VALUES ($key, $key, $full), ('second', $key, 'else')".exec()?
+        assert has_content(a, key)? && !has_content(a, "second")?
+        let lost: Option<bool> = try has_content(tmp.join("gone.mp4")?, key)
+        assert lost is .None
     }
 }

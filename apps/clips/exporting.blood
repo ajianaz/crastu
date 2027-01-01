@@ -77,33 +77,6 @@ priv fn remove_work(work: str) needs { std.sys.Fs } {
     if name_of(work).starts_with(WORK_PREFIX) { let _ = try std.sys.Fs.remove_tree(work) }
 }
 
-/// Gives a finished file the first free name in the folder of the clips.
-priv fn move_out(made: str, folder: str) -> str needs { std.sys.Fs } fails { ports.Failure } {
-    let name = name_of(made)
-    let ending = if std.path.extension_view(name) is .Some(x) { ".$x" } else { "" }
-    let stem = name[0..name.len() - ending.len()].clone()
-    for n in 1..10_000u64 {
-        let to = std.path.join(folder, if n == 1 { "$stem$ending" } else { "$stem $n$ending" })
-        // A second name for the file, which fails when somebody has it. Then the first name goes.
-        match try std.sys.Fs.link_os(std.path.OsPath.from_str(made), std.path.OsPath.from_str(to)) {
-            .Ok(_) => return to
-            .Err(e) => if e.kind is .Exists { continue }
-        }
-        // Some disks have no second names: an empty file holds this one.
-        let fd = std.sys.Fs.open(to, .CreateNew) catch { e => {
-            if e.kind is .Exists { continue }
-            fail trouble("The finished clip could not be put into its folder: ${e.kind.message()}")
-        } }
-        std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.rename(made, to) catch { e => {
-            let _ = try std.sys.Fs.remove(to)
-            fail trouble("The finished clip could not be put into its folder: ${e.kind.message()}")
-        } }
-        return to
-    }
-    fail trouble("There are too many clips of that name")
-}
-
 @derive(sql.Row)
 priv struct WorkRow { folder: str }
 
@@ -137,7 +110,8 @@ priv fn file_name(path: str, title: str, format: shell.ClipFormat) -> str {
     if out.starts_with(".") { "Clip $out" } else { out }
 }
 
-priv fn plain_name(text: str, most: u64) -> str {
+/// `text` as a part of a file name, without what some system does not allow there.
+pub fn plain_name(text: str, most: u64) -> str {
     let out = ""
     let n: u64 = 0
     for c in text.chars() {

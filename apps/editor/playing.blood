@@ -1,0 +1,115 @@
+/// The preview: what the one player of Crastu gets, and the page's side of the board.
+namespace editor
+
+/// Gives the player the open project as it is now. Parts whose file is missing or was not read yet stay
+/// black and silent, so the rest can be worked on.
+priv fn play_project(mut b: Book) needs { film.Player, proxy.Proxies } {
+    b.replay = false
+    let before = std.mem.take(mut b.holds)
+    let mine = film.Player.state().project is .Some(id) && b.held.any({ h => h.id == id })
+    if b.open is .Some(id) && b.place(id) is .Some(h) {
+        let p = b.held[h].project()
+        let (ready, known) = ready_part(b, p)
+        if ready.length_us() > 0 {
+            let order = film.ProjectOrder { id: id.clone(), project: ready, known, proxies: stand_ins(mut b, p) }
+            let old = film.Player.state()
+            film.Player.load_project(order)
+            // Also when the player could not go as far as it was told before.
+            if old.project != .Some(id.clone()) || position_in(old, b.held[h].playhead) != old.position_us { film.Player.seek(b.held[h].playhead) }
+        } else if mine { film.Player.load(.None) }
+    } else if mine { film.Player.load(.None) }
+    // Only now the last ones are closed.
+    for hold in before { proxy.Proxies.let_go(hold) }
+}
+
+priv fn stand_ins(mut b: Book, p: timeline.Project) -> Vec<film.StandIn> needs { proxy.Proxies } {
+    let out: Vec<film.StandIn> = []
+    for s in p.sources {
+        let Option.Some(source) = proxy_source(b, s.fingerprint) else { continue }
+        let place = proxy.Proxies.place_for(source, .Preview)
+        b.holds.push(place.hold)
+        if place.is_proxy() { out.push(film.StandIn { fingerprint: s.fingerprint.clone(), path: place.path.clone() }) }
+    }
+    out
+}
+
+priv fn proxy_source(b: Book, fingerprint: str) -> Option<proxy.Source> {
+    let .Some(k) = b.films.get_view(fingerprint) else { return .None }
+    let .Some(f) = k.facts else { return .None }
+    let .Some(stamp) = k.stamp else { return .None }
+    if f.info.video is .None || k.gone { return .None }
+    .Some(proxy.Source { path: k.path.clone(), fingerprint: fingerprint.clone(), info: f.info.clone(), stamp })
+}
+
+/// Without the items whose files cannot be read now. Their sources stay.
+priv fn ready_part(b: Book, p: timeline.Project) -> (timeline.Project, Vec<ports.Facts>) {
+    let known: Vec<ports.Facts> = []
+    let out = p.clone()
+    let (sources, missing): (Vec<timeline.Source>, Set<u64>) = ([], Set.new())
+    for s in p.sources {
+        let facts: Option<ports.Facts> = if b.films.get_view(s.fingerprint) is .Some(k) && !k.gone { k.facts.clone() } else { .None }
+        if facts is .Some(f) { known.push(f); sources.push(s.clone()) } else { let _ = missing.insert(s.id) }
+    }
+    out.sources = sources
+    for t in mut out.tracks { t.items.retain { i => if i.content is .Media { source, .. } { !missing.contains(source) } else { true } } }
+    (out, known)
+}
+
+/// Why the preview is not whole.
+priv fn preview_problem(b: Book, p: timeline.Project) -> Option<str> {
+    for s in p.sources {
+        if !is_used(p, s.fingerprint) { continue }
+        let .Some(k) = b.films.get_view(s.fingerprint) else { continue }
+        if k.gone { return .Some("${name_of(k.path)} is missing. Put it back, or show Crastu where it is now.") }
+        if k.facts is .None && k.reading { return .Some("${name_of(k.path)} is still being read.") }
+    }
+    b.player_problem.clone()
+}
+
+/// Where the page is. When the last files are missing the player has a shorter film and stops at its end, while
+/// the user may have gone further.
+priv fn position_in(s: film.PlayerState, playhead: u64) -> u64 { if s.position_us >= s.duration_us && playhead > s.duration_us { playhead } else { s.position_us } }
+
+/// Takes in where the player is, and why it does not play.
+priv fn follow_player(mut b: Book) needs { film.Player } {
+    let s = film.Player.state()
+    if s.project is .None || s.project != b.open { return }
+    if b.open is .Some(id) && b.place(id) is .Some(h) { b.held[h].playhead = position_in(s, b.held[h].playhead) }
+    b.player_problem = if s.problem is .Some(why) { .Some(clips.sentence(why)) } else { .None }
+}
+
+/// The picture of the player that is on screen now.
+@derive(Copy)
+priv struct OnScreen { window: u64 = 0, number: u64 = 0, raw: u32 = 0 }
+
+priv fn nothing_shown() -> std.sync.Mutex<OnScreen> { std.sync.Mutex.new(OnScreen {}) }
+
+/// The page's side. All of it runs on the interface's thread.
+pub layer PageEditor: shell.Editor needs { Board, film.Player, clips.Screen } {
+    let screen: std.sync.Mutex<OnScreen> = nothing_shown()
+
+    fn revision() -> u64 { Board.revision() }
+    fn snapshot() -> shell.EditorSnapshot { Board.snapshot() }
+    fn words() -> Vec<shell.SaidWord> { Board.words() }
+    fn playback() -> shell.EditorPlayback {
+        let (open, playhead) = Board.open_now()
+        let s = film.Player.state()
+        if open is .None || s.project != open { return shell.EditorPlayback { at_us: playhead } }
+        shell.EditorPlayback { playing: s.playing && s.problem is .None, at_us: position_in(s, playhead), picture: newest(screen, s.picture) }
+    }
+    fn order(number: u64, o: shell.EditorOrder) { Board.order(number, o) }
+    fn take_problem() -> Option<str> { Board.take_problem() }
+}
+
+/// Brings the newest picture on screen. The image of a window that was closed is gone.
+priv fn newest(screen: std.sync.Mutex<OnScreen>, number: u64) -> u32 needs { film.Player, clips.Screen } {
+    let window = clips.Screen.window()
+    let old = screen.with { mut s => if s.window != window { s = OnScreen { window } }; s }
+    if window == 0 || number == 0 { return 0 }
+    if number <= old.number { return old.raw }
+    let .Some(p) = film.Player.picture(old.number) else { return old.raw }
+    let now = p.number
+    let raw = clips.Screen.show(clips.Picture { number: now, width: p.width, height: p.height, pixels: p.pixels.clone() }, old.raw)
+    if raw != 0 { screen.with { mut s => s = OnScreen { window, number: now, raw } } }
+    raw
+}

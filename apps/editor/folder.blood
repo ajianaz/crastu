@@ -1,0 +1,146 @@
+/// The projects on the disk: a folder for each, with `project.json` in the format of `pkg/timeline` and
+/// `about.json` with what belongs to it but is not part of an edit. Only the saving thread writes here.
+namespace editor
+
+/// A file that was brought into a project, whether or not it is used.
+@derive(Eq, std.Json)
+priv struct KeptMedia { fingerprint: str, path: str }
+
+/// `about.json`. Every field has a default, so an older file can be read.
+@derive(Eq, std.Json)
+priv struct About {
+    name: str = ""
+    created_ms: i64 = 0
+    changed_ms: i64 = 0
+    /// Since when it is in the trash.
+    deleted_ms: Option<i64> = .None
+    width: u32 = 0
+    height: u32 = 0
+    length_us: u64 = 0
+    media: Vec<KeptMedia> = []
+}
+
+/// A project in the list.
+@derive(Eq)
+priv struct Entry {
+    id: str
+    about: About
+    /// Why it cannot be opened. Then nothing of it is changed.
+    problem: Option<str> = .None
+    /// `about.json` could not be read. It was set aside as `DAMAGED_FILE`.
+    lost_about: bool = false
+}
+
+priv const PROJECT_FILE: str = "project.json"
+priv const ABOUT_FILE: str = "about.json"
+priv const DAMAGED_FILE: str = "about.damaged.json"
+/// Above what `about.json` can be.
+priv const MAX_ABOUT: u64 = 8 << 20
+priv const LOCK_FILE: str = "projects.lock"
+/// Holds the folder of an export while it runs, so that the next start can remove what a crash left.
+priv const WORK_FILE: str = "export-folder"
+
+priv fn folder_of(projects: str, id: str) -> str { std.path.join(projects, id) }
+
+/// The right to change the projects. One process has it at a time, and the system takes it back however
+/// that process ends. `.None` when another one has it.
+priv fn take_lock(projects: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
+    store.make_data_dir(projects)?
+    let lock = store.open_private(std.path.join(projects, LOCK_FILE))?
+    try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.close_quiet(move lock)
+            if kind is .WouldBlock { return .None }
+            fail std.sys.IoError { path, kind }
+        }
+    }
+    .Some(lock)
+}
+
+/// All projects, also those in the trash and those that cannot be opened.
+priv fn read_entries(projects: str) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Entry> = []
+    for e in std.sys.Fs.list(projects)? {
+        if !(e.kind is .Dir) || (try core.parse_id<core.Project>(e.name)).is_err() { continue }
+        let folder = folder_of(projects, e.name)
+        let (about, damaged): (Option<About>, bool) = match try read_about(folder) { .Ok(a) => (a, false), .Err(_) => (.None, true) }
+        match try timeline.Project.open(std.path.join(folder, PROJECT_FILE)) {
+            .Ok(p) => {
+                // The project still names the files that it uses.
+                let kept = about ?? About { media: [KeptMedia { fingerprint: s.fingerprint.clone(), path: s.path.clone() } for s in p.sources] }
+                if kept.name == "" { kept.name = UNNAMED }
+                describe(mut kept, p)
+                // The next change writes a new one, so the damaged one goes out of its way first.
+                let aside = !damaged || (try std.sys.Fs.rename(std.path.join(folder, ABOUT_FILE), std.path.join(folder, DAMAGED_FILE))).is_ok()
+                let problem: Option<str> = if aside { .None } else { .Some("Its $ABOUT_FILE is damaged and cannot be set aside.") }
+                out.push(Entry { id: e.name.clone(), about: kept, problem, lost_about: damaged })
+            }
+            // A crash before the first save leaves a folder without anything in it.
+            .Err(.Io { kind: .NotFound }) => if about is .Some(_) || damaged { out.push(Entry { id: e.name.clone(), about: about ?? About { name: UNNAMED }, problem: .Some("The project file is gone.") }) }
+            .Err(why) => out.push(Entry { id: e.name.clone(), about: about ?? About { name: UNNAMED }, problem: .Some(clips.sentence(why.message())) })
+        }
+    }
+    out
+}
+
+priv const UNNAMED: str = "Untitled project"
+
+/// `.None` when there is none. Fails when it is damaged.
+priv fn read_about(folder: str) -> Option<About> needs { std.sys.Fs } fails { ports.Failure } {
+    let bytes = std.sys.Fs.read_regular_bounded(std.path.join(folder, ABOUT_FILE), MAX_ABOUT) catch {
+        std.sys.IoError { kind, .. } => { if kind is .NotFound { return .None }; fail trouble(kind.message()) }
+    }
+    let text = bytes.to_str() ?? fail trouble("no text")
+    .Some(std.json.decode<About>(text) catch { _ => fail trouble("no such fields") })
+}
+
+priv fn describe(mut a: About, p: timeline.Project) {
+    a.width = p.width
+    a.height = p.height
+    a.length_us = p.length_us()
+}
+
+/// What to write for a project. A newer one takes the place of one that still waits.
+@derive(Eq)
+priv struct Store {
+    /// `.None` leaves the file as it is.
+    project: Option<timeline.Project> = .None
+    about: Option<About> = .None
+    /// The folder goes, with all that is in it.
+    remove: bool = false
+}
+
+/// Each file is replaced in one step, so after a crash or on a full disk the old one is still whole.
+priv fn write_store(projects: str, id: str, s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = folder_of(projects, id)
+    if s.remove {
+        std.sys.Fs.remove_tree(folder) catch { e => { if !(e.kind is .NotFound) { fail e } } }
+        return
+    }
+    store.make_data_dir(folder)?
+    if s.project is .Some(p) { p.save(std.path.join(folder, PROJECT_FILE))? }
+    if s.about is .Some(a) { std.sys.Fs.write(std.path.join(folder, ABOUT_FILE), std.bytes.of_str(std.json.encode(a)))? }
+}
+
+/// Removes the folder that an export left behind when Crastu crashed.
+priv fn remove_old_work(projects: str) needs { std.sys.Fs } {
+    let note = std.path.join(projects, WORK_FILE)
+    let folder = std.sys.Fs.read_text(note) ?? return
+    remove_work(folder)
+    let _ = try std.sys.Fs.remove(note)
+}
+
+priv const WORK_PREFIX: str = ".crastu-project-"
+
+/// Only a folder that an export was given.
+priv fn remove_work(folder: str) needs { std.sys.Fs } {
+    if name_of(folder).starts_with(WORK_PREFIX) { let _ = try std.sys.Fs.remove_tree(folder) }
+}
+
+priv fn name_of(path: str) -> str { if std.path.file_name_view(path) is .Some(n) { n.to_owned() } else { path.clone() } }
+
+/// The name without its ending.
+priv fn stem_of(path: str) -> str {
+    let name = name_of(path)
+    match std.path.extension_view(name) { .Some(x) => if x.len() + 1 < name.len() { name[0..name.len() - x.len() - 1].clone() } else { name }, .None => name }
+}

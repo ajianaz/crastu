@@ -10,7 +10,7 @@ A desktop app for macOS, written in [Blood](https://github.com/anomalyco/blood) 
 - **Auto-clipper**: find good moments in a long video and export them as short clips with captions.
 - **Agents**: an MCP server, so that an AI agent can use parts of Crastu within limits the user sets.
 
-It also builds and runs on Linux x64, mainly for tests. There the macOS shims are stubs that answer "unsupported". Voice is not built. Of the timeline editor only the core exists (`pkg/timeline`, joined with picture and sound in `apps/film/project.blood`); the app does not use it yet.
+It also builds and runs on Linux x64, mainly for tests. There the macOS shims are stubs that answer "unsupported". Voice is not built. Of the timeline editor everything but the page exists (`pkg/timeline`, `apps/film/project.blood`, `apps/editor`, `shell.Editor`); the app does not use it yet.
 
 A Blood `service` is an interface, a `layer` is one implementation, and `provide { Layer } { .. }` makes it available to the code inside. Parts ask for services with `needs`. Tests provide fakes.
 
@@ -19,6 +19,7 @@ A Blood `service` is an interface, a `layer` is one implementation, and `provide
 ```
 apps/crastu            composition root: windows, threads, settings, database, agents
 apps/clips             joins ingest, clipper, proxy, jobs and apps/film
+apps/editor            projects: undo, autosave, media, exports, tools for agents
 apps/film              joins render, mix and check: preview and finished file
 pkg/views  pkg/design  what is drawn          pkg/shell  state of the pages, no ui
 pkg/<feature>          dictation, ingest, proxy, clipper, mix, render, check, ...
@@ -120,7 +121,7 @@ Exports run one after the other. After a restart nothing goes on by itself.
 1. The agent's program starts `crastu mcp`, which speaks MCP over stdio and passes calls to a host over a Unix socket (mode 0600, same user only; `pkg/agents/ipc.blood`). It refuses while "Let agents connect to this app" is off, which is the default.
 2. The host is the running app. Without it, `crastu mcp` starts `crastu host`, which has no window. The app ends that one when it starts (`apps/crastu/agent_host.blood`).
 3. **Pairing** gives an agent a random token, shown once. Only its SHA-256 is stored (`pairing.blood`). An agent without one is a label, not an identity, and cannot start jobs.
-4. `Host.call_as` (`pkg/agents/host.blood`) decides by the tool's risk: Read is always allowed; Change and Delete ask by default. The user can also let them through, or deny Delete, for all agents or for one. Tools marked `asks` ask every time, whatever the policy says.
+4. `Host.call_as` (`pkg/agents/host.blood`) decides by the tool's risk: Read is always allowed; Change and Delete ask by default. The user can also let them through, or deny Delete, for all agents or for one. Tools marked `asks` ask every time, whatever the policy says. A call with `dry_run` of a tool that has one counts as Read.
 5. **Approval**: the call waits on a board and the app opens a window (`approvals.blood`). Closing it means no, and so does having no app. After a yes the token is checked again.
 6. The call runs and the activity log gets a line with tool and decision.
 
@@ -141,7 +142,7 @@ An agent sees only the jobs it started. What `transcribe_file` heard stays in me
 
 An import and an export are orders to the worker of the Clip page (`apps/clips/errands.blood`), not jobs of their own beside it: same line, same check, shown on the page. Each gets an id of its own for `job_status` and `job_cancel`, because a film is read in several jobs and an export that waits has none yet.
 
-`transcribe_file` and `asset_import` take a path (`pkg/agents/files.blood`). Links are resolved before the question, and the identity of the file goes with it, so another file at that path is refused after the yes. An export or a check for an agent is tied to the file whose content was read (`apps/clips/own_file.blood`); one that was only touched or copied back is read as a whole to compare. `ingest.OnlyThis` looks at the file around every opening, and only a swap there and back between two looks stays unnoticed. What is missing or cannot be used is asked about too, and has one answer. So neither an unpaired agent nor one that is refused learns what is on the disk.
+`transcribe_file` and `asset_import` take a path (`pkg/agents/files.blood`). Links are resolved before the question, and the identity of the file goes with it, so another file at that path is refused after the yes. An export or a check for an agent is tied to the file whose content was read (`apps/clips/own_file.blood`); one that was only touched or copied back is read as a whole to compare. `ingest.OnlyThese` looks at the file around every opening, and only a swap there and back between two looks stays unnoticed. What is missing or cannot be used is asked about too, and has one answer. So neither an unpaired agent nor one that is refused learns what is on the disk.
 
 ## Where data is
 

@@ -14,7 +14,7 @@ pub layer RealFilms(move fonts: render.Fonts): Films needs { Board, film.Player,
         let length_us = piece.end_us - std.num.min(piece.start_us, piece.end_us)
         let made = match piece.only.clone() {
             .None => make_film(piece, fonts, folder, name, anyway, job)?
-            .Some(only) => provide { ingest.OnlyThis(only) } { make_film(piece, fonts, folder, name, anyway, job)? }
+            .Some(only) => provide { ingest.OnlyThese([only]) } { make_film(piece, fonts, folder, name, anyway, job)? }
         }
         match made {
             .Done { path, report: found } => .Written { path: path.clone(), findings: problems_of(found.findings, length_us) }
@@ -30,7 +30,7 @@ pub layer RealFilms(move fonts: render.Fonts): Films needs { Board, film.Player,
         defer judging.with { mut j => j = false }
         let found = match piece.only.clone() {
             .None => judge_film(piece, fonts)?
-            .Some(only) => provide { ingest.OnlyThis(only) } { judge_film(piece, fonts)? }
+            .Some(only) => provide { ingest.OnlyThese([only]) } { judge_film(piece, fonts)? }
         }
         found ?? fail trouble("The check was stopped")
     }
@@ -49,11 +49,12 @@ pub layer RealFilms(move fonts: render.Fonts): Films needs { Board, film.Player,
     }
     fn pause() {
         asked.with { mut a => a.playing = false }
-        film.Player.pause()
+        if film.Player.state().project is .None { film.Player.pause() }
     }
     fn now() -> Playing {
         let s = film.Player.state()
         let (clip, wanted) = asked.with { mut a => (a.clip.clone(), a.playing) }
+        if s.project is .Some(_) { return Playing { elsewhere: true } }
         Playing {
             clip, playing: wanted && s.problem is .None && (s.playing || s.loading), at_ms: s.position_us / 1000, picture: s.picture, failed: s.problem.clone()
         }
@@ -86,13 +87,27 @@ priv fn order_for(p: Piece) -> film.FilmOrder {
     }
 }
 
-/// Drawing takes nearly all of the time.
-priv fn part_of(stage: film.Stage, share: f32) -> f32 {
+/// A clip for another part of Crastu, such as the editor, as its export would be.
+@derive(Eq)
+pub struct ClipFilm { pub title: str, pub order: film.FilmOrder }
+
+/// The clip with this id of the page, as it is stored. For any thread with a database.
+pub fn film_of_clip(clip: str, format: shell.ClipFormat, captions: shell.CaptionLook) -> ClipFilm
+    needs { Choices, core.NetSwitch, sql.Db, std.sys.Fs } fails { ports.Failure } {
+    try {
+        let b = stored_book()?
+        let (at, link) = clip_at(b, clip)?
+        ClipFilm { title: link.title.clone(), order: order_for(piece_of(b, at, link, format, captions)?) }
+    } catch { ports.Failure { kind, message } => fail ports.Failure { kind, message }, e => fail unread(e) }
+}
+
+/// How much of a whole export is done. Drawing takes nearly all of the time.
+pub fn part_of(stage: film.Stage, share: f32) -> f32 {
     match stage { .Listening => share * 0.05, .Drawing => 0.05 + share * 0.9, .Finishing => 0.95 + share * 0.05 }
 }
 
-/// The worst first, then as they come in the clip.
-priv fn problems_of(found: [check.Finding], length_us: u64) -> Vec<shell.Problem> {
+/// What a check found in a film of `length_us`, for the page: the worst first, then as they come.
+pub fn problems_of(found: [check.Finding], length_us: u64) -> Vec<shell.Problem> {
     let out: Vec<shell.Problem> = []
     for level in [check.Severity.P0, .P1, .P2, .P3] {
         for f in found {

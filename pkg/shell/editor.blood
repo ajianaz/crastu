@@ -1,0 +1,130 @@
+/// What the Editor page keeps by itself: the tool, the selection, the zoom and the number of the drag. None
+/// of it is part of a project. The rest is what the service says.
+namespace shell
+
+@derive(Copy, Eq, Show)
+pub enum EditorTool {
+    Select
+    /// A click cuts an item in two.
+    Split
+    /// As `Select`, and what follows on the track moves along.
+    Ripple
+}
+
+pub struct EditorState {
+    pub known: EditorSnapshot = EditorSnapshot { orders_seen: 0 }
+    pub words: Vec<SaidWord> = []
+    pub playback: EditorPlayback = EditorPlayback {}
+    pub tool: EditorTool = .Select
+    pub snapping: bool = true
+    /// 0 to 100. At 0 the whole project fits.
+    pub zoom: u32 = 0
+    /// An item of the open project.
+    pub selected: Option<u64> = .None
+    /// What `exchange_editor` has to tell the user, for the page to take.
+    pub problems: Vec<str> = []
+    priv orders: Vec<(u64, EditorOrder)> = []
+    priv last_order: u64 = 0
+    priv last_drag: u64 = 0
+    priv connected: bool = false
+    priv revision: u64 = 0
+    priv words_seen: Option<(str, u64)> = .None
+}
+
+/// How near an edge has to come to jump, in points.
+priv const SNAP_REACH: f64 = 8.0
+/// A second at zoom 100, in points.
+priv const CLOSEST: f64 = 400.0
+
+/// Sent with the next `exchange_editor`.
+pub fn EditorState.ask(mut e: EditorState, o: EditorOrder) {
+    e.last_order += 1
+    e.orders.push((e.last_order, o.clone()))
+}
+
+/// Something was asked for that the service has not taken in yet.
+pub fn EditorState.is_waiting(e: EditorState) -> bool { e.known.orders_seen < e.last_order }
+
+/// The mouse went down on an item, an edge or a slider: everything until the next `grab` is one step.
+pub fn EditorState.grab(mut e: EditorState) { e.last_drag += 1 }
+
+/// Points for a second, when the tracks are `width` points wide.
+pub fn EditorState.scale(e: EditorState, width: f32) -> f64 {
+    let seconds = match e.known.open { .Some(p) => std.f64.max(p.length_us.to_f64() / 1.0e6, 1.0), .None => 60.0 }
+    let fit = std.f64.max(width.to_f64(), 1.0) / seconds
+    // Every step is as large as the one before.
+    if fit >= CLOSEST { fit } else { fit * std.f64.pow(CLOSEST / fit, std.num.min(e.zoom, 100).to_f64() / 100.0) }
+}
+
+priv fn reach(e: EditorState, width: f32) -> u64 {
+    if e.snapping { (SNAP_REACH / e.scale(width) * 1.0e6).to_u64() } else { 0 }
+}
+
+priv fn ripple(e: EditorState) -> EditRipple { if e.tool is .Ripple { .Track } else { .Off } }
+
+/// The item under the mouse goes to `to_us`, and to another track when the mouse is there.
+pub fn EditorState.drag_item(mut e: EditorState, item: u64, to_us: u64, track: Option<u64>, width: f32) {
+    let o = EditorOrder.Move { drag: e.last_drag, item, to_us, track, reach_us: reach(e, width) }
+    e.ask(o)
+}
+
+pub fn EditorState.drag_edge(mut e: EditorState, item: u64, edge: EditEdge, to_us: u64, width: f32) {
+    let o = EditorOrder.Trim { drag: e.last_drag, item, edge, to_us, ripple: ripple(e), reach_us: reach(e, width) }
+    e.ask(o)
+}
+
+/// A slider of the selected item, after `grab`.
+pub fn EditorState.slide(mut e: EditorState, value: ItemValue) {
+    if e.selected is .Some(item) { let o = EditorOrder.Set { drag: .Some(e.last_drag), item, value }; e.ask(o) }
+}
+
+/// The Delete key.
+pub fn EditorState.remove_selected(mut e: EditorState) {
+    if e.selected is .Some(item) { let o = EditorOrder.Remove { item, ripple: ripple(e) }; e.ask(o) }
+}
+
+/// The selected item with its track.
+pub fn EditorState.selection(e: EditorState) -> Option<(EditorTrack, EditorItem)> {
+    let .Some(id) = e.selected else { return .None }
+    let .Some(p) = e.known.open else { return .None }
+    for t in p.tracks { for i in t.items { if i.id == id { return .Some((t.clone(), i.clone())) } } }
+    .None
+}
+
+/// Once per turn of the loop while the page is shown. True when something has to be drawn again.
+pub fn exchange_editor(mut e: EditorState) -> bool needs { Editor } {
+    let moved = !e.connected
+    for (number, o) in std.mem.take(mut e.orders) { Editor.order(number, o) }
+    let revision = Editor.revision()
+    if !e.connected || revision != e.revision {
+        e.revision = revision
+        let before: Option<str> = if e.known.open is .Some(p) { .Some(p.id.clone()) } else { .None }
+        e.known = Editor.snapshot()
+        clean_names(mut e.known)
+        let now: Option<str> = if e.known.open is .Some(p) { .Some(p.id.clone()) } else { .None }
+        if before != now || e.selection() is .None { e.selected = .None }
+        let words: Option<(str, u64)> = if e.known.open is .Some(p) { .Some((p.id.clone(), p.words)) } else { .None }
+        if words != e.words_seen {
+            e.words_seen = words
+            e.words = if e.words_seen is .Some(_) { Editor.words() } else { [] }
+        }
+        moved = true
+    }
+    e.connected = true
+    let now = Editor.playback()
+    if now != e.playback { e.playback = move now; moved = true }
+    while Editor.take_problem() is .Some(why) { e.problems.push(clean(why, DETAIL_MAX)); moved = true }
+    moved
+}
+
+/// Names come from files and agents.
+priv fn clean_names(mut s: EditorSnapshot) {
+    for p in mut s.projects { p.name = clean(p.name, DETAIL_MAX) }
+    for p in mut s.trash { p.name = clean(p.name, DETAIL_MAX) }
+    if std.mem.take(mut s.open) is .Some(p) {
+        p.name = clean(p.name, DETAIL_MAX)
+        for m in mut p.media { m.name = clean(m.name, DETAIL_MAX) }
+        for t in mut p.tracks { for i in mut t.items { i.label = clean(i.label, DETAIL_MAX) } }
+        s.open = .Some(move p)
+    }
+}

@@ -220,6 +220,12 @@ test "assets carry their place and source time" {
     c.layers = [Layer.new(1.0, 4.0, .Video { asset: "v", area: Rect.new(0.5, 0.0, 0.5, 1.0), source_start: 3.0, crop: [] })]
     let rect = Rect.new(500.0, 0.0, 500.0, 200.0)
     assert render_at(c, 1.5, TEN).ops == [Op.Asset { kind: .Video, asset: "v", rect, crop: WHOLE, source_time: 3.5, opacity: 1.0 }]
+    c.layers = [Layer.new(1.0, 4.0, .Video { asset: "v", area: WHOLE, source_start: 3.0, speed: 2.5 })]
+    assert render_at(c, 1.5, TEN).ops[0] is .Asset { source_time, .. } && source_time == 4.25
+    for speed in [0.0f64, -1.0, std.f64.NAN, 101.0] {
+        c.layers = [Layer.new(1.0, 4.0, .Video { asset: "v", area: WHOLE, source_start: 3.0, speed })]
+        assert (try c.validate()).is_err()
+    }
 }
 
 test "layers paint bottom to top" {
@@ -256,4 +262,23 @@ test "fills outside the frame or with impossible numbers are safe" {
 
 test "a surface over the size limit is empty" {
     assert Surface.new(std.u32.MAX, 1).pixels.is_empty()
+}
+
+priv fn film(asset: str, area: Rect, from: f64) -> LayerKind { .Video { asset: asset.clone(), area, source_start: from, crop: [], speed: 2.0 } }
+
+test "what a video covers whole is not drawn, and is not asked for" {
+    let whole = Rect.new(0.0, 0.0, 1.0, 1.0)
+    let c = Composition {
+        version: COMPOSITION_VERSION, width: 100, height: 100, fps: 10, duration: 9.0,
+        layers: [
+            Layer.new(0.0, 9.0, film("below", whole, 1.0)),
+            Layer.new(1.0, 2.0, film("over", whole, 5.0)),
+            Layer.new(4.0, 1.0, film("half", Rect.new(0.0, 0.0, 1.0, 0.5), 0.0)),
+            Layer.new(6.0, 1.0, film("faint", whole, 0.0)),
+        ],
+    }
+    c.layers[3].opacity = 0.5
+    assert videos_at(c, 0.5) == [("below", 2.0)] && videos_at(c, 2.0) == [("over", 7.0)] && videos_at(c, 3.0) == [("below", 7.0)]
+    assert videos_at(c, 4.0).len() == 2 && videos_at(c, 6.5).len() == 2
+    for t in [0.5f64, 2.0, 3.0, 4.0, 6.5] { assert render_at(c, t, TEN).ops.len() == videos_at(c, t).len() }
 }

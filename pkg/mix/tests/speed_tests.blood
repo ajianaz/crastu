@@ -1,0 +1,68 @@
+/// Clips at another speed: the pitch, the place, what has to go, and the promise of the mixer.
+namespace mix
+
+/// How strong `hz` is in the left side of stereo at 48 kHz, as an amplitude.
+fn strength(samples: [f32], hz: f64) -> f64 {
+    let (re, im) = (0.0f64, 0.0f64)
+    let n = samples.len() / 2
+    for i in 0..n {
+        let a = std.f64.TAU * hz * i.to_f64() / 48000.0
+        re += samples[2 * i].to_f64() * std.f64.cos(a)
+        im += samples[2 * i].to_f64() * std.f64.sin(a)
+    }
+    std.f64.sqrt(re * re + im * im) * 2.0 / n.to_f64()
+}
+
+test "a faster clip is higher, a slower one lower, and as loud" {
+    for (speed, hz) in [(200u32, 880.0f64), (50, 220.0), (125, 550.0), (400, 1760.0), (25, 110.0), (37, 162.8)] {
+        let clip = Clip { track: .Music, source: 0, start: 0, length: 48000, speed, gain: 0.5 }
+        let out = bounced(solo(clip, mono(sine(440.0, 1.0, 200_000, 48000)))?, 0, 48000)
+        let middle = out[2 * 12000..2 * 36000]
+        assert (strength(middle, hz) - 0.5).abs() < 0.005
+        assert strength(middle, 440.0) < 0.01
+    }
+}
+
+test "what happens in the source is heard at its time" {
+    // A click at 3 seconds of the source, of which 1 is skipped: 1.6 seconds into the clip.
+    let source: Vec<f32> = Vec.filled(200_000, 0.0)
+    source[144_000] = 1.0
+    let clip = Clip { track: .Music, source: 0, start: 1000, length: 90_000, source_offset: 48_000, speed: 125 }
+    let out = bounced(solo(clip, mono(move source))?, 0, 91_000)
+    let (best, most) = (0u64, 0.0f32)
+    for i in 0..91_000 { if out[2 * i].abs() > most { best = i; most = out[2 * i].abs() } }
+    assert best == 1000 + 76_800
+}
+
+test "a tone that becomes too high is gone, not folded down" {
+    let clip = Clip { track: .Music, source: 0, start: 0, length: 20_000, speed: 400 }
+    let out = bounced(solo(clip, mono(sine(8000.0, 0.9, 100_000, 48000)))?, 0, 20_000)
+    assert peak_of(out[2 * 5000..2 * 15_000]) < 0.005
+}
+
+test "from a file it is as from memory, and the same after a seek anywhere" {
+    let samples = sine_stereo(300.0, 0.4, 250_000)
+    let clip = Clip { track: .Voice, source: 0, start: 700, length: 120_000, source_offset: 5, speed: 170, fade_in: 480 }
+    let want = bounced(solo(clip, wide(samples.clone()))?, 0, 125_000)
+    provide { mix.fakes.World.Live([mix.fakes.File { path: "a", channels: 2, sound: .Samples { samples } }]) } {
+        let m = solo(clip, .File { channels: 2, path: "a" })?
+        let got: Vec<f32> = Vec.filled(250_000, 0.0)
+        m.pull(mut got)?
+        assert first_difference(got, want) == .None
+        for at in [80_001u64, 3, 119_999, 50_000] {
+            m.seek(at)
+            let part: Vec<f32> = Vec.filled(2 * 3001, 0.0)
+            m.pull(mut part)?
+            assert first_difference(part, want[2 * at..2 * (at + 3001)]) == .None
+        }
+        m.close()
+        assert mix.fakes.Control.open_files() == 0
+    }
+}
+
+test "a speed outside the limits is refused" {
+    for speed in [0u32, 24, 401] {
+        let clip = Clip { track: .Music, source: 0, start: 0, length: 10, speed }
+        assert (try solo(clip, mono([0.0]))) is .Err(.Speed { clip: 0 })
+    }
+}

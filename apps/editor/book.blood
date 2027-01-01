@@ -1,0 +1,209 @@
+/// What the worker knows. Only its thread has it.
+namespace editor
+
+struct Book {
+    /// All projects, in no order.
+    entries: Vec<Entry> = []
+    /// Those that are in memory with their steps. The one that the user used last is the last one.
+    held: Vec<Held> = []
+    /// The one on the page, which is held.
+    open: Option<str> = .None
+    /// By fingerprint: every file of a project that is held.
+    films: Map<str, Known> = Map.new()
+    /// Files that were chosen and are being looked at.
+    imports: Vec<Coming> = []
+    /// For which project the dialog is open, and for which missing file.
+    asking: Option<Asking> = .None
+    orders_seen: u64 = 0
+    /// Counts every state that a project in memory had.
+    states: u64 = 0
+    /// Counts what was handed over to be stored.
+    last_store: u64 = 0
+    /// By project: the newest number that was handed over, and why it is not stored yet.
+    unsaved: Map<str, Unsaved> = Map.new()
+    elsewhere: bool = false
+    /// The player has to get the project again.
+    replay: bool = false
+    /// What is said has to be read again.
+    respeak: bool = false
+    words: u64 = 0
+    said: Vec<shell.SaidWord> = []
+    /// The page does not have them yet.
+    news_of_words: bool = false
+    looked_at: Option<u64> = .None
+    /// The proxies that the player reads.
+    holds: Vec<u64> = []
+    player_problem: Option<str> = .None
+
+    line: Vec<Errand> = []
+    running: Option<Running> = .None
+    /// The last export of each project.
+    exports: Map<str, Ended> = Map.new()
+    /// Exports that agents follow.
+    followed: Vec<std.Uuid> = []
+}
+
+/// A project in memory.
+struct Held {
+    id: str
+    editor: timeline.Editor
+    /// Where the files are now, by fingerprint. It is no step of undo: a file that was found again stays
+    /// found.
+    places: Map<str, str> = Map.new()
+    playhead: u64 = 0
+    /// Another number after every change, that no other state has.
+    state: u64
+    /// The suggestion that the user does not want.
+    dismissed: bool = false
+    /// The user had it open or said yes to a change of it. Otherwise an agent only read it.
+    for_user: bool = true
+}
+
+/// A file with its facts.
+priv struct Known {
+    path: str
+    facts: Option<ports.Facts> = .None
+    gone: bool = false
+    reading: bool = false
+    /// It is in the library.
+    filed: bool = false
+    stamp: Option<proxy.Stamp> = .None
+    /// The library was asked to read it.
+    asked: bool = false
+    /// The size and time of the file that was found to have this content.
+    checked: Option<proxy.Stamp> = .None
+    /// By path: the size and time of files that were found to have another one.
+    others: Map<str, proxy.Stamp> = Map.new()
+}
+
+priv struct Coming { project: str, path: str, job: core.Id<core.Job> }
+
+priv struct Asking { project: str, relink: Option<str> }
+
+priv struct Unsaved { number: u64, problem: Option<str> = .None }
+
+/// An export that waits.
+@derive(Eq)
+priv struct Errand { project: str, state: u64, version: str, order: film.ProjectOrder, files: Vec<ingest.Pinned>, name: str, preset: shell.ExportPreset, anyway: bool, agent: Option<std.Uuid> = .None }
+
+priv struct Running { job: core.Id<core.Job>, ticket: u64, errand: Errand, work: str, state: shell.ExportState = .Waiting, cancelled: bool = false }
+
+/// How an export ended. `state` of the project then.
+priv struct Ended { state: u64, version: str, preset: shell.ExportPreset, how: shell.ExportState, path: str = "", findings: Vec<shell.Problem> = [], agent: Option<std.Uuid> = .None }
+
+/// How many projects stay in memory with their steps of undo.
+priv const MOST_HELD: u64 = 8
+/// And how many more that only agents read, so that those never push out the user's.
+priv const MOST_READ: u64 = 2
+
+priv const NO_PROJECT: str = "This project is not there any more."
+priv const NOTHING_OPEN: str = "No project is open."
+priv const ELSEWHERE: str = "The projects are open in another Crastu on this computer, so nothing was changed here."
+
+priv fn trouble(message: str) -> ports.Failure { ports.Failure { kind: .Internal, message: message.clone() } }
+
+fn Book.entry(b: Book, id: str) -> u64 fails { ports.Failure } { b.entries.find_index({ e => e.id == id }) ?? fail trouble(NO_PROJECT) }
+
+fn Book.place(b: Book, id: str) -> Option<u64> { b.held.find_index { h => h.id == id } }
+
+/// Where the open project is in `held`.
+fn Book.now(b: Book) -> u64 fails { ports.Failure } {
+    let .Some(id) = b.open else { fail trouble(NOTHING_OPEN) }
+    b.place(id) ?? fail trouble(NOTHING_OPEN)
+}
+
+/// The project with its files where they are now.
+fn Held.project(h: Held) -> timeline.Project {
+    let p = h.editor.project().to_owned()
+    for s in mut p.sources { if h.places.get_view(s.fingerprint) is .Some(path) { s.path = path.to_owned() } }
+    p
+}
+
+/// Names a state of a project by its content, for agents. Where the files are does not count.
+priv fn version_of(p: timeline.Project) -> str {
+    let same = p.clone()
+    for s in mut same.sources { s.path = "" }
+    let hex = std.enc.hex_str(std.crypto.sha256(same.to_json()))
+    hex[0..16].clone()
+}
+
+/// Gets a project into memory. Its steps of undo begin there. Places in `held` from before are not good any
+/// more.
+priv fn hold(mut b: Book, projects: str, id: str, for_user: bool) -> u64 needs { std.sys.Fs } fails { ports.Failure } {
+    if b.place(id) is .Some(at) {
+        if !for_user && b.held[at].for_user { return at }
+        return used_now(mut b, at, for_user)
+    }
+    let at = b.entry(id)?
+    if b.entries[at].problem is .Some(why) { fail trouble(why) }
+    let p = timeline.Project.open(std.path.join(folder_of(projects, id), PROJECT_FILE)) catch {
+        e => { b.entries[at].problem = .Some(clips.sentence(e.message())); fail trouble(clips.sentence(e.message())) }
+    }
+    keep_held(mut b, id, p, for_user)
+}
+
+/// Makes it the last one to go, and returns its new place.
+priv fn used_now(mut b: Book, at: u64, for_user: bool) -> u64 {
+    let Option.Some(h) = b.held.try_remove(at) else { return at }
+    h.for_user = h.for_user || for_user
+    let kind = h.for_user
+    make_room(mut b, kind)
+    b.held.push(move h)
+    b.held.len() - 1
+}
+
+/// The one of a kind that was used longest ago goes when there are too many. One that is not stored yet, is on
+/// the page or is being exported cannot be read from the disk again.
+priv fn make_room(mut b: Book, for_user: bool) {
+    while b.held.count({ h => h.for_user == for_user }) >= (if for_user { MOST_HELD } else { MOST_READ }) {
+        let old = b.held.find_index { h => h.for_user == for_user && !b.unsaved.contains(h.id) && b.open != .Some(h.id.clone()) && !is_exporting(b, h.id) }
+        let .Some(at) = old else { return }
+        let _ = b.held.try_remove(at)
+    }
+}
+
+priv fn keep_held(mut b: Book, id: str, p: timeline.Project, for_user: bool) -> u64 {
+    make_room(mut b, for_user)
+    let places: Map<str, str> = Map.new()
+    for s in p.sources { places.insert(s.fingerprint.clone(), s.path.clone()) }
+    b.states += 1
+    // A file that was made of it before is still up to date when nothing was changed since.
+    if b.exports.remove(id) is .Some(e) {
+        if e.version == version_of(p) { e.state = b.states }
+        b.exports.insert(id.clone(), move e)
+    }
+    b.held.push(Held { id: id.clone(), editor: timeline.Editor.new(p.clone()), places, state: b.states, for_user })
+    b.looked_at = .None
+    b.held.len() - 1
+}
+
+/// Hands the project over to the saving thread, with its list of media when `project` is false.
+priv fn save(mut b: Book, id: str, project: bool) needs { Board, std.sys.Clock } {
+    let Option.Some(at) = b.entries.find_index({ e => e.id == id }) else { return }
+    let s = Store {}
+    if b.place(id) is .Some(h) {
+        let p = b.held[h].project()
+        describe(mut b.entries[at].about, p)
+        if project { s.project = .Some(move p) }
+    }
+    if project { b.entries[at].about.changed_ms = now_ms() }
+    s.about = .Some(b.entries[at].about.clone())
+    hand_over(mut b, id, s)
+}
+
+priv fn hand_over(mut b: Book, id: str, s: Store) needs { Board, std.sys.Clock } {
+    b.last_store += 1
+    let problem: Option<str> = if b.unsaved.lookup(id) is .Some(u) { u.problem.clone() } else { .None }
+    b.unsaved.insert(id.clone(), Unsaved { number: b.last_store, problem })
+    Board.store(id, s, b.last_store, std.sys.Clock.now())
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn stored(mut b: Book, id: str, number: u64, problem: Option<str>) needs { Board } {
+    let .Some(u) = b.unsaved.remove(id) else { return }
+    if problem is .None && u.number <= number { return }
+    // Said once per outage; the page shows it as long as it lasts.
+    if problem is .Some(why) && u.problem is .None { Board.say(why) }
+    b.unsaved.insert(id.clone(), Unsaved { number: u.number, problem: problem.clone() })
+}

@@ -1,0 +1,200 @@
+/// What `make`, `still` and the player work with: a clip or a project, ready to be drawn and heard.
+namespace film
+
+/// A project to play or to export, in the state it is in.
+@derive(Eq)
+pub struct ProjectOrder {
+    /// Names the project: the player keeps its place when another state of the same one comes.
+    pub id: str
+    pub project: timeline.Project
+    /// The facts of its sources, in any order.
+    pub known: Vec<ports.Facts>
+    /// Smaller copies with the same times. Only the player and `still` read them.
+    pub proxies: Vec<StandIn> = []
+}
+
+/// A copy of the source with this fingerprint.
+@derive(Eq)
+pub struct StandIn { pub fingerprint: str, pub path: str }
+
+/// What the player shows.
+@derive(Eq)
+enum Programme { Clip { order: FilmOrder }, Project { order: ProjectOrder } }
+
+fn clip_of(order: FilmOrder) -> Programme { .Clip { order: order.clone() } }
+
+/// The file of an asset.
+@derive(Eq)
+struct FileOf { asset: str, path: str }
+
+/// Seconds.
+fn Programme.length(s: Programme) -> f64 {
+    match s {
+        .Clip { order } => stretch_of(order).length(),
+        .Project { order } => beat_in(order.project).seconds(order.project.frame_at(order.project.length_us())),
+    }
+}
+
+/// Whether `b` is about the same thing, so that the player goes on where it is.
+fn Programme.goes_on(a: Programme, b: Programme) -> bool {
+    match (a, b) {
+        (.Clip { order }, .Clip { order: other }) => is_same_stretch(order, other),
+        (.Project { order }, .Project { order: other }) => order.id == other.id,
+        _ => false,
+    }
+}
+
+/// The files that the player reads.
+fn Programme.files(s: Programme) -> Vec<FileOf> {
+    match s {
+        .Clip { order } => [FileOf { asset: order.facts.fingerprint.clone(), path: played(order) }],
+        .Project { order } => files_in(order, true),
+    }
+}
+
+fn Programme.composition(s: Programme) -> render.Composition fails { ports.Failure } {
+    match s {
+        .Clip { order } => composition_of(order),
+        .Project { order } => composition_of_project(order.project, order.known)?,
+    }
+}
+
+/// The sound, as the player reads it.
+fn Programme.heard(s: Programme) -> Heard fails { ports.Failure } {
+    match s {
+        .Clip { order } => heard(order, stretch_of(order), played(order)),
+        .Project { order } => {
+            let out = heard_in(order.project, order.known)?
+            for x in mut out.sources {
+                let (channels, path) = if x is .File { channels, path } { (channels, path.clone()) } else { continue }
+                for k in order.proxies { if order.project.sources.any({ p => p.fingerprint == k.fingerprint && p.path == path }) { x = .File { channels, path: k.path.clone() } } }
+            }
+            out
+        }
+    }
+}
+
+/// The films with a picture, and whether the player reads a smaller copy of them.
+fn Programme.films(s: Programme) -> Vec<(ports.VideoInfo, bool)> {
+    let out: Vec<(ports.VideoInfo, bool)> = []
+    match s {
+        .Clip { order } => if order.facts.info.video is .Some(v) { out.push((v.clone(), order.proxy is .Some(_))) }
+        .Project { order } => for f in order.known {
+            if f.info.video is .Some(v) { out.push((v.clone(), order.proxies.any({ p => p.fingerprint == f.fingerprint }))) }
+        }
+    }
+    out
+}
+
+priv fn files_in(o: ProjectOrder, small: bool) -> Vec<FileOf> {
+    let out: Vec<FileOf> = []
+    for s in o.project.sources {
+        let path = s.path.clone()
+        if small { for k in o.proxies { if k.fingerprint == s.fingerprint { path = k.path.clone() } } }
+        if !out.any({ f => f.asset == s.fingerprint }) { out.push(FileOf { asset: s.fingerprint.clone(), path }) }
+    }
+    out
+}
+
+/// Everything that one export needs.
+struct Material { comp: render.Composition, subject: check.Subject, heard: Heard, files: Vec<FileOf> }
+
+fn Heard.has_sound(h: Heard) -> bool { h.sources.any({ s => s is .File { .. } }) }
+
+priv fn nothing() -> ports.Failure { ports.Failure { kind: .Unsupported, message: "There is nothing to export" } }
+
+priv fn material_of(order: FilmOrder) -> Material fails { ports.Failure } {
+    let comp = composition_of(order)
+    if comp.frames() == 0 || order.facts.info.video is .None { fail nothing() }
+    Material {
+        subject: subject_of(order, comp), comp, heard: heard(order, stretch_of(order), order.source),
+        files: [FileOf { asset: order.facts.fingerprint.clone(), path: order.source.clone() }],
+    }
+}
+
+priv fn material_of_project(o: ProjectOrder) -> Material fails { ports.Failure } {
+    let p = pictured(o.project, o.known)?
+    if p.comp.frames() == 0 || o.project.pictures().is_empty() { fail nothing() }
+    Material { subject: subject_in(o, p)?, comp: p.comp, heard: heard_in(o.project, o.known)?, files: files_in(o, false) }
+}
+
+/// What the export check is told about a project, see `subject_of`.
+priv fn subject_in(o: ProjectOrder, p: Pictured) -> check.Subject fails { ports.Failure } {
+    let sources = sources_of(o.project, o.known)
+    let used = [o.known[s.facts].clone() for s in sources]
+    let seen = p.comp.clone()
+    let faces: Vec<ports.FaceSpan> = []
+    for i in 0..p.comp.layers.len() {
+        let .Video { asset, area, source_start, crop, speed } = p.comp.layers[i].kind else { continue }
+        seen.layers[i].kind = .Video { asset: asset.clone(), area, source_start: source_start - p.aims[i], crop: crop.clone(), speed }
+        for s in sources { if o.known[s.facts].fingerprint == asset { faces_on(seen, i, s, o.known[s.facts], mut faces); break } }
+    }
+    faces.sort_by({ (a: ports.FaceSpan, b: ports.FaceSpan) -> Ordering => a.start_us.cmp(b.start_us) })
+    let spoken: Set<u64> = Set.new()
+    for x in o.project.sounds() { if x.kind != .Music { let _ = spoken.insert(x.source) } }
+    let words = sources.all({ s => !spoken.contains(s.source) || o.known[s.facts].done.contains(.Words) })
+    check.Subject {
+        words: if words { .Some(said_in(o, sources)?) } else { .None },
+        faces: if used.all({ f => f.info.video is .None || f.done.contains(.Faces) }) { .Some(faces) } else { .None },
+        composition: seen,
+        sources: [check.Source { asset: f.fingerprint.clone(), facts: f.clone() } for f in used],
+    }
+}
+
+/// The words as they were said, in microseconds of the project. One that the end of an item cuts through
+/// keeps its length.
+priv fn said_in(o: ProjectOrder, sources: [Known]) -> Vec<ports.Word> fails { ports.Failure } {
+    let out: Vec<ports.Word> = []
+    let beat = beat_in(o.project)
+    for x in o.project.sounds() {
+        if x.kind == .Music { continue }
+        let source = source_in(sources, x.source)?
+        let facts = o.known[source.facts]
+        let r = run_in(o.project, beat_within(facts, beat), x.start_us, x.length_us, x.from_us, x.speed)
+        let (begin, end) = (beat.seconds(r.first), r.end())
+        let (first, after) = source.words.between((r.part.start() * 1.0e6).to_u64(), ((r.part.start() + r.part.length()) * 1.0e6).to_u64())
+        for i in first..after {
+            let w = facts.words[i]
+            let (from, to) = (r.time_of(w.start_us.to_f64() / 1.0e6), r.time_of(w.end_us.to_f64() / 1.0e6))
+            if to <= begin || from >= end || to <= from { continue }
+            out.push(ports.Word { text: w.text.clone(), start_us: (std.f64.max(from, begin) * 1.0e6).to_u64(), end_us: (to * 1.0e6).to_u64() })
+        }
+    }
+    out.sort_by({ (a: ports.Word, b: ports.Word) -> Ordering => a.start_us.cmp(b.start_us) })
+    out
+}
+
+/// The faces of layer `n` where the project shows them.
+priv fn faces_on(comp: render.Composition, n: u64, k: Known, facts: ports.Facts, mut out: Vec<ports.FaceSpan>) {
+    let l = comp.layers[n]
+    let .Video { area, source_start, speed, .. } = l.kind else { return }
+    let .Some(v) = facts.info.video else { return }
+    let (first, after) = k.faces.between((std.f64.max(source_start, 0.0) * 1.0e6).to_u64(), ((source_start + l.duration * speed) * 1.0e6).to_u64())
+    for i in first..after {
+        let f = facts.faces[i]
+        let from = std.f64.max((f.start_us.to_f64() / 1.0e6 - source_start) / speed, 0.0)
+        let to = std.f64.min((f.end_us.to_f64() / 1.0e6 - source_start) / speed, l.duration)
+        if !(to > from) { continue }
+        let .Some(part) = comp.part_shown(l, l.start + (from + to) / 2.0, v.width, v.height) else { continue }
+        let (w, h) = (area.w / part.w, area.h / part.h)
+        let (left, top) = (area.x - part.x * w, area.y - part.y * h)
+        // As far as it is inside the area.
+        let x0 = std.f64.max(left + f.area.x.to_f64() * w, area.x)
+        let y0 = std.f64.max(top + f.area.y.to_f64() * h, area.y)
+        let x1 = std.f64.min(left + (f.area.x + f.area.width).to_f64() * w, area.x + area.w)
+        let y1 = std.f64.min(top + (f.area.y + f.area.height).to_f64() * h, area.y + area.h)
+        if !(x1 > x0) || !(y1 > y0) { continue }
+        out.push(ports.FaceSpan {
+            start_us: ((l.start + from) * 1.0e6).to_u64(), end_us: ((l.start + to) * 1.0e6).to_u64(),
+            area: ports.Area { x: x0.to_f32(), y: y0.to_f32(), width: (x1 - x0).to_f32(), height: (y1 - y0).to_f32() },
+        })
+    }
+}
+
+/// Finds the files of what is shown.
+priv layer FilesOf(files: Vec<FileOf>): render.Assets {
+    fn path(asset: str) -> str fails { ports.Failure } {
+        for f in files { if f.asset == asset { return f.path.clone() } }
+        fail ports.Failure { kind: .Internal, message: "A file of this project is missing" }
+    }
+}

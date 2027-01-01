@@ -134,15 +134,15 @@ priv fn large(width: u32, height: u32, fps: u32, matrix: ports.ColourMatrix) -> 
 }
 
 test "a costly film is read smaller and with fewer frames on screen, and never for the file" {
-    assert width_for_screen(large(1920, 1080, 60, .Bt709)) == 0
-    assert width_for_screen(large(3840, 2160, 60, .Bt709)) == 1920
-    assert width_for_screen(large(2160, 3840, 60, .Bt709)) == 1080
-    assert width_for_screen(large(3840, 2160, 60, .Bt2020)) == 1280
-    assert is_costly(large(3840, 2160, 60, .Bt2020)) && !is_costly(large(3840, 2160, 30, .Bt2020)) && !is_costly(large(3840, 2160, 60, .Bt709))
-    assert !is_costly(FilmOrder { proxy: .Some("proxy.mp4"), ..large(3840, 2160, 60, .Bt2020) })
-    let few = composition_at(large(3840, 2160, 60, .Bt2020), FEWER)
+    assert width_for_screen(clip_of(large(1920, 1080, 60, .Bt709))) == 0
+    assert width_for_screen(clip_of(large(3840, 2160, 60, .Bt709))) == 1920
+    assert width_for_screen(clip_of(large(2160, 3840, 60, .Bt709))) == 1080
+    assert width_for_screen(clip_of(large(3840, 2160, 60, .Bt2020))) == 1280
+    assert is_costly(clip_of(large(3840, 2160, 60, .Bt2020))) && !is_costly(clip_of(large(3840, 2160, 30, .Bt2020))) && !is_costly(clip_of(large(3840, 2160, 60, .Bt709)))
+    assert !is_costly(clip_of(FilmOrder { proxy: .Some("proxy.mp4"), ..large(3840, 2160, 60, .Bt2020) }))
+    let few = composition_at(clip_of(large(3840, 2160, 60, .Bt2020)), FEWER)?
     assert few.rate() == (30u32, 1u32) && few.duration == 10.0 && few.frames() == 300
-    assert composition_at(large(3840, 2160, 25, .Bt2020), FEWER).rate() == (25u32, 1u32)
+    assert composition_at(clip_of(large(3840, 2160, 25, .Bt2020)), FEWER)?.rate() == (25u32, 1u32)
     // More than a quarter lost over a second, and only where there are frames to spare.
     let sixty = composition_of(large(1920, 1080, 60, .Bt709))
     assert Pace { shown: 40, dropped: 20 }.is_poor(sixty) && !Pace { shown: 50, dropped: 10 }.is_poor(sixty) && !Pace { shown: 5, dropped: 9 }.is_poor(sixty)
@@ -190,4 +190,20 @@ priv fn fewest(before: u64) -> u32 needs { RoomControl } {
     let all = RoomControl.wants()
     for i in before..all.len() { most = std.num.max(most, all[i].max_fps) }
     most
+}
+
+priv fn stretch_of_film(asset: str, start: f64, length: f64, from: f64) -> render.Layer {
+    render.Layer.new(start, length, .Video { asset: asset.clone(), area: render.Rect.new(0.0, 0.0, 1.0, 1.0), source_start: from, crop: [], speed: 1.0 })
+}
+
+test "what shows after a cut is opened before it, and what goes on is not" {
+    let c = render.Composition {
+        version: render.COMPOSITION_VERSION, width: 100, height: 100, fps: 10, duration: 20.0,
+        // A cut without a jump at 5, with one at 10, and another film over it from 12 to 14.
+        layers: [stretch_of_film("a", 0.0, 5.0, 0.0), stretch_of_film("a", 5.0, 5.0, 5.0), stretch_of_film("a", 10.0, 10.0, 60.0), stretch_of_film("b", 12.0, 2.0, 3.0)],
+    }
+    assert coming(c, 0.5).is_empty() && coming(c, 3.0).is_empty()
+    assert coming(c, 8.0) == [Place { asset: "a", time: 60.0 }]
+    assert coming(c, 11.5) == [Place { asset: "b", time: 3.0 }, Place { asset: "a", time: 64.0 }] || coming(c, 11.5) == [Place { asset: "a", time: 64.0 }, Place { asset: "b", time: 3.0 }]
+    assert coming(c, 14.0).is_empty()
 }

@@ -18,7 +18,7 @@ render.apply_edits(comp, render.edits_from_json(json)?)?  // all or nothing, wit
 | `font`, `kerning`, `ink`, `surface`, `raster` | Drawing, in bands on all threads |
 | `preview`, `export` | The frame cache, and the way to a file |
 
-The app provides `Assets` (asset id to path) and `Sound` (the mix); `FileFrames(limit, width, max_fps)` is the layer that reads pictures. For a preview it reads video at most `width` pixels wide and `max_fps` frames a second; with 0 as it is.
+The app provides `Assets` (asset id to path) and `Sound` (the mix); `FileFrames(limit, width, max_fps)` is the layer that reads pictures. For a preview it reads video at most `width` pixels wide and `max_fps` frames a second; with 0 as it is. The same layer gives `Ahead`: `warm(asset, seconds)`, from another task, opens a video before its part begins, and `videos_at(comp, t)` says what a frame will ask for. A layer that a video covers whole is neither read nor drawn.
 
 A video rate can be a fraction (`fps` over `fps_den`). A caption page ends at a sentence, before a pause and when it is full, and goes away a moment after its last word. `CaptionStyle.for_frame` puts captions where apps do not cover them.
 

@@ -118,9 +118,9 @@ priv fn new_reading() -> std.sync.Mutex<Reading> { std.sync.Mutex.new(Reading {}
 
 priv fn drop_reading(move r: std.sync.Mutex<Reading>) { let _ = std.sync.Mutex.into_inner(move r) }
 
-/// Plays `o` for `seconds`, or with 0 only until the first picture. Gives the pictures taken and the
+/// Plays `o` from `from_us` for `seconds`, or with 0 only until the first picture. Gives the pictures taken and the
 /// microseconds to hand one over.
-priv fn watch(o: FilmOrder, f: render.Fonts, seconds: u64) -> (u64, u64)
+priv fn watch(o: Programme, f: render.Fonts, from_us: u64, seconds: u64) -> (u64, u64)
     needs { Player, Booth, ports.Media, mix.Speaker, std.sys.Fs, std.sys.Clock, std.Log, std.tasks.Tasks } {
     let hand_us: u64 = 0
     let taken: u64 = 0
@@ -128,7 +128,8 @@ priv fn watch(o: FilmOrder, f: render.Fonts, seconds: u64) -> (u64, u64)
         let work = fork { run_player(f) }
         // Half the height of the finished film: a tall clip in a window on a laptop.
         Player.fit(540, 960)
-        Player.load(.Some(o.clone()))
+        match o { .Clip { order } => Player.load(.Some(order.clone())), .Project { order } => Player.load_project(order) }
+        if from_us > 0 { Player.seek(from_us) }
         // As a person would, not before there is something to see.
         for _ in 0u64..10_000 {
             if !Player.state().loading { break }
@@ -168,7 +169,7 @@ test "the player keeps up" {
             facts.info.audio = .None
             let o = FilmOrder { source: "reel", captions: .Karaoke, ..order(facts) }
             provide { std.Log.Null, Says(seconds > 0), RealTime, Reel(large, small, width, height), Player.Live } {
-                let (taken, hand_us) = watch(o, f, seconds)
+                let (taken, hand_us) = watch(clip_of(o), f, 0, seconds)
                 assert taken > 0
                 if seconds > 0 { std.sys.Stdio.eprintln("${width}x$height at 60 a second, $seconds s, ${std.tasks.Tasks.width()} threads: $taken pictures taken, $hand_us us to hand one over") }
             }
@@ -187,11 +188,53 @@ test "a real file keeps up" {
             let words = facts().words
             let o = FilmOrder { source: path.clone(), facts: known(path, words)?, captions: .Karaoke, start_us: 0, end_us: 60_000_000 }
             provide { Timed, Player.Live } {
-                let (taken, _) = watch(o, f, seconds)
+                let (taken, _) = watch(clip_of(o), f, 0, seconds)
                 assert taken > 0
             }
             let r = Readings.taken()
             std.sys.Stdio.eprintln("$path, $seconds s: ${r.frames} frames read, ${r.width} wide, ${r.us / std.num.max(r.frames, 1)} us to wait for one")
+        }
+    }
+}
+
+/// Ten minutes of four tracks: a main video in 120 parts, 20 parts of another over it, a voice and music.
+priv fn long_project(main: ports.Facts, over: ports.Facts, voice: ports.Facts, music: ports.Facts, folder: str) -> ProjectOrder fails { ports.Failure } {
+    let edits: Vec<timeline.Edit> = []
+    let known: Vec<ports.Facts> = []
+    for (f, name) in [(main.clone(), "a.mp4"), (over.clone(), "b.mp4"), (voice.clone(), "v.m4a"), (music.clone(), "m.m4a")] {
+        let facts = f.clone()
+        facts.fingerprint = name.clone()
+        edits.push(.AddSource { fingerprint: name.clone(), path: std.path.join(folder, name), length_us: facts.info.duration_us })
+        known.push(facts)
+    }
+    for kind in [timeline.TrackKind.Video, .Video, .Voice, .Music] { edits.push(.AddTrack { kind }) }
+    for i in 0..120u64 { edits.push(.Add { track: 5, start_us: i * 5_000_000, length_us: 5_000_000, content: .Media { source: 1, from_us: (i * 7 % 119) * 5_000_000 } }) }
+    for i in 0..20u64 { edits.push(.Add { track: 6, start_us: i * 30_000_000 + 2_000_000, length_us: 5_000_000, content: .Media { source: 2, from_us: i * 2_000_000, volume: 0 } }) }
+    edits.push(.Add { track: 7, start_us: 0, length_us: 599_000_000, content: .Media { source: 3, from_us: 0 } })
+    edits.push(.Add { track: 8, start_us: 0, length_us: 599_000_000, content: .Media { source: 4, from_us: 0, volume: 30 } })
+    let p = timeline.Project.new(25, 1, 1080, 1920) catch { _ => fail lost() }
+    ProjectOrder { id: "long", project: (timeline.apply(p, edits) catch { _ => fail lost() }).project, known }
+}
+
+/// `FILM_PROJECT` is a folder with `a.mp4` of ten minutes, `b.mp4` of one, and ten minutes of sound in
+/// `v.m4a` and `m.m4a`.
+@timeout(ms: 300000)
+test "a long project of four tracks keeps up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.sys.Env.var("FILM_PROJECT") ?? ""
+        if folder == "" { return }
+        let seconds = std.num.parse_u64(std.sys.Env.var("FILM_SPEED") ?? "") ?? 10
+        let f = fonts()?
+        provide { media.Ffmpeg(programs()?), std.Log.Null, Says(true), RealTime } {
+            let o = long_project(known("$folder/a.mp4", [])?, known("$folder/b.mp4", [])?, known("$folder/v.m4a", [])?, known("$folder/m.m4a", [])?, folder)?
+            // At the beginning, and where a part of another track lies over it in the fifth minute.
+            for from in [0u64, 300_000_000] {
+                provide { Noted } {
+                    provide { Timed, Player.Live } { assert watch(.Project { order: o.clone() }, f, from, seconds).0 > 0 }
+                    let r = Readings.taken()
+                    std.sys.Stdio.eprintln("from ${from / 1_000_000} s: ${r.frames} frames read, ${r.us / std.num.max(r.frames, 1)} us to wait for one")
+                }
+            }
         }
     }
 }
