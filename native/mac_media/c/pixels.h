@@ -36,6 +36,7 @@ typedef struct crastu_p010 {
     size_t chroma_stride;
     uint32_t width;
     uint32_t height;
+    uint32_t video_range; /* luma from 64 to 940, and not from 0 to 1023 */
 } crastu_p010;
 int crastu_pixels_read_deep(const crastu_p010 *in, uint32_t matrix, const uint16_t *table, uint32_t rotation, uint32_t rgba,
                             uint32_t width, uint32_t height, uint8_t *out);

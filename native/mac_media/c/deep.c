@@ -34,8 +34,10 @@ static const uint16_t *row_of(const uint16_t *plane, size_t stride, uint32_t row
     return (const uint16_t *)((const uint8_t *)plane + row * stride);
 }
 
-/* 0 to 1 for the 10 bits of full range. */
-static const float kUnit = 1.0f / (1023.0f * 64.0f);
+/* 0 to 1 for the 10 bits, which are the upper ones of 16. */
+static float luma_of(const crastu_p010 *in, float value) {
+    return in->video_range ? (value / 64.0f - 64.0f) / 876.0f : value / (1023.0f * 64.0f);
+}
 
 static float luma_at(const crastu_p010 *in, Source row, Source column) {
     uint64_t sum = 0;
@@ -43,7 +45,7 @@ static float luma_at(const crastu_p010 *in, Source row, Source column) {
         const uint16_t *line = row_of(in->luma, in->luma_stride, row.first + y) + column.first;
         for (uint32_t x = 0; x < column.count; x++) sum += line[x];
     }
-    return (float)((double)sum / ((double)row.count * column.count)) * kUnit;
+    return luma_of(in, (float)((double)sum / ((double)row.count * column.count)));
 }
 
 static float chroma_at(const crastu_p010 *in, Source row, Source column, uint32_t which) {
@@ -51,7 +53,8 @@ static float chroma_at(const crastu_p010 *in, Source row, Source column, uint32_
     const uint16_t *low = row_of(in->chroma, in->chroma_stride, row.chroma_next) + which;
     float left = top[column.chroma * 2] * (1.0f - row.share) + low[column.chroma * 2] * row.share;
     float right = top[column.chroma_next * 2] * (1.0f - row.share) + low[column.chroma_next * 2] * row.share;
-    return (left * (1.0f - column.share) + right * column.share - 512.0f * 64.0f) * kUnit;
+    float value = (left * (1.0f - column.share) + right * column.share) / 64.0f - 512.0f;
+    return value / (in->video_range ? 896.0f : 1023.0f);
 }
 
 /* Between the four entries around a colour that share its order of channels, as FFmpeg does it. */
@@ -123,7 +126,7 @@ int crastu_pixels_read_deep_packed(const uint16_t *p010, uint32_t in_width, uint
                                    const uint16_t *table, uint32_t rotation, uint32_t rgba, uint32_t width, uint32_t height,
                                    uint8_t *out) {
     const crastu_p010 in = {
-        p010, (size_t)in_width * 2, p010 + (size_t)in_width * in_height, ((size_t)in_width + 1) / 2 * 4, in_width, in_height,
+        p010, (size_t)in_width * 2, p010 + (size_t)in_width * in_height, ((size_t)in_width + 1) / 2 * 4, in_width, in_height, 0,
     };
     return crastu_pixels_read_deep(&in, matrix, table, rotation, rgba, width, height, out);
 }

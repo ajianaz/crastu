@@ -54,6 +54,7 @@ static int32_t endOf(AVAssetReader *reader) {
     uint32_t maxFps;  // 0 for every picture
     BOOL running;     // one was given, at `last`
     uint64_t last;
+    BOOL videoRange; // of a file with more than 8 bits or wide colours
     NSData *table; // to sRGB, nil when the matrix is enough
 }
 @end
@@ -70,6 +71,10 @@ static int32_t endOf(AVAssetReader *reader) {
     [reader cancelReading];
 }
 
+- (OSType)deepFormat {
+    return videoRange ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+}
+
 - (int32_t)startAt:(int64_t)microseconds {
     if (reader != nil) [reader cancelReading];
     BOOL sideways = rotation == 90 || rotation == 270;
@@ -79,11 +84,10 @@ static int32_t endOf(AVAssetReader *reader) {
         (__bridge NSString *)kCVPixelBufferWidthKey : @(sideways ? height : width),
         (__bridge NSString *)kCVPixelBufferHeightKey : @(sideways ? width : height),
     };
-    // The reader does not scale pictures of more than 8 bits, so those are scaled here.
+    // The reader does not scale pictures of more than 8 bits, so those are scaled here. They come in the
+    // range they are stored in: in the dark of PQ another rounding is visible.
     if (table != nil) {
-        settings = @{
-            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr10BiPlanarFullRange),
-        };
+        settings = @{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @([self deepFormat])};
     }
     int32_t status = CRASTU_MEDIA_OK;
     reader = readerFrom(asset, track, settings, microseconds, &output, &status);
@@ -158,7 +162,7 @@ static int32_t endOf(AVAssetReader *reader) {
 }
 
 - (int32_t)convert:(CVPixelBufferRef)picture into:(uint8_t *)pixels {
-    OSType wanted = table != nil ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+    OSType wanted = table != nil ? [self deepFormat] : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
     if (CVPixelBufferGetPixelFormatType(picture) != wanted) return CRASTU_MEDIA_FAILED;
     CFTypeRef name = CVBufferCopyAttachment(picture, kCVImageBufferYCbCrMatrixKey, NULL);
     uint32_t named = crastuMatrix(name);
@@ -171,7 +175,7 @@ static int32_t endOf(AVAssetReader *reader) {
     uint32_t across = (uint32_t)CVPixelBufferGetWidth(picture), down = (uint32_t)CVPixelBufferGetHeight(picture);
     int done = 0;
     if (luma != NULL && chroma != NULL && table != nil) {
-        crastu_p010 in = {luma, lumaStride, chroma, chromaStride, across, down};
+        crastu_p010 in = {luma, lumaStride, chroma, chromaStride, across, down, videoRange};
         done = crastu_pixels_read_deep(&in, named, table.bytes, rotation, rgba, width, height, pixels);
     } else if (luma != NULL && chroma != NULL) {
         crastu_nv12 in = {luma, lumaStride, chroma, chromaStride, across, down};
@@ -204,6 +208,8 @@ void *crastu_media_open_video(const uint8_t *path, size_t path_len, uint32_t wid
         frames->maxFps = max_fps;
         if (table_len > 0) frames->table = [NSData dataWithBytes:table length:table_len * sizeof *table];
         frames->rotation = crastuRotation(track);
+        CFTypeRef full = CMFormatDescriptionGetExtension(crastuFormat(track), kCMFormatDescriptionExtension_FullRangeVideo);
+        frames->videoRange = full == NULL || !CFEqual(full, kCFBooleanTrue);
         return [frames seek:(int64_t)(start_us < INT64_MAX ? start_us : INT64_MAX)];
     });
     return crastuHandle(frames, *status);
