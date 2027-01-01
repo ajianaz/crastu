@@ -18,7 +18,7 @@ One database file for everything, opened again by each thread that needs it.
 
 | The app fills | How |
 |---|---|
-| `FileDialog.choose` | `ui.desktop.open_files` with `allows_multiple` and `ingest.FILM_TYPES`. The app shows it on the interface's thread, so dictation stands still while it is open |
+| `FileDialog.choose` | `ui.desktop.open_files` with `allows_multiple`. The app shows it on the interface's thread, so dictation stands still while it is open |
 | `FileShow.show` | `ui.desktop.reveal_file` |
 | `Choices` | The model from the settings, its key and address, the format and captions of the page, and `storage.proxy_limit_gb`. `reply` is `provider.TextModel.reply` with `PURPOSE` and `TIMEOUT_MS` |
 | `RealFilms(fonts)` | `Films` over `apps/film`: it needs `film.Player.Live`, once for the whole app, and the fonts of the captions. Fork `film.run_player(fonts)` and call `film.Player.fit` with the size of the player on screen |
@@ -35,7 +35,8 @@ Threads: get the file from `database.ready` first and give it to `Place.database
 - **An export is made in a folder of its own**, whose name is stored first, and is then moved to the first free name. After a crash the next start removes exactly that folder.
 - **The pictures of the clips** (`stills.blood`) are made one at a time, only while no job waits and nothing plays: those of the source on screen first, then of the newest films. 90 of them stay in memory, about 30 MB. A cut, another layout or format, or faces that the reading finds later need a new one, and until then the page shows its placeholder.
 - **A check for an agent** draws the whole clip. There is one at a time, and it ends when Crastu does.
-- **What an agent imports or exports is an order** like those of the page (`errands.blood`): it waits in the same line, and the page shows it and can stop it. An agent's export never takes the place of one that waits or runs for the same clip. An agent that cancels an import the user wants too only stops following it.
+- **What an agent imports or exports is an order** like those of the page (`errands.blood`): it waits in the same line, and the page shows it and can stop it. An agent's export never takes the place of one that waits or runs for the same clip. An agent that cancels an import the user wants too, or the same content under another path, only stops following it.
+- **For an agent a film is its content**, not its path (`own_file.blood`): its exports and checks fail when another file lies there, before and after the work. The user's own exports go by the path, as before.
 - **Searches and exports are jobs**, whose input is a number. What was said and what the user wrote stays in memory: the queue is stored.
 - **A source is a content**, not a file: two copies of a film are one source, or their clips would be there twice. While a file is being found it has a name of its own, which it keeps until Crastu ends.
 - **A clip keeps its name** when another search finds it again. The clipper deletes clips nobody touched and gives new numbers, so `clip_names` maps them.

@@ -1,0 +1,168 @@
+/// Files that others change while an agent works with them, and films that the user reads too.
+namespace clips
+
+priv fn files_in(folder: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list(folder) ?? [] { if !e.name.starts_with(WORK_PREFIX) { n += 1 } }
+    n
+}
+
+/// Another film takes the place of the one whose clip the user agreed to.
+priv fn swaps(dir: str, film: str, secret: str) needs {
+    Stage, Board, Choices, Films, shell.Clips, jobs.Queue, core.NetSwitch, std.sys.Fs, std.sys.Clock, std.sys.Random
+} {
+    let p = Page {}
+    let page = searched(mut p, film).sources[0].clips[0].id.clone()
+    ask(mut p, .Decide { clip: page.clone(), decision: .Accepted })
+    let _ = settle(p)
+    wait_idle()
+    let out = std.path.join(dir, "out")
+    let kept = std.path.join(dir, "kept.mp4")
+    let went: Result<(), str> = try {
+        provide { sql.sqlite.Open(std.path.join(dir, "crastu.db"), .{ busy_ms: 5_000 }), AgentClips, AgentErrands, AgentChecks, NoQueueJobs, AgentJobs } {
+            let asset = ingest.assets()?[0].id.uuid.text()
+            let start = clip_named(shell.Clips.snapshot(true), page).start_ms
+            let assert .Some(one) = clipper.Clips.list(asset, true)?.clips.find({ c => c.span.start_us / 1000 == start })
+            let clip = about(one.id)
+            let look = clipper.ClipExports.look()
+            assert check.ClipChecks.check(one.id)? is .Some(_)
+
+            // A link to a film that nobody agreed to. Nothing reads it, and the agent hears no more than that.
+            std.sys.Fs.rename(film, kept)?
+            std.sys.Fs.symlink(secret, film)?
+            let pieces = Stage.props().pieces.len()
+            assert result_of(ended_as(clipper.ClipExports.export(clip, look)?)) == FILE_CHANGED
+            assert (try check.ClipChecks.check(one.id)) is .Err(e) && e.message == FILE_CHANGED
+            assert Stage.props().pieces.len() == pieces && files_in(out) == 0
+            // The user's own export goes by the path, as the page always did.
+            ask(mut p, .Export { clips: [page.clone()], format: .Tall, captions: .Bold, anyway: false })
+            let _ = until(p) { x => export_state(x, page) is .Some(.Done { .. }) }
+            assert files_in(out) == 1
+
+            // While it is made, and with a finding of the other film.
+            std.sys.Fs.rename(kept, film)?
+            for severity in [Option<shell.Severity>.None, .Some(.P0)] {
+                Stage.set(.Finding { severity })
+                Stage.set(.HoldMaking { on: true })
+                let job = clipper.ClipExports.export(clip, look)?
+                until_running(job)
+                std.sys.Fs.rename(film, kept)?
+                std.sys.Fs.symlink(secret, film)?
+                Stage.set(.HoldMaking { on: false })
+                assert result_of(ended_as(job)) == FILE_CHANGED
+                std.sys.Fs.rename(kept, film)?
+            }
+            Stage.set(.Finding { severity: .None })
+            assert files_in(out) == 1
+
+            // The same content in another file is the same film. Another one of that length is not.
+            std.sys.write_text(kept, "film 170")?
+            std.sys.Fs.rename(kept, film)?
+            assert result_of(ended_as(clipper.ClipExports.export(clip, look)?)).starts_with("{\"exported\":true")
+            std.sys.write_text(film, "film 171")?
+            assert result_of(ended_as(clipper.ClipExports.export(clip, look)?)) == FILE_CHANGED
+            std.sys.Fs.remove(film)?
+            assert result_of(ended_as(clipper.ClipExports.export(clip, look)?)) == FILE_CHANGED
+        }
+        .Ok(())
+    } catch { ports.Failure { message, .. } => .Err(message), _ => .Err("the database or the disk failed") }
+    if went is .Err(e) { assert e == "" }
+}
+
+priv fn is_at_work(s: shell.ClipsSnapshot) -> bool { s.sources.len() == 1 && s.sources[0].stages.any({ t => t.state is .Running { .. } }) }
+
+priv fn is_cancelled_on(s: shell.ClipsSnapshot) -> bool { s.sources.any({ x => x.stages.any({ t => t.state is .Cancelled }) }) }
+
+/// The user and an agent read two copies of one film, and then one file that changes.
+priv fn shares(dir: str, film: str, copy: str) needs {
+    Stage, Board, Choices, shell.Clips, jobs.Queue, core.NetSwitch, std.sys.Fs, std.sys.Clock, std.sys.Random
+} {
+    let p = Page {}
+    Stage.set(.Said { words: talk(30) })
+    Stage.set(.HoldReading { on: true })
+    let went: Result<(), str> = try {
+        provide { sql.sqlite.Open(std.path.join(dir, "crastu.db"), .{ busy_ms: 5_000 }), AgentErrands, NoQueueJobs, AgentJobs } {
+            let assert .Some(second) = agents.file_now(copy)
+            // The user's reading was there first.
+            Stage.set(.Files { paths: [film.clone()] })
+            ask(mut p, .ChooseFiles)
+            let _ = until(p, is_at_work)
+            let job = ingest.Imports.start(second)?
+            assert job.asset is .Some(_) && agents.Jobs.cancel(job.job) && ended_as(job.job) is .Cancelled
+            wait_ms(300)
+            assert !is_cancelled_on(shell.Clips.snapshot(true)) && is_at_work(shell.Clips.snapshot(true))
+            Stage.set(.HoldReading { on: false })
+            assert !is_cancelled_on(until(p, is_read))
+            wait_idle()
+
+            // The agent's was, and the user chooses the other copy. Two agents stop theirs only together.
+            std.sys.write_text(film, "film 90")?
+            std.sys.write_text(copy, "film 90")?
+            let assert .Some(a) = agents.file_now(film)
+            let assert .Some(b) = agents.file_now(copy)
+            Stage.set(.HoldReading { on: true })
+            let mine = ingest.Imports.start(a)?
+            let _ = until(p, { x => x.sources.any({ s => s.stages.any({ t => t.state is .Running { .. } }) }) })
+            let other = ingest.Imports.start(b)?
+            assert mine.asset is .Some(_) && other.asset is .Some(_)
+            assert agents.Jobs.cancel(mine.job) && ended_as(mine.job) is .Cancelled
+            wait_ms(200)
+            assert agents.Jobs.status(other.job) is .Some(.Running { .. })
+            Stage.set(.Files { paths: [copy.clone()] })
+            ask(mut p, .ChooseFiles)
+            let _ = settle(p)
+            wait_ms(500)
+            assert agents.Jobs.cancel(other.job) && ended_as(other.job) is .Cancelled
+            wait_ms(300)
+            assert shell.Clips.snapshot(true).sources.any({ s => s.stages.any({ t => t.state is .Running { .. } }) })
+            Stage.set(.HoldReading { on: false })
+            assert !is_cancelled_on(until(p, is_read))
+            wait_idle()
+
+            // With nobody else there it stops.
+            std.sys.write_text(film, "film 80")?
+            let assert .Some(c) = agents.file_now(film)
+            Stage.set(.HoldReading { on: true })
+            let alone = ingest.Imports.start(c)?
+            assert alone.asset is .Some(_) && agents.Jobs.cancel(alone.job)
+            let _ = until(p, is_cancelled_on)
+            Stage.set(.HoldReading { on: false })
+            wait_idle()
+
+            // Joined by the user, and then the file changes: it ends for both.
+            Stage.set(.HoldReading { on: true })
+            let joined = ingest.Imports.start(c)?
+            let _ = until(p, { x => x.sources.any({ s => s.stages.any({ t => t.state is .Running { .. } }) }) })
+            Stage.set(.Files { paths: [film.clone()] })
+            ask(mut p, .ChooseFiles)
+            let _ = settle(p)
+            wait_ms(500)
+            std.sys.write_text(film, "film 70 and more")?
+            Stage.set(.HoldReading { on: false })
+            wait_idle()
+            let end = ended_as(joined.job)
+            assert end is .Done { .. } | .Failed { .. }
+            let _ = until(p, { x => !x.sources.any({ s => s.stages.any({ t => t.state is .Waiting | .Running { .. } }) }) })
+        }
+        .Ok(())
+    } catch { ports.Failure { message, .. } => .Err(message), _ => .Err("the database or the disk failed") }
+    if went is .Err(e) { assert e == "" }
+}
+
+priv fn with_two(one: str, two: str, act: (str, str) -> Act) needs { Stage, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } {
+    let assert .Ok(tmp) = try std.r#test.TempDir.with_prefix("crastu-clips")
+    let dir = std.sys.Fs.resolve(tmp.path()) ?? ""
+    let (a, b) = (std.path.join(dir, "talk.mp4"), std.path.join(dir, "other.mp4"))
+    std.sys.write_text(a, one) ?? ()
+    std.sys.write_text(b, two) ?? ()
+    run_crastu(dir, false, act(a, b))
+    std.r#test.TempDir.close(move tmp) ?? ()
+}
+
+test "an agent's export and check read the film of the clip, whatever lies in its place" {
+    provide { Machine, StageLive } { with_two("film 170", "film 200", { (a, b) -> Act => .Swaps { film: a.clone(), secret: b.clone() } }) }
+}
+
+test "an agent stops only its own reading, and every reading ends" {
+    provide { Machine, StageLive } { with_two("film 170", "film 170", { (a, b) -> Act => .Shares { film: a.clone(), copy: b.clone() } }) }
+}

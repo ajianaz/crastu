@@ -50,8 +50,8 @@ An AI agent reaches Crastu only while "Let agents connect to this app" is on. `p
 - `transcribe_file`: the full text of one sound or video file. The window shows the path the file really has, after links. The agent also learns whether the file is there and usable, once you have said yes. The file itself is not handed over. Only a paired agent can use it, and only the agent that started a job can ask for its text with `job_status`. The text and the path are never written to disk: they are in memory for an hour after the job ends, or until Crastu quits.
 - `asset_facts`: what Crastu found in a video or sound file you imported: every word with its time, texts and faces in the picture, cuts and sounds. Without a file it lists the names of the imported files.
 - `clip_list` and `clip_suggest`: the clips found in such a file, with what is said in them. `clip_suggest` starts a new search, and only a paired agent can use it. The window names the file.
-- `asset_import`: imports a video file, as if you had chosen it on the Clip page. The window shows the path the file really has, after links, and another file put in its place is not read. Files of other types, folders and everything in Crastu's own data folder are refused, and whether a file is there is only said after your yes. The agent gets the id of the film and can ask how far the reading is, not what is in it: for that it asks again.
-- `clip_export`: writes an accepted clip into your clips folder, as the Clip page does. The window names the clip and its film. The agent can choose the format and the captions, never the folder or the name. A serious problem that the check finds stops it, and only you can export anyway. The agent gets the name of the file and what the check found.
+- `asset_import`: imports a video file, as if you had chosen it on the Clip page. The window shows the path the file really has, after links, and another file put in its place is refused (but see the gap below). Files that are not named like a video, folders and everything in Crastu's own data folder are refused, and whether a file is there is only said after your yes. The agent gets the id of the film and can ask how far the reading is, not what is in it: for that it asks again.
+- `clip_export`: writes an accepted clip into your clips folder, as the Clip page does. The window names the clip and its film. If another file lies where the film was, nothing is exported, and `export_check` refuses it too. The agent can choose the format and the captions, never the folder or the name. A serious problem that the check finds stops it, and only you can export anyway. The agent gets the name of the file and what the check found.
 
 Only a paired agent can use these two, and only the agent that started an import or an export can follow or cancel it. You can stop both on the Clip page.
 
@@ -59,7 +59,7 @@ A search for clips asks the language model you set up for the text cleanup, so w
 
 What you allow goes to the agent, and from there to the service the agent runs on. Crastu cannot take it back, and Offline does not cover it: it stops Crastu's own requests, not the agent's.
 
-One gap is left: Crastu checks before and after it opens the file that it is still the one you agreed to, but a program on this computer that swaps the file and puts it back within that moment would not be noticed.
+One gap is left, for `transcribe_file`, `asset_import`, `export_check` and `clip_export`: Crastu checks before and after it opens the file that it is still the one you agreed to, but a program on this computer that swaps the file and puts it back within that moment would not be noticed.
 
 ## Offline
 

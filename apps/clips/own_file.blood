@@ -1,0 +1,28 @@
+/// An agent's export or check reads the film whose clip the user was asked about, whatever lies at its
+/// path by then. The user's own exports go by the path, as the player does.
+namespace clips
+
+/// All that an agent hears about it.
+priv const FILE_CHANGED: str = "The file changed."
+
+/// As `piece_of`, tied to the file that was read.
+priv fn piece_for_agent(b: Book, at: u64, link: Link, format: shell.ClipFormat, captions: shell.CaptionLook) -> Piece
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, ports.Failure } {
+    let f: view Film = b.films[at]
+    if f.gone || !is_file(f.path) { fail trouble(FILE_CHANGED) }
+    let only = ingest.pinned(f.path, f.fingerprint.clone() ?? "")? ?? fail trouble(FILE_CHANGED)
+    Piece { only: .Some(only), ..piece_of(b, at, link, format, captions)? }
+}
+
+/// The piece with its file as it is there now, which has to have the same content. `.None` when `go_on` says
+/// stop: a file that was touched is read as a whole.
+priv fn with_its_file(piece: Piece, go_on: f32 -> bool) -> Option<Piece> needs { std.sys.Fs } fails { ports.Failure } {
+    let .Some(only) = piece.only.clone() else { return .Some(piece.clone()) }
+    let now = ingest.same_content(only, go_on) catch { _ => fail trouble(FILE_CHANGED) }
+    match now { .Some(file) => .Some(Piece { only: .Some(file.clone()), ..piece.clone() }), .None => .None }
+}
+
+/// For when the work is done, or has failed: what came of it is about another file otherwise.
+priv fn check_its_file(piece: Piece) needs { std.sys.Fs } fails { ports.Failure } {
+    if piece.only is .Some(file) && !ingest.is_unchanged(file) { fail trouble(FILE_CHANGED) }
+}
