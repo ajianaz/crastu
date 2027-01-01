@@ -1,10 +1,7 @@
 /// `transcribe_file`: a sound or video file as text, as a job.
 ///
-/// The path comes from an agent. Its links are resolved once, before the person is asked, and that
-/// path is the one that is opened. The person is asked about a file that is not there too, so the
-/// question tells the agent nothing. After a yes, a file that is missing, one that may not be read,
-/// one that is no regular file and one that is not the file from before the question get the same
-/// answer.
+/// The path comes from an agent: see `agents.prepare_file`. One that may not be read gets the same answer
+/// as one that is not there.
 namespace tools
 
 pub const TRANSCRIBE_FILE: str = "transcribe_file"
@@ -16,59 +13,11 @@ priv const ABOUT_FILE: str = "Write down what is said in this sound or video fil
 priv const FILE_SCHEMA: str = r#"{"type":"object","additionalProperties":false,"required":["path"],"properties":{
 "path":{"type":"string","description":"The full path of the file, starting with /."}}}"#
 
-/// The one answer for every file that cannot be used.
-priv const UNUSABLE: str = "the file cannot be used"
+priv fn unusable() -> ports.Failure { ports.Failure { kind: .Unsupported, message: agents.UNUSABLE } }
 
-/// The approval card shows this many characters of a value, and the person has to see the whole path.
-priv const MAX_PATH: u64 = 400
-
-/// A regular file as it was when the person was asked, and the input of the job. It goes with its own
-/// question, as `agents.HELD`, so two questions about one path do not mix and a denied one leaves
-/// nothing behind.
-@derive(Eq, std.Json)
-priv struct Agreed { path: str, dev: u64, low: u64, high: u64 }
-
-/// The path the person is asked about, and the file there. The path has no links, dots or double
-/// slashes. Without a file nothing is opened after a yes: that is so for one that leads nowhere, and
-/// for one whose real path is too long to show, which is then shown as it was given.
-priv fn look_at(given: str) -> (str, Option<Agreed>) needs { std.sys.Fs } fails { agents.ToolError } {
-    if !given.starts_with("/") || given.contains("\0") { fail bad("`path` has to be a full path, starting with /") }
-    if !can_show(given) { fail bad("`path` is too long to be shown") }
-    let real = std.sys.Fs.resolve(given) catch { std.sys.IoError { .. } => return (given.clone(), .None) }
-    if !can_show(real) { return (given.clone(), .None) }
-    let file = try {
-        let found = known(real, std.sys.Fs.lstat(real)?)
-        // A folder on the way that became a link meanwhile would lead to a file that is not shown.
-        if std.sys.Fs.resolve(real)? == real { found } else { Option<Agreed>.None }
-    } catch { std.sys.IoError { .. } => .None }
-    (real, file)
-}
-
-priv fn can_show(path: str) -> bool {
-    let count: u64 = 0
-    for _ in path.chars() { count += 1 }
-    count <= MAX_PATH
-}
-
-priv fn unusable() -> ports.Failure { ports.Failure { kind: .Unsupported, message: UNUSABLE } }
-
-/// The file as `stat` has it, when it is a regular one that can be told from others.
-priv fn known(path: str, stat: std.sys.Stat) -> Option<Agreed> {
-    if !(stat.kind is .File) { return .None }
-    let .Some(id) = stat.file_id() else { return .None }
-    .Some(Agreed { path: path.clone(), dev: id.dev, low: id.low, high: id.high })
-}
-
-/// Fails unless `f.path` is still the file that was agreed to, and may be read. A link that was put
-/// anywhere into the path leads to another file, which has another identity.
-priv fn check_same(f: Agreed) needs { std.sys.Fs } fails { ports.Failure } {
-    let now = try {
-        // Does not wait for a pipe.
-        let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(f.path), .ReadNonBlockNoFollow)?
-        defer std.sys.Fs.close_quiet(move fd)
-        known(f.path, std.sys.Fs.stat_fd(fd)?)
-    } catch { std.sys.IoError { .. } => .None }
-    if now != Option.Some(f.clone()) { fail unusable() }
+/// Fails unless `f.path` is still the file that was agreed to, and may be read.
+priv fn check_same(f: agents.AgreedFile) needs { std.sys.Fs } fails { ports.Failure } {
+    if !(agents.file_now(f.path) is .Some(now) && now.is_same_file(f)) { fail unusable() }
 }
 
 /// Adds the tool to the tools below it. `Transcribing` has to do the work.
@@ -82,19 +31,12 @@ pub layer TranscribeFile: agents.Toolbox needs { agents.Toolbox, jobs.Queue, std
     }
     fn prepare(name: str, args: std.json.Value) -> std.json.Value fails { agents.ToolError } {
         if name != TRANSCRIBE_FILE { return agents.Toolbox.prepare(name, args)? }
-        agents.only_args(args, ["path"])?
-        let (path, file) = look_at(text_arg(args, "path")? ?? fail bad("`path` is required"))?
-        let shown = std.json.object()
-        shown.push("path", json_text(path))
-        if file is .Some(f) { shown.push(agents.HELD, value_of(std.json.encode(f))) }
-        shown.finish()
+        agents.prepare_file(args)?
     }
     fn call(name: str, args: std.json.Value) -> std.json.Value fails { agents.ToolError } {
         if name != TRANSCRIBE_FILE { return agents.Toolbox.call(name, args)? }
+        let file = agents.agreed_file(args)?
         let job = try {
-            // Also refuses a path that did not go through `prepare`.
-            let held = args.get_view(agents.HELD) ?? fail unusable()
-            let file = std.json.decode<Agreed>(held.encode()) catch { _ => fail unusable() }
             check_same(file)?
             jobs.Queue.submit(TRANSCRIBE_JOB, .Gpu, std.json.encode(file))?
         } catch { ports.Failure { message, .. } => fail .Failed { message } }
@@ -126,12 +68,12 @@ priv struct FileText { text: str, language: Option<str>, seconds: u64, cut: bool
 pub layer Transcribing: jobs.Worker needs { jobs.Worker, jobs.Queue, ports.Media, FileSpeech, std.sys.Fs } {
     fn run(job: jobs.Job) -> str fails { ports.Failure } {
         if job.kind != TRANSCRIBE_JOB { return jobs.Worker.run(job)? }
-        let file = std.json.decode<Agreed>(job.input) catch { _ => fail unusable() }
+        let file = std.json.decode<agents.AgreedFile>(job.input) catch { _ => fail unusable() }
         transcribe(job.id, file)?
     }
 }
 
-priv fn transcribe(id: core.Id<core.Job>, file: Agreed) -> str
+priv fn transcribe(id: core.Id<core.Job>, file: agents.AgreedFile) -> str
     needs { jobs.Queue, ports.Media, FileSpeech, std.sys.Fs } fails { ports.Failure } {
     jobs.Queue.progress(id, 0.0, "Opening the file")
     check_same(file)?
