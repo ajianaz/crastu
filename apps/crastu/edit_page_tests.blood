@@ -28,6 +28,16 @@ fn on_track(p: shell.OpenProject, kind: shell.TrackSort) -> Vec<shell.EditorItem
     []
 }
 
+fn choose_new_track(mut s: shell.State, kind: shell.TrackSort) needs {
+    crastu.clip_desk.Page, ports.Permissions, shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
+    std.sys.Clock, std.sys.Stdio, std.r#test.Asserts
+} {
+    say(mut s, .Edit(.AddTrack(kind)))
+    crastu.clip_page_tests.turn_until(mut s, "the new track is there", { s => open_in(s, { p => p.tracks.any({ t => t.kind == kind }) }) })
+    let .Some(p) = s.editor.known.open.clone() else { return }
+    for t in p.tracks { if t.kind == kind { say(mut s, .Edit(.PickTrack(t.id))) } }
+}
+
 fn make_song(path: str) needs { std.sys.Process, std.sys.Fs } {
     let command = std.sys.command(crastu.media_programs.find().ffmpeg)
     command.args = ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=f=330:r=44100:d=12", "-c:a", "aac", path.clone()]
@@ -67,10 +77,7 @@ fn cut_them(mut s: shell.State, dir: str) needs {
     crastu.clip_page_tests.turn_until(mut s, "the gap is closed", { s => open_in(s, { p => on_track(p, .Video).len() == 2 && on_track(p, .Video)[0].start_us == 0 && p.length_us == 16_000_000 }) })
     say(mut s, .Edit(.Act(.AddCaptions)))
     // The ears of this test hear words in the song too, so it is the user who says that it is music.
-    say(mut s, .Edit(.AddTrack(.Music)))
-    crastu.clip_page_tests.turn_until(mut s, "the music track is there", { s => open_in(s, { p => p.tracks.any({ t => t.kind is .Music }) }) })
-    let .Some(p) = s.editor.known.open.clone() else { return }
-    for t in p.tracks { if t.kind is .Music { say(mut s, .Edit(.PickTrack(t.id))) } }
+    choose_new_track(mut s, .Music)
     let song = media_named(s, "song.m4a")
     say(mut s, .Edit(.AddMedia(song)))
     crastu.clip_page_tests.turn_until(mut s, "captions and music are there", { s => open_in(s, { p => on_track(p, .Captions).len() == 1 && on_track(p, .Music).len() == 1 && p.saving is .Saved }) })
@@ -213,6 +220,7 @@ fn speak(mut s: shell.State, dir: str) needs {
     ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([std.path.join(dir, "Voiceover.wav")]))
     say(mut s, .Edit(.Act(.Import)))
     crastu.clip_page_tests.turn_until(mut s, "the voiceover is read", { s => open_in(s, { p => p.media.any({ m => m.name == "Voiceover.wav" && m.state is .Ready }) }) })
+    choose_new_track(mut s, .Voice)
     let id = media_named(s, "Voiceover.wav")
     say(mut s, .Edit(.AddMedia(id)))
     crastu.clip_page_tests.turn_until(mut s, "the voiceover is in the project", { s => open_in(s, { p => on_track(p, .Voice).len() == 1 && p.saving is .Saved }) })
@@ -232,16 +240,20 @@ fn export_it(mut s: shell.State) -> str needs {
 } {
     say(mut s, .Edit(.Act(.Export)))
     assert s.edit_export() is .Some(_)
-    say(mut s, .Edit(.StartExport(true)))
+    say(mut s, .Edit(.StartExport(false)))
     let started = std.sys.Clock.now()
     let told = ""
-    while !open_in(s, { p => p.export is .Some(e) && e.state is .Done { .. } | .Failed { .. } | .Stopped }) {
+    while !open_in(s, { p => p.export is .Some(e) && e.state is .Done { .. } | .Failed { .. } }) {
         turn(mut s)
         let now = match s.editor.known.open { .Some(p) => match p.export { .Some(e) => state_word(e.state), .None => "nothing" }, .None => "closed" }
         if now != told {
             told = now
+            // What was made up for this test need not please the check.
+            if s.edit_export() is .Some(f) && f.check is .Some(c) { for x in c.problems { std.sys.Stdio.eprintln("${x.text}") } }
+            if told == "stopped" { say(mut s, .Edit(.StartExport(true))) }
             std.sys.Stdio.eprintln("$told after ${(std.sys.Clock.now() - started) / 1_000_000} ms")
         }
+        if std.sys.Clock.now() - started > 400_000_000_000 { std.r#test.fail_msg("the export did not end") }
         std.sys.Clock.sleep(std.time.millis(10))
     }
     say(mut s, .Edit(.ShowExport))

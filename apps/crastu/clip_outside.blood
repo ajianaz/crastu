@@ -150,25 +150,31 @@ pub shareable service Asked {
     fn last_take() -> (Option<i64>, bool);
     /// The player gets a project: neither of the two is there any more.
     fn forget();
+    /// Whether the Edit page is on screen. The three have threads of their own, and one may come to an order to
+    /// play when the user has gone on already: only then the player is for projects, and for nothing else.
+    fn at_editor(on: bool);
+    fn is_at_editor() -> bool;
     fn is_to_play() -> bool;
     /// While the microphone is open nothing plays. Turning it on pauses, and nothing goes on by itself later.
     fn hush(on: bool);
     fn is_hushed() -> bool;
 }
 
-struct Wanted { clip: Option<str> = .None, take: Option<i64> = .None, playing: bool = false, hushed: bool = false }
+struct Wanted { clip: Option<str> = .None, take: Option<i64> = .None, playing: bool = false, hushed: bool = false, editing: bool = false }
 
 fn nobody_asked() -> std.sync.Mutex<Wanted> { std.sync.Mutex.new(Wanted {}) }
 
 pub layer AskedLive: Asked {
     let a: std.sync.Mutex<Wanted> = nobody_asked()
-    fn put(clip: str) { a.with { mut w => w = Wanted { clip: .Some(clip.clone()), playing: !w.hushed, hushed: w.hushed } } }
+    fn put(clip: str) { a.with { mut w => w = Wanted { clip: .Some(clip.clone()), playing: !w.hushed, hushed: w.hushed, editing: w.editing } } }
     fn pause() -> bool { a.with { mut w => if w.take is .None { w.playing = false; true } else { false } } }
     fn last() -> (Option<str>, bool) { a.with { mut w => (w.clip.clone(), w.playing && w.take is .None) } }
-    fn put_take(take: i64) { a.with { mut w => w = Wanted { take: .Some(take), playing: !w.hushed, hushed: w.hushed } } }
+    fn put_take(take: i64) { a.with { mut w => w = Wanted { take: .Some(take), playing: !w.hushed, hushed: w.hushed, editing: w.editing } } }
     fn pause_take() -> bool { a.with { mut w => if w.take is .Some(_) { w.playing = false; true } else { false } } }
     fn last_take() -> (Option<i64>, bool) { a.with { mut w => (w.take, w.playing && w.take is .Some(_)) } }
-    fn forget() { a.with { mut w => w = Wanted { hushed: w.hushed } } }
+    fn forget() { a.with { mut w => w = Wanted { hushed: w.hushed, editing: w.editing } } }
+    fn at_editor(on: bool) { a.with { mut w => w.editing = on } }
+    fn is_at_editor() -> bool { a.with { mut w => w.editing } }
     fn is_to_play() -> bool { a.with { mut w => w.playing } }
     fn hush(on: bool) { a.with { mut w => w.hushed = on; if on { w.playing = false } } }
     fn is_hushed() -> bool { a.with { mut w => w.hushed } }
@@ -228,6 +234,7 @@ pub layer NotedFilms: clips.Films needs { clips.Films, Asked } {
     fn judge(piece: clips.Piece) -> check.Report fails { ports.Failure } { clips.Films.judge(piece)? }
     fn still(piece: clips.Piece, width: u32, height: u32) -> Option<clips.Picture> fails { ports.Failure } { clips.Films.still(piece, width, height)? }
     fn play(clip: str, piece: clips.Piece) -> bool {
+        if Asked.is_at_editor() { return true }
         Asked.put(clip)
         let may = clips.Films.play(clip, piece)
         // Asked last, so a microphone that opened in between is seen here or pauses the player itself.
