@@ -22,7 +22,7 @@ provide { ingest.Desk.Live, TheWorkerOfTheApp, ingest.Ingester } {
 ```
 
 - `import` finds the content and runs what is missing, each stage as a job. `order_of` and `stage_of` say which file and stage a job of the queue is about. `cancel(path)` stops them.
-- `assets`, `asset` and `facts` read the results, `make_again` takes one stage away so that the next `import` finds it anew, `forget` deletes them (off the interface's thread, see `store.scrub`).
+- `assets`, `asset` and `facts` read the results, `read_again` does one stage once more and keeps the old result until the new one is there, `forget` deletes them (off the interface's thread, see `store.scrub`).
 - `FactTools` adds the tool `asset_facts` for agents.
 
 Each file has jobs of its own. Of two files with the same content the second waits for what the first is finding and does not look for it again, and cancelling one leaves the other alone.
