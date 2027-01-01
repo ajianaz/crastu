@@ -34,6 +34,7 @@ layer Staged: Stage, Listen, Dialogs, provider.SpeechServers {
         all.with { mut o => o.asked.push("${want.voice} ${want.text}") }
         if want.text.contains("berhenti") { while go_on(0.5) { } }
         if !go_on(0.0) { fail ports.speech_stopped() }
+        if want.text.contains("mati") { fail ports.Failure { kind: .Offline, message: "Could not reach localhost" } }
         if want.text.contains("rusak") { fail ports.Failure { kind: .Model, message: "The server sent only silence" } }
         let n = want.text.len() * 2400
         ports.Speech { samples: [(if i % 48 < 24 { 0.05f32 } else { -0.05 }) for i in 0..n], rate: 24000, parts: [] }
@@ -51,7 +52,7 @@ layer NoVoiceModel: sherpa.VoiceModel {
 }
 
 layer World = {
-    std.sys.Host, std.tasks.PoolTasks, std.Log.Null, store.Secrets.Memory, NoVoiceModel, sherpa.Between.Always, jobs.Queue.Live, NoWorker, voiceover.Exports.Live, Board.Live, Staged,
+    std.sys.Host, std.tasks.PoolTasks, std.Log.Null, store.Secrets.Memory, NoVoiceModel, voiceover.Turns.Free, jobs.Queue.Live, NoWorker, voiceover.Exports.Live, Board.Live, Staged,
 }
 
 fn place_in(dir: str) -> voiceover.Place needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -106,7 +107,7 @@ fn begin(texts: [str]) -> shell.VoiceSnapshot needs { shell.Voices, std.sys.Cloc
 
 /// Runs the threads of the page and of the jobs around `what`.
 fn live(place: voiceover.Place) needs {
-    Board, Listen, Dialogs, provider.SpeechServers, sherpa.VoiceModel, sherpa.Between, voiceover.Exports, jobs.Queue, jobs.Worker, ports.Secrets,
+    Board, Listen, Dialogs, provider.SpeechServers, sherpa.VoiceModel, voiceover.Turns, voiceover.Exports, jobs.Queue, jobs.Worker, ports.Secrets,
     std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, std.tasks.Tasks
 } {
     provide { media.Ffmpeg(media.Programs { ffmpeg: "/nowhere", ffprobe: "/nowhere" }), voiceover.VoiceJobs(place) } {
@@ -267,6 +268,13 @@ test "what cannot be spoken says why, the work can be stopped, and quitting stop
             s = order(.StopSpeaking)
             s = until("it stopped", { s => s.speaking is .None })
             assert line(s, 2).work is .None && line(s, 1).takes == 0
+
+            // A server that is off is not asked again for the rest.
+            s = order(.Edit { paragraph: ids[1], text: note("Ini mati.") })
+            s = order(.Speak { project, paragraphs: [ids[0], ids[1], ids[2]], again: true })
+            s = until("it gave up", { s => s.speaking is .None && line(s, 2).work is .Some(.Failed { .. }) })
+            assert line(s, 0).takes == 2 && line(s, 1).work is .Some(.Failed { .. })
+            assert shell.Voices.take_problem() is .Some(why) && why == "1 of 3 paragraphs could not be spoken, and 1 was not tried. Could not reach localhost."
 
             // The scope ends only when this is stopped.
             s = order(.Speak { project, paragraphs: [ids[2]], again: false })
