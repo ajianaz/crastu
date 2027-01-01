@@ -11,10 +11,9 @@ pub struct ProjectRow {
     /// Opens it, `.None` in the trash.
     pub open: Option<Msg>
     pub buttons: Vec<Button>
-    /// Another name is being typed.
-    pub form: Option<ProjectFormPart>
 }
 
+/// The dialog for a new project or another name.
 @derive(Eq)
 pub struct ProjectFormPart { pub title: str, pub name: TextField, pub shape: Option<Choices>, pub save: Button, pub cancel: Button }
 
@@ -23,7 +22,6 @@ pub struct ProjectsPage {
     pub title: str
     pub about: str
     pub create: Button
-    pub form: Option<ProjectFormPart>
     pub notices: Vec<Notice>
     pub rows: Vec<ProjectRow>
     pub start: Option<Start>
@@ -68,7 +66,6 @@ pub struct LibraryPart {
     pub back: Button
     pub name: str
     pub rename: Button
-    pub form: Option<ProjectFormPart>
     pub tabs: Choices
     /// The list of the tab Media.
     pub media: Vec<MediaRow>
@@ -110,10 +107,9 @@ pub fn State.projects_page(s: State) -> Option<ProjectsPage> {
     .Some(ProjectsPage {
         title: "Projects"
         about: if k.projects.is_empty() { "Cut videos, add sound and captions, and export the result." } else { "The one that was changed last is first." }
-        form: match s.edit.form { .Some(f) if f.id is .None => .Some(form_part(f)), _ => .None }
         notices: if k.elsewhere { [Notice { tone: .Warn, title: "Another Crastu has the projects.", text: "They can be changed in one window at a time. Close the other Crastu on this computer to go on here." }] } else { [] }
         rows: [project_row(s, p) for p in k.projects]
-        start: if k.projects.is_empty() && !k.elsewhere && s.edit.form is .None {
+        start: if k.projects.is_empty() && !k.elsewhere {
             .Some(Start { title: "No project yet", text: "Begin with an empty one, or open a clip of the Clip page as a project.", action: .Some(create.clone()) })
         } else { .None }
         create
@@ -121,7 +117,7 @@ pub fn State.projects_page(s: State) -> Option<ProjectsPage> {
         trash_about: "Projects stay here until you delete them for good. Your videos are never deleted."
         trash: [
             ProjectRow {
-                id: p.id.clone(), name: p.name.clone(), detail: project_detail(p), problem: .None, open: .None, form: .None
+                id: p.id.clone(), name: clean(p.name, ROW_NAME), detail: project_detail(p), problem: .None, open: .None
                 buttons: [
                     project_button(k, .Secondary, "Restore", .Restore(p.id.clone()))
                     project_button(k, .QuietDanger, "Delete for good", .AskDeleteForever(p.id.clone()))
@@ -135,15 +131,17 @@ priv fn project_button(k: EditorSnapshot, kind: ButtonKind, label: str, move msg
     Button { label: label.clone(), kind, enabled: !k.elsewhere, msg: .Edit(move msg) }
 }
 
+/// As much of a name as one line of the list has room for.
+priv const ROW_NAME: u64 = 60
+
 priv fn project_detail(p: ProjectEntry) -> str { "${shape_text(p.width, p.height)}, ${clock(p.length_us / 1000)}" }
 
 priv fn project_row(s: State, p: ProjectEntry) -> ProjectRow {
     let k = s.editor.known
     ProjectRow {
-        id: p.id.clone(), name: p.name.clone(), detail: project_detail(p)
+        id: p.id.clone(), name: clean(p.name, ROW_NAME), detail: project_detail(p)
         problem: match p.problem { .Some(why) => .Some(clean(why, DETAIL_MAX)), .None => .None }
         open: if p.problem is .None && !k.elsewhere { .Some(.Edit(.Open(p.id.clone()))) } else { .None }
-        form: match s.edit.form { .Some(f) if f.id == Option.Some(p.id.clone()) => .Some(form_part(f)), _ => .None }
         buttons: [
             project_button(k, .Ghost, "Rename", .StartRename(p.id.clone()))
             project_button(k, .Ghost, "Duplicate", .Duplicate(p.id.clone()))
@@ -152,9 +150,11 @@ priv fn project_row(s: State, p: ProjectEntry) -> ProjectRow {
     }
 }
 
-priv fn form_part(f: ProjectForm) -> ProjectFormPart {
+/// Present while its dialog is open.
+pub fn State.project_form(s: State) -> Option<ProjectFormPart> {
+    let .Some(f) = s.edit.form else { return .None }
     let is_new = f.id is .None
-    ProjectFormPart {
+    .Some(ProjectFormPart {
         title: if is_new { "New project" } else { "Rename" }
         name: TextField { label: "Name of the project", placeholder: if is_new { "New project" } else { "Name" }, text: f.name.clone() }
         shape: if is_new { .Some(Choices {
@@ -162,7 +162,7 @@ priv fn form_part(f: ProjectForm) -> ProjectFormPart {
         }) } else { .None }
         save: Button { enabled: is_new || !f.name.trim().is_empty(), ..button(.Primary, if is_new { "Create" } else { "Save" }, .Edit(.SaveForm)) }
         cancel: button(.Secondary, "Cancel", .Edit(.CloseForm))
-    }
+    })
 }
 
 /// The open project.
@@ -194,7 +194,7 @@ priv fn edit_label(s: State, action: EditAction) -> str {
         .TrackUp => "A track up"
         .TrackDown => "A track down"
         .Export => match s.editor.known.open {
-            .Some(p) => match p.export { .Some(x) => match x.state { .Running { part } => "Exporting ${share(part)}", .Waiting | .Checking => "Exporting", _ => "Export" }, .None => "Export" }
+            .Some(p) => match p.export { .Some(x) => match x.state { .Running { part } => "Export ${share(part)}", .Waiting | .Checking => "Exporting", _ => "Export" }, .None => "Export" }
             .None => "Export"
         }
         .CancelExport => "Cancel export"
@@ -224,7 +224,6 @@ priv fn library_part(s: State, p: OpenProject) -> LibraryPart {
         back: Button { label: "All projects", ..edit_button(s, .Ghost, .Projects) }
         name: p.name.clone()
         rename: button(.Ghost, "Rename", .Edit(.StartRename(p.id.clone())))
-        form: match s.edit.form { .Some(f) if f.id == Option.Some(p.id.clone()) => .Some(form_part(f)), _ => .None }
         tabs: Choices {
             title: "Library", about: "", labels: ["Media", "Captions"], selected: if s.edit.tab is .Media { 0 } else { 1 }
             msgs: [Msg.Edit(.ShowTab(.Media)), .Edit(.ShowTab(.Captions))]
