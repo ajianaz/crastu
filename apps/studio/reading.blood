@@ -39,7 +39,20 @@ priv struct Book {
     is_stale: bool = true
     /// The page has to hear of something.
     has_news: bool = true
-    choosing_script: bool = false
+    /// The number of the order that waits for the dialog.
+    choosing_script: Option<u64> = .None
+    /// Orders for the database that it did not take yet. What was typed is in them, so they are tried until it
+    /// does, in their order.
+    waiting: Vec<(u64, shell.VoiceOrder)> = []
+    /// The first part of `waiting[0]` is done, and this is what it made.
+    half: Option<i64> = .None
+    /// The user was told that they wait.
+    told_waiting: bool = false
+    answers: Vec<shell.VoiceAnswer> = []
+    /// What `.Add` made, by the number of the order.
+    added: Map<u64, i64> = Map.new()
+    /// Engines that are being deleted, or only their key.
+    losing: Map<i64, shell.EngineLoss> = Map.new()
     /// The export that waits for a folder.
     wants_folder: Option<voiceover.ExportOrder> = .None
     talk: Option<Talk> = .None
@@ -77,6 +90,7 @@ priv fn read_all(mut b: Book, place: voiceover.Place)
 priv fn read_script(mut b: Book, p: voice.Project, on_screen: Option<i64>) -> shell.OpenVoice needs { sql.Db } fails { sql.Error } {
     let counts = take_counts(p.id)?
     let out = shell.OpenVoice { id: p.id, choice: choice_seen(p.choice) }
+    for (paragraph, text) in drafts(p.id)? { if paragraph == NEW_ONE { out.fresh = text.clone() } else { out.drafts.push((paragraph, text.clone())) } }
     for x in voice.paragraphs(p.id)? {
         let (takes, ms) = counts.lookup(x.id) ?? (0, 0)
         out.paragraphs.push(shell.VoiceParagraph { id: x.id, text: x.text.clone(), own: own_seen(x.own), takes, ms, picked: x.picked, fit: fit_of(x.heard) })
@@ -101,9 +115,10 @@ priv fn fit_of(h: voice.Heard) -> Option<shell.Fit> {
 /// What was read, with what goes on now.
 priv fn seen_now(b: Book) -> shell.VoiceSnapshot {
     let now = b.read.clone()
-    now.orders_seen = b.orders_seen
-    now.choosing = b.choosing_script || b.wants_folder is .Some(_)
-    for e in mut now.own { if b.trials.lookup(e.id) is .Some(t) { e.trial = move t } }
+    // The page shows what it ordered until that is stored.
+    now.orders_seen = if b.waiting.is_empty() { b.orders_seen } else { std.num.min(b.orders_seen, b.waiting[0].0 - 1) }
+    now.choosing = b.choosing_script is .Some(_) || b.wants_folder is .Some(_)
+    for e in mut now.own { if b.trials.lookup(e.id) is .Some(t) { e.trial = move t }; e.losing = b.losing.lookup(e.id) }
     if b.export is .Some(x) { now.export = .Some(shell.VoiceExport { project: x.project, state: x.state.clone() }) }
     if b.talk is .Some(t) { now.speaking = .Some(shell.Speaking { project: t.project, done: t.done, total: t.paragraphs.len(), part: t.part, stopping: t.stopping }) }
     let .Some(x) = now.open.clone() else { return now }

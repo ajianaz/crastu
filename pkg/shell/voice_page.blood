@@ -45,6 +45,8 @@ pub struct ScriptPart {
     /// Its voice, language and length.
     pub summary: Vec<Line>
     pub about: str
+    /// It is too long to be exported in one piece.
+    pub warning: Option<str>
     pub rows: Vec<ParagraphRow>
     /// The place in `rows` that `editor` takes.
     pub editor: Option<(u64, ParagraphEditor)>
@@ -173,6 +175,19 @@ priv fn about_length(bytes: u64, speed: f32) -> str {
     if minutes <= 1 { "Script, about one minute" } else { "Script, about $minutes minutes" }
 }
 
+/// The whole is mixed in memory, so the app exports at most this much.
+priv const LONGEST_EXPORT_S: u64 = 1800
+
+/// Said while it is written, and not after everything was spoken. What has a take counts with its length.
+priv fn length_warning(x: OpenVoice) -> Option<str> {
+    let seconds: f32 = 0.0
+    for p in x.paragraphs {
+        seconds += if p.ms > 0 && p.fit != Option.Some(Fit.OldWords) { p.ms.to_f32() / 1000.0 } else { p.text.len().to_f32() / BYTES_A_SECOND / std.num.max(p.own.over(x.choice).speed, 0.1) }
+    }
+    if seconds <= LONGEST_EXPORT_S.to_f32() { return .None }
+    .Some("This is about ${(seconds / 60.0 + 0.5).to_u64()} minutes long, and one export has at most half an hour. Divide the script into more projects before you generate it.")
+}
+
 priv fn engine_of(k: VoiceSnapshot, id: str) -> Option<view VoiceEngine> from { k } {
     for e in k.engines { if e.id == id { return .Some(e) } }
     .None
@@ -277,7 +292,8 @@ priv fn script_part(c: VoiceState, x: OpenVoice) -> ScriptPart {
     let bytes: u64 = 0
     for p in x.paragraphs { bytes += p.text.len() }
     let here = place_on_screen(c)
-    let fresh = c.fresh.trim() != ""
+    let typed = fresh_text(c)
+    let fresh = typed.trim() != ""
     ScriptPart {
         summary: [
             line("Voice", voice_name(c.known, x.choice)),
@@ -285,6 +301,7 @@ priv fn script_part(c: VoiceState, x: OpenVoice) -> ScriptPart {
             line("Speed", speed_text(x.choice.speed)),
         ]
         about: about_length(bytes, x.choice.speed)
+        warning: length_warning(x)
         rows: [paragraph_row(c, x, i) for i in from..to]
         editor: match here { .Some(i) if i >= from && i < to => .Some((i - from, paragraph_editor(c, x, i))), _ => .None }
         pages: if count <= PARAGRAPHS_SHOWN { .None } else {
@@ -297,10 +314,10 @@ priv fn script_part(c: VoiceState, x: OpenVoice) -> ScriptPart {
         page: c.page
         fresh: TextField {
             label: match here { .Some(i) => "New paragraph after ${i + 1}", .None => "New paragraph at the end" }
-            placeholder: "Type what is to be said", text: c.fresh.clone()
-            error: if fresh { text_problem(c.fresh) } else { .None }
+            placeholder: "Type what is to be said", text: typed.clone()
+            error: if !fresh { .None } else if count >= MOST_PARAGRAPHS { .Some("A project has at most $MOST_PARAGRAPHS paragraphs. This text stays here.") } else { text_problem(typed) }
         }
-        add: voice_button(.Secondary, "Add", fresh && text_problem(c.fresh) is .None && count < MOST_PARAGRAPHS, .Add)
+        add: voice_button(.Secondary, "Add", fresh && text_problem(typed) is .None && count < MOST_PARAGRAPHS, .Add)
     }
 }
 
@@ -323,29 +340,32 @@ priv fn paragraph_row(c: VoiceState, x: OpenVoice, i: u64) -> ParagraphRow {
         if now.speed != x.choice.speed { "$v, ${speed_text(now.speed)}" } else { v }
     }
     let detail = if own == "" { state } else { "$own · $state" }
+    if c.drafts.lookup(p.id) is .Some(text) && text.trim() != "" { detail = "What you typed is not in the script yet"; tone = .Warn }
     ParagraphRow { id: p.id, number: "${i + 1}", text: p.text.clone(), label: "Paragraph ${i + 1}, $detail", detail, tone, selected: c.paragraph == Option.Some(p.id), msg: .Voice(.SelectParagraph(p.id)) }
 }
 
 priv fn paragraph_editor(c: VoiceState, x: OpenVoice, i: u64) -> ParagraphEditor {
     let p = x.paragraphs[i]
-    let text = c.draft.clone() ?? p.text.clone()
+    let text = text_shown(c, p)
     let parts = sentences_of(p.text)
-    let ready = c.draft is .None
+    let ready = !c.drafts.contains(p.id)
+    let buttons: Vec<Button> = [
+        voice_button(.Ghost, "Up", i > 0, .Move(false)),
+        voice_button(.Ghost, "Down", i + 1 < x.paragraphs.len(), .Move(true)),
+        voice_button(.Ghost, if c.splitting { "Keep whole" } else { "Split" }, ready && parts.len() > 1, .Splitting(!c.splitting)),
+        voice_button(.Ghost, "Join with next", next_to_join(c) is .Some, .Merge),
+        voice_button(.QuietDanger, "Delete", true, .AskDeleteParagraph),
+    ]
+    if !ready { buttons.push(voice_button(.Ghost, "Undo", true, .Undo)) }
     ParagraphEditor {
         // The toolkit's field has one line: a line break is shown, and kept once something is typed, as a space.
         field: TextField { label: "Paragraph ${i + 1}", placeholder: "What is to be said", text: text.replace("\n", " ") }
         whole: text
-        buttons: [
-            voice_button(.Ghost, "Up", i > 0, .Move(false)),
-            voice_button(.Ghost, "Down", i + 1 < x.paragraphs.len(), .Move(true)),
-            voice_button(.Ghost, if c.splitting { "Keep whole" } else { "Split" }, ready && parts.len() > 1, .Splitting(!c.splitting)),
-            voice_button(.Ghost, "Join with next", ready && can_merge(c), .Merge),
-            voice_button(.QuietDanger, "Delete", true, .AskDeleteParagraph),
-        ]
+        buttons
         split: if !c.splitting || !ready { .None } else {
-            .Some([(parts[j].clone(), if j + 1 < parts.len() { .Some(voice_button(.Secondary, "Split here", true, .SplitAfter(j))) } else { .None }) for j in 0..parts.len()])
+            .Some([(parts[j].clone(), if j + 1 < parts.len() { .Some(voice_button(.Secondary, "Split here", can_split_after(c, x, parts, j), .SplitAfter(j))) } else { .None }) for j in 0..parts.len()])
         }
-        problem: text_problem(text)
+        problem: if ready { .None } else { .Some(text_problem(text) ?? "This was not stored. Change it to try again.") }
     }
 }
 

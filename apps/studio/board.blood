@@ -11,6 +11,8 @@ priv enum Task {
     Folder { path: Option<str>, failed: Option<str> }
     /// A voice engine of the user was tried.
     Tried { engine: i64, result: shell.EngineTest }
+    /// The engine or its key was deleted, or that did not work.
+    Lost { engine: i64 }
     /// Something slow is done.
     Done
 }
@@ -35,7 +37,9 @@ priv struct Notes {
     seen: shell.VoiceSnapshot = shell.VoiceSnapshot {}
     revision: u64 = 1
     problems: Vec<str> = []
+    answers: Vec<shell.VoiceAnswer> = []
     wanted: Option<Wanted> = .None
+    is_stored: bool = false
     looks_at: (Option<i64>, Option<i64>)
 }
 
@@ -44,8 +48,8 @@ pub shareable service Board {
     /// Ends `work`, `ask_dialogs` and `do_deeds` after what they are at.
     fn close();
     fn is_closed() -> bool;
-    /// `work` has ended: whatever the user did is in the database. The other threads may still be busy with
-    /// a server or the Keychain.
+    /// `work` has ended, and whatever the user did is in the database. Never true when something could not be
+    /// stored. The other threads may still be busy with a server or the Keychain.
     fn is_stored() -> bool;
 
     // For the page.
@@ -54,17 +58,20 @@ pub shareable service Board {
     priv fn snapshot() -> shell.VoiceSnapshot;
     priv fn wanted() -> Option<Wanted>;
     priv fn looks_at(project: Option<i64>, paragraph: Option<i64>);
+    priv fn take_answer() -> Option<shell.VoiceAnswer>;
     priv fn take_problem() -> Option<str>;
 
     // For the worker.
     priv fn next(wait_ms: u64) -> Option<Task>;
-    priv fn publish(seen: shell.VoiceSnapshot);
+    /// `answers` are for orders that `seen` has.
+    priv fn publish(seen: shell.VoiceSnapshot, answers: Vec<shell.VoiceAnswer>);
     priv fn say(problem: str);
     /// The player has been told what order `number` wants.
     priv fn told_player(number: u64);
     priv fn looked_at() -> (Option<i64>, Option<i64>);
-    /// Nothing more comes from the worker.
-    priv fn stored();
+    /// Nothing more comes from the worker. `is_stored`: it stored everything.
+    priv fn end(is_stored: bool);
+    priv fn has_ended() -> bool;
 
     // For the slow threads.
     priv fn tell(t: Task);
@@ -89,8 +96,12 @@ pub layer Board.Live: Board {
     }
     fn is_closed() -> bool { tasks.is_closed() }
     // The last orders can hold a key, so the line for the deeds is open until they are done.
-    fn stored() { deeds.close() }
-    fn is_stored() -> bool { deeds.is_closed() }
+    fn end(is_stored: bool) {
+        notes.with { mut n => n.is_stored = is_stored }
+        deeds.close()
+    }
+    fn has_ended() -> bool { deeds.is_closed() }
+    fn is_stored() -> bool { notes.with { mut n => n.is_stored } }
 
     fn order(number: u64, o: shell.VoiceOrder) {
         notes.with { mut n =>
@@ -106,13 +117,15 @@ pub layer Board.Live: Board {
     fn snapshot() -> shell.VoiceSnapshot { notes.with { mut n => n.seen.clone() } }
     fn wanted() -> Option<Wanted> { notes.with { mut n => n.wanted } }
     fn looks_at(project: Option<i64>, paragraph: Option<i64>) { notes.with { mut n => n.looks_at = (project, paragraph) } }
+    fn take_answer() -> Option<shell.VoiceAnswer> { notes.with { mut n => n.answers.try_remove(0) } }
     fn take_problem() -> Option<str> { notes.with { mut n => n.problems.try_remove(0) } }
 
     fn next(wait_ms: u64) -> Option<Task> { tasks.recv_timeout(wait_ms * 1_000_000).ok() }
-    fn publish(seen: shell.VoiceSnapshot) {
+    fn publish(seen: shell.VoiceSnapshot, answers: Vec<shell.VoiceAnswer>) {
         // The copy is made before the lock is taken.
-        let own = seen.clone()
+        let (own, came) = (seen.clone(), answers.clone())
         notes.with { mut n =>
+            for a in std.mem.take(mut came) { n.answers.push(a.clone()) }
             if n.seen == own { return }
             n.seen = std.mem.replace(mut own, shell.VoiceSnapshot {})
             n.revision += 1

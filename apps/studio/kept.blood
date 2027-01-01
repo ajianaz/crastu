@@ -9,6 +9,9 @@ pub fn studio_schema() -> store.Schema {
         "CREATE TABLE studio_keys (engine INTEGER PRIMARY KEY, origin TEXT NOT NULL)",
         // Text was deleted and is still in the free space of the files. `times` counts the deletions.
         "CREATE TABLE studio_scrub (id INTEGER PRIMARY KEY CHECK (id = 1), times INTEGER NOT NULL)",
+    ], [
+        // What is typed and cannot be a paragraph yet. `paragraph` is 0 for the new one of the project.
+        "CREATE TABLE studio_drafts (project INTEGER NOT NULL, paragraph INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY (project, paragraph))",
     ]] }
 }
 
@@ -27,6 +30,26 @@ priv fn note_key(engine: i64, origin: Option<str>) needs { sql.Db } fails { sql.
     } else { let _ = sql"DELETE FROM studio_keys WHERE engine = $engine".exec()? }
 }
 
+priv const NEW_ONE: i64 = 0
+
+@derive(sql.Row)
+priv struct DraftRow { paragraph: i64, text: str }
+
+priv fn drafts(project: i64) -> Vec<(i64, str)> needs { sql.Db } fails { sql.Error } {
+    [(r.paragraph, r.text.clone()) for r in sql"SELECT paragraph, text FROM studio_drafts WHERE project = $project".query_as<DraftRow>()?]
+}
+
+priv fn keep_draft(project: i64, paragraph: i64, text: str) needs { sql.Db } fails { sql.Error } {
+    let _ = if text == "" { sql"DELETE FROM studio_drafts WHERE project = $project AND paragraph = $paragraph".exec()? } else {
+        sql"INSERT INTO studio_drafts (project, paragraph, text) VALUES ($project, $paragraph, $text) ON CONFLICT (project, paragraph) DO UPDATE SET text = excluded.text".exec()?
+    }
+}
+
+/// An agent can have deleted what they are for.
+priv fn sweep_drafts() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM studio_drafts WHERE project NOT IN (SELECT id FROM voice_projects) OR (paragraph <> $NEW_ONE AND paragraph NOT IN (SELECT id FROM voice_paragraphs))".exec()?
+}
+
 priv fn owe_scrub() needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO studio_scrub (id, times) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET times = times + 1".exec()?
 }
@@ -36,6 +59,7 @@ priv fn scrubs_owed() -> Option<i64> needs { sql.Db } fails { sql.Error } { sql"
 /// What was deleted while it ran stays owed.
 priv fn scrub_now() needs { sql.Db } fails { sql.Error } {
     let .Some(times) = scrubs_owed()? else { return }
+    sweep_drafts()?
     store.scrub()?
     let _ = sql"DELETE FROM studio_scrub WHERE times = $times".exec()?
 }

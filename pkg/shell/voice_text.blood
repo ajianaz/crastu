@@ -1,0 +1,174 @@
+/// What is typed on the Voice page, until it is in the script.
+///
+/// A text that can be a paragraph is ordered at every key and waits in `unanswered`. Any other one is a draft:
+/// it stays in its field, and the app keeps it next to the script. An order that the app refuses gives its
+/// text back.
+namespace shell
+
+@derive(Eq)
+priv enum Typed {
+    Edit { paragraph: i64, text: str }
+    Add { text: str }
+    Split { paragraph: i64, second: str }
+}
+
+/// An order whose text is nowhere else until the app has answered.
+@derive(Eq)
+priv struct Unanswered { number: u64, project: i64, what: Typed }
+
+/// Why `text` cannot be a paragraph. The app has the same rule.
+priv fn text_problem(text: str) -> Option<str> {
+    if text.trim() == "" { return .Some("An empty paragraph is not kept. Delete it instead, or type something.") }
+    if text.len() > LONGEST_PARAGRAPH { return .Some("This is too long for one paragraph. Make two of it.") }
+    if !utterance.has_words(text) { return .Some("There is nothing to say in this yet. Type a letter or a digit.") }
+    .None
+}
+
+/// What the field of a paragraph shows.
+priv fn text_shown(c: VoiceState, p: VoiceParagraph) -> str { c.drafts.lookup(p.id) ?? p.text.clone() }
+
+/// The new paragraph that is typed for the project on screen.
+priv fn fresh_text(c: VoiceState) -> str {
+    if c.project is .Some(id) { c.fresh.lookup(id) ?? "" } else { "" }
+}
+
+/// What was typed in the field of the paragraph on screen.
+priv fn type_paragraph(mut c: VoiceState, text: str) {
+    let .Some(paragraph) = c.paragraph else { return }
+    let .Some(x) = open_voice(c) else { return }
+    let project = x.id
+    c.comes = .None
+    c.splitting = false
+    c.unanswered.retain { u => !(u.what is .Edit { paragraph: of, .. } && of == paragraph) }
+    if text_problem(text) is .Some(_) {
+        let before = c.drafts.lookup(paragraph) ?? ""
+        c.drafts.insert(paragraph, text.clone())
+        // An empty one is only in the field.
+        if before.trim() != "" || text.trim() != "" { voice_order(mut c, .KeepDraft { project, paragraph: .Some(paragraph), text: Private { text: text.clone() } }) }
+        return
+    }
+    let _ = c.drafts.remove(paragraph)
+    voice_order(mut c, .Edit { paragraph, text: Private { text: text.clone() } })
+    c.unanswered.push(Unanswered { number: c.last_order, project, what: .Edit { paragraph, text: text.clone() } })
+}
+
+/// Back to what the script has.
+priv fn drop_draft(mut c: VoiceState) {
+    if place_on_screen(c) is .Some(i) && open_voice(c) is .Some(x) { let text = x.paragraphs[i].text.clone(); type_paragraph(mut c, text) }
+}
+
+priv fn type_fresh(mut c: VoiceState, project: i64, text: str) {
+    c.fresh.insert(project, text.clone())
+    voice_order(mut c, .KeepDraft { project, paragraph: .None, text: Private { text: text.clone() } })
+}
+
+/// Adds the paragraph that was typed, when it can be one.
+priv fn add_fresh(mut c: VoiceState) {
+    let text = fresh_text(c).trim().clone()
+    let .Some(x) = open_voice(c) else { return }
+    if text_problem(text) is .Some(_) || x.paragraphs.len() >= MOST_PARAGRAPHS { return }
+    let project = x.id
+    // Behind the one that is still on its way, when it was typed right after that.
+    let behind = c.comes
+    voice_order(mut c, .Add { project, after: c.paragraph, behind, text: Private { text: text.clone() } })
+    c.comes = .Some(c.last_order)
+    c.unanswered.push(Unanswered { number: c.last_order, project, what: .Add(move text) })
+    c.fresh.insert(project, "")
+}
+
+priv fn split_paragraph(mut c: VoiceState, sentence: u64) {
+    let .Some(i) = place_on_screen(c) else { return }
+    let .Some(x) = open_voice(c) else { return }
+    let parts = sentences_of(x.paragraphs[i].text)
+    if !can_split_after(c, x, parts, sentence) { return }
+    let (project, paragraph) = (x.id, x.paragraphs[i].id)
+    let (first, second) = halves(parts, sentence)
+    voice_order(mut c, .Split { paragraph, first: Private { text: first }, second: Private { text: second.clone() } })
+    c.comes = .Some(c.last_order)
+    c.unanswered.push(Unanswered { number: c.last_order, project, what: .Split { paragraph, second } })
+    c.splitting = false
+}
+
+priv fn halves(parts: Vec<str>, sentence: u64) -> (str, str) {
+    (std.text.join([parts[j].clone() for j in 0..sentence + 1], " "), std.text.join([parts[j].clone() for j in sentence + 1..parts.len()], " "))
+}
+
+/// Both halves have to be paragraphs, and there has to be room for one more.
+priv fn can_split_after(c: VoiceState, x: OpenVoice, parts: Vec<str>, sentence: u64) -> bool {
+    if sentence + 1 >= parts.len() || x.paragraphs.len() >= MOST_PARAGRAPHS { return false }
+    let (first, second) = halves(parts, sentence)
+    text_problem(first) is .None && text_problem(second) is .None
+}
+
+/// The paragraph behind the one on screen, when the two can be one.
+priv fn next_to_join(c: VoiceState) -> Option<i64> {
+    let .Some(x) = open_voice(c) else { return .None }
+    let .Some(i) = place_on_screen(c) else { return .None }
+    if i + 1 >= x.paragraphs.len() { return .None }
+    let (first, next) = (x.paragraphs[i].id, x.paragraphs[i + 1].id)
+    if c.drafts.contains(first) || c.drafts.contains(next) || x.paragraphs[i].text.len() + x.paragraphs[i + 1].text.len() >= LONGEST_PARAGRAPH { return .None }
+    .Some(next)
+}
+
+/// Joins at once, or asks when recordings would go.
+priv fn join_next_one(mut s: State) {
+    let .Some(next) = next_to_join(s.voice) else { return }
+    let .Some(paragraph) = s.voice.paragraph else { return }
+    let .Some(x) = open_voice(s.voice) else { return }
+    if x.paragraphs.any({ p => p.id == next && p.takes > 0 }) { ask(mut s, .JoinParagraphs { paragraph, next }) } else { voice_order(mut s.voice, .Merge { paragraph, next }) }
+}
+
+/// What the app kept from before. What is typed here is newer.
+priv fn take_drafts(mut c: VoiceState) {
+    let .Some(x) = c.known.open else { return }
+    for (id, text) in x.drafts { if !c.drafts.contains(id) { c.drafts.insert(id, text.clone()) } }
+    if x.fresh != "" && !c.fresh.contains(x.id) { c.fresh.insert(x.id, x.fresh.clone()) }
+}
+
+/// The app has done an order, or not. What is known is at least as new.
+priv fn take_answer(mut c: VoiceState, a: VoiceAnswer) {
+    let number: Option<u64> = .Some(a.number)
+    if c.opens == number {
+        c.opens = .None
+        if a.made is .Some(id) && c.known.projects.any({ p => p.id == id }) { show_project(mut c, .Some(id)) }
+    }
+    if c.comes == number {
+        c.comes = .None
+        if a.made is .Some(id) && open_voice(c) is .Some(x) && x.paragraphs.any({ p => p.id == id }) { show_paragraph(mut c, .Some(id)) }
+    }
+    if c.engines.saving == number {
+        c.engines.saving = .None
+        if a.refused is .None { close_saved(mut c, a.made) }
+    }
+    let .Some(i) = c.unanswered.find_index({ u => u.number == a.number }) else { return }
+    let .Some(u) = c.unanswered.try_remove(i) else { return }
+    if a.refused is .Some(_) { give_back(mut c, u) }
+}
+
+priv fn give_back(mut c: VoiceState, u: Unanswered) {
+    match u.what {
+        .Add { text } => add_to_fresh(mut c, u.project, text)
+        .Edit { paragraph, text } => {
+            if c.drafts.contains(paragraph) { return }
+            if text_in_script(c, paragraph) is .Some(_) { c.drafts.insert(paragraph, text.clone()) } else { add_to_fresh(mut c, u.project, text) }
+        }
+        .Split { paragraph, second } => {
+            // The field had only the first half since, and may have been changed.
+            let now = c.drafts.lookup(paragraph) ?? text_in_script(c, paragraph) ?? ""
+            if now.contains(second) { return }
+            if now != "" && c.paragraph == Option.Some(paragraph) { type_paragraph(mut c, "$now $second") } else { add_to_fresh(mut c, u.project, second) }
+        }
+    }
+}
+
+priv fn text_in_script(c: VoiceState, paragraph: i64) -> Option<str> {
+    let .Some(x) = c.known.open else { return .None }
+    for p in x.paragraphs { if p.id == paragraph { return .Some(p.text.clone()) } }
+    .None
+}
+
+/// In front of what was typed since.
+priv fn add_to_fresh(mut c: VoiceState, project: i64, text: str) {
+    let since = c.fresh.lookup(project) ?? ""
+    type_fresh(mut c, project, if since == "" { text.clone() } else { "$text $since" })
+}
