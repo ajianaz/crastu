@@ -64,22 +64,24 @@ priv fn carry_out(mut b: Book, place: Place, o: shell.EditorOrder) needs {
             let _ = b.exports.remove(project)
             hand_over(mut b, project, Store { remove: true })
         }
-        .ImportMedia => { b.asking = .Some(Asking { project: open_id(b)?, relink: .None }); Board.open_dialog() }
-        .FindMedia { media } => { b.asking = .Some(Asking { project: open_id(b)?, relink: .Some(media.clone()) }); Board.open_dialog() }
+        // The dialog of a Mac holds up the page, so nobody could see or pause what plays.
+        .ImportMedia => { pause_project(b); b.asking = .Some(Asking { project: open_id(b)?, relink: .None }); Board.open_dialog() }
+        .FindMedia { media } => { pause_project(b); b.asking = .Some(Asking { project: open_id(b)?, relink: .Some(media.clone()) }); Board.open_dialog() }
         .ForgetMedia { media } => forget_media(mut b, media)?
         .Play => {
             let h = b.now()?
             if b.held[h].editor.project().length_us() == 0 { fail trouble("There is nothing to play yet. Add a video first.") }
-            if film.Player.state().project != b.open { play_project(mut b) }
+            let shows = film.Player.state().project == b.open || play_project(mut b)
             // Without anything to show the player still has what it had, which may be a clip of another page.
-            if film.Player.state().project != b.open { fail trouble(preview_problem(b, b.held[h].editor.project()) ?? "The files of this project cannot be read, so there is nothing to play.") }
-            film.Player.play()
+            if !shows { fail trouble(preview_problem(b, b.held[h].editor.project()) ?? "The files of this project cannot be read, so there is nothing to play.") }
+            // Otherwise the user has left the page since, and nobody waits for it.
+            if film.Player.state().project == b.open { film.Player.play() }
         }
-        .Pause => if film.Player.state().project == b.open && b.open is .Some(_) { film.Player.pause() }
+        .Pause => pause_project(b)
         .Seek { us } => seek(mut b, us)?
         .Step { frames } => {
             let h = b.now()?
-            if film.Player.state().project == b.open { film.Player.pause() }
+            pause_project(b)
             let p = b.held[h].editor.project()
             let frame = std.num.max(frame_heard(p, b.held[h].playhead).to_i64() + std.num.clamp(frames, -1_000_000, 1_000_000), 0).to_u64()
             seek(mut b, p.time_of(frame))?
@@ -97,6 +99,10 @@ priv fn carry_out(mut b: Book, place: Place, o: shell.EditorOrder) needs {
         }
         other => edit_open(mut b, other)?
     }
+}
+
+priv fn pause_project(b: Book) needs { film.Player } {
+    if b.open is .Some(_) && film.Player.state().project == b.open { film.Player.pause() }
 }
 
 /// Without the lock: another Crastu may be writing.
@@ -165,24 +171,24 @@ priv fn edit_open(mut b: Book, o: shell.EditorOrder) needs { Board, std.sys.Cloc
             let edits = edits_for_media(mut b, h, media, track, at_us, ripple)?
             apply(mut b.held[h], edits)?
         }
-        .Move { drag, item, to_us, track, reach_us } => {
+        .Move { drag, item, to_us, track, reach_us, by_key } => {
             let p = b.held[h].editor.before(drag)
             let Option.Some((_, i)) = p.item(item) else { fail trouble(NO_ITEM) }
             let to = snapped(p, to_us, [to_us, to_us.saturating_add(i.length_us)], reach_us, [item], b.held[h].playhead)
-            dragged(mut b.held[h], drag, [.Move { item, to_us: to, track }])
+            dragged(mut b.held[h], drag, [.Move { item, to_us: to, track }], by_key)?
         }
-        .Trim { drag, item, edge, to_us, ripple, reach_us } => {
+        .Trim { drag, item, edge, to_us, ripple, reach_us, by_key } => {
             let p = b.held[h].editor.before(drag)
             if p.item(item) is .None { fail trouble(NO_ITEM) }
             let edge: timeline.Edge = if edge is .Start { .Start } else { .End }
             let along = p.goes_along(item, edge, to_us, ripple_of(ripple))
             along.push(item)
             let to = snapped(p, to_us, [to_us], reach_us, along, b.held[h].playhead)
-            dragged(mut b.held[h], drag, [.Trim { item, edge, to_us: to, ripple: ripple_of(ripple) }])
+            dragged(mut b.held[h], drag, [.Trim { item, edge, to_us: to, ripple: ripple_of(ripple) }], by_key)?
         }
-        .Set { drag, item, value } => {
+        .Set { drag, item, value, by_key } => {
             let edit = edit_for_value(b, h, item, value)?
-            match drag { .Some(n) => dragged(mut b.held[h], n, [edit]), .None => apply(mut b.held[h], [edit])? }
+            match drag { .Some(n) => dragged(mut b.held[h], n, [edit], by_key)?, .None => apply(mut b.held[h], [edit])? }
         }
         other => { let edits = edits_for(b, h, other)?; apply(mut b.held[h], edits)? }
     }
@@ -207,10 +213,12 @@ priv fn apply(mut h: Held, edits: Vec<timeline.Edit>) -> bool fails { ports.Fail
     !changes.is_empty()
 }
 
-/// A place that is refused is passed over: the item stays at the last one that worked.
-priv fn dragged(mut h: Held, drag: u64, edits: Vec<timeline.Edit>) -> bool {
+/// A place that is refused is passed over: the item stays at the last one that worked. Who moves the mouse
+/// sees that, and who pressed a key or a button is told why.
+priv fn dragged(mut h: Held, drag: u64, edits: Vec<timeline.Edit>, by_key: bool) -> bool fails { ports.Failure } {
     let before: timeline.Project = h.editor.project().to_owned()
-    (try h.editor.drag(drag, edits)).is_ok() && h.editor.project() != before
+    let _ = h.editor.drag(drag, edits) catch { timeline.EditError { reason, .. } => { if by_key { fail trouble(plain(reason)) }; return false } }
+    h.editor.project() != before
 }
 
 /// What `timeline` says, without the numbers that the user does not see.

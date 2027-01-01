@@ -1,0 +1,68 @@
+/// The editor while the user is somewhere else or asks for what cannot be: whose player it is, when it pauses,
+/// and what is told.
+namespace editor
+
+/// As the app does it: on another page the player takes nothing from the editor.
+priv fn away(mut u: User, dir: str) needs { Stage, shell.Editor, std.sys.Clock } {
+    let p = with_files(mut u, "Trip", [file(dir, "cam A.mp4"), file(dir, "cam B.mp4")])
+    ask(mut u, .AddMedia { media: p.media[0].id.clone(), track: .None, at_us: .None, ripple: .Off })
+    ask(mut u, .Seek { us: 4_000_000 })
+    let _ = settle(u)
+    Stage.change(.Away { on: true })
+    Stage.change(.Clip)
+    Stage.change(.At { us: 2_000_000 })
+    // The project is changed, as an agent can do it, and wants to be loaded.
+    ask(mut u, .AddMedia { media: p.media[1].id.clone(), track: .None, at_us: .None, ripple: .Off })
+    let _ = until(u) { _ => Stage.props().refused > 0 }
+    let _ = settle(u)
+    assert Stage.props().player.position_us == 2_000_000
+    // Play was pressed just before the user left.
+    ask(mut u, .Play)
+    let _ = settle(u)
+    assert !Stage.props().player.playing && Stage.props().player.project is .None && shell.Editor.take_problem() is .None
+    Stage.change(.Away { on: false })
+    ask(mut u, .Open { project: p.id.clone() })
+    let _ = until(u) { _ => Stage.props().player.project is .Some(_) }
+    assert Stage.props().player.position_us == 4_000_000
+}
+
+test "on another page the editor neither moves nor starts what plays there" { provide { Machine, StageLive } { run_in_folder([.Away])? } }
+
+/// The dialog holds up the page: nothing could be seen or paused meanwhile.
+priv fn asks_quietly(mut u: User, dir: str) needs { Stage, shell.Editor, std.sys.Clock } {
+    let p = with_files(mut u, "Trip", [file(dir, "cam A.mp4")])
+    ask(mut u, .AddMedia { media: p.media[0].id.clone(), track: .None, at_us: .None, ripple: .Off })
+    Stage.change(.Chooses { paths: [] })
+    for o in [shell.EditorOrder.ImportMedia, .FindMedia { media: p.media[0].id.clone() }] {
+        ask(mut u, .Play)
+        let _ = settle(u)
+        assert Stage.props().player.playing
+        ask(mut u, o)
+        let _ = until(u) { s => !s.choosing }
+        assert !Stage.props().player.playing
+    }
+}
+
+test "the preview pauses for the file dialog" { provide { Machine, StageLive } { run_in_folder([.AsksQuietly])? } }
+
+priv fn says_why(mut u: User, dir: str) needs { Stage, shell.Editor, std.sys.Clock } {
+    let p = with_files(mut u, "Trip", [file(dir, "cam A.mp4")])
+    for _ in 0..2u64 { ask(mut u, .AddMedia { media: p.media[0].id.clone(), track: .None, at_us: .None, ripple: .Off }) }
+    let item = items_on(now(u), "V1")[0].id
+    let no_room = Option.Some("There is no room for it there.")
+    for by_key in [false, true] {
+        let why = if by_key { no_room.clone() } else { Option<str>.None }
+        ask(mut u, .Move { drag: 1, item, to_us: 10_000_000, track: .None, reach_us: 0, by_key })
+        let _ = settle(u)
+        assert shell.Editor.take_problem() == why
+        ask(mut u, .Set { drag: .Some(2), item, value: .Speed { percent: 50, ripple: .Off }, by_key })
+        let _ = settle(u)
+        assert shell.Editor.take_problem() == why
+        ask(mut u, .Trim { drag: 3, item, edge: .End, to_us: 25_000_000, ripple: .Track, reach_us: 0, by_key })
+        let _ = settle(u)
+        assert shell.Editor.take_problem() == (if by_key { .Some("The file is not that long.") } else { .None })
+    }
+    assert !now(u).tracks.is_empty() && items_on(now(u), "V1")[0].length_us == 20_000_000
+}
+
+test "a key that is refused says why, and the mouse is followed without a word" { provide { Machine, StageLive } { run_in_folder([.SaysWhy])? } }
