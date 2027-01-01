@@ -22,14 +22,19 @@ layer Counted: crastu.clip_outside.Canvas, Counts {
 /// The handle of the main window.
 const WINDOW: u64 = 9
 
-/// Turns of the interface until `ready`, for at most two minutes.
-fn turn_until(mut s: shell.State, ready: shell.State -> bool) needs { crastu.clip_desk.Page, std.sys.Clock } {
-    for _ in 0..12_000 {
+/// Turns of the interface until `ready`. An export takes half a minute on a computer of our own, and four
+/// times as long on a shared one that runs the other tests too.
+fn turn_until(mut s: shell.State, what: str, ready: shell.State -> bool) needs { std.r#test.Asserts, crastu.clip_desk.Page, std.sys.Clock, std.sys.Stdio } {
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < 300_000_000_000 {
         let _ = crastu.clip_desk.Page.exchange(mut s, WINDOW)
-        if ready(s) { return }
+        if ready(s) {
+            std.sys.Stdio.eprintln("$what: ${(std.sys.Clock.now() - started) / 1_000_000} ms")
+            return
+        }
         std.sys.Clock.sleep(std.time.millis(10))
     }
-    assert false
+    std.r#test.fail_msg("$what: not in five minutes")
 }
 
 fn first_clip(s: shell.State) -> Option<shell.Clip> {
@@ -39,27 +44,27 @@ fn first_clip(s: shell.State) -> Option<shell.Clip> {
 
 fn use_page(film: str) -> str needs {
     crastu.clip_desk.Page, shell.Clips, shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop, ports.Permissions,
-    ui.desktop.MemoryDesktopCtrl, std.sys.Clock
+    ui.desktop.MemoryDesktopCtrl, std.sys.Clock, std.sys.Stdio, std.r#test.Asserts
 } {
     let s = shell.start()
     ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([film.clone()]))
     shell.Clips.order(1, .ChooseFiles)
-    turn_until(mut s, { s => !s.clips.known.sources.is_empty() && s.clips.known.sources[0].stages.len() > 0 && s.clips.known.sources[0].stages.all({ g => !(g.state is .Waiting | .Running { .. }) }) })
+    turn_until(mut s, "the film is read", { s => !s.clips.known.sources.is_empty() && s.clips.known.sources[0].stages.len() > 0 && s.clips.known.sources[0].stages.all({ g => !(g.state is .Waiting | .Running { .. }) }) })
     let calls = ui.desktop.MemoryDesktopCtrl.open_calls()
     assert calls.len() == 1 && calls[0].allows_multiple
     shell.Clips.order(2, .FindClips { source: s.clips.known.sources[0].id.clone(), brief: shell.Private { text: "" }, length: .Upto { seconds: 20 } })
-    turn_until(mut s, { s => first_clip(s) is .Some(_) })
+    turn_until(mut s, "clips are found", { s => first_clip(s) is .Some(_) })
     // Each clip has its picture in the window.
-    turn_until(mut s, { s => s.clips.known.sources[0].clips.all({ c => c.picture != 0 }) })
+    turn_until(mut s, "the clips have pictures", { s => s.clips.known.sources[0].clips.all({ c => c.picture != 0 }) })
     let assert .Some(clip) = first_clip(s)
     // In the player: its clock runs, or there is a reason on the page.
     shell.Clips.order(3, .Play { clip: clip.id.clone(), format: .Tall, captions: .Bold })
-    turn_until(mut s, { s => s.clips.playback.clip == .Some(clip.id.clone()) && s.clips.playback.at_ms > 0 && s.clips.playback.picture != 0 && s.clips.playback.picture != clip.picture })
+    turn_until(mut s, "the clip plays", { s => s.clips.playback.clip == .Some(clip.id.clone()) && s.clips.playback.at_ms > 0 && s.clips.playback.picture != 0 && s.clips.playback.picture != clip.picture })
     shell.Clips.order(4, .Pause)
     shell.Clips.order(5, .Export { clips: [clip.id.clone()], format: .Tall, captions: .Bold, anyway: true })
-    turn_until(mut s, { s => first_clip(s) is .Some(c) && c.export is .Some(e) && e.state is .Done { .. } | .Failed { .. } })
+    turn_until(mut s, "the clip is exported", { s => first_clip(s) is .Some(c) && c.export is .Some(e) && e.state is .Done { .. } | .Failed { .. } })
     shell.Clips.order(6, .ShowFile { clip: clip.id.clone() })
-    turn_until(mut s, { _ => !ui.desktop.MemoryDesktopCtrl.revealed_files().is_empty() })
+    turn_until(mut s, "the file is shown", { _ => !ui.desktop.MemoryDesktopCtrl.revealed_files().is_empty() })
     ui.desktop.MemoryDesktopCtrl.revealed_files()[0].clone()
 }
 
@@ -81,7 +86,7 @@ layer Quietly: mix.Speaker needs { std.sys.Clock } {
 
 fn heard(since: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - since) / 1_000 * 48 / 1_000 }
 
-@tag("ffmpeg") @timeout(ms: 300000)
+@tag("ffmpeg") @timeout(ms: 600000)
 test "a film goes from the dialog of the system over the page to a file that the system shows" {
     provide {
         std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, sherpa.Stt, mac_media.MediaSys, mac_vision.SenseSys, ui.WindowHost,
