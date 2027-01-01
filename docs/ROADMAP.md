@@ -34,7 +34,7 @@ Progress lives in the GitHub [milestones](https://github.com/ajianaz/crastu/mile
 | [P1 Dictation](#p1-dictation-macos--v01) | Hold a key, talk, text lands in any app | v0.1 | Partly | Hands-on test, latency, signed release, update check |
 | [P2 Voice](#p2-voice--v02) | Script to voiceover with presets and user engines | v0.2 | Started | Everything |
 | [P3 Auto-clipper](#p3-auto-clipper--v03) | Long video to short captioned clips | v0.3 | Partly | Hands-on test, moving crop, clips as timeline projects |
-| [P4 Editor](#p4-editor--v04) | Timeline editing, render and export | v0.4 | Parts only | Editor pages, autosave, tools |
+| [P4 Editor](#p4-editor--v04) | Timeline editing, render and export | v0.4 | Built | Hands-on test on a Mac; images, titles, rotation, suggestions |
 | [P5 Windows](#p5-windows--v05) | Everything above on Windows | v0.5 | Not started, paused | Everything |
 | [v1.0](#v10) | Stable formats and tools, audited, documented | v1.0 | Not started | |
 | [Later](#later) | Dub, meetings, plugins, Linux, mobile, sync, cloning | | Ideas | |
@@ -153,13 +153,13 @@ The spikes of this phase are in `docs/spikes/`: ONNX Runtime, video in the UI, m
 
 | Area | Scope | Packages | State |
 |---|---|---|---|
-| Timeline | Tracks for video, voice, music and captions; trim, split, move, ripple, snapping; undo and redo; autosave | `pkg/timeline` | Core built, without an interface: edits, diff, undo, the project file. No autosave. The join with the renderer refuses speeds other than 100% and a crop by hand |
-| Render | A composition and a time in, a picture out; frame cache; the same function for preview and export | `pkg/render` | Parts only: used by the clipper |
-| Sound | Clips, fades, music ducking under voice, limiter, loudness | `pkg/mix` | Parts only: used by the clipper |
-| Export | Presets per platform, in the background, with progress and cancel | `apps/film`, `pkg/jobs` | Parts only: for clips |
-| Integration | Voiceovers from P2 and clips from P3 drop straight onto the timeline | | Not started |
-| Editor UI | Timeline, viewer, media bin, inspector for the selected item | | Not started |
-| MCP | `timeline_get` (resource), `timeline_apply_edits` (batch with dry-run diff), `export_render` | | Not started |
+| Timeline | Tracks for video, voice, music and captions; trim, split, move, ripple, snapping; undo and redo; autosave | `pkg/timeline`, `apps/editor` | Built. Undo is in memory only: it goes back to when Crastu was started |
+| Render | A composition and a time in, a picture out; frame cache; the same function for preview and export | `pkg/render`, `apps/film` | Built, for clips and for projects. No images, no titles, no rotation |
+| Sound | Clips, fades, music ducking under voice, limiter, loudness | `pkg/mix`, `apps/film` | Built, for clips and for projects |
+| Export | Presets per platform, in the background, with progress and cancel | `apps/editor`, `apps/film`, `pkg/jobs` | Built: shape, size and frame rate, with the check before the file is written |
+| Integration | Voiceovers from P2 and clips from P3 drop straight onto the timeline | `apps/editor`, `apps/crastu` | Built: a clip becomes a project with one button, a voiceover is imported as a file |
+| Editor UI | Timeline, viewer, media bin, inspector for the selected item | `pkg/shell`, `pkg/views` | Built; the hands-on test on a Mac is open. No suggestions for cuts |
+| MCP | `timeline_get`, `timeline_apply_edits` (batch with dry-run diff), `export_render` | `apps/editor` | Built |
 
 **Exit criteria**
 
