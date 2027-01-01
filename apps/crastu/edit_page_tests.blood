@@ -234,31 +234,57 @@ fn state_word(s: shell.ExportState) -> str {
     }
 }
 
-fn export_it(mut s: shell.State) -> str needs {
+/// Starts an export and waits for its end.
+fn export_once(mut s: shell.State, anyway: bool) -> shell.ExportState needs {
+    crastu.clip_desk.Page, ports.Permissions, shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
+    ui.desktop.MemoryDesktopCtrl, std.sys.Clock, std.sys.Stdio, std.r#test.Asserts
+} {
+    say(mut s, .Edit(.StartExport(anyway)))
+    let started = std.sys.Clock.now()
+    crastu.clip_page_tests.turn_until(mut s, "the order was taken", { s => !s.editor.is_waiting() })
+    while true {
+        turn(mut s)
+        if s.editor.known.open is .Some(p) && p.export is .Some(e) && e.state is .Done { .. } | .Failed { .. } | .Stopped | .Cancelled {
+            std.sys.Stdio.eprintln("${state_word(e.state)} after ${(std.sys.Clock.now() - started) / 1_000_000} ms")
+            return e.state.clone()
+        }
+        if std.sys.Clock.now() - started > 400_000_000_000 { std.r#test.fail_msg("the export did not end") }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .Cancelled
+}
+
+/// The project begins at 44.0 s of the film, in the middle of the word from 43.9 to 44.2 s, so the check stops
+/// its export, until the user wants it anyway or the cut lies beside the word.
+fn export_it(mut s: shell.State) -> Vec<str> needs {
     crastu.clip_desk.Page, ports.Permissions, shell.Settings, shell.Offline, shell.Models, shell.Agents, shell.History, shell.Desktop,
     ui.desktop.MemoryDesktopCtrl, std.sys.Clock, std.sys.Stdio, std.r#test.Asserts
 } {
     say(mut s, .Edit(.Act(.Export)))
     assert s.edit_export() is .Some(_)
-    say(mut s, .Edit(.StartExport(false)))
-    let started = std.sys.Clock.now()
-    let told = ""
-    while !open_in(s, { p => p.export is .Some(e) && e.state is .Done { .. } | .Failed { .. } }) {
-        turn(mut s)
-        let now = match s.editor.known.open { .Some(p) => match p.export { .Some(e) => state_word(e.state), .None => "nothing" }, .None => "closed" }
-        if now != told {
-            told = now
-            // What was made up for this test need not please the check.
-            if s.edit_export() is .Some(f) && f.check is .Some(c) { for x in c.problems { std.sys.Stdio.eprintln("${x.text}") } }
-            if told == "stopped" { say(mut s, .Edit(.StartExport(true))) }
-            std.sys.Stdio.eprintln("$told after ${(std.sys.Clock.now() - started) / 1_000_000} ms")
-        }
-        if std.sys.Clock.now() - started > 400_000_000_000 { std.r#test.fail_msg("the export did not end") }
-        std.sys.Clock.sleep(std.time.millis(10))
-    }
+    assert export_once(mut s, false) is .Stopped
+    let assert .Some(form) = s.edit_export()
+    let assert .Some(found) = form.check
+    assert found.problems.any({ x => x.text.contains("The clip starts in the middle of a word.") })
+    assert export_once(mut s, true) is .Done { .. }
     say(mut s, .Edit(.ShowExport))
-    crastu.clip_page_tests.turn_until(mut s, "the file is shown", { _ => !ui.desktop.MemoryDesktopCtrl.revealed_files().is_empty() })
-    ui.desktop.MemoryDesktopCtrl.revealed_files()[0].clone()
+    crastu.clip_page_tests.turn_until(mut s, "the file is shown", { _ => ui.desktop.MemoryDesktopCtrl.revealed_files().len() == 1 })
+
+    // A quarter of a second later nobody speaks.
+    say(mut s, .Edit(.CloseExport))
+    let .Some(p) = s.editor.known.open.clone() else { return [] }
+    say(mut s, .Edit(.Down(shell.Spot { at_us: 1_000_000, track: .None, item: .Some(on_track(p, .Video)[0].id), width: 800.0, left_us: 0 })))
+    say(mut s, .Edit(.Up))
+    say(mut s, .Edit(.Seek(266_667)))
+    crastu.clip_page_tests.turn_until(mut s, "the playhead is there", { s => s.editor.playback.at_us == 266_667 })
+    say(mut s, .Edit(.SetTool(.Ripple)))
+    say(mut s, .Edit(.Act(.StartHere)))
+    crastu.clip_page_tests.turn_until(mut s, "the cut is beside the word", { s => open_in(s, { p => on_track(p, .Video)[0].start_us == 0 && on_track(p, .Video)[0].length_us < 4_000_000 && p.saving is .Saved }) })
+    say(mut s, .Edit(.Act(.Export)))
+    assert export_once(mut s, false) is .Done { .. }
+    say(mut s, .Edit(.ShowExport))
+    crastu.clip_page_tests.turn_until(mut s, "the second file is shown", { _ => ui.desktop.MemoryDesktopCtrl.revealed_files().len() == 2 })
+    ui.desktop.MemoryDesktopCtrl.revealed_files()
 }
 
 @tag("ffmpeg") @timeout(ms: 900000)
@@ -279,7 +305,7 @@ test "two films become one on the Edit page, with captions, music, a dictation a
         make_song(std.path.join(dir, "song.m4a"))
         let catalogue = models.Catalogue.builtin()?
         provide { media.Ffmpeg(crastu.media_programs.find()), clips.RealFilms(fonts.clone()), editor.RealMakes(fonts.clone()) } { provide { crastu.clip_outside.NotedFilms, crastu.voice_outside.Takes(true) } {
-            let made = ""
+            let made: Vec<str> = []
             scope {
                 let cutting = fork { crastu.clip_desk.run(.Some(dir.clone()), std.path.join(dir, "out")) }
                 let editing = fork { crastu.edit_desk.run(.Some(dir.clone()), std.path.join(dir, "out")) }
@@ -307,8 +333,8 @@ test "two films become one on the Edit page, with captions, music, a dictation a
                 engines.join_ok()
                 player.join_ok()
             }
-            assert made == std.path.join(dir, "out/Savings 16x9.mp4")
-            let info = ports.Media.probe(made)?
+            assert made.len() == 2 && made[0] == std.path.join(dir, "out/Savings 16x9.mp4") && made[1] != made[0]
+            let info = ports.Media.probe(made[0])?
             assert info.video is .Some(v) && v.width == 1920 && v.height == 1080 && info.audio is .Some(_)
             assert info.duration_us > 15_900_000 && info.duration_us < 16_200_000
         } }
