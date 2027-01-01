@@ -73,7 +73,16 @@ Two lanes joined the parts, both merged:
 | Film | `claude/blood-render` | `apps/film`: from a clip to a composition, the player, and the finished file. Also #39 (preview and export show the same colours) and #40 (the frame rate of the preview, measured and stated) |
 | Clips | `claude/blood-shell` | `apps/clips`: the real services behind the Clipper page and Settings, Storage |
 
-`apps/crastu` provides both. The full run on macOS passed on 2027-01-01 (commit `83282e1f`: 1442 tests, none failed). What is left is the hands-on test in [MAC-TEST.md](MAC-TEST.md).
+`apps/crastu` provides both. The full run on macOS passed on 2027-01-01 (commit `0c87ab45`: 1507 tests, none failed). What is left is the hands-on test in [MAC-TEST.md](MAC-TEST.md).
+
+## Wave 7: what needs no Mac (merged)
+
+| Lane | Branch | Delivers |
+|---|---|---|
+| Small gaps | `fix/small-gaps` | A message when Play waits for a dictation; the app ends when the log hangs |
+| Timeline | `feat/timeline` | `pkg/timeline`: the model, edits, undo and project file of the editor, without an interface yet |
+| Export | `perf/export` | `pkg/render/line.blood`: decode, draw and encode side by side, with the same pictures as before |
+| Agent tools | `feat/agent-export` | `asset_import` and `clip_export`, which ask the user first |
 
 ## Paused until something needs it
 

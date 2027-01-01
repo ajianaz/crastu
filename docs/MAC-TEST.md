@@ -4,7 +4,7 @@ What only a person at a Mac can check. It needs Apple Silicon and macOS 15 or la
 
 ## Get the app
 
-1. Open [the full macOS run](https://github.com/ajianaz/crastu/actions/runs/53071983317) on GitHub and download the artifact `crastu-mac`. Later short runs by hand have none. It holds `Crastu-mac.zip` and a picture of every screen. GitHub keeps it for 14 days.
+1. Open [the full macOS run](https://github.com/ajianaz/crastu/actions/runs/53103297083) on GitHub and download the artifact `crastu-mac`. Later short runs by hand have none. It holds `Crastu-mac.zip` and a picture of every screen. GitHub keeps it for 14 days.
 2. Unpack `Crastu-mac.zip` and move `Crastu.app` to Applications.
 3. The app is not signed with an Apple certificate, so macOS blocks the first start. Open it once, then choose Open Anyway in System Settings, Privacy & Security.
 

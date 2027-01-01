@@ -8,7 +8,7 @@ Progress lives in the GitHub [milestones](https://github.com/ajianaz/crastu/mile
 
 | State | Meaning |
 |---|---|
-| Built | The code is in the app and its automatic tests pass, on Linux and in the full macOS run of 2027-01-01 (commit `83282e1f`, 1442 tests) |
+| Built | The code is in the app and its automatic tests pass, on Linux and in the full macOS run of 2027-01-01 (commit `0c87ab45`, 1507 tests) |
 | Partly | Some of it is built. The row says what is missing |
 | Parts only | Packages exist and are tested, but the app does not offer the feature |
 | Not started | No Blood code |
