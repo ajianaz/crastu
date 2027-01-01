@@ -1,0 +1,157 @@
+/// What is where: snapping, the picture at a time, and the sound.
+namespace timeline
+
+/// `edge` of what is dragged belongs on `to_us`.
+@derive(Copy, Eq, Show)
+pub struct Snap { pub edge: u64, pub to_us: u64 }
+
+/// The nearest place, at most `reach_us` away, where one of the dragged `edges` meets the beginning, the
+/// start or end of an item on any track, or one of `marks`, such as the playhead. `except` is the item
+/// that is dragged.
+pub fn Project.snap(p: Project, edges: [u64], reach_us: u64, except: Option<u64>, marks: [u64]) -> Option<Snap> {
+    let best: Option<Snap> = .None
+    let near = reach_us
+    let places = marks.to_vec()
+    places.push(0)
+    for t in p.tracks {
+        for i in t.items {
+            if except == Option.Some(i.id) { continue }
+            places.push(i.start_us)
+            places.push(i.end_us())
+        }
+    }
+    for edge in edges {
+        for to_us in places {
+            let away = std.num.max(edge, to_us) - std.num.min(edge, to_us)
+            if away < near || (away == near && best.is_none()) {
+                near = away
+                best = .Some(Snap { edge, to_us })
+            }
+        }
+    }
+    best
+}
+
+@derive(Eq, Show)
+pub struct Seen {
+    pub item: Item
+    pub source: u64
+    /// What the source shows then.
+    pub source_us: u64
+}
+
+/// The item whose picture is on top at `us`.
+pub fn Project.seen_at(p: Project, us: u64) -> Option<Seen> {
+    let out: Option<Seen> = .None
+    for t in p.tracks {
+        if t.kind != .Video { continue }
+        for item in t.items {
+            if us < item.start_us || us >= item.end_us() { continue }
+            if item.content is .Media { source, from_us, speed, .. } {
+                out = .Some(Seen { item, source, source_us: from_us + played(us - item.start_us, speed) })
+            }
+        }
+    }
+    out
+}
+
+// Below, a cut through which the same thing goes on is none: both halves come back as one. So a split
+// alone changes nothing that is seen or heard.
+
+/// A stretch of a source that is shown.
+@derive(Copy, Eq, Show)
+pub struct Picture {
+    pub start_us: u64
+    pub length_us: u64
+    pub source: u64
+    pub from_us: u64
+    pub speed: u32
+    pub framing: Framing
+}
+
+/// Everything on the video tracks, from the bottom one to the top, by start on each.
+pub fn Project.pictures(p: Project) -> Vec<Picture> {
+    let out: Vec<Picture> = []
+    for t in p.tracks {
+        if t.kind != .Video { continue }
+        for n in 0..t.items.len() {
+            let i = t.items[n]
+            let .Media { source, from_us, speed, framing, .. } = i.content else { continue }
+            if n > 0 && goes_on(t.items[n - 1], i) && out[out.len() - 1].framing == framing {
+                out[out.len() - 1].length_us += i.length_us
+                continue
+            }
+            out.push(Picture { start_us: i.start_us, length_us: i.length_us, source, from_us, speed, framing })
+        }
+    }
+    out
+}
+
+/// Whether `b` is what comes next after `a`, in time and in the source.
+priv fn goes_on(a: Item, b: Item) -> bool {
+    match (a.content, b.content) {
+        (.Media { source, from_us, speed, .. }, .Media { source: source_b, from_us: from_b, speed: speed_b, .. }) =>
+            a.end_us() == b.start_us && source == source_b && speed == speed_b && from_b == from_us + played(a.length_us, speed),
+        (.Captions { look }, .Captions { look: look_b }) => a.end_us() == b.start_us && look == look_b,
+        _ => false,
+    }
+}
+
+/// A stretch of a source that is heard. Volume and speed are percent.
+@derive(Eq, Show)
+pub struct Sound {
+    /// The first item it is from, and the kind of its track.
+    pub item: u64
+    pub kind: TrackKind
+    pub start_us: u64
+    pub length_us: u64
+    pub source: u64
+    pub from_us: u64
+    pub speed: u32
+    pub volume: u32
+    pub fade_in_us: u64
+    pub fade_out_us: u64
+}
+
+/// Everything that is heard, by start. Silent items are left out.
+pub fn Project.sounds(p: Project) -> Vec<Sound> {
+    let out: Vec<Sound> = []
+    for t in p.tracks {
+        for n in 0..t.items.len() {
+            let i = t.items[n]
+            let .Media { source, from_us, speed, volume, fade_in_us, fade_out_us, .. } = i.content else { continue }
+            if volume == 0 { continue }
+            // Of the same volume, so the one before is not silent and was the last to come in.
+            // A fade that is cut short to half of its piece must stay so, so that piece stays alone.
+            if n > 0 && goes_on(t.items[n - 1], i) && fade_in_us == 0 && fade_out_us <= i.length_us / 2
+                && t.items[n - 1].content is .Media { volume: v, fade_in_us: rise, fade_out_us: 0, .. } && v == volume && rise <= t.items[n - 1].length_us / 2 {
+                out[out.len() - 1].length_us += i.length_us
+                out[out.len() - 1].fade_out_us = fade_out_us
+                continue
+            }
+            out.push(Sound { item: i.id, kind: t.kind, start_us: i.start_us, length_us: i.length_us, source, from_us, speed, volume, fade_in_us, fade_out_us })
+        }
+    }
+    out.sort_by({ (a: Sound, b: Sound) -> Ordering => (a.start_us, a.item).cmp((b.start_us, b.item)) })
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct Caption { pub start_us: u64, pub length_us: u64, pub look: CaptionLook }
+
+/// Where captions show, by track and start.
+pub fn Project.captions(p: Project) -> Vec<Caption> {
+    let out: Vec<Caption> = []
+    for t in p.tracks {
+        for n in 0..t.items.len() {
+            let i = t.items[n]
+            let .Captions { look } = i.content else { continue }
+            if n > 0 && goes_on(t.items[n - 1], i) {
+                out[out.len() - 1].length_us += i.length_us
+            } else {
+                out.push(Caption { start_us: i.start_us, length_us: i.length_us, look })
+            }
+        }
+    }
+    out
+}

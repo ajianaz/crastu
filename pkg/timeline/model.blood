@@ -1,0 +1,179 @@
+/// A project: sources, and tracks with items on them.
+///
+/// Every time is a whole number of microseconds. That is the unit of `ports.Facts`, the clips and
+/// `ports.Media`, so nothing is converted on the way in, and integers add up without drift. A frame of
+/// 30000/1001 has no whole number of them; a time stands for the frame it is nearest to
+/// (`Project.frame_at`), and two items that share an edge share one number, so no gap can open.
+///
+/// Everything else is an integer too, so that equal projects are equal, and a file gives back exactly
+/// what was saved.
+namespace timeline
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TrackKind {
+    /// Picture with its own sound, which counts as voice. Later tracks cover earlier ones.
+    Video
+    Voice
+    /// Becomes quieter under voice.
+    Music
+    Captions
+}
+
+pub fn TrackKind.name(k: TrackKind) -> str {
+    match k { .Video => "video", .Voice => "voice", .Music => "music", .Captions => "captions" }
+}
+
+/// What shows of a picture that has another shape than the frame.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(tag: "is", rename_all: "snake_case", deny_unknown_fields)
+pub enum Framing {
+    /// Fills the frame with the person who matters most in each shot.
+    OneFace
+    /// A half for each of two people.
+    TwoFaces
+    /// All of the picture, with a plain ground around it.
+    Whole
+    /// This part of the picture, standing still, in ten-thousandths of its sides. It fills the frame.
+    Crop { x: u32, y: u32, width: u32, height: u32 }
+}
+
+/// A whole side in `Framing.Crop`.
+pub const FULL_SIDE: u32 = 10_000
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CaptionLook { Bold, Highlight, Karaoke }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(tag: "is", rename_all: "snake_case", deny_unknown_fields)
+pub enum Content {
+    /// A stretch of a source, from `from_us` on for as long as the item lasts at its speed.
+    Media {
+        source: u64
+        from_us: u64
+        /// Percent: 200 is twice as fast.
+        speed: u32 = 100
+        /// Percent, linear. 0 is silent, and then it does not lower the music either.
+        volume: u32 = 100
+        /// Of the sound. One that is longer than half the item is cut short when it plays.
+        fade_in_us: u64 = 0
+        fade_out_us: u64 = 0
+        /// Only on a video track.
+        framing: Framing = .OneFace
+    }
+    /// What is said at that time shows in this look. The words come from the sources that are heard, so
+    /// they stay with the sound through every cut.
+    Captions { look: CaptionLook }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Item { pub id: u64, pub start_us: u64, pub length_us: u64, pub content: Content }
+
+/// The first microsecond after the item.
+pub fn Item.end_us(i: Item) -> u64 { i.start_us.saturating_add(i.length_us) }
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Track {
+    pub id: u64
+    pub kind: TrackKind
+    /// By start; they never overlap.
+    pub items: Vec<Item> = []
+}
+
+/// The user's text for a word of a source, wherever that is used. Empty: the word does not show.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Correction {
+    /// Index in `ports.Facts.words`.
+    pub word: u64
+    pub text: str
+}
+
+/// A file that items take from. It may be missing: everything here works without it. No `Show`: it
+/// holds a path and what was said.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Source {
+    pub id: u64
+    /// `ports.Facts.fingerprint`, which finds the file again after it was moved.
+    pub fingerprint: str
+    /// Where it was last.
+    pub path: str
+    pub length_us: u64
+    /// By word, one for each.
+    pub corrections: Vec<Correction> = []
+}
+
+/// Made by `Project.new`, changed by `apply`, read by `Project.from_json`. All three keep the rules of
+/// `check`. No `Show`, see `Source`.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Project {
+    /// Frames a second are `fps_num / fps_den`.
+    pub fps_num: u32
+    pub fps_den: u32
+    pub width: u32
+    pub height: u32
+    /// What the next source, track or item is called. Ids are never used twice.
+    pub next_id: u64
+    /// By id.
+    pub sources: Vec<Source> = []
+    pub tracks: Vec<Track> = []
+}
+
+/// An empty project.
+pub fn Project.new(fps_num: u32, fps_den: u32, width: u32, height: u32) -> Project fails { Refused } {
+    let p = Project { fps_num, fps_den, width, height, next_id: 1 }
+    p.check()?
+    p
+}
+
+/// The end of the last thing that is seen or heard. Captions alone do not make a project longer.
+pub fn Project.length_us(p: Project) -> u64 {
+    let end: u64 = 0
+    for t in p.tracks {
+        if t.kind != .Captions && t.items.len() > 0 { end = std.num.max(end, t.items[t.items.len() - 1].end_us()) }
+    }
+    end
+}
+
+/// The frame that begins nearest to `us`, for times up to `MAX_TIME_US`.
+pub fn Project.frame_at(p: Project, us: u64) -> u64 {
+    let den = 1_000_000 * p.fps_den.to_u64()
+    (std.num.min(us, MAX_TIME_US) * p.fps_num.to_u64() + den / 2) / den
+}
+
+/// When a frame begins, for frames up to the one at `MAX_TIME_US`. `frame_at` gives the same frame back.
+pub fn Project.time_of(p: Project, frame: u64) -> u64 {
+    let num = p.fps_num.to_u64()
+    (std.num.min(frame, p.frame_at(MAX_TIME_US)) * 1_000_000 * p.fps_den.to_u64() + num / 2) / num
+}
+
+pub fn Project.source(p: Project, id: u64) -> Option<view Source> {
+    let sources: [Source] = p.sources.view_of()
+    let i = std.slice.partition_point(sources) { s => s.id < id }
+    if i < sources.len() && sources[i].id == id { .Some(sources[i]) } else { .None }
+}
+
+/// The item and the place of its track in `tracks`.
+pub fn Project.item(p: Project, id: u64) -> Option<(u64, Item)> {
+    let .Some((t, i)) = place_of(p, id) else { return .None }
+    .Some((t, p.tracks[t].items[i]))
+}
+
+/// Places in `tracks` and in `items`.
+priv fn place_of(p: Project, id: u64) -> Option<(u64, u64)> {
+    for t in 0..p.tracks.len() {
+        for i in 0..p.tracks[t].items.len() { if p.tracks[t].items[i].id == id { return .Some((t, i)) } }
+    }
+    .None
+}
+
+/// How much of a source plays in `length_us` at `speed`, rounded down.
+priv fn played(length_us: u64, speed: u32) -> u64 { length_us * speed.to_u64() / 100 }
+
+/// The same, rounded up: what has to be there.
+priv fn needed(length_us: u64, speed: u32) -> u64 { (length_us * speed.to_u64() + 99) / 100 }

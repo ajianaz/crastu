@@ -1,0 +1,243 @@
+/// Changes to a project as data, for the interface and for agents.
+namespace timeline
+
+/// What moves along when something becomes longer, shorter, or goes.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Ripple {
+    /// Nothing: a gap stays, and there has to be room.
+    Off
+    /// Everything later on the same track.
+    Track
+    /// Everything later on every track, so that they stay together: what starts where the time is taken
+    /// out or put in, or after it. What starts before that stays. Refused when two items would meet.
+    All
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Edge { Start, End }
+
+/// Sources, tracks and items are named by their ids. What an edit adds gets `Project.next_id`, so a later
+/// edit of the same list can use it. No `Show`, see `Source`.
+@derive(Eq, std.Json)
+@std.Json(tag: "do", rename_all: "snake_case", deny_unknown_fields)
+pub enum Edit {
+    AddSource { fingerprint: str, path: str, length_us: u64 }
+    /// Behind the other tracks; a video track covers those before it.
+    AddTrack { kind: TrackKind }
+    /// With everything on it.
+    RemoveTrack { track: u64 }
+    /// With `ripple` it pushes what starts at `start_us` or later.
+    Add { track: u64, start_us: u64, length_us: u64, content: Content, ripple: Ripple = .Off }
+    Remove { item: u64, ripple: Ripple = .Off }
+    Move { item: u64, to_us: u64, track: Option<u64> = .None }
+    /// Takes an edge to a time; what plays at any other time stays the same. With `ripple` the item
+    /// keeps its start also when its first part goes, and what follows moves.
+    Trim { item: u64, edge: Edge, to_us: u64, ripple: Ripple = .Off }
+    /// The second half is a new item, and both together look and sound as before. The fades stay at the
+    /// outer ends. Refused where a fade would not fit: it may take half of what is left of its item.
+    Split { item: u64, at_us: u64 }
+    /// Fields left out stay as they are. Another speed plays the same part of the source, so the item
+    /// becomes longer or shorter.
+    Set {
+        item: u64
+        speed: Option<u32> = .None
+        volume: Option<u32> = .None
+        fade_in_us: Option<u64> = .None
+        fade_out_us: Option<u64> = .None
+        framing: Option<Framing> = .None
+        look: Option<CaptionLook> = .None
+        ripple: Ripple = .Off
+    }
+    /// The text for a word of a source; `.None` is what was heard.
+    Correct { source: u64, word: u64, text: Option<str> = .None }
+}
+
+pub const MAX_EDITS: u64 = 1000
+
+/// Which edit cannot be made, counted from 0, and why. `.None` is for the list as a whole.
+@derive(Eq, Show)
+pub struct EditError { pub edit: Option<u64>, pub reason: str }
+
+@derive(Eq)
+pub struct Edited {
+    pub project: Project
+    /// For a person or an agent to read before it happens.
+    pub changes: Vec<Change>
+}
+
+/// `project` after all `edits`, in order. Each of them has to leave a sound project; when one does not,
+/// all of it fails. `project` itself never changes, so this is also the dry run.
+pub fn apply(project: Project, edits: [Edit]) -> Edited fails { EditError } {
+    if edits.len() > MAX_EDITS { fail EditError { edit: .None, reason: "more than $MAX_EDITS edits at once" } }
+    let new = project.clone()
+    for i in 0..edits.len() {
+        try {
+            apply_one(mut new, edits[i])?
+            new.check()?
+        } catch { Refused { reason } => fail EditError { edit: .Some(i), reason } }
+    }
+    let changes = changes_between(project, new)
+    Edited { project: new, changes }
+}
+
+priv fn apply_one(mut p: Project, edit: Edit) fails { Refused } {
+    match edit {
+        .AddSource { fingerprint, path, length_us } =>
+            p.sources.push(Source { id: take_id(mut p), fingerprint: fingerprint.clone(), path: path.clone(), length_us }),
+        .AddTrack { kind } => p.tracks.push(Track { id: take_id(mut p), kind }),
+        .RemoveTrack { track } => {
+            let t = track_place(p, track)?
+            let _ = p.tracks.try_remove(t)
+        }
+        .Add { track, start_us, length_us, content, ripple } => {
+            let t = track_place(p, track)?
+            check_time(start_us)?
+            check_time(length_us)?
+            shift(mut p, t, ripple, start_us, length_us.to_i64())
+            insert(mut p, t, Item { id: take_id(mut p), start_us, length_us, content })
+        }
+        .Remove { item, ripple } => {
+            let (t, old) = take_item(mut p, item)?
+            shift(mut p, t, ripple, old.end_us(), -old.length_us.to_i64())
+        }
+        .Move { item, to_us, track } => {
+            check_time(to_us)?
+            let (t, old) = take_item(mut p, item)?
+            let to = if track is .Some(id) { track_place(p, id)? } else { t }
+            insert(mut p, to, Item { start_us: to_us, ..old })
+        }
+        .Trim { item, edge, to_us, ripple } => trim(mut p, item, edge, to_us, ripple)?,
+        .Split { item, at_us } => split(mut p, item, at_us)?,
+        .Set { item, speed, volume, fade_in_us, fade_out_us, framing, look, ripple } => {
+            let (t, i) = item_place(p, item)?
+            let old = p.tracks[t].items[i]
+            let new = old
+            match old.content {
+                .Media { source, from_us, speed: old_speed, volume: old_volume, fade_in_us: old_in, fade_out_us: old_out, framing: old_framing } => {
+                    if look.is_some() { fail Refused { reason: "item $item has no caption look" } }
+                    let rate = speed ?? old_speed
+                    if rate < MIN_SPEED || rate > MAX_SPEED { fail Refused { reason: "the speed of item $item must be $MIN_SPEED to $MAX_SPEED percent" } }
+                    if rate != old_speed { new.length_us = std.num.max(played(old.length_us, old_speed) * 100 / rate.to_u64(), 1) }
+                    new.content = .Media {
+                        source, from_us, speed: rate, volume: volume ?? old_volume, fade_in_us: fade_in_us ?? old_in,
+                        fade_out_us: fade_out_us ?? old_out, framing: framing ?? old_framing,
+                    }
+                }
+                .Captions { look: old_look } => {
+                    let sound = speed.is_some() || volume.is_some() || fade_in_us.is_some() || fade_out_us.is_some() || framing.is_some()
+                    if sound { fail Refused { reason: "item $item is a caption and has only a look" } }
+                    new.content = .Captions { look: look ?? old_look }
+                }
+            }
+            p.tracks[t].items[i] = new
+            shift(mut p, t, ripple, old.end_us(), new.length_us.to_i64() - old.length_us.to_i64())
+        }
+        .Correct { source, word, text } => correct(mut p, source, word, text)?,
+    }
+}
+
+priv fn trim(mut p: Project, id: u64, edge: Edge, to_us: u64, ripple: Ripple) fails { Refused } {
+    check_time(to_us)?
+    let (t, i) = item_place(p, id)?
+    let old = p.tracks[t].items[i]
+    let end = old.end_us()
+    let gone = if edge is .Start { to_us >= end } else { to_us <= old.start_us }
+    if gone { fail Refused { reason: "nothing of item $id would be left" } }
+    let new = old
+    if edge is .End {
+        new.length_us = to_us - old.start_us
+    } else {
+        new.length_us = end - to_us
+        if ripple is .Off { new.start_us = to_us }
+        if old.content is .Media { source, from_us, speed, volume, fade_in_us, fade_out_us, framing } {
+            let from = if to_us >= old.start_us {
+                from_us + played(to_us - old.start_us, speed)
+            } else {
+                let more = needed(old.start_us - to_us, speed)
+                if more > from_us { fail Refused { reason: "item $id would begin before its source" } }
+                from_us - more
+            }
+            new.content = .Media { source, from_us: from, speed, volume, fade_in_us, fade_out_us, framing }
+        }
+    }
+    // At the start the time goes, or comes, in front of the picture of `to_us`, and what lies over the
+    // rest of the item moves with it. The item itself keeps its place.
+    let from = if edge is .Start { std.num.max(to_us, old.start_us) } else { end }
+    shift(mut p, t, ripple, from, new.length_us.to_i64() - old.length_us.to_i64())
+    p.tracks[t].items[i] = new
+}
+
+priv fn split(mut p: Project, id: u64, at_us: u64) fails { Refused } {
+    let (t, i) = item_place(p, id)?
+    let old = p.tracks[t].items[i]
+    if at_us <= old.start_us || at_us >= old.end_us() { fail Refused { reason: "the cut is not inside item $id" } }
+    let head = at_us - old.start_us
+    let left = Item { length_us: head, ..old }
+    let right = Item { id: take_id(mut p), start_us: at_us, length_us: old.length_us - head, content: old.content }
+    if old.content is .Media { source, from_us, speed, volume, fade_in_us, fade_out_us, framing } {
+        // A fade that is cut short when it plays would rise or fall faster than before.
+        if fade_in_us > head / 2 || fade_out_us > right.length_us / 2 {
+            fail Refused { reason: "the cut is too close to a fade of item $id: make the fade shorter first" }
+        }
+        left.content = .Media { source, from_us, speed, volume, fade_in_us, fade_out_us: 0, framing }
+        right.content = .Media { source, from_us: from_us + played(head, speed), speed, volume, fade_in_us: 0, fade_out_us, framing }
+    }
+    p.tracks[t].items[i] = left
+    insert(mut p, t, right)
+}
+
+priv fn correct(mut p: Project, id: u64, word: u64, text: Option<str>) fails { Refused } {
+    for s in mut p.sources {
+        if s.id != id { continue }
+        let at: u64 = 0
+        while at < s.corrections.len() && s.corrections[at].word < word { at += 1 }
+        if at < s.corrections.len() && s.corrections[at].word == word { let _ = s.corrections.try_remove(at) }
+        if text is .Some(new) { s.corrections.insert(at, Correction { word, text: new.clone() }) ?? () }
+        return
+    }
+    fail Refused { reason: "there is no source $id" }
+}
+
+/// Moves what starts at `from` or later by `by`, as far as `ripple` reaches. It keeps the order of the
+/// lists, so `check` finds an item that would pass another one.
+priv fn shift(mut p: Project, track: u64, ripple: Ripple, from: u64, by: i64) {
+    if ripple is .Off || by == 0 { return }
+    for t in 0..p.tracks.len() {
+        if t != track && !(ripple is .All) { continue }
+        for item in mut p.tracks[t].items { if item.start_us >= from { item.start_us = (item.start_us.to_i64() + by).to_u64() } }
+    }
+}
+
+priv fn insert(mut p: Project, track: u64, item: Item) {
+    let items: [Item] = p.tracks[track].items.view_of()
+    let at = std.slice.partition_point(items) { i => i.start_us < item.start_us }
+    p.tracks[track].items.insert(at, item) ?? ()
+}
+
+priv fn take_item(mut p: Project, id: u64) -> (u64, Item) fails { Refused } {
+    let (t, i) = item_place(p, id)?
+    let item = p.tracks[t].items[i]
+    let _ = p.tracks[t].items.try_remove(i)
+    (t, item)
+}
+
+priv fn take_id(mut p: Project) -> u64 {
+    p.next_id += 1
+    p.next_id - 1
+}
+
+priv fn item_place(p: Project, id: u64) -> (u64, u64) fails { Refused } {
+    place_of(p, id) ?? fail Refused { reason: "there is no item $id" }
+}
+
+priv fn track_place(p: Project, id: u64) -> u64 fails { Refused } {
+    for t in 0..p.tracks.len() { if p.tracks[t].id == id { return t } }
+    fail Refused { reason: "there is no track $id" }
+}
+
+/// Keeps the sums of an edit far from the end of the integers; `check` judges the result.
+priv fn check_time(us: u64) fails { Refused } {
+    if us > MAX_TIME_US { fail Refused { reason: "a time is over a day" } }
+}

@@ -1,0 +1,88 @@
+namespace timeline
+
+test "a list of edits is one step, and undo gives back exactly what was there" {
+    let e = Editor.new(three())
+    assert !e.can_undo() && !e.can_redo() && !e.undo() && !e.redo()
+    let _ = e.apply([.Remove { item: 8 }, .Split { item: 9, at_us: 12 * S }])?
+    let after = e.project().to_owned()
+    let _ = e.apply([.Remove { item: 12 }])?
+    assert e.undo() && e.project() == after
+    assert e.undo() && e.project() == three() && !e.can_undo()
+    assert e.redo() && e.project() == after && e.can_redo()
+    // Something new ends what could be redone.
+    let _ = e.apply([.Remove { item: 9 }])?
+    assert !e.can_redo() && !e.redo()
+}
+
+test "a refused list and one without effect are no steps" {
+    let e = Editor.new(three())
+    let _ = e.apply([.Remove { item: 8 }])?
+    assert e.undo()
+    assert (try e.apply([.Remove { item: 9 }, .Remove { item: 99 }])).is_err()
+    assert e.apply([.Move { item: 8, to_us: 0 }])?.is_empty()
+    assert e.project() == three() && !e.can_undo() && e.can_redo()
+}
+
+test "a drag is one step and does not add up" {
+    let e = Editor.new(three())
+    let _ = e.apply([.Set { item: 9, speed: .Some(150), ripple: .Track }])?
+    let before = e.project().to_owned()
+    let by_hand = done(before, [.Trim { item: 9, edge: .Start, to_us: 12 * S + 1, ripple: .Track }])
+    for k in 0u64..300 { let _ = e.drag(1, [.Trim { item: 9, edge: .Start, to_us: 11 * S + k * 7, ripple: .Track }])? }
+    // Too far is refused, and the last place stays.
+    let last = e.project().to_owned()
+    assert (try e.drag(1, [.Trim { item: 9, edge: .Start, to_us: 50 * S, ripple: .Track }])).is_err()
+    assert e.project() == last
+    let changes = e.drag(1, [.Trim { item: 9, edge: .Start, to_us: 12 * S + 1, ripple: .Track }])?
+    assert e.project() == by_hand && !changes.is_empty()
+    // The next drag is a step of its own.
+    let _ = e.drag(2, [.Trim { item: 9, edge: .Start, to_us: 13 * S }])?
+    assert e.undo() && e.project() == by_hand
+    assert e.undo() && e.project() == before
+    assert e.redo() && e.project() == by_hand
+}
+
+test "a drag back to where it began leaves no step" {
+    let e = Editor.new(three())
+    let _ = e.drag(1, [.Move { item: 10, to_us: 25 * S }])?
+    assert e.can_undo()
+    assert e.drag(1, [.Move { item: 10, to_us: 20 * S }])?.is_empty()
+    assert !e.can_undo() && e.project() == three()
+    let _ = e.drag(1, [.Move { item: 10, to_us: 26 * S }])?
+    assert e.undo() && e.project() == three() && !e.can_undo()
+    // After an undo the drag is over, so the rest of it is a new step.
+    let _ = e.drag(1, [.Move { item: 10, to_us: 27 * S }])?
+    assert e.undo() && e.project() == three()
+}
+
+test "history has an end" {
+    let e = Editor.new(three())
+    for k in 1..=MAX_STEPS + 5 { let _ = e.apply([.Move { item: 10, to_us: 20 * S + k }])? }
+    let steps: u64 = 0
+    while e.undo() { steps += 1 }
+    assert steps == MAX_STEPS && at(e.project().to_owned(), 10).0 == 20.000005
+}
+
+test "a drag back to where it began takes nothing from redo or from the oldest step" {
+    let e = Editor.new(three())
+    for k in 1..=MAX_STEPS + 1 { let _ = e.apply([.Move { item: 10, to_us: 20 * S + k }])? }
+    let last = e.project().to_owned()
+    assert e.undo()
+    let here = e.project().to_owned()
+    for _ in 0..2 {
+        let _ = e.drag(1, [.Move { item: 10, to_us: 30 * S }])?
+        assert !e.can_redo()
+        assert e.drag(1, [.Move { item: 10, to_us: 20 * S + MAX_STEPS }])?.is_empty()
+        assert e.can_redo() && e.project() == here
+    }
+    assert e.redo() && e.project() == last
+    // The same with all steps in use.
+    let _ = e.drag(2, [.Move { item: 10, to_us: 30 * S }])?
+    let _ = e.drag(2, [.Move { item: 10, to_us: 20 * S + MAX_STEPS + 1 }])?
+    let steps: u64 = 0
+    while e.undo() { steps += 1 }
+    assert steps == MAX_STEPS
+    // A drag that ends elsewhere is a step like any other.
+    let _ = e.drag(3, [.Move { item: 10, to_us: 30 * S }])?
+    assert e.undo() && e.redo() && !e.can_redo()
+}

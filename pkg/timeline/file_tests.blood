@@ -1,0 +1,110 @@
+namespace timeline
+
+/// As format 1 writes it. This text never changes: every later version has to open it.
+priv const FORMAT_1: str = r#"{"version":1,"project":{"fps_num":30000,"fps_den":1001,"width":1080,"height":1920,"next_id":6,"sources":[{"id":1,"fingerprint":"abc","path":"/films/talk.mp4","length_us":60000000,"corrections":[{"word":21,"text":"di mana"},{"word":22,"text":""}]}],"tracks":[{"id":2,"kind":"video","items":[{"id":3,"start_us":0,"length_us":10010000,"content":{"is":"media","source":1,"from_us":10010000,"speed":100,"volume":80,"fade_in_us":10000,"fade_out_us":40000,"framing":{"is":"crop","x":2500,"y":0,"width":5000,"height":10000}}}]},{"id":4,"kind":"captions","items":[{"id":5,"start_us":0,"length_us":10010000,"content":{"is":"captions","look":"karaoke"}}]}]}}"#
+
+priv fn refusal(text: str) -> str {
+    try { let _ = Project.from_json(text)?; "" } catch { e => e.message() }
+}
+
+test "format 1 opens and is written the same way" {
+    let p = Project.from_json(FORMAT_1)?
+    assert p.to_json() == FORMAT_1
+    assert p.tracks[0].items[0].content == .Media {
+        source: 1, from_us: 10_010_000, speed: 100, volume: 80, fade_in_us: 10_000, fade_out_us: 40_000,
+        framing: .Crop { x: 2500, y: 0, width: 5000, height: 10_000 },
+    }
+}
+
+// There is only one format yet, so the way there is tried with formats that never were: in the first,
+// the size was a list, and in the second the ids were counted by "last_id".
+priv fn size_from_list(move old: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if old is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "size" && values[i] is .List { items } && items.len() == 2 {
+                out.push("width", items[0])
+                out.push("height", items[1])
+            } else {
+                out.push(keys[i], values[i])
+            }
+        }
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn next_from_last(move old: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if old is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "last_id" {
+                out.push("next_id", std.json.Value.from_u64((values[i].as_u64() ?? 0) + 1))
+            } else {
+                out.push(keys[i], values[i])
+            }
+        }
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+test "older formats go through every step to the one of today" {
+    let steps = [Step { run: size_from_list }, Step { run: next_from_last }]
+    let want = Project { next_id: 5, ..empty() }
+    let old = [
+        r#"{"version":1,"project":{"fps_num":30,"fps_den":1,"size":[1080,1920],"last_id":4,"sources":[],"tracks":[]}}"#,
+        r#"{"version":2,"project":{"fps_num":30,"fps_den":1,"width":1080,"height":1920,"last_id":4,"sources":[],"tracks":[]}}"#,
+        r#"{"version":3,"project":{"fps_num":30,"fps_den":1,"width":1080,"height":1920,"next_id":5,"sources":[],"tracks":[]}}"#,
+    ]
+    for text in old { assert read(text, steps)? == want }
+    // One that says it is old and is not fails, and does not open half understood.
+    assert (try read(old[0].replace("\"version\":1", "\"version\":2"), steps)).is_err()
+    assert (try read(r#"{"version":4,"project":{}}"#, steps)) == .Err(OpenError.Newer { version: 4, known: 3 })
+}
+
+test "a newer format is refused with the reason" {
+    let newer = FORMAT_1.replace("\"version\":1", "\"version\":2").replace("\"fps_num\"", "\"something_new\"")
+    assert refusal(newer) == "The project was saved by a newer Crastu (format 2, this one knows up to 1). Update Crastu to open it"
+    // Whatever it looks like inside.
+    for text in [r#"{"version":2,"film":{}}"#, r#"{"version":7}"#, r#"{"project":[1],"version":2}"#] {
+        assert (try Project.from_json(text)) is .Err(.Newer { known: 1, .. })
+    }
+}
+
+test "a damaged file says what is wrong" {
+    let deep = ""
+    for _ in 0u64..100_000 { deep.push("[") }
+    for (text, reason) in [
+        ("", "it stops making sense at byte 0"), ("[]", "it is not a Crastu project"), ("null", "it is not a Crastu project"),
+        (r#"{"version":1}"#, "it is not a Crastu project"), (r#"{"version":"1","project":{}}"#, "it has no version"),
+        (r#"{"version":0,"project":{}}"#, "it has no version"), (r#"{"version":-1,"project":{}}"#, "it has no version"),
+        (FORMAT_1.replace("\"source\":1,", "\"source\":9,"), "item 3 needs source 9, which does not exist"),
+        (FORMAT_1.replace("\"length_us\":60000000", "\"length_us\":60000"), "item 3 would go past the end of source 1"),
+        (FORMAT_1.replace("\"id\":5", "\"id\":3"), "the id 3 is not sound"),
+        (FORMAT_1.replace("\"next_id\":6", "\"next_id\":5"), "the id 5 is not sound"),
+        (FORMAT_1.replace("\"fps_den\":1001", "\"fps_den\":0"), "the frame rate must be 1 to 1000"),
+    ] { assert refusal(text) == "The project file is damaged: $reason" }
+    assert refusal(deep).starts_with("The project file is damaged: ")
+    assert refusal(FORMAT_1.replace("\"volume\":80", "\"volume\":80,\"pan\":3")).starts_with("The project file is damaged: ")
+    assert refusal(FORMAT_1.replace("\"volume\":80", "\"volume\":-80")).starts_with("The project file is damaged: ")
+}
+
+test "saving replaces the file whole, and a failure leaves the old one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("timeline")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("my film.json")?
+        assert (try Project.open(path)) == .Err(OpenError.Io { kind: .NotFound })
+        three().save(path)?
+        assert Project.open(path)? == three()
+        tracks_only().save(path)?
+        assert Project.open(path)? == tracks_only()
+        assert (try three().save(dir.join("no such folder/film.json")?)).is_err()
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+        std.sys.Fs.write(path, [0xffu8, 0xfe, 0x00])?
+        assert (try Project.open(path)) == .Err(OpenError.Damaged { reason: "it is not text" })
+        std.sys.Fs.write(path, std.bytes.of_str("12345678"))?
+        assert text_of(path, 8)? == "12345678"
+        assert (try text_of(path, 7)) == .Err(OpenError.Damaged { reason: "it is too large, or not a file" })
+        assert (try Project.open(dir.path())).is_err()
+    }
+}
