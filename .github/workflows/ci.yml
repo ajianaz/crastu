@@ -8,9 +8,14 @@ on:
     # macOS minutes are expensive, so that job runs only for a `mac-*` tag or by hand.
     tags: ["mac-*"]
   workflow_dispatch:
+    inputs:
+      mac_only:
+        description: "Test only these on macOS, such as: native/mac_media pkg/media. Empty: everything"
+        default: ""
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # A push must not stop a run on macOS, and the other way round.
+  group: ci-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 permissions:
@@ -18,6 +23,7 @@ permissions:
 
 jobs:
   check:
+    if: "!inputs.mac_only"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -35,7 +41,7 @@ jobs:
         run: sh scripts/ci/local-gates.sh --in-place
 
   macos:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/mac-')
+    if: (github.event_name == 'workflow_dispatch' && !inputs.mac_only) || startsWith(github.ref, 'refs/tags/mac-')
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -69,3 +75,28 @@ jobs:
             build/pictures/*.png
           if-no-files-found: warn
           retention-days: 14
+
+  # After a failure on macOS: a few minutes for the parts that failed instead of the whole run.
+  macos-part:
+    if: github.event_name == 'workflow_dispatch' && inputs.mac_only
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned Blood compiler
+        run: |
+          sh scripts/ci/install-blood.sh "$HOME/blood"
+          echo "$HOME/blood" >> "$GITHUB_PATH"
+      - name: Test the parts
+        env:
+          PARTS: ${{ inputs.mac_only }}
+          NO_COLOR: "1"
+        run: |
+          TMPDIR=$(cd /tmp && pwd -P); export TMPDIR
+          sh scripts/fetch-native.sh
+          bad=0
+          for part in $PARTS; do
+              if [ ! -d "$part" ]; then echo "no such folder: $part"; bad=1; continue; fi
+              blood test "$part" --skip-tag ffmpeg --skip-tag pace || bad=1
+          done
+          exit $bad
