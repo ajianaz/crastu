@@ -26,10 +26,10 @@ priv fn check_faces(s: Subject, p: Preset, mut report: Report) {
     for i in 0..s.composition.layers.len() {
         let l = s.composition.layers[i]
         if !is_visible(l) { continue }
-        let .Video { asset, source_start, area, .. } = l.kind else { continue }
+        let .Video { asset, area, .. } = l.kind else { continue }
         let .Some(k) = facts_of(s, asset) else { continue }
         let facts: view ports.Facts = s.sources[k].facts
-        let faces = sightings(facts, l, source_start)
+        let faces = sightings(facts, l)
         let on = area_of(area)
         let tracker = Tracker { least: p.face_out, gap: p.face_out }
         let active: Vec<u64> = []
@@ -40,8 +40,8 @@ priv fn check_faces(s: Subject, p: Preset, mut report: Report) {
             while next < faces.len() && faces[next].from <= t { active.push(next); next += 1 }
             active.retain { f => faces[f].to > t }
             if active.is_empty() || active.any({ f => is_in(placed(faces[f].area, s, l, facts, t), on) }) { continue }
-            if active.all({ f => shown_elsewhere(faces[f].area, s, i, asset, source_start, facts, t) }) { continue }
-            let shot = shot_start(facts, l, source_start, t)
+            if active.all({ f => shown_elsewhere(faces[f].area, s, i, asset, facts, t) }) { continue }
+            let shot = shot_start(facts, l, t)
             if faces.any({ f => f.to <= t && f.from >= shot && f.again > t && is_in(placed(f.area, s, l, facts, t), on) }) { continue }
             let h = hidden(s.composition.layers, i, on, t)
             if h is .Maybe { unsure = true }
@@ -55,20 +55,20 @@ priv fn check_faces(s: Subject, p: Preset, mut report: Report) {
 }
 
 /// When the shot began that layer `l` shows at `t`, a little early for rounding. Before it nobody counts.
-priv fn shot_start(facts: ports.Facts, l: render.Layer, source_start: f64, t: f64) -> f64 {
+priv fn shot_start(facts: ports.Facts, l: render.Layer, t: f64) -> f64 {
     let start = std.f64.NEG_INFINITY
-    for us in facts.cuts_us { if clip_time(l, source_start, us) <= t { start = std.f64.max(start, clip_time(l, source_start, us) - 0.001) } }
+    for us in facts.cuts_us { if clip_time(l, us) <= t { start = std.f64.max(start, clip_time(l, us) - 0.001) } }
     start
 }
 
 /// The faces in a layer that are not small beside the largest, and those of its first shot from before the
 /// layer, by their start.
-priv fn sightings(facts: ports.Facts, l: render.Layer, source_start: f64) -> Vec<Sighting> {
+priv fn sightings(facts: ports.Facts, l: render.Layer) -> Vec<Sighting> {
     let out: Vec<Sighting> = []
     let largest: f64 = 0.0
-    let shot = shot_start(facts, l, source_start, l.start)
+    let shot = shot_start(facts, l, l.start)
     for f in facts.faces {
-        let (from, to) = (clip_time(l, source_start, f.start_us), clip_time(l, source_start, f.end_us))
+        let (from, to) = (clip_time(l, f.start_us), clip_time(l, f.end_us))
         if from < shot || from >= l.start + l.duration { continue }
         out.push(Sighting { from, to, area: f.area })
         if to > l.start { largest = std.f64.max(largest, size_of(f.area)) }
@@ -101,14 +101,14 @@ priv fn far_apart(a: Sighting, b: Sighting) -> f64 {
 }
 
 /// Whether another layer than `i` shows this face of the same moment of the source at `t`.
-priv fn shown_elsewhere(face: ports.Area, s: Subject, i: u64, asset: str, source_start: f64, facts: ports.Facts, t: f64) -> bool {
+priv fn shown_elsewhere(face: ports.Area, s: Subject, i: u64, asset: str, facts: ports.Facts, t: f64) -> bool {
     let layers: [render.Layer] = s.composition.layers
-    let moment = t - layers[i].start + source_start
+    let moment = source_time(layers[i], t)
     for k in 0..layers.len() {
         let l = layers[k]
         if k == i || !is_visible(l) || !l.is_active(t) { continue }
-        let .Video { asset: other, source_start: begin, area, .. } = l.kind else { continue }
-        if other != asset || (t - l.start + begin - moment).abs() > FACE_STEP { continue }
+        let .Video { asset: other, area, .. } = l.kind else { continue }
+        if other != asset || (source_time(l, t) - moment).abs() > FACE_STEP { continue }
         let on = area_of(area)
         if is_in(placed(face, s, l, facts, t), on) && !(hidden(layers, k, on, t) is .Yes) { return true }
     }
