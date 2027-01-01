@@ -1,0 +1,53 @@
+/// A finished WAV as MP3 or M4A, by a program that is there: FFmpeg of the user, or the one of macOS.
+namespace media
+
+@derive(Copy, Eq, Show)
+pub enum SoundFormat { Mp3, M4a }
+
+pub fn SoundFormat.extension(f: SoundFormat) -> str { match f { .Mp3 => "mp3", .M4a => "m4a" } }
+
+/// Comes with macOS. It writes AAC and no MP3.
+priv const AFCONVERT: str = "/usr/bin/afconvert"
+
+/// Whether `save_sound` can work, to say so before the work begins. An FFmpeg can still be one without
+/// the encoder.
+pub fn can_save_sound(ffmpeg: str, format: SoundFormat) -> bool needs { std.sys.Fs } { !ways(ffmpeg, format).is_empty() }
+
+/// Writes the WAV `from` to `to`, which is replaced. Fails with `.Unsupported` when no program can do it.
+/// No half file stays.
+pub fn save_sound(ffmpeg: str, from: str, to: str, format: SoundFormat) needs { std.sys.Process, std.sys.Fs } fails { ports.Failure } {
+    for way in ways(ffmpeg, format) {
+        let args = if way == AFCONVERT { apple_args(from, to) } else { ffmpeg_args(from, to, format) }
+        if output(way, args, 65536)? is .Some && has_something(to) { return }
+        std.sys.Fs.remove(to) ?? ()
+    }
+    fail media_base.unsupported(match format {
+        .Mp3 => "MP3 needs FFmpeg with its MP3 encoder on this computer. WAV always works"
+        .M4a => "M4A needs macOS or FFmpeg. WAV always works"
+    })
+}
+
+priv fn ways(ffmpeg: str, format: SoundFormat) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    if format == .M4a && has_something(AFCONVERT) { all.push(AFCONVERT.clone()) }
+    if has_something(ffmpeg) { all.push(ffmpeg.clone()) }
+    all
+}
+
+priv fn has_something(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(s) { s.len > 0 } else { false }
+}
+
+fn apple_args(from: str, to: str) -> Vec<str> { ["-f", "m4af", "-d", "aac", "-b", "192000", from.clone(), to.clone()] }
+
+priv fn ffmpeg_args(from: str, to: str, format: SoundFormat) -> Vec<str> {
+    let args = quiet()
+    only_file(mut args, from)
+    args.append_move(["-map", "0:a:0", "-vn", "-map_metadata", "-1"])
+    args.append_move(match format {
+        .Mp3 => ["-c:a", "libmp3lame", "-b:a", "192k", "-f", "mp3"]
+        .M4a => ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "ipod"]
+    })
+    args.append_move(["-y", file_name(to)])
+    args
+}
