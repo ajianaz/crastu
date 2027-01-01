@@ -133,3 +133,154 @@ test "music plays below, and what cannot be drawn or found is refused" {
     let odd = timeline.Project { width: 1000, ..p.clone() }
     assert (try composition_of_project(odd, known)).is_err()
 }
+
+/// The source frame that every frame of the film shows on a full frame, from the composition.
+priv fn frames_shown(c: render.Composition) -> Vec<u64> {
+    let (num, den) = c.rate()
+    let out: Vec<u64> = []
+    for n in 0..c.frames() {
+        let t = (n.to_f64() + 0.5) * den.to_f64() / num.to_f64()
+        for l in c.layers {
+            if !l.is_active(t) { continue }
+            // `source_start` is already in the middle of a frame.
+            if l.kind is .Video { source_start, .. } { out.push((( source_start + t - l.start - 0.5 * den.to_f64() / num.to_f64()) * num.to_f64() / den.to_f64() + 1.0e-4).to_u64()) }
+        }
+    }
+    out
+}
+
+/// A clip, moved anywhere, and then cut up anywhere. Nothing about the cuts is seen or heard.
+test "a cut at any time changes neither picture nor sound nor captions" {
+    let rates = [(24000u32, 1001u32), (24, 1), (25, 1), (30000, 1001), (30, 1), (50, 1), (60000, 1001), (120, 1), (29833, 1000), (1001, 100)]
+    verify.property(seed: 41, trials: 150) { mut t =>
+        let (num, den) = rates[t.pick(rates.len())]
+        let f = busy(num, den)
+        let known = [f.clone()]
+        let layout: Layout = match t.pick(3) { 0 => .OneFace, 1 => .TwoFaces, _ => .Whole }
+        let o = FilmOrder { start_us: t.pick(20_000_000), end_us: 30_000_000, layout, ..order(f) }
+        let p = project_of(o) ?? return false
+        // Also where the picture is not on the grid, and far from where it began in the source.
+        if t.bool() { p = (timeline.apply(p, [.Move { item: 3, to_us: t.pick(40_000_000) }]) ?? return false).project }
+        if t.bool() { p = (timeline.apply(p, [.AddTrack { kind: .Voice }, .Move { item: 3, to_us: t.pick(40_000_000), track: .Some(p.next_id) }]) ?? return false).project }
+        let .Some((_, whole)) = p.item(3) else { return false }
+
+        let cut = p.clone()
+        for _ in 0..=t.pick(6) {
+            let at_us = whole.start_us + 20_000 + t.pick(whole.length_us - 100_000)
+            let inside: Vec<u64> = []
+            for track in cut.tracks { for i in track.items { if i.content is .Media { .. } && at_us > i.start_us && at_us < i.end_us() { inside.push(i.id) } } }
+            if inside.is_empty() { continue }
+            cut = (timeline.apply(cut, [.Split { item: inside[0], at_us }]) ?? return false).project
+        }
+        let (a, b) = (composition_of_project(p, known) ?? return false, composition_of_project(cut, known) ?? return false)
+        let (sound, sound_cut) = (heard_in(p, known) ?? return false, heard_in(cut, known) ?? return false)
+        if a != b || sound != sound_cut { return false }
+
+        // Now every piece differs from the next, so that none is put together again.
+        let edits: Vec<timeline.Edit> = []
+        for track in cut.tracks {
+            for k in 0..track.items.len() {
+                if track.items[k].content is .Media { .. } {
+                    edits.push(.Set { item: track.items[k].id, volume: .Some(100 + (k % 2).to_u32()), framing: .Some(if k % 2 == 0 { .OneFace } else { .Whole }) })
+                }
+            }
+        }
+        let pieces = (timeline.apply(cut, edits) ?? return false).project
+        let c = composition_of_project(pieces, known) ?? return false
+        // `TwoFaces` shows a frame twice.
+        let want = frames_shown(composition_of_project((timeline.apply(p, [.Set { item: 3, framing: .Some(.Whole) }]) ?? return false).project, known) ?? return false)
+        if frames_shown(c) != want { return false }
+        let clips = (heard_in(pieces, known) ?? return false).timeline.clips
+        let one = sound.timeline.clips[0]
+        if clips[0].start != one.start || clips[clips.len() - 1].end() != one.end() { return false }
+        for k in 0..clips.len() {
+            if clips[k].source_offset - one.source_offset != clips[k].start - one.start { return false }
+            if k > 0 && clips[k].start != clips[k - 1].end() { return false }
+        }
+        true
+    }
+}
+
+test "the cut of the review: 30 frames a second, at 2.02 seconds" {
+    let f = facts()
+    let p = timeline.apply(project_of(order(f))?, [.Split { item: 3, at_us: 2_020_000 }, .Set { item: 6, volume: .Some(50), framing: .Some(.Whole) }])?.project
+    let known = [f]
+    let clips = heard_in(p, known)?.timeline.clips
+    assert clips.len() == 2 && clips[1].start == 97_600 && clips[1].source_offset == 577_600
+    assert frames_shown(composition_of_project(p, known)?) == [300 + n for n in 0u64..300]
+}
+
+test "a cut next to a fade keeps the loudness of every moment, also when a half is changed later" {
+    let f = facts()
+    let known = [f.clone()]
+    let p = timeline.apply(project_of(order(f))?, [.Set { item: 3, fade_in_us: .Some(4_000_000), fade_out_us: .Some(1_000_000) }])?.project
+    let whole = heard_in(p, known)?.timeline.clips[0]
+    assert (try timeline.apply(p, [.Split { item: 3, at_us: 2_000_000 }])).is_err()
+    let cut = timeline.apply(p, [.Split { item: 3, at_us: 8_000_000 }, .Set { item: 6, volume: .Some(50) }])?.project
+    let halves = heard_in(cut, known)?.timeline.clips
+    assert halves.len() == 2
+    for k in 0u64..1000 {
+        let at = k * 480
+        let (a, b) = (halves[0].gain_at(at), halves[1].gain_at(at) * 2.0)
+        // At the cut itself the mixer rounds off a change of volume.
+        if at > 384_000 - 64 && at < 384_000 + 64 { continue }
+        assert (a + b - whole.gain_at(at)).abs() < 1.0e-5
+    }
+}
+
+test "sources far away and very long do not overflow" {
+    for (from, start) in [(9_000_000_000_000_000u64, 0u64), (0, 86_000_000_000), (9_000_000_000_000_000, 86_000_000_000), (0, 0)] {
+        for rate in [Beat { num: 1_000_000, den: 1001 }, Beat { num: 48000, den: 1 }, Beat { num: 30000, den: 1001 }] {
+            let steps = ahead_by(from, start, rate).to_f64() * rate.den.to_f64() / rate.num.to_f64()
+            assert (steps - (from.to_f64() - start.to_f64()) / 1.0e6).abs() < 1.0
+        }
+    }
+}
+
+test "only the facts around a stretch are looked at, and nothing is missed" {
+    let sorted = Lookup.new([(0, 10), (5, 50), (20, 30), (60, 70), (80, 90)])
+    assert sorted.between(40, 60) == (1, 4) && sorted.between(95, 99) == (5, 5) && sorted.between(0, 100) == (0, 5)
+    // Out of order: more, never less.
+    assert Lookup.new([(50, 60), (0, 10), (30, 20)]).between(20, 20) == (0, 3)
+    assert Lookup.new([]).between(0, 9) == (0, 0)
+}
+
+/// An hour in `cuts` pieces with a gap after each, with captions cut alike.
+priv fn much(cuts: u64, words: u64) -> (timeline.Project, ports.Facts) fails { ports.Failure, timeline.Refused } {
+    let f = facts()
+    f.info.duration_us = 3_600_000_000
+    let apart = 3_600_000_000 / words
+    f.words = [ports.Word { text: "w$i", start_us: i * apart, end_us: i * apart + apart * 4 / 5 } for i in 0..words]
+    f.cuts_us = [i * 2_000_000 + 1 for i in 0u64..1799]
+    f.faces = [ports.FaceSpan { start_us: i * 1_000_000, end_us: i * 1_000_000 + 900_000, area: ports.Area { x: 0.3, y: 0.3, width: 0.1, height: 0.2 } } for i in 0u64..3600]
+    let p = project_of(FilmOrder { start_us: 0, end_us: 3_600_000_000, ..order(f) })?
+    let whole = p.tracks[0].items[0]
+    let each = 3_600_000_000 / cuts
+    p.tracks[0].items.clear()
+    p.tracks[1].items.clear()
+    for i in 0..cuts {
+        let content: timeline.Content = .Media { source: 1, from_us: i * each }
+        p.tracks[0].items.push(timeline.Item { id: p.next_id, start_us: i * each, length_us: each - 40_000, content })
+        p.tracks[1].items.push(timeline.Item { id: p.next_id + 1, start_us: i * each, length_us: each - 40_000, content: .Captions { look: .Bold } })
+        p.next_id += 2
+    }
+    p.sources[0].corrections = [timeline.Correction { word: i * 2, text: "two words" } for i in 0..timeline.MAX_CORRECTIONS]
+    assert whole.length_us == 3_600_000_000
+    p.check()?
+    (p, f)
+}
+
+test "the largest project is turned into a film in a moment" {
+    let (p, f) = much(timeline.MAX_ITEMS / 2, 10_800)?
+    provide { std.sys.Host } {
+        let begin = std.sys.Clock.now()
+        let c = composition_of_project(p, [f.clone()])?
+        let drawn_at = std.sys.Clock.now()
+        let h = heard_in(p, [f])?
+        let end = std.sys.Clock.now()
+        std.sys.Stdio.eprintln("picture and captions ${(drawn_at - begin) / 1_000_000} ms, sound ${(end - drawn_at) / 1_000_000} ms, ${c.layers.len()} layers")
+        assert h.timeline.clips.len() == 2500 && c.layers.len() >= 5000
+        // Much more than it takes, for a debug build on a busy computer.
+        assert end - begin < 3_000_000_000
+    }
+}

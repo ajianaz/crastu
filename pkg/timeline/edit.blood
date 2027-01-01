@@ -9,8 +9,8 @@ pub enum Ripple {
     Off
     /// Everything later on the same track.
     Track
-    /// Everything later on every track, so that they stay together. Refused when that pushes two items of
-    /// another track into each other.
+    /// Everything later on every track, so that they stay together: what starts where the time is taken
+    /// out or put in, or after it. What starts before that stays. Refused when two items would meet.
     All
 }
 
@@ -35,7 +35,8 @@ pub enum Edit {
     /// Takes an edge to a time; what plays at any other time stays the same. With `ripple` the item
     /// keeps its start also when its first part goes, and what follows moves.
     Trim { item: u64, edge: Edge, to_us: u64, ripple: Ripple = .Off }
-    /// The second half is a new item. The fades stay at the outer ends.
+    /// The second half is a new item, and both together look and sound as before. The fades stay at the
+    /// outer ends. Refused where a fade would not fit: it may take half of what is left of its item.
     Split { item: u64, at_us: u64 }
     /// Fields left out stay as they are. Another speed plays the same part of the source, so the item
     /// becomes longer or shorter.
@@ -161,8 +162,11 @@ priv fn trim(mut p: Project, id: u64, edge: Edge, to_us: u64, ripple: Ripple) fa
             new.content = .Media { source, from_us: from, speed, volume, fade_in_us, fade_out_us, framing }
         }
     }
+    // At the start the time goes, or comes, in front of the picture of `to_us`, and what lies over the
+    // rest of the item moves with it. The item itself keeps its place.
+    let from = if edge is .Start { std.num.max(to_us, old.start_us) } else { end }
+    shift(mut p, t, ripple, from, new.length_us.to_i64() - old.length_us.to_i64())
     p.tracks[t].items[i] = new
-    shift(mut p, t, ripple, end, new.length_us.to_i64() - old.length_us.to_i64())
 }
 
 priv fn split(mut p: Project, id: u64, at_us: u64) fails { Refused } {
@@ -173,6 +177,10 @@ priv fn split(mut p: Project, id: u64, at_us: u64) fails { Refused } {
     let left = Item { length_us: head, ..old }
     let right = Item { id: take_id(mut p), start_us: at_us, length_us: old.length_us - head, content: old.content }
     if old.content is .Media { source, from_us, speed, volume, fade_in_us, fade_out_us, framing } {
+        // A fade that is cut short when it plays would rise or fall faster than before.
+        if fade_in_us > head / 2 || fade_out_us > right.length_us / 2 {
+            fail Refused { reason: "the cut is too close to a fade of item $id: make the fade shorter first" }
+        }
         left.content = .Media { source, from_us, speed, volume, fade_in_us, fade_out_us: 0, framing }
         right.content = .Media { source, from_us: from_us + played(head, speed), speed, volume, fade_in_us: 0, fade_out_us, framing }
     }

@@ -18,7 +18,7 @@ editor.project().save(path)?
 | `check` | `Project.check`, the one place for the rules and limits |
 | `edit`, `diff` | `Edit`, `apply`, and the changes between two states |
 | `history` | `Editor`: undo, redo, drags |
-| `query` | `snap`, `seen_at`, `sounds` |
+| `query` | `snap`, `seen_at`, and what to draw and play: `pictures`, `sounds`, `captions` |
 | `file` | The JSON file, its versions, `open` and `save` |
 
 ## Rules worth knowing
@@ -27,7 +27,8 @@ editor.project().save(path)?
 - **Only integers** in the model: speed and volume in percent, a crop in ten-thousandths. So equal projects are equal and a file gives back exactly what was saved.
 - **An item stores its length on the timeline** and where its source begins. The end in the source follows from the speed, so a cut at another speed leaves no gap.
 - **Captions are a look over a stretch of time.** The words are those of the sources that are heard then, with the corrections of the source. Captions so stay with the sound through cuts and moves, and a corrected word is corrected wherever the source is used.
-- **Ripple** is `Off`, `Track` or `All`. It moves what starts at the end of the change or later, and is refused when two items would meet.
+- **Ripple** is `Off`, `Track` or `All`. It moves what starts where time is taken out or put in, or later, and is refused when two items would meet. Trimming the start with `All` so keeps a voice-over on its picture. What starts before that place stays. After a change of speed, what lies over the item stays too, because its picture is elsewhere at every moment.
+- **A split alone changes nothing.** `pictures`, `sounds` and `captions` give the halves back as one until something makes them differ. A split is refused where a fade would take more than half of what is left, because it would then play faster.
 - **A drag** starts from the project as it was when the drag began, not from its last position, so rounding does not add up.
 
 ## Limits

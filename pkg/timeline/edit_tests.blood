@@ -73,6 +73,28 @@ test "a ripple trim moves what follows by the same amount" {
     assert at(tail, 9) == (10.0, 13.0, 20.0) && at(tail, 10).0 == 23.0
 }
 
+/// Where the source of the picture under the start of item 12 is.
+priv fn under(p: Project) -> u64 {
+    let .Some((_, i)) = p.item(12) else { return 0 }
+    match p.seen_at(i.start_us) { .Some(s) => s.source_us, .None => 0 }
+}
+
+test "a ripple trim on all tracks keeps what lies over the picture with it" {
+    let over = Edit.Add { track: VOICE, start_us: 15 * S, length_us: S, content: media(SONG, 0) }
+    let p = done(three(), [over, .Add { track: MUSIC, start_us: 11 * S, length_us: S, content: media(SONG, 0) }])
+    assert under(p) == 25 * S
+    // The first part goes: the voice stays on its picture, and what was over the part that went stays.
+    let less = done(p, [.Trim { item: 9, edge: .Start, to_us: 12 * S, ripple: .All }])
+    assert at(less, 9) == (10.0, 8.0, 22.0) && at(less, 12).0 == 13.0 && under(less) == 25 * S && at(less, 13).0 == 11.0 && at(less, 10).0 == 18.0
+    // More in front: everything from the item on makes room.
+    let more = done(p, [.Trim { item: 9, edge: .Start, to_us: 7 * S, ripple: .All }])
+    assert at(more, 9) == (10.0, 13.0, 17.0) && at(more, 12).0 == 18.0 && under(more) == 25 * S && at(more, 13).0 == 14.0 && at(more, 10).0 == 23.0
+    assert at(more, 8).0 == 0.0 && at(more, 11).0 == 0.0
+    // Two that would meet are refused.
+    let tight = done(p, [.Add { track: VOICE, start_us: 11 * S, length_us: 4 * S, content: media(SONG, 0) }])
+    assert why(tight, [.Trim { item: 9, edge: .Start, to_us: 12 * S, ripple: .All }]) == "item 12 would overlap item 14"
+}
+
 test "split plays the same as before" {
     let p = done(three(), [.Set { item: 9, fade_in_us: .Some(7), fade_out_us: .Some(9), volume: .Some(50), framing: .Some(.Whole) }])
     let cut = done(p, [.Split { item: 9, at_us: 13 * S }])
@@ -83,6 +105,11 @@ test "split plays the same as before" {
     assert right.content is .Media { fade_in_us: 0, fade_out_us: 9, volume: 50, framing: .Whole, .. }
     for t in [10 * S, 13 * S - 1, 13 * S, 19 * S] {
         assert cut.seen_at(t).map { move s => s.source_us } == p.seen_at(t).map { move s => s.source_us }
+    }
+    // A fade may take half of what is left, as when it plays.
+    let faded = done(three(), [.Set { item: 9, fade_in_us: .Some(4 * S), fade_out_us: .Some(S) }])
+    for (at_us, fits) in [(12 * S, false), (18 * S - 1, false), (18 * S, true), (18 * S + 1, false)] {
+        assert (why(faded, [.Split { item: 9, at_us }]) == "") == fits
     }
     assert why(p, [.Split { item: 9, at_us: 10 * S }]) == "the cut is not inside item 9"
     assert why(p, [.Split { item: 9, at_us: 20 * S }]) == "the cut is not inside item 9"

@@ -40,11 +40,12 @@ priv fn read(text: str, steps: [Step]) -> Project fails { OpenError } {
     if text.len() > MAX_FILE { fail .Damaged { reason: "it is too large" } }
     let file = std.json.Value.parse(text) catch { e => fail .Damaged { reason: "it stops making sense at byte ${e.offset()}" } }
     let written = file.get("version") catch { _ => fail .Damaged { reason: "it is not a Crastu project" } }
-    let value = file.get("project") catch { _ => fail .Damaged { reason: "it is not a Crastu project" } }
     let version = written.as_u64() ?? 0
     let known = steps.len() + 1
     if version == 0 { fail .Damaged { reason: "it has no version" } }
+    // Before anything else of the file: a newer format may have nothing in common with this one.
     if version > known { fail .Newer { version, known } }
+    let value = file.get("project") catch { _ => fail .Damaged { reason: "it is not a Crastu project" } }
     for i in version - 1..steps.len() { value = (steps[i].run)(move value) }
     let p = std.json.decode<Project>(value.encode()) catch {
         e => fail .Damaged { reason: if e.field is .Some(f) { "\"$f\" is not as expected" } else { "a part of it is not as expected" } }
@@ -54,11 +55,18 @@ priv fn read(text: str, steps: [Step]) -> Project fails { OpenError } {
 }
 
 pub fn Project.open(path: str) -> Project needs { std.sys.Fs } fails { OpenError } {
-    let text = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { kind, .. } => fail .Io { kind }
-        std.Malformed { .. } => fail .Damaged { reason: "it is not text" }
+    Project.from_json(text_of(path, MAX_FILE)?)?
+}
+
+/// Looks at the size before it reads.
+priv fn text_of(path: str, most: u64) -> str needs { std.sys.Fs } fails { OpenError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, most) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Invalid { fail .Damaged { reason: "it is too large, or not a file" } }
+            fail .Io { kind }
+        }
     }
-    Project.from_json(text)?
+    bytes.to_str() catch { _ => fail .Damaged { reason: "it is not text" } }
 }
 
 /// Replaces the file in one step: `Fs.write` writes next to it, flushes and renames, so after a crash or

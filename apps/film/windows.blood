@@ -1,0 +1,97 @@
+/// The sources of a project, and quickly the part of their facts that belongs to a stretch: a project
+/// may cut a film of hours into thousands of pieces.
+namespace film
+
+/// A source whose facts are there. `facts` is their place in the list that was given.
+priv struct Known {
+    source: u64
+    path: str
+    facts: u64
+    corrections: Vec<Correction>
+    words: Lookup
+    faces: Lookup
+    cuts: Lookup
+}
+
+/// The sources that `p` uses. One without facts is left out, and missed by `source_in`.
+priv fn sources_of(p: timeline.Project, known: [ports.Facts]) -> Vec<Known> {
+    let used: Set<u64> = Set.new()
+    for t in p.tracks { for i in t.items { if i.content is .Media { source, .. } { let _ = used.insert(source) } } }
+    let out: Vec<Known> = []
+    for s in p.sources {
+        if !used.contains(s.id) { continue }
+        for k in 0..known.len() {
+            let f = known[k]
+            if f.fingerprint != s.fingerprint { continue }
+            out.push(Known {
+                source: s.id, path: s.path.clone(), facts: k,
+                corrections: [Correction { word: c.word, text: c.text.clone() } for c in s.corrections],
+                words: Lookup.new([(w.start_us, w.end_us) for w in f.words]),
+                faces: Lookup.new([(x.start_us, x.end_us) for x in f.faces]),
+                cuts: Lookup.new([(c, c) for c in f.cuts_us]),
+            })
+            break
+        }
+    }
+    out
+}
+
+priv fn source_in(sources: [Known], id: u64) -> view Known fails { ports.Failure } {
+    let at = std.slice.partition_point(sources) { s => s.source < id }
+    if at == sources.len() || sources[at].source != id { fail cannot("A file of this project is missing") }
+    sources[at]
+}
+
+/// An order with only the facts of around `s`. The film of `s` is the same as with all of them.
+priv fn order_for(k: Known, known: [ports.Facts], s: Stretch) -> FilmOrder {
+    let f = known[k.facts]
+    // More than any rounding, and than half a frame.
+    let from = (std.f64.max(s.start() - 2.0, 0.0) * 1.0e6).to_u64()
+    let to = ((s.start() + s.length() + 2.0) * 1.0e6).to_u64()
+    let (w0, w1) = k.words.between(from, to)
+    let (f0, f1) = k.faces.between(from, to)
+    let (c0, c1) = k.cuts.between(from, to)
+    let all: [Correction] = k.corrections.view_of()
+    let corrections: Vec<Correction> = []
+    for c in all[std.slice.partition_point(all) { c => c.word < w0 }..] {
+        if c.word >= w1 { break }
+        corrections.push(Correction { word: c.word - w0, text: c.text.clone() })
+    }
+    let facts = ports.Facts {
+        version: f.version, fingerprint: f.fingerprint.clone(), done: f.done.clone(), info: f.info.clone(), picture: f.picture,
+        cuts_us: f.cuts_us.slice(c0, c1), words: f.words.slice(w0, w1), sounds: [], faces: f.faces.slice(f0, f1), texts: [],
+    }
+    FilmOrder { source: k.path.clone(), facts, start_us: 0, end_us: 0, corrections }
+}
+
+/// Finds the spans of a list that touch a time. The list should be sorted by start; for one that is not,
+/// more of it comes back, and never less.
+struct Lookup {
+    /// The latest end up to each place, and the earliest start from there on. Both only grow.
+    ends: Vec<u64>
+    starts: Vec<u64>
+}
+
+fn Lookup.new(spans: [(u64, u64)]) -> Lookup {
+    let ends: Vec<u64> = []
+    let latest: u64 = 0
+    for s in spans {
+        latest = std.num.max(latest, std.num.max(s.0, s.1))
+        ends.push(latest)
+    }
+    let starts: Vec<u64> = Vec.filled(spans.len(), 0)
+    let earliest = std.u64.MAX
+    for k in 0..spans.len() {
+        let i = spans.len() - 1 - k
+        earliest = std.num.min(earliest, std.num.min(spans[i].0, spans[i].1))
+        starts[i] = earliest
+    }
+    Lookup { ends, starts }
+}
+
+/// From the first place to the one after the last.
+fn Lookup.between(l: Lookup, from: u64, to: u64) -> (u64, u64) {
+    let (ends, starts): ([u64], [u64]) = (l.ends.view_of(), l.starts.view_of())
+    let first = std.slice.partition_point(ends) { e => e < from }
+    (first, std.num.max(std.slice.partition_point(starts) { s => s <= to }, first))
+}

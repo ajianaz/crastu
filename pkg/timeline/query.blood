@@ -55,12 +55,54 @@ pub fn Project.seen_at(p: Project, us: u64) -> Option<Seen> {
     out
 }
 
+// Below, a cut through which the same thing goes on is none: both halves come back as one. So a split
+// alone changes nothing that is seen or heard.
+
+/// A stretch of a source that is shown.
+@derive(Copy, Eq, Show)
+pub struct Picture {
+    pub start_us: u64
+    pub length_us: u64
+    pub source: u64
+    pub from_us: u64
+    pub speed: u32
+    pub framing: Framing
+}
+
+/// Everything on the video tracks, from the bottom one to the top, by start on each.
+pub fn Project.pictures(p: Project) -> Vec<Picture> {
+    let out: Vec<Picture> = []
+    for t in p.tracks {
+        if t.kind != .Video { continue }
+        for n in 0..t.items.len() {
+            let i = t.items[n]
+            let .Media { source, from_us, speed, framing, .. } = i.content else { continue }
+            if n > 0 && goes_on(t.items[n - 1], i) && out[out.len() - 1].framing == framing {
+                out[out.len() - 1].length_us += i.length_us
+                continue
+            }
+            out.push(Picture { start_us: i.start_us, length_us: i.length_us, source, from_us, speed, framing })
+        }
+    }
+    out
+}
+
+/// Whether `b` is what comes next after `a`, in time and in the source.
+priv fn goes_on(a: Item, b: Item) -> bool {
+    match (a.content, b.content) {
+        (.Media { source, from_us, speed, .. }, .Media { source: source_b, from_us: from_b, speed: speed_b, .. }) =>
+            a.end_us() == b.start_us && source == source_b && speed == speed_b && from_b == from_us + played(a.length_us, speed),
+        (.Captions { look }, .Captions { look: look_b }) => a.end_us() == b.start_us && look == look_b,
+        _ => false,
+    }
+}
+
 /// A stretch of a source that is heard. Volume and speed are percent.
 @derive(Eq, Show)
 pub struct Sound {
+    /// The first item it is from, and the kind of its track.
     pub item: u64
-    /// From a video track too. Otherwise it is music, which becomes quieter under voice.
-    pub is_voice: bool
+    pub kind: TrackKind
     pub start_us: u64
     pub length_us: u64
     pub source: u64
@@ -75,15 +117,39 @@ pub struct Sound {
 pub fn Project.sounds(p: Project) -> Vec<Sound> {
     let out: Vec<Sound> = []
     for t in p.tracks {
-        for i in t.items {
-            if i.content is .Media { source, from_us, speed, volume, fade_in_us, fade_out_us, .. } && volume > 0 {
-                out.push(Sound {
-                    item: i.id, is_voice: t.kind != .Music, start_us: i.start_us, length_us: i.length_us, source, from_us, speed,
-                    volume, fade_in_us, fade_out_us,
-                })
+        for n in 0..t.items.len() {
+            let i = t.items[n]
+            let .Media { source, from_us, speed, volume, fade_in_us, fade_out_us, .. } = i.content else { continue }
+            if volume == 0 { continue }
+            // Of the same volume, so the one before is not silent and was the last to come in.
+            if n > 0 && goes_on(t.items[n - 1], i) && fade_in_us == 0 && t.items[n - 1].content is .Media { volume: v, fade_out_us: 0, .. } && v == volume {
+                out[out.len() - 1].length_us += i.length_us
+                out[out.len() - 1].fade_out_us = fade_out_us
+                continue
             }
+            out.push(Sound { item: i.id, kind: t.kind, start_us: i.start_us, length_us: i.length_us, source, from_us, speed, volume, fade_in_us, fade_out_us })
         }
     }
     out.sort_by({ (a: Sound, b: Sound) -> Ordering => (a.start_us, a.item).cmp((b.start_us, b.item)) })
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct Caption { pub start_us: u64, pub length_us: u64, pub look: CaptionLook }
+
+/// Where captions show, by track and start.
+pub fn Project.captions(p: Project) -> Vec<Caption> {
+    let out: Vec<Caption> = []
+    for t in p.tracks {
+        for n in 0..t.items.len() {
+            let i = t.items[n]
+            let .Captions { look } = i.content else { continue }
+            if n > 0 && goes_on(t.items[n - 1], i) {
+                out[out.len() - 1].length_us += i.length_us
+            } else {
+                out.push(Caption { start_us: i.start_us, length_us: i.length_us, look })
+            }
+        }
+    }
     out
 }

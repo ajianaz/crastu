@@ -14,6 +14,8 @@ pub struct Editor {
     priv future: Vec<Project> = []
     /// The last step belongs to this drag, which still goes on.
     priv dragging: Option<u64> = .None
+    /// `future` from before that drag, in case it ends where it began.
+    priv set_aside: Vec<Project> = []
 }
 
 /// Takes a project as it is opened: nothing to undo.
@@ -28,36 +30,48 @@ pub fn Editor.can_redo(e: Editor) -> bool { !e.future.is_empty() }
 /// Makes all of `edits` as one step, or none of them. Edits that change nothing are no step.
 pub fn Editor.apply(mut e: Editor, edits: [Edit]) -> Vec<Change> fails { EditError } {
     let Edited { project, changes } = apply(e.project, edits)?
-    e.dragging = .None
+    e.end_drag()
     if changes.is_empty() { return changes }
-    if e.past.len() == MAX_STEPS { let _ = e.past.try_remove(0) }
     e.past.push(std.mem.replace(mut e.project, move project))
     e.future.clear()
+    e.end_drag()
     changes
 }
 
 /// For an edge or an item under the mouse. All calls with the same `drag` in a row are one step, and each
 /// takes the place of the one before: `edits` start from the project as it was when the drag began, so
-/// nothing adds up on the way. After a refusal the last position that worked stays.
+/// nothing adds up on the way. After a refusal the last position that worked stays. A drag that ends where
+/// it began leaves everything as it was, also what can be redone.
 pub fn Editor.drag(mut e: Editor, drag: u64, edits: [Edit]) -> Vec<Change> fails { EditError } {
     if e.dragging != Option.Some(drag) {
-        let changes = e.apply(edits)?
-        if !changes.is_empty() { e.dragging = .Some(drag) }
+        let Edited { project, changes } = apply(e.project, edits)?
+        e.end_drag()
+        if changes.is_empty() { return changes }
+        e.past.push(std.mem.replace(mut e.project, move project))
+        e.set_aside = std.mem.take(mut e.future)
+        e.dragging = .Some(drag)
         return changes
     }
     let Edited { project, changes } = apply(e.past[e.past.len() - 1], edits)?
     e.project = project
-    // Back where it began: there is no step.
     if changes.is_empty() {
         e.project = e.past.pop() ?? return changes
+        e.future = std.mem.take(mut e.set_aside)
         e.dragging = .None
     }
     changes
 }
 
+/// Only now a drag counts, so only now the oldest step goes for it.
+priv fn Editor.end_drag(mut e: Editor) {
+    e.dragging = .None
+    e.set_aside.clear()
+    if e.past.len() > MAX_STEPS { let _ = e.past.try_remove(0) }
+}
+
 /// False when there is nothing to undo.
 pub fn Editor.undo(mut e: Editor) -> bool {
-    e.dragging = .None
+    e.end_drag()
     let before = e.past.pop() ?? return false
     e.future.push(std.mem.replace(mut e.project, move before))
     true
@@ -65,7 +79,7 @@ pub fn Editor.undo(mut e: Editor) -> bool {
 
 /// False when there is nothing to redo.
 pub fn Editor.redo(mut e: Editor) -> bool {
-    e.dragging = .None
+    e.end_drag()
     let after = e.future.pop() ?? return false
     e.past.push(std.mem.replace(mut e.project, move after))
     true

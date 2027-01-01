@@ -28,7 +28,7 @@ film.still(order, fonts, at_us, 270, 480)?
 | `order`, `panes`, `caption` | From an order to a `render.Composition`: frames on the beat of the source, one still crop for each shot, captions with corrections |
 | `sound` | The sound of the clip, at the loudness of social media |
 | `make`, `files`, `watched`, `subject` | The file, its name, and the export check, which sees every frame and sample that is written |
-| `project` | A clip as a project of the timeline (`project_of`), and the picture and sound of a project. Not yet: another speed, a crop by hand, a frame of another size, films of different frame rates |
+| `project`, `windows` | A clip as a project of the timeline (`project_of`), and the picture and sound of a project. Not yet: another speed, a crop by hand, a frame of another size, films of different frame rates. A cut may be at any microsecond: how far the source is ahead of the timeline, in frames, decides what shows, and a cut does not change that |
 | `player`, `playing`, `clock` | The player: what it is asked, its two tasks, and the clock for the picture |
 
 What the preview promises and how to measure it: [docs/PREVIEW.md](../../docs/PREVIEW.md).
