@@ -305,20 +305,22 @@ priv fn piece_of(b: Book, at: u64, link: Link, format: shell.ClipFormat, caption
     Piece { path: f.path.clone(), facts, start_us: link.start_us, end_us: link.end_us, corrections, layout: link.layout, format, captions }
 }
 
+priv const DICTATING: str = "Clips stay paused while you dictate. Press play again when you are done."
+
 priv fn play(mut b: Book, clip: str, format: shell.ClipFormat, captions: shell.CaptionLook)
-    needs { Films, proxy.Proxies, sql.Db, std.sys.Fs } fails { sql.Error, ports.Failure } {
+    needs { Board, Films, proxy.Proxies, sql.Db, std.sys.Fs } fails { sql.Error, ports.Failure } {
     let (at, link) = clip_at(b, clip)?
     let piece = piece_of(b, at, link, format, captions)?
     b.on_screen = .Some(OnStage { clip: clip.clone(), piece, source: proxy_source(b.films[at]), playing: true })
     // What was wrong with the last one is not found out any more.
     proxy.Proxies.let_go(std.mem.replace(mut b.suspect, 0))
-    show_again(mut b, true)
+    if !show_again(mut b, true) { Board.say(DICTATING) }
 }
 
 /// Gives the player its clip, from the proxy when there is one and `proxies`. It goes on from the same
-/// place.
-priv fn show_again(mut b: Book, proxies: bool) needs { Films, proxy.Proxies } {
-    let .Some(now) = b.on_screen.clone() else { return }
+/// place. False when it was to play and may not.
+priv fn show_again(mut b: Book, proxies: bool) -> bool needs { Films, proxy.Proxies } {
+    let .Some(now) = b.on_screen.clone() else { return true }
     let before = b.hold
     b.hold = 0
     now.piece.proxy = .None
@@ -327,10 +329,11 @@ priv fn show_again(mut b: Book, proxies: bool) needs { Films, proxy.Proxies } {
         b.hold = place.hold
         if place.is_proxy() { now.piece.proxy = .Some(place.path.clone()) }
     }
-    Films.play(now.clip, now.piece)
+    let may = Films.play(now.clip, now.piece)
     if !now.playing { Films.pause() }
     // Only now is the last one closed.
     proxy.Proxies.let_go(before)
+    may || !now.playing
 }
 
 priv fn show_file(b: Book, clip: str) needs { FileShow, sql.Db, std.sys.Fs } fails { sql.Error, ports.Failure } {
