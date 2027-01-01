@@ -1,3 +1,5 @@
+> Archived: the architecture of the frozen Rust version (`crates/`, `xtask/`, `apps/crastu-*`), kept as a reference; the Blood version is in [../ARCHITECTURE.md](../ARCHITECTURE.md).
+
 # Crastu architecture, v2
 
 Status: **approved for P0** (2026-11-10), including the UI-neutral app layer for future mobile clients.
@@ -223,7 +225,7 @@ Perf feeds and About (slice 3): `perf.jsonl` is written once a second by both ki
 
 ## 10. Roadmap
 
-The phased plan, with scope, exit criteria and risks, is in [ROADMAP.md](ROADMAP.md): P0 Foundation, P1 Dictation (v0.1), P2 Voice (v0.2), P3 Auto-clipper (v0.3), P4 Editor (v0.4), P5 Windows (v0.5), then v1.0.
+The phased plan, with scope, exit criteria and risks, is in [ROADMAP.md](../ROADMAP.md): P0 Foundation, P1 Dictation (v0.1), P2 Voice (v0.2), P3 Auto-clipper (v0.3), P4 Editor (v0.4), P5 Windows (v0.5), then v1.0.
 
 ## 11. Open questions
 

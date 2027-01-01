@@ -4,7 +4,7 @@ Issue #30. Run on 2026-11-13. Code: [`spikes/media-backends`](../../spikes/media
 
 ## Question
 
-`crastu-media` plans FFmpeg 8 LGPL shared builds pinned by sha256 (decision 27 already decodes preview frames with VideoToolbox; the FFmpeg LGPL and sha256 rules are in ARCHITECTURE.md section 9). Can AVFoundation, VideoToolbox and AudioToolbox probe, decode and encode for export, with muxing in the platform or in Rust, so that the macOS release does not need FFmpeg? And what is the seam so that FFmpeg, Apple, Media Foundation and pure-Rust parts are interchangeable?
+`crastu-media` plans FFmpeg 8 LGPL shared builds pinned by sha256 (decision 27 already decodes preview frames with VideoToolbox; the FFmpeg LGPL and sha256 rules are in [section 7 of the Rust architecture](../archive/ARCHITECTURE-rust.md#7-technology-choices-verified-2026-11-10)). Can AVFoundation, VideoToolbox and AudioToolbox probe, decode and encode for export, with muxing in the platform or in Rust, so that the macOS release does not need FFmpeg? And what is the seam so that FFmpeg, Apple, Media Foundation and pure-Rust parts are interchangeable?
 
 ## Result in short
 

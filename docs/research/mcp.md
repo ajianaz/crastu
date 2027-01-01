@@ -12,7 +12,7 @@ Related notes: [rust-ecosystem.md](rust-ecosystem.md).
 | MCP specification (modelcontextprotocol) | No single licence reported by GitHub (checked 2026-11-13) | Streamable HTTP transport and its security rules (Origin check, loopback bind, authentication); the 2026-07-28 changes | https://github.com/modelcontextprotocol/modelcontextprotocol |
 | Claude Code MCP client | Documentation only | How a client registers stdio and HTTP servers (`claude mcp add`), `headersHelper` | https://code.claude.com/docs/en/mcp |
 | Claude Desktop | Documentation only [U] | Local servers through `claude_desktop_config.json` or Desktop Extensions (.mcpb) | Not linked: not reachable from the research sandbox |
-| tole (MIT, see ARCHITECTURE.md section 9) | MIT | External MCP client of Crastu: risk tiers, approver, rmcp registry patterns | See [ARCHITECTURE.md](../ARCHITECTURE.md#9-related-projects) |
+| tole (MIT, see section 9 of the archived architecture) | MIT | External MCP client of Crastu: risk tiers, approver, rmcp registry patterns | See [ARCHITECTURE-rust.md](../archive/ARCHITECTURE-rust.md#9-related-projects) |
 
 ## Findings
 

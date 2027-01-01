@@ -75,7 +75,7 @@ Added 2026-11-13 from the GitHub and crates.io metadata of each project; they we
 | Makepad (makepad/makepad) | MIT OR Apache-2.0 | `makepad-widgets` 1.0.0 (2025-05-13) | 2026-11-12 | Compiles to wasm/WebGL, Metal, DirectX 11 and OpenGL |
 | Tauri (tauri-apps/tauri) | Apache-2.0 OR MIT | not checked | 2026-11-12 | Web front end in a native shell; Handy uses it (see the dictation section) |
 
-[ARCHITECTURE.md](../ARCHITECTURE.md) records why GPUI is the front end; this table is only the list of what else exists.
+[ARCHITECTURE-rust.md](../archive/ARCHITECTURE-rust.md) records why GPUI was the front end of the Rust version; this table is only the list of what else exists.
 
 ## System-wide dictation
 

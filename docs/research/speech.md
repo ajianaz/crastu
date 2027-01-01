@@ -16,7 +16,7 @@ Every project consulted, on equal footing. "Concepts only" marks a project whose
 | transcribe-rs (cjpais) | MIT | Several STT engines behind one Rust API | https://github.com/cjpais/transcribe-rs |
 | Handy (cjpais/Handy) | MIT | Dictation architecture: supervised inference engine worker, VAD, model choice (see [rust-ecosystem.md](rust-ecosystem.md)) | https://github.com/cjpais/Handy |
 | OpenWhispr | MIT | Dictation product concepts; code not used (decision 1) | https://github.com/OpenWhispr/openwhispr |
-| VoiceStudio | AGPL (as recorded in ARCHITECTURE.md): concepts only | Voice studio product concepts | See [ARCHITECTURE.md](../ARCHITECTURE.md#1-product-scope) |
+| VoiceStudio | AGPL (as recorded in the archived architecture): concepts only | Voice studio product concepts | See [ARCHITECTURE-rust.md](../archive/ARCHITECTURE-rust.md#1-product-scope) |
 | Kokoros (lucasjinreal/Kokoros) | Apache-2.0 (the repository reports it; checked 2026-11-13, earlier unverified) | ort-based Kokoro TTS with CLI and OpenAI-compatible server | https://github.com/lucasjinreal/Kokoros |
 | Piper (rhasspy/piper, archived) and its successor piper1-gpl | Piper MIT (archived); piper1-gpl GPL-3.0: concepts only (checked 2026-11-13) | VITS/Piper-style voices; not linked in-process | https://github.com/rhasspy/piper ; https://github.com/OHF-Voice/piper1-gpl |
 | espeak-ng | GPL-3.0: concepts only | Phonemization; isolated in a sidecar process or avoided | https://github.com/espeak-ng/espeak-ng |
