@@ -138,6 +138,13 @@ fn join_or_leave(move worker: std.tasks.Task<(), std.tasks.NoError>, status: u8)
     std.tasks.Task.join_ok(move worker)
 }
 
+/// As `wind_down`, and the log says who did not end.
+fn ended_in_time<T: ?Discard, E>(name: str, worker: std.tasks.Task<T, E>, grace_ms: u64) -> bool needs { std.sys.Clock, std.Log } {
+    let ok = crastu.app.wind_down(worker, grace_ms)
+    if !ok { std.Log.log(.Error, "app", "a thread did not end in time, so the process ends without it", [.Str("thread", name)]) }
+    ok
+}
+
 priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<jobs.Owner>, can_draw: bool) -> u8 needs {
     ui.WindowHost, ports.Hotkey, ports.Mic, ports.Inserter, ports.Permissions, ports.MenuBar, ports.Secrets, film.Player, crastu.clip_outside.Asked, clips.Board, clips.Films,
     sherpa.Stt, mac_media.MediaSys, mac_vision.SenseSys, ui.desktop.Host, proxy.Proxies, tls.Tls, std.os.Libc,
@@ -189,7 +196,7 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
             starts.close()
             crastu.clip_desk.stop()
             // It stores what the user did last, and stops its jobs while the queue still takes orders.
-            let ended = crastu.app.wind_down(cutting, crastu.app.QUIT_GRACE_MS)
+            let ended = ended_in_time("cutting", cutting, crastu.app.QUIT_GRACE_MS)
             crastu.engines.stop()
             crastu.approvals.Board.close()
             crastu.host_switch.Switch.close()
@@ -197,14 +204,13 @@ priv fn run_parts(o: crastu.app.Settings, place: Place, right: std.sync.Channel<
             crastu.updates.Checks.close()
             crastu.keys.Keys.close()
             crastu.desk.Desk.close()
-            let saved = crastu.app.wind_down(desk, DESK_GRACE_MS)
+            let saved = ended_in_time("desk", desk, DESK_GRACE_MS)
             ended = ended && saved
-            if !saved { std.Log.log(.Error, "app", "the database did not finish in time", []) }
             for ok in [
-                crastu.app.wind_down(keys, crastu.app.QUIT_GRACE_MS),
-                crastu.app.wind_down(speech, crastu.app.QUIT_GRACE_MS), crastu.app.wind_down(engines, crastu.app.QUIT_GRACE_MS),
-                crastu.app.wind_down(addresses, crastu.app.QUIT_GRACE_MS), crastu.app.wind_down(host, crastu.app.QUIT_GRACE_MS),
-                crastu.app.wind_down(trials, crastu.app.QUIT_GRACE_MS), crastu.app.wind_down(updates, crastu.app.QUIT_GRACE_MS),
+                ended_in_time("keys", keys, crastu.app.QUIT_GRACE_MS),
+                ended_in_time("speech", speech, crastu.app.QUIT_GRACE_MS), ended_in_time("engines", engines, crastu.app.QUIT_GRACE_MS),
+                ended_in_time("addresses", addresses, crastu.app.QUIT_GRACE_MS), ended_in_time("host", host, crastu.app.QUIT_GRACE_MS),
+                ended_in_time("trials", trials, crastu.app.QUIT_GRACE_MS), ended_in_time("updates", updates, crastu.app.QUIT_GRACE_MS),
             ] { ended = ended && ok }
             if !ended {
                 let _ = crastu.journal.Journal.close_and_wait(crastu.app.QUIT_GRACE_MS)
