@@ -99,6 +99,22 @@ Call it once per turn of the loop, after `exchange`. Until the first call the wi
 | `clipper.hide_low` | `true` when the user wants low scores hidden. It counts only while `may_hide` |
 | `storage.proxy_limit_gb` | 5, 20, 50 or 100. Missing: the app's own limit, which the page then shows |
 
+### The Editor
+
+`editor_data.blood` has the service `Editor`, `editor.blood` the state of the page, `EditorState`, and one function between them:
+
+```blood
+if shell.exchange_editor(mut e) { /* draw the window again */ }
+```
+
+Call it once per turn of the loop, as `exchange_clips`. `EditorState` is not a part of `State` yet: that comes with the page. `shell.FakeEditor` provides the service in memory; `FakeEditorControl.step_editor` lets its work go on.
+
+- **Orders** go through `e.ask(..)`, which numbers them. `orders_seen` says up to which one a snapshot has them, and `e.is_waiting()` whether some are still on their way.
+- **A drag** begins with `e.grab()`. What `drag_item`, `drag_edge` and `slide` order until the next one belongs to it and becomes one step of undo. One that cannot be leaves the item where it was.
+- **The view** is the page's own: the tool, `snapping`, `zoom` and what is selected. The playhead and what is stored are the service's.
+- **`playback()`** is asked every turn and is cheap. `words()` is large: ask when `OpenProject.words` has another number.
+- **`elsewhere`** is true while another Crastu has the projects. Nothing can be changed then.
+
 ### Settings of the other pages
 
 Settings these pages write, through `Settings.put`:
