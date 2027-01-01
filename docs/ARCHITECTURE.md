@@ -73,6 +73,7 @@ The interface's thread runs `apps/crastu/app.blood`. Each round polls the hotkey
 | speech | Loads the model, transcribes and cleans dictations | `speech.blood` |
 | desk | The app's database connection for history, agents and saved jobs | `desk_work.blood` |
 | cutting | Orders from the Clip page; a second task waits for the file dialog | `clip_desk.blood`, `apps/clips/work.blood` |
+| editing | The projects of the Edit page; a second task writes them, a third waits for the file dialog | `edit_desk.blood`, `apps/editor/work.blood` |
 | engines | Job slots (3 CPU, 1 GPU, 1 for copies), 2 readers of films with a connection each, 1 for speech in files | `engines.blood` |
 | addresses | Looks up the cleanup server's address when a recording starts | `text_model.blood` |
 | keys, trials | The Keychain; the "test" button of the cleanup model | `keys.blood`, `trials.blood` |
@@ -83,12 +84,12 @@ The interface's thread runs `apps/crastu/app.blood`. Each round polls the hotkey
 
 The shims own the system's threads and never call Blood from them. The hotkey's event tap queues key events (`native/mac_input/c/hotkey_mac.c`), and the audio thread fills a ring buffer (`native/mac_audio/ring.c`). Blood polls both.
 
-**Dictation goes first.** While the user dictates, reading films, making proxies and transcribing files wait between steps (`quiet.blood`): at most 120 s for one stage of a dictation, and after a minute of waiting they run for a second. Exports do not wait but run at low priority. Opening the microphone pauses the player (`HushingMic` in `clip_outside.blood`).
+**Dictation goes first.** While the user dictates, reading films, making proxies and transcribing files wait between steps (`quiet.blood`): at most 120 s for one stage of a dictation, and after a minute of waiting they run for a second. Exports do not wait but run at low priority. Opening the microphone pauses the player, for a clip and for a project (`HushingMic` in `clip_outside.blood`), and the editor cannot start it meanwhile (`QuietPlayer` in `edit_desk.blood`).
 
 **Quitting** (`app.finish`, then the end of `run_parts` in `compose.blood`):
 
 1. The hotkey and the microphone stop. Finished recordings get up to 10 s to become text. That text goes to the history and is not inserted.
-2. The speech line closes, then the Clip page and the player. The clip thread stores what the user did last.
+2. The speech line closes. Then, before anything that may end the process, the editor stores the last edit and its thread is waited for, up to 10 s. Then the Clip page and the player close. The clip thread stores what the user did last.
 3. Jobs are cancelled. Open approval questions are answered with no. The desk closes last.
 4. The desk gets 5 s to write, every other thread 1.5 s. If one is stuck, the log is closed and the process exits. Otherwise all are joined.
 
@@ -116,6 +117,13 @@ A text that could not be inserted is kept for another try. A recording that gave
 
 Exports run one after the other. After a restart nothing goes on by itself.
 
+### A project
+
+1. The Edit page sends orders (`shell.Editor`) to the one worker of `apps/editor`, which changes projects with the rules of `pkg/timeline` and leaves a new snapshot. A drag is many orders and one step of undo.
+2. Each change is on the disk a moment later, in a folder per project. The page shows that it is stored, or why not.
+3. The player is the one of the Clip page. Entering the Edit page loads the project again, and leaving either page pauses it. The size of its pictures goes with the page (`EditPage` in `edit_desk.blood`).
+4. An export is a job of the kind `editor.EXPORT` and goes through the same renderer and check as a clip.
+
 ### An agent's call
 
 1. The agent's program starts `crastu mcp`, which speaks MCP over stdio and passes calls to a host over a Unix socket (mode 0600, same user only; `pkg/agents/ipc.blood`). It refuses while "Let agents connect to this app" is off, which is the default.
@@ -136,6 +144,9 @@ Exports run one after the other. After a restart nothing goes on by itself.
 | `clip_suggest` | Change | yes | `pkg/clipper/tools.blood` |
 | `clip_accept`, `clip_reject`, `clip_move` | Change | no | `pkg/clipper/tools.blood` |
 | `clip_export` | Change | yes | `pkg/clipper/export_tool.blood` |
+| `timeline_get` | Read | yes | `apps/editor/tools.blood` |
+| `timeline_apply_edits` | Change | no | `apps/editor/tools.blood` |
+| `export_render` | Change | yes | `apps/editor/tools.blood` |
 | `export_check` | Read | no | `pkg/check/tool.blood` |
 
 An agent sees only the jobs it started. What `transcribe_file` heard stays in memory and is never stored.
@@ -149,10 +160,11 @@ An import and an export are orders to the worker of the Clip page (`apps/clips/e
 | What | Where on macOS | Code |
 |---|---|---|
 | Settings, database, models, proxies | `~/Library/Application Support/Crastu`: `settings.json`, `crastu.db`, `models/`, `proxies/`. `CRASTU_DATA` moves it | `pkg/store/paths.blood` |
+| Projects of the editor | `projects/` in that folder, one folder each | `apps/editor/folder.blood` |
 | The agents' socket | `crastu.sock` in that folder. Only `CRASTU_SOCKET` moves it, not `CRASTU_DATA` | `pkg/agents/ipc.blood` |
 | The language model's key | Keychain, with the server it belongs to. It is not sent to another one | `apps/crastu/keys.blood` |
 | Logs, one folder per run | `~/Library/Logs/Crastu`, or `CRASTU_LOG_DIR`. Home folder and secrets are masked | `pkg/logs` |
-| Finished clips | `~/Movies/Crastu` | `apps/clips/work.blood` |
+| Finished clips and projects | `~/Movies/Crastu` | `apps/clips/work.blood` |
 
 Crastu creates the database for the user only (0600). The recorded sound of a dictation is not written to disk.
 

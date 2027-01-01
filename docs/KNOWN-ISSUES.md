@@ -34,8 +34,18 @@ What does not work yet, or works differently than you may expect. [ARCHITECTURE.
 
 ## Clips
 
-- The crop of a shot stands still. It does not follow a moving face.
+- A video that an earlier version read has its faces only coarsely, so the crop does not follow somebody who walks. "Look for faces again" on the Clip page reads them anew. Crastu cannot tell which videos need it.
 - HDR videos above 30 frames a second play at 30 in the preview until their smaller copy is made. Exports have every frame.
+
+## Edit
+
+- Images, titles and turning the picture are not there yet.
+- The timeline shows names, no small pictures and no sound levels.
+- Faster or slower sound changes its pitch.
+- The preview plays at the level of the tracks. The exported file is brought to the level of social media.
+- Captions keep the length the project had when they were added.
+- Undo goes back to when Crastu was started, not further.
+- A dictation, or the file dialog, pauses the preview. It does not go on by itself.
 
 ## Agents
 

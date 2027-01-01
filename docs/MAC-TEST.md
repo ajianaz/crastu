@@ -99,6 +99,22 @@ Use a talk or a podcast of ten minutes or more, with one or two people in the pi
 8. Send one file to your phone and look at it there: sound, captions, and the face in the picture.
 9. Quit while a clip is exported. Crastu is gone within a few seconds, and there is no half file in Movies, Crastu.
 
+## Edit
+
+Use two videos, one of them with somebody who talks, and a song.
+
+1. Edit, New project, then Import: the dialog says "Choose videos and sound" and takes several files at once.
+2. Put both videos and the song on the tracks. Play: picture and sound run together, also over a cut, and the picture is sharp in the larger player.
+3. With the trackpad: drag an item, its edges, and over to another track. Scroll and pinch or ⌘-scroll the timeline. Nothing lags, and the item stays under the pointer.
+4. Only with the keyboard: Tab to the timeline, then arrows, S, [, ], Delete, ⌘Z, ⌘ with the arrows. With VoiceOver the timeline says which item is chosen and where it is.
+5. Choose an item. Change its speed, volume and fades with the sliders while it plays. Set the crop by hand.
+6. Add captions and correct a word.
+7. Dictate into Notes while the project plays. It pauses, the text has none of its words, and it does not go on by itself.
+8. Go to Clip while it plays, play a clip, and come back: the project's picture is there again, at its place.
+9. Move one of the files to another folder in Finder. Within a few seconds it is missing in the list and its items are marked. Find it again: the dialog says what it is for.
+10. Export, cancel once, then let it finish and show it in Finder.
+11. Change something and press ⌘Q at once. After a new start the change is there.
+
 ## A crop that follows
 
 Use a video in which one person walks about while the camera stands still, and one with two people of whom one gets up or moves. Import them anew: a video that was read by an earlier version keeps its coarse places.

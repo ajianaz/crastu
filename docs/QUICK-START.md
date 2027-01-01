@@ -59,6 +59,16 @@ The cleanup on this computer removes filler words and writes spoken punctuation.
 
 If the server does not answer, the text is pasted as the rules on this computer made it.
 
+## Edit a film
+
+1. Edit in the bar on the left, New project: give it a name and a shape.
+2. Import videos and sound. The files stay where they are. The plus next to a file puts it on a track.
+3. Drag an item to move it, and its edges to shorten it. S splits at the playhead, Delete removes, and with Shift the gap closes. ⌘Z takes a step back. The right side has speed, volume, fades and the crop.
+4. Captions, Add captions: what is said appears on the picture. Click a word there to correct it.
+5. Export writes an MP4 to Movies, Crastu, after the same check as for a clip.
+
+On the Clip page, Edit as project opens a clip here. Everything works without a mouse too: click the timeline once or go there with Tab, then the arrow keys choose, with ⌘ they move the item, and [ and ] set its start and end to the playhead. Each change is stored at once.
+
 ## AI agents (optional)
 
 1. Settings, Agents: turn on "Let agents connect to this app".
