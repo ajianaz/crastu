@@ -1,0 +1,58 @@
+namespace voice
+
+layer NoTools: agents.Toolbox {
+    fn specs() -> Vec<agents.ToolSpec> { [] }
+    fn call(name: str, _args: std.json.Value) -> std.json.Value fails { agents.ToolError } { fail .Unknown { name: name.clone() } }
+}
+
+const JOB: str = "0193a7e2-0000-7000-8000-000000000001"
+
+/// Takes one order, and says no to every other.
+layer OneDesk(words: Words, how: Wanted): VoiceDesk {
+    fn offers() -> (Vec<Offer>, Choice) {
+        let features = ports.VoiceFeatures { voices: [ports.Voice { id: "F1", name: "F1", kind: .Female }], languages: ["id"] }
+        ([Offer { engine: BUILT_IN.clone(), name: "Supertonic 3", licence: Licence { name: "OpenRAIL-M", commercial: .Conditional, note: "Say so" }, features }], Choice {})
+    }
+    fn generate(w: Words, h: Wanted) -> Begun fails { ports.Failure } {
+        if w != words || h != how { fail no("another order") }
+        Begun { job: std.Uuid.parse(JOB) catch { _ => fail no("id") }, project: 1, paragraphs: [2, 3] }
+    }
+    fn pick(take: i64, by: Maker) -> Picked {
+        if by != .Agent { return .NoTake }
+        match take { 1 => .Done, 2 => .OldWords, 3 => .UsersPick, _ => .NoTake }
+    }
+}
+
+fn use(name: str, args: str) -> str needs { agents.Toolbox } {
+    match try agents.Toolbox.call(name, std.json.Value.parse(args) ?? .Null) { .Ok(v) => std.json.encode(v), .Err(e) => e.text() }
+}
+
+test "the voice tools, their risks, and what they answer" {
+    let words: Words = .New { text: "Halo.\n\nDunia.", project: .Some(1) }
+    provide { NoTools, OneDesk(words, Wanted { voice: .Some("F1"), speed: .Some(1.5) }), VoiceTools } {
+        let specs = agents.checked_specs(agents.Toolbox.specs())?
+        assert [s.name.clone() for s in specs] == ["tts_generate", "voice_list", "voice_take_pick"]
+        assert [s.risk for s in specs] == [agents.Risk.Change, agents.Risk.Read, agents.Risk.Change]
+        for s in specs { assert s.input_schema.is_object() && (s.jobs == .Starts) == (s.name == "tts_generate") }
+        assert use("voice_list", "{}") == r#"{"engines":[{"engine":"supertonic-3","name":"Supertonic 3","licence":"OpenRAIL-M","commercial_use":"conditional","conditions":"Say so","languages":["id"],"slowest":1.0,"fastest":1.0,"voices":[{"voice":"F1","name":"F1","kind":"female"}],"problem":null}],"last_used":{"engine":"supertonic-3","voice":"F2"}}"#
+        assert use("tts_generate", r#"{"text":"Halo.\n\nDunia.","project":1,"voice":"F1","speed":1.5}"#) == "{\"job\":\"$JOB\",\"project\":1,\"paragraphs\":[2,3]}"
+        assert use("tts_generate", r#"{"text":"Halo."}"#) == "another order"
+        assert use("voice_take_pick", r#"{"take":1}"#) == r#"{"picked":1}"#
+        for (take, why) in [(2i64, "changed"), (3, "only they"), (4, "no such")] { assert use("voice_take_pick", "{\"take\":$take}").contains(why) }
+        assert use("other", "{}") == "unknown tool: other"
+    }
+}
+
+test "orders that are not plain are refused before anybody is asked" {
+    provide { NoTools, OneDesk(.Again { paragraph: 1 }, Wanted {}), VoiceTools } {
+        for bad in [
+            "{}", r#"{"text":" "}"#, r#"{"text":"a","paragraph":1}"#, r#"{"project":1}"#, r#"{"text":"a","speed":9}"#, r#"{"text":"a","engine":"own-1"}"#,
+            r#"{"text":"a","vioce":"F1"}"#, r#"{"paragraph":"1"}"#, "{\"text\":\"${"a".repeat(20001)}\"}",
+        ] {
+            assert (try agents.Toolbox.prepare("tts_generate", std.json.Value.parse(bad)?)) is .Err(.InvalidArgs { .. })
+            assert use("tts_generate", bad).starts_with("invalid arguments")
+        }
+        assert use("tts_generate", r#"{"paragraph":1}"#).contains(JOB)
+        assert use("voice_take_pick", "{}").starts_with("invalid arguments")
+    }
+}

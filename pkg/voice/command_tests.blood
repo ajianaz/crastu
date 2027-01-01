@@ -1,9 +1,8 @@
 namespace voice
 
-/// Counts the questions, and says no from this one on.
-layer NoAfter(n: u64): ports.SpeechPace {
-    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
-    fn go_on(_done: f32) -> bool { asked.fetch_add(1, .AcqRel) < n }
+/// Says no once the file is there.
+layer UntilFile(path: str): ports.SpeechPace needs { std.sys.Fs } {
+    fn go_on(_done: f32) -> bool { !(std.sys.Fs.exists(path) ?? true) }
 }
 
 /// A shell script stands in for the program. The engine itself starts no shell.
@@ -87,16 +86,24 @@ test "a program that takes too long is ended, also after it closed its output" {
     }
 }
 
-@timeout(ms: 30000)
+@timeout(ms: 60000)
 test "a stopped voice ends the program and what it started" {
-    provide { std.sys.Host, NoAfter(3) } {
+    provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("crastu-voice")?
         defer std.r#test.TempDir.close(move tmp)?
         let dir = tmp.path().clone()
-        // The program it started would write this file after two seconds.
-        let program = script(dir, "(sleep 2; echo late > $dir/late) &\necho yes > $dir/begun\nwait")?
-        assert ask(CommandSpec { program, args: [] }, dir, halo()) is .Err(f) && f == ports.speech_stopped()
-        std.sys.Clock.sleep(std.time.millis(2500))
-        assert !std.sys.Fs.exists("$dir/late")?
+        let program = script(dir, "sleep 300 &\necho $$! > $dir/part\nmv $dir/part $dir/pid\nwait")?
+        provide { UntilFile("$dir/pid") } {
+            assert ask(CommandSpec { program, args: [] }, dir, halo()) is .Err(f) && f == ports.speech_stopped()
+        }
+        // `ps` may still list it for a moment, as ended.
+        let look = std.sys.command("/bin/ps")
+        look.args = ["-o", "stat=", "-p", std.sys.Fs.read_text("$dir/pid")?.trim().clone()]
+        let state = "unknown"
+        for _ in 0..1000u64 {
+            state = (std.sys.run_bytes(look, 100)?.stdout.to_str() ?? "").trim().clone()
+            if state == "" || state.starts_with("Z") { break }
+        }
+        assert state == "" || state.starts_with("Z")
     }
 }

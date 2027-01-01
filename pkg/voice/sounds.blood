@@ -1,0 +1,75 @@
+/// The sound files of the takes, in `<data folder>/voices`. Each is named after everything that decides how it
+/// sounds, so the same words in the same voice are made once.
+namespace voice
+
+/// All takes are mono at this rate, whatever the engine gave.
+pub const RATE: u32 = 48000
+
+pub fn sound_folder(data: str) -> str { std.path.join(data, "voices") }
+
+pub fn sound_file(data: str, sound: str) -> str { std.path.join(sound_folder(data), "$sound.wav") }
+
+/// The name of what `want` sounds like. `version` tells two states of one engine apart.
+fn sound_name(engine: str, version: str, want: ports.SpeechWant) -> str {
+    let all: Vec<str> = [
+        "1", engine.clone(), version.clone(), want.voice.clone(), want.language.clone() ?? "", "${std.f32.to_bits(want.speed)}", "${want.take}",
+        "${want.quality}", want.text.clone(),
+    ]
+    let hash = std.crypto.Sha256.new()
+    hash.update(std.bytes.of_str(std.json.encode(all)))
+    std.enc.hex_str(hash.finish())
+}
+
+/// Writes `speech` at `RATE`. Returns its length and where the parts of the text are in it.
+fn write_sound(data: str, name: str, speech: ports.Speech) -> (u64, Vec<ports.SpokenPart>) needs { std.sys.Fs } fails { ports.Failure } {
+    if speech.rate < 8000 || speech.rate > 192_000 || speech.samples.is_empty() { fail broke("The voice made no usable sound") }
+    let samples = utterance.at_rate(speech.samples, speech.rate, RATE)
+    let n = samples.len()
+    let parts = [ports.SpokenPart {
+        start: std.num.min(p.start * RATE.to_u64() / speech.rate.to_u64(), n), end: std.num.min(p.end * RATE.to_u64() / speech.rate.to_u64(), n), ..p
+    } for p in speech.parts]
+    let bytes = audio.encode_wav_mono_i24(samples, RATE) catch { _ => fail broke("The voice made no usable sound") }
+    try {
+        let folder = sound_folder(data)
+        if !std.sys.Fs.exists(folder)? { std.sys.Fs.create_dir_mode(folder, 0o700)? }
+        std.sys.Fs.write_atomic(sound_file(data, name), bytes)?
+    } catch { _ => fail broke("The recording could not be kept. The disk may be full") }
+    (n, parts)
+}
+
+/// The samples of a take, at `RATE`.
+pub fn read_sound(data: str, sound: str) -> Vec<f32> needs { std.sys.Fs } fails { ports.Failure } {
+    let bytes = std.sys.Fs.read(sound_file(data, sound)) catch { _ => fail broke("The recording of a take is missing. Make the take again") }
+    let clip = audio.decode_wav_mono(bytes) catch { _ => fail broke("The recording of a take is damaged. Make the take again") }
+    if clip.sample_rate != RATE { fail broke("The recording of a take is damaged. Make the take again") }
+    clip.samples
+}
+
+/// Deletes the rows of sounds that no take uses, and returns their names.
+fn drop_unused(mut tx: sql.Tx) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    [r.name.clone() for r in tx.query_as<NameRow>(sql"DELETE FROM voice_sounds WHERE name NOT IN (SELECT sound FROM voice_takes) RETURNING name")?]
+}
+
+@derive(sql.Row)
+priv struct NameRow { name: str }
+
+/// After the rows are gone. What cannot be deleted now is deleted by `sweep_sounds`.
+fn delete_files(data: str, names: [str]) needs { std.sys.Fs } {
+    for name in names { std.sys.Fs.remove(sound_file(data, name)) ?? () }
+}
+
+/// Deletes files that no take uses, which a crash can leave. Call it when Crastu starts, before anything is
+/// spoken: a file is written shortly before its take is stored. Returns how many there were.
+pub fn sweep_sounds(data: str) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let folder = sound_folder(data)
+    if !std.sys.Fs.exists(folder)? { return 0 }
+    let known: std.Set<str> = std.Set.new()
+    for r in sql"SELECT name FROM voice_sounds WHERE name IN (SELECT sound FROM voice_takes)".query_as<NameRow>()? { let _ = known.insert("${r.name}.wav") }
+    let gone: u64 = 0
+    for e in std.sys.Fs.list(folder)? {
+        if known.contains(e.name) || !(e.kind is .File) { continue }
+        std.sys.Fs.remove(std.path.join(folder, e.name))?
+        gone += 1
+    }
+    gone
+}

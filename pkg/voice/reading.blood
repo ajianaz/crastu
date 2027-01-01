@@ -1,0 +1,154 @@
+/// The whole: the picked takes behind each other, and captions for them.
+namespace voice
+
+/// A take in its place.
+@derive(Eq)
+pub struct Placed {
+    pub take: Take
+    /// In samples at `RATE`.
+    pub start: u64
+}
+
+pub struct Reading {
+    pub takes: Vec<Placed>
+    /// In samples at `RATE`.
+    pub length: u64
+}
+
+/// Silence between two paragraphs, at normal speed.
+priv const BETWEEN_MS: u64 = 750
+
+/// The longest whole: it is mixed in memory.
+pub const LONGEST_READING_S: u64 = 1800
+
+/// The picked takes of a project in the order of the script. Fails with `.Unsupported`, and names the paragraph,
+/// when one has no take of the words that it has now.
+pub fn reading(project: i64) -> Reading needs { sql.Db } fails { sql.Error, ports.Failure } {
+    let out: Vec<Placed> = []
+    let at: u64 = 0
+    let all = paragraphs(project)?
+    for i in 0..all.len() {
+        let p = all[i].clone()
+        let found: Option<Take> = if p.picked is .Some(id) { take(id)? } else { .None }
+        let .Some(t) = found else { fail no("Paragraph ${i + 1} has no take yet") }
+        if t.text != p.text { fail no("Paragraph ${i + 1} was changed after its take was made. Make a new one") }
+        if i > 0 { at += pause_after(t.choice.speed) }
+        let length = t.length
+        out.push(Placed { take: t, start: at })
+        at += length
+    }
+    if out.is_empty() { fail no("This project has no text yet") }
+    if at > LONGEST_READING_S * RATE.to_u64() { fail no("This project is longer than half an hour. Make two of it") }
+    Reading { takes: out, length: at }
+}
+
+priv fn pause_after(speed: f32) -> u64 { ((BETWEEN_MS * RATE.to_u64() / 1000).to_f32() / std.f32.clamp(speed, 0.5, 2.0)).to_u64() }
+
+/// What made the sound of `r`, each engine once, to be shown with every export.
+pub fn Reading.licences(r: Reading) -> Vec<(str, Licence)> {
+    let out: Vec<(str, Licence)> = []
+    for p in r.takes {
+        let (name, licence) = (p.take.engine_name.clone(), p.take.licence.clone())
+        if !out.any({ e => e.0 == name && e.1 == licence }) { out.push((name, licence)) }
+    }
+    out
+}
+
+/// One caption. `text` has one line or two.
+@derive(Eq, Show)
+pub struct Cue { pub start_ms: u64, pub end_ms: u64, pub text: str }
+
+/// Characters in a line of a caption, and in a caption.
+priv const LINE: u64 = 42
+priv const CUE: u64 = 84
+
+/// Captions in the written words, numbers as digits. Each sentence has the time that its engine gave; within a
+/// sentence, and for an engine that gives none, time goes by the characters.
+pub fn Reading.cues(r: Reading) -> Vec<Cue> {
+    let out: Vec<Cue> = []
+    for p in r.takes {
+        let t: view Take = p.take
+        let parts: Vec<ports.SpokenPart> = if t.parts.is_empty() { [ports.SpokenPart { text_start: 0, text_end: t.text.len(), start: 0, end: t.length }] } else { t.parts.clone() }
+        for part in parts {
+            // A damaged row is no reason to stop.
+            if part.text_end > t.text.len() || part.text_start >= part.text_end || part.end <= part.start { continue }
+            if !t.text.is_char_boundary(part.text_start) || !t.text.is_char_boundary(part.text_end) { continue }
+            add_cues(mut out, t.text[part.text_start..part.text_end].clone(), p.start + part.start, part.end - part.start)
+        }
+    }
+    out
+}
+
+priv fn add_cues(mut out: Vec<Cue>, text: str, start: u64, length: u64) {
+    let pieces = utterance.sentences(text, CUE)
+    let all: u64 = 0
+    for s in pieces { all += characters(text[s.start..s.end]) }
+    if all == 0 { return }
+    let done: u64 = 0
+    for s in pieces {
+        let from = start + length * done / all
+        done += characters(text[s.start..s.end])
+        let to = start + length * done / all
+        out.push(Cue { start_ms: from * 1000 / RATE.to_u64(), end_ms: to * 1000 / RATE.to_u64(), text: two_lines(text[s.start..s.end].clone()) })
+    }
+}
+
+fn characters(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+/// Broken at the space nearest to the middle.
+priv fn two_lines(text: str) -> str {
+    let words = [w.clone() for w in text.replace("\n", " ").split(" ") if w != ""]
+    let line = std.text.join(words, " ")
+    let n = characters(line)
+    if n <= LINE { return line }
+    let (best, off): (u64, u64) = (0, n)
+    let at: u64 = 0
+    for i in 0..words.len() {
+        at += characters(words[i])
+        let away = if at * 2 > n { at * 2 - n } else { n - at * 2 }
+        if i + 1 < words.len() && away < off {
+            best = i + 1
+            off = away
+        }
+        at += 1
+    }
+    if best == 0 { return line }
+    "${std.text.join(words[0..best].to_vec(), " ")}\n${std.text.join(words[best..words.len()].to_vec(), " ")}"
+}
+
+pub fn srt(cues: [Cue]) -> str {
+    let out = ""
+    for i in 0..cues.len() {
+        let c = cues[i].clone()
+        out.push("${i + 1}\n${stamp(c.start_ms, ",")} --> ${stamp(c.end_ms, ",")}\n${plain(c.text)}\n\n")
+    }
+    out
+}
+
+pub fn vtt(cues: [Cue]) -> str {
+    let out = "WEBVTT\n\n"
+    for c in cues {
+        let safe = plain(c.text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        out.push("${stamp(c.start_ms, ".")} --> ${stamp(c.end_ms, ".")}\n$safe\n\n")
+    }
+    out
+}
+
+/// An arrow in the words would look like a time.
+priv fn plain(text: str) -> str { text.replace("-->", "->") }
+
+priv fn stamp(ms: u64, mark: str) -> str {
+    let out = ""
+    std.text.push_u64_pad_start(mut out, ms / 3_600_000, 2, std.text.Char('0'))
+    out.push(":")
+    std.text.push_u64_pad_start(mut out, ms / 60_000 % 60, 2, std.text.Char('0'))
+    out.push(":")
+    std.text.push_u64_pad_start(mut out, ms / 1000 % 60, 2, std.text.Char('0'))
+    out.push(mark)
+    std.text.push_u64_pad_start(mut out, ms % 1000, 3, std.text.Char('0'))
+    out
+}

@@ -1,0 +1,116 @@
+/// The voices there are to choose from: the built-in model, and servers and programs that the user added.
+namespace voice
+
+/// The engine of the built-in model, as `Choice.engine` names it. Also its id in the model catalogue.
+pub const BUILT_IN: str = "supertonic-3"
+
+/// What the user found out about using the sound commercially. Crastu cannot check it, so it only shows it.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Commercial { Unknown, Allowed, Conditional, Denied }
+
+/// As the user declared it.
+@derive(Eq, Show, std.Json)
+pub struct Licence {
+    pub name: str
+    pub url: str = ""
+    pub commercial: Commercial = .Unknown
+    /// Conditions, in the user's words.
+    pub note: str = ""
+}
+
+/// No keys: those are in `ports.Secrets`, under `OwnEngine.secret_name`.
+@derive(Eq, std.Json)
+pub enum EngineSpec {
+    /// A server with OpenAI's speech API. `base_url` ends before `/audio/speech`.
+    Server { base_url: str, model: str, voices: Vec<str>, languages: Vec<str> }
+    Command { spec: CommandSpec }
+}
+
+@derive(Eq)
+pub struct NewEngine { pub name: str, pub spec: EngineSpec, pub licence: Licence }
+
+@derive(Eq)
+pub struct OwnEngine {
+    pub id: i64
+    pub name: str
+    pub spec: EngineSpec
+    pub licence: Licence
+    /// Grows when `spec` changes, so that sound from before is not taken for the same.
+    pub version: i64
+    /// Agents may use it. Off until the user says so: it can cost money, or run a program.
+    pub for_agents: bool
+}
+
+/// As `Choice.engine` names it.
+pub fn OwnEngine.key(e: OwnEngine) -> str { "own-${e.id}" }
+
+/// The entry in `ports.Secrets`. Save the key together with the server that it is for, so that it never goes to
+/// another one (`apps/crastu/keys.blood`).
+pub fn OwnEngine.secret_name(e: OwnEngine) -> str { "voice.${e.key()}.key" }
+
+pub fn own_engine_id(key: str) -> Option<i64> {
+    if !key.starts_with("own-") { return .None }
+    (try key[4..key.len()].parse_i64()).ok()
+}
+
+/// The first thing wrong with what the user typed.
+pub fn NewEngine.problem(e: NewEngine) -> Option<str> {
+    if e.name.trim() == "" { return .Some("Give this voice engine a name") }
+    if e.licence.name.trim() == "" { return .Some("Say under which licence this voice may be used") }
+    match e.spec {
+        .Server { base_url, model, voices, .. } => {
+            if base_url.trim() == "" { return .Some("Give the address of the server") }
+            if model.trim() == "" { return .Some("Give the name of the model") }
+            if voices.is_empty() || voices.any({ v => v.trim() == "" }) { return .Some("Name at least one voice of the server") }
+            .None
+        }
+        .Command { spec } => spec.problem()
+    }
+}
+
+@derive(sql.Row)
+priv struct EngineRow { id: i64, name: str, spec: str, licence: str, version: i64, for_agents: bool }
+
+priv fn engine_of(r: EngineRow) -> OwnEngine fails { sql.Error } {
+    OwnEngine {
+        id: r.id, name: r.name.clone(), version: r.version, for_agents: r.for_agents,
+        spec: std.json.decode<EngineSpec>(r.spec) catch { _ => fail sql.Error.Decode },
+        licence: std.json.decode<Licence>(r.licence) catch { _ => fail sql.Error.Decode },
+    }
+}
+
+/// Check `NewEngine.problem` first.
+pub fn add_engine(e: NewEngine) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql"INSERT INTO voice_engines (name, spec, licence, created_ms)
+        VALUES (${e.name}, ${std.json.encode(e.spec)}, ${std.json.encode(e.licence)}, ${now_ms()}) RETURNING id".scalar<i64>()?
+}
+
+/// False when there is none.
+pub fn change_engine(id: i64, e: NewEngine) -> bool needs { sql.Db } fails { sql.Error } {
+    let spec = std.json.encode(e.spec)
+    // Another program or server has to be allowed again.
+    sql"UPDATE voice_engines SET name = ${e.name}, licence = ${std.json.encode(e.licence)},
+            version = version + (spec <> $spec), for_agents = for_agents AND spec = $spec, spec = $spec
+        WHERE id = $id".exec()? > 0
+}
+
+pub fn let_agents_use(id: i64, yes: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE voice_engines SET for_agents = $yes WHERE id = $id".exec()? > 0
+}
+
+pub fn own_engines() -> Vec<OwnEngine> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<OwnEngine> = []
+    for r in sql"SELECT id, name, spec, licence, version, for_agents FROM voice_engines ORDER BY name, id".query_as<EngineRow>()? { out.push(engine_of(r)?) }
+    out
+}
+
+pub fn own_engine(id: i64) -> Option<OwnEngine> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT id, name, spec, licence, version, for_agents FROM voice_engines WHERE id = $id".query_opt<EngineRow>()?
+    let .Some(r) = found else { return .None }
+    .Some(engine_of(r)?)
+}
+
+/// Its takes stay, with the licence they were made under. The caller deletes its key. Call `store.scrub` after.
+pub fn delete_engine(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM voice_engines WHERE id = $id".exec()? > 0
+}
