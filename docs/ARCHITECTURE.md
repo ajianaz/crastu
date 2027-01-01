@@ -186,7 +186,7 @@ Faces, text in pictures and named sounds come from macOS only. Elsewhere sounds 
 - The app is signed ad hoc and not notarised. macOS blocks the first start and may ask for permissions again after each build.
 - Apple Silicon and macOS 15 or later only.
 - Dictation stands still while the file dialog is open.
-- Each shot has one still crop. The picture does not follow a moving face.
+- The picture follows a person who walks only as well as the faces are found, which was tried with drawn films and not yet with real ones. Nobody knows who talks: the one who is seen longest and largest counts.
 - How loud a source is over its length is not measured, so `Source.levels` is empty (`apps/clips/README.md`).
 - HDR above 30 frames a second is previewed at 30 without a proxy ([PREVIEW.md](PREVIEW.md)). Exports have every frame.
 - A windowless host (`crastu host`) refuses everything that needs a yes.
