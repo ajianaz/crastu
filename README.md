@@ -61,7 +61,7 @@ An AI agent reaches Crastu only while "Let agents connect to this app" is on. `p
 - `timeline_apply_edits`: changes a project in one step that you can undo. The window lists the changes, what is removed first. If the project was changed since the agent read it, nothing happens.
 - `export_render`: writes a project into your clips folder. As with `clip_export`, only you can export in spite of a serious problem.
 
-Only a paired agent can use these two, and only the agent that started an import or an export can follow or cancel it. You can stop both on the Clip page.
+Only a paired agent can import or export, and only the one that started it can follow or cancel it. You can stop it on the page it belongs to.
 
 A search for clips asks the language model you set up for the text cleanup, so what is said in the video goes to that server. Without one, with "Clean up dictations" off, or with Offline on, rules on this computer choose the clips.
 

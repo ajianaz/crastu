@@ -150,6 +150,7 @@ The page on top of it, `Msg.Edit`:
 
 - **`edit.blood`** has the messages, **`edit_timeline.blood`** the tracks in points with what the mouse holds, **`edit_page.blood`** the list and the library, **`edit_inspector.blood`** the values of an item, **`edit_export.blood`** the dialog.
 - **What to draw** comes from `s.projects_page()` or `s.editor_page()`, `s.timeline(width)`, `s.project_form()` and `s.edit_export()`. Nothing of it needs the service.
+- **What was typed is kept**: a name stays in its form until its order is done, and waits there while the user is on another page. A word that was changed is saved when the user goes on to something else. Call `leave_editor` when the app ends.
 - **The player has one owner**: `leave` pauses it, and entering the page orders `Open` again, which loads the project anew.
 - **Every drag has keys** that do the same, and buttons in the inspector.
 

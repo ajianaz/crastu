@@ -124,7 +124,7 @@ Use two videos, one of them with somebody who talks, and a song.
 5. Choose an item. Change its speed, volume and fades with the sliders while it plays. Set the crop by hand.
 6. Add captions and correct a word.
 7. Dictate into Notes while the project plays. It pauses, the text has none of its words, and it does not go on by itself.
-8. Go to Clip while it plays, play a clip, and come back: the project's picture is there again, at its place.
+8. Go to Clip while it plays, play a clip, and come back: the project's picture is there again, at its place. The same with Voice and a take. Only one thing is heard at any time, and nothing goes on by itself.
 9. Move one of the files to another folder in Finder. Within a few seconds it is missing in the list and its items are marked. Find it again: the dialog says what it is for.
 10. Export, cancel once, then let it finish and show it in Finder.
 11. Change something and press ⌘Q at once. After a new start the change is there.
